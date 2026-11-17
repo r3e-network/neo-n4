@@ -82,11 +82,11 @@ public class UT_E2E_L1RpcPollers_FullStack
         var nonce1 = stub.EnqueueForcedTx(TestChainId, sender, tx1Hash, tx1.ToArray(), deadline: 100);
         var nonce2 = stub.EnqueueForcedTx(TestChainId, sender, tx2Hash, tx2.ToArray(), deadline: 200);
 
-        // Enqueue 2 L1→L2 messages on L1.
+        // Enqueue one canonical SharedBridge L1→L2 call. Deposits use their independent source.
         var l1Sender = UInt160.Parse("0x" + new string('3', 40));
         var l2Receiver = UInt160.Parse("0x" + new string('4', 40));
-        var msgNonce1 = stub.EnqueueL1ToL2(TestChainId, l1Sender, l2Receiver, MessageType.Deposit, new byte[] { 0x01 });
-        var msgNonce2 = stub.EnqueueL1ToL2(TestChainId, l1Sender, l2Receiver, MessageType.Call, new byte[] { 0x02, 0x03 });
+        var msgNonce = stub.EnqueueL1ToL2(
+            TestChainId, l1Sender, l2Receiver, MessageType.Call, new byte[] { 0x02, 0x03 });
 
         // ── Stage 2: spin up the L2 node's production adapters ───────────────
 
@@ -100,7 +100,7 @@ public class UT_E2E_L1RpcPollers_FullStack
             cacheTtl: TimeSpan.Zero);
         using var msgRouter = new RpcMessageRouter(
             rpc, MessageRouterHash, TestChainId,
-            new[] { msgNonce1, msgNonce2 },
+            new[] { msgNonce },
             cacheTtl: TimeSpan.Zero);
 
         // ── Stage 3: assert the L2 sees what L1 has ──────────────────────────
@@ -118,11 +118,13 @@ public class UT_E2E_L1RpcPollers_FullStack
         Assert.AreEqual(tx1Hash, pendingForced[0].TxHash);
 
         var inbound = await msgRouter.DequeueL1MessagesAsync(TestChainId, maxMessages: 10);
-        Assert.AreEqual(2, inbound.Count);
-        Assert.AreEqual(MessageType.Deposit, inbound[0].MessageType);
-        Assert.AreEqual(MessageType.Call, inbound[1].MessageType);
+        Assert.AreEqual(1, inbound.Count);
+        Assert.AreEqual(MessageType.Call, inbound[0].MessageType);
         // Recomputed canonical hash (RpcMessageRouter never trusts an off-wire hash).
         Assert.AreNotEqual(UInt256.Zero, inbound[0].MessageHash);
+        msgRouter.ConfirmL1MessagesConsumed(inbound);
+        Assert.AreEqual(0, msgRouter.KnownInboundNonceCount);
+        Assert.AreEqual(1, msgRouter.ConsumedInboundNonceCount);
 
         // ── Stage 4: the L2 batcher emits an outbound L2→L1 withdrawal message ──
 
@@ -269,9 +271,8 @@ public class UT_E2E_L1RpcPollers_FullStack
         // ForcedInclusion state.
         private readonly ConcurrentDictionary<(uint chain, ulong nonce), (byte[] entry, bool consumed)> _forced = new();
         private long _nextForcedNonce = 0;
-        // MessageRouter state.
+        // SharedBridge canonical call queue.
         private readonly ConcurrentDictionary<(uint chain, ulong nonce), byte[]> _l1ToL2 = new();
-        private readonly ConcurrentDictionary<UInt256, bool> _msgConsumed = new();
         private long _nextMsgNonce = 0;
 
         public void RegisterSequencer(uint chainId, ECPoint key, UInt160 addr)
@@ -355,27 +356,7 @@ public class UT_E2E_L1RpcPollers_FullStack
                 stackTop = HandleForcedInclusion(contractMethod, contractArgs);
             }
             else if (contractHash == MessageRouterHash.ToString())
-            {
-                if (contractMethod == "getL1ToL2Message")
-                {
-                    var missingMethodResponse = new JObject
-                    {
-                        ["jsonrpc"] = "2.0",
-                        ["id"] = id,
-                        ["result"] = new JObject
-                        {
-                            ["state"] = "FAULT",
-                            ["exception"] = $"Method \"{contractMethod}\" with {contractArgs.Count} parameter(s) doesn't exist in the contract {contractHash}.",
-                            ["stack"] = new JArray(),
-                        },
-                    };
-                    return new HttpResponseMessage(HttpStatusCode.OK)
-                    {
-                        Content = new StringContent(missingMethodResponse.ToString(), System.Text.Encoding.UTF8, "application/json"),
-                    };
-                }
                 stackTop = HandleMessageRouter(contractMethod, contractArgs);
-            }
             else
                 throw new InvalidOperationException($"unknown contract hash '{contractHash}'");
 
@@ -460,7 +441,7 @@ public class UT_E2E_L1RpcPollers_FullStack
         {
             switch (method)
             {
-                case "getL1ToL2":
+                case "getL1ToL2Message":
                     {
                         var chain = uint.Parse(args[0]!["value"]!.AsString());
                         var nonce = ulong.Parse(args[1]!["value"]!.AsString());
@@ -468,14 +449,8 @@ public class UT_E2E_L1RpcPollers_FullStack
                             ? Bytes(bytes)
                             : Bytes(Array.Empty<byte>());
                     }
-                case "isConsumed":
-                    {
-                        var hashStr = args[0]!["value"]!.AsString();
-                        var hash = UInt256.Parse(hashStr);
-                        return Boolean(_msgConsumed.TryGetValue(hash, out var b) && b);
-                    }
                 default:
-                    throw new InvalidOperationException($"message router: unknown method {method}");
+                    throw new InvalidOperationException($"SharedBridge: unknown method {method}");
             }
         }
 

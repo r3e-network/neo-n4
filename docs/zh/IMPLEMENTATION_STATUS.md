@@ -1,4 +1,4 @@
-﻿# 中文版本：Implementation Status
+# 中文版本：Implementation Status
 
 > 对应英文文档：[IMPLEMENTATION_STATUS.md](../../IMPLEMENTATION_STATUS.md)
 > 维护规则：英文文档发生结构、命令、路径、接口、合约数量、测试证据或安全结论变更时，本中文版本必须同步更新。
@@ -33,13 +33,16 @@
 - SharedBridge `sendMessage` 现保存与 `MessageHasher.EncodeMessage` 完全一致的 canonical message：
   L1 source chain 为 0，`MessageType.Call = 2`，多字节整数 little-endian，固定头 61 bytes。
   单条 payload 最大 **65474 bytes**，完整 storage value 不超过 65535 bytes；null／超限在 nonce 分配前
-  拒绝。`RpcMessageRouter` 复用 `MessageHasher.DecodeMessage`，并在入站前核对 source／target／nonce。
-  旧 raw payload 无法可靠恢复 sender/receiver，必须 fail closed；已有队列需要运营方迁移或处置。
-  真实 RPC 测试现在实际执行 `sendMessage`，但仍是内存链，不证明目的链交付或 DA 独立恢复。
-- 当前 solution 含 38 个可执行 .NET 测试程序集。2026-11-17 B-3 最终串行全量运行发现 **3013 项**：
-  **3009 通过、0 失败、4 条件跳过**；其中 1 项真实原生 executor 未提供路径，3 项为精确部署
+  拒绝。`RpcMessageRouter` 复用 `MessageHasher.DecodeMessage`，核对 source／target／type／nonce；
+  系统未上线，仅支持当前 SharedBridge canonical ABI，缺方法、FAULT 或畸形响应直接失败，无旧 ABI 回退。
+  入站 deposits 与 router calls 统一采用 reserve → durable persist → confirm／release；重启接受新区块前
+  从 committed canonical artifacts 重建消费状态。恢复当前扫描全部 durable artifacts，启动成本随历史线性
+  增长，未做大规模性能验证。真实 RPC 测试实际执行 `sendMessage`，并覆盖无回退和 VM 故障；它仍是内存链，
+  不证明目的链交付或 DA 独立恢复。
+- 当前 solution 含 38 个可执行 .NET 测试程序集。2026-11-17 入站持久化修复最终串行全量运行发现 **3011 项**：
+  **3007 通过、0 失败、4 条件跳过**；其中 1 项真实原生 executor 未提供路径，3 项为精确部署
   live SDK 测试。本轮未提供原生执行器环境，不能与 B-1 另行提供该环境的历史结果混称。
-  英文矩阵数字以 `artifacts/b3-message-encoding-2026-11-17/test-solution-serial.log` 为准。
+  英文矩阵数字以 `artifacts/b3-durable-inbox-2026-11-17/test-solution-serial.log` 为准。
 - CI 会从硬编码的 `https://github.com/r3e-network/neo.git` fetch `r3e/neo-n4-core`，而不
   信任 PR 可修改的 submodule `origin`，并验证 `external/neo` gitlink 是其祖先；
   任何只存在于临时 feature branch、尚未发布到官方 R3E core 分支的引用都会 fail closed。

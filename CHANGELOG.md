@@ -5,6 +5,15 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Fixed — durable L1 inbox consumption — 2026-11-17
+
+- `RpcMessageRouter.DequeueL1MessagesAsync` previously marked messages consumed before a batch was durable. Persistence failure could therefore lose inbound calls; after restart the in-memory consumed set vanished while scanner nonces remained, allowing replay. `L2BatchPlugin` explicitly did not roll back router dequeues.
+- `IMessageRouter` now defines a reservation lifecycle. Dequeue reserves exact messages; `ConfirmL1MessagesConsumed` retires them only after durable persistence, and `ReleaseL1MessageReservations` restores them after pre-persist failure. Both in-memory and RPC routers validate message identity and hash, support idempotent confirmation, and prevent confirmed nonces from being registered again.
+- SharedBridge deposits and canonical router calls now follow the same persistence boundary. Source-confirmation failure after persistence leaves the sealed batch pending for idempotent retry. If a sink commits and then throws, retry or startup artifact reconciliation closes the acknowledgement window.
+- `ISealedBatchSink.GetDurableL1MessagesAsync` reconstructs authoritative inbound messages from contiguous committed canonical artifacts. Before accepting new blocks, batch startup validates source, target, canonical hashes and unique `(source, nonce, type)` slots, then reconciles deposits and router calls. Deposit and Call nonce spaces remain independent. This recovery currently scans all durable artifacts, so startup cost grows linearly with history; no large-scale performance validation is claimed.
+- The pre-launch system now supports only `getL1ToL2Message` on the canonical SharedBridge ABI. Missing methods, VM faults and malformed responses fail closed without raw-payload, `getL1ToL2`, or `isConsumed` fallback. The real Kestrel/NeoVM tests execute production `sendMessage` and prove canonical-only behavior with non-canonical methods that could otherwise return valid bytes.
+- Focused local evidence passed 73 Messaging, 73 Batch, 173 Settlement, 80 Persistence, and 62 Integration tests (including 3 real-RPC router tests). The final serial solution run passed 3,007 tests with zero failures and four conditional skips (3,011 total): one opt-in native executor and three live-SDK tests. An intermediate integration run failed because a test stub still simulated legacy fallback; the fixture was corrected to the canonical ABI rather than restoring production compatibility. No CI, deployment, or real proving was triggered. Destination-chain delivery, production DA independent recovery, funded deployment and all release-evidence gates remain open; this is not mainnet approval.
+
 ### Fixed — SharedBridge canonical message ABI — 2026-11-17
 
 - `SharedBridge.sendMessage` previously stored only raw `messagePayload`, while the production RPC

@@ -56,8 +56,23 @@ public sealed class InMemoryMessageRouter : IMessageRouter, IDisposable
     public ValueTask<IReadOnlyList<CrossChainMessage>> DequeueL1MessagesAsync(
         uint chainId, int maxMessages, CancellationToken cancellationToken = default)
     {
+        ObjectDisposedException.ThrowIf(_disposed, this);
         cancellationToken.ThrowIfCancellationRequested();
         return new ValueTask<IReadOnlyList<CrossChainMessage>>(_inbox.Dequeue(maxMessages));
+    }
+
+    /// <inheritdoc />
+    public void ConfirmL1MessagesConsumed(IReadOnlyList<CrossChainMessage> messages)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        _inbox.ConfirmConsumed(messages);
+    }
+
+    /// <inheritdoc />
+    public void ReleaseL1MessageReservations(IReadOnlyList<CrossChainMessage> messages)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        _inbox.ReleaseReservations(messages);
     }
 
     /// <inheritdoc />

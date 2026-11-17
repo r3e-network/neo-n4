@@ -1056,9 +1056,16 @@ L2 contract executes deposit/call
 不能替代这个链上入队边界。
 
 `RpcMessageRouter` 必须复用 `MessageHasher.DecodeMessage`，拒绝未知 message type 和畸形编码，
-并核对 `sourceChainId == 0`、`targetChainId` 等于本地链 ID、解码 nonce 等于队列键 nonce 后才能
-入站。旧合约保存的 raw payload 缺少可可靠恢复的 sender/receiver，RPC 必须 fail closed；
-已有旧格式队列的原地升级需要运营方迁移或处理，不能假定为无缝兼容。
+核对 `sourceChainId == 0`、`targetChainId` 等于本地链 ID、消息类型为 `Call`，并确保解码 nonce
+等于队列键 nonce 后才能入站。系统尚未上线，只支持当前 SharedBridge canonical ABI；必须调用
+`getL1ToL2Message`，缺失方法、VM FAULT 或畸形响应均直接失败，不回退到其他消息编码或 ABI。
+
+入站消息采用 **reserve → durable persist → confirm／release** 生命周期：Dequeue 只预留，不得
+在读取时永久消费；批次成功持久化后确认 deposits 与 router calls，持久化返回前失败则释放预留。
+持久化返回后确认失败必须保留 pending batch 供幂等重试。重启时、接受新区块前，batch sink 必须
+从连续 committed canonical artifacts 重建两类来源的消费状态，并校验 source、target、消息摘要及
+各消息槽位唯一性；Deposit 与 Call 的 nonce 命名空间彼此独立。恢复当前会扫描全部 durable artifacts，
+启动成本随历史线性增长，不能声称已有大规模启动性能验证。
 
 ## 10.2 L2 -> L1 Message
 

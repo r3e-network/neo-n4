@@ -96,7 +96,7 @@ public class UT_Messaging
     }
 
     [TestMethod]
-    public void Inbox_DequeueRespectsFifo()
+    public void Inbox_DequeueReservesLowestNonces()
     {
         var inbox = new L1MessageInbox();
         for (ulong i = 1; i <= 3; i++) inbox.Enqueue(Build(0, i));
@@ -107,7 +107,11 @@ public class UT_Messaging
         Assert.AreEqual(1UL, taken[0].Nonce);
         Assert.AreEqual(2UL, taken[1].Nonce);
         Assert.AreEqual(1, inbox.PendingCount);
+        Assert.AreEqual(2, inbox.ReservedCount);
+        Assert.AreEqual(0, inbox.ConsumedCount);
+        inbox.ConfirmConsumed(taken);
         Assert.AreEqual(2, inbox.ConsumedCount);
+        Assert.AreEqual(0, inbox.ReservedCount);
     }
 
     [TestMethod]
@@ -178,14 +182,19 @@ public class UT_Messaging
     }
 
     [TestMethod]
-    public void Inbox_HasConsumed_TracksPostDequeue()
+    public void Inbox_HasConsumed_TracksOnlyConfirmedMessages()
     {
         // Build() hard-codes SourceChainId = 1001, so consume-tracking keys against 1001.
         var inbox = new L1MessageInbox();
         inbox.Enqueue(Build(0, 5));
         Assert.IsFalse(inbox.HasConsumed(1001, 5), "not yet consumed");
-        inbox.Dequeue(1);
-        Assert.IsTrue(inbox.HasConsumed(1001, 5), "consumed after dequeue");
+        var reserved = inbox.Dequeue(1);
+        Assert.IsFalse(inbox.HasConsumed(1001, 5), "reservation is not consumption");
+        inbox.ReleaseReservations(reserved);
+        Assert.AreEqual(1, inbox.PendingCount);
+        var retried = inbox.Dequeue(1);
+        inbox.ConfirmConsumed(retried);
+        Assert.IsTrue(inbox.HasConsumed(1001, 5), "confirmed after durable persistence");
         Assert.IsFalse(inbox.HasConsumed(1001, 99), "unrelated nonce stays false");
     }
 

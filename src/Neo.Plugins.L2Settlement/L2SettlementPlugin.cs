@@ -718,6 +718,19 @@ public sealed class L2SettlementPlugin : Plugin, ISealedBatchSink
     }
 
     /// <inheritdoc />
+    public ValueTask<IReadOnlyList<CrossChainMessage>> GetDurableL1MessagesAsync(
+        uint chainId,
+        CancellationToken cancellationToken = default)
+    {
+        var pipeline = _pipeline
+            ?? throw new InvalidOperationException("settlement pipeline is not wired");
+        if (_settings.ChainId != 0 && chainId != _settings.ChainId)
+            throw new InvalidOperationException(
+                "L1 message recovery chain differs from settlement settings");
+        return pipeline.GetDurableL1MessagesAsync(cancellationToken);
+    }
+
+    /// <inheritdoc />
     public ValueTask<SealedBatchCheckpoint?> GetLatestCheckpointAsync(
         CancellationToken cancellationToken = default)
     {

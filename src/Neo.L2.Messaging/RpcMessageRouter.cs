@@ -11,29 +11,24 @@ using Neo.L2.State;
 namespace Neo.L2.Messaging;
 
 /// <summary>
-/// Production <see cref="IMessageRouter"/> backed by a real Neo L1 RPC endpoint
-/// for the inbound (L1→L2) side, with local outbox staging and a pluggable
-/// finalized-proof store for the outbound side.
+/// Production <see cref="IMessageRouter"/> backed by the SharedBridge L1 RPC ABI, durable
+/// finalized-event discovery, local inbound reservations, and a pluggable finalized-proof store.
 /// </summary>
 /// <remarks>
 /// <para>
-/// <strong>Inbound (L1→L2)</strong>: <see cref="DequeueL1MessagesAsync"/> optionally
-/// scans finalized <c>L1ToL2Enqueued</c> events through
-/// <see cref="RpcMessageRouterEventScanner"/> (SharedBridge lean or legacy MessageRouter),
-/// then polls <c>getL1ToL2Message</c> first and falls back to legacy
-/// <c>getL1ToL2</c> + <c>isConsumed</c> when the lean method is absent. Genesis nonce seed
-/// and <see cref="RegisterInboundNonce"/> remain migration/recovery hooks.
+/// <strong>Inbound (L1→L2)</strong>: <see cref="DequeueL1MessagesAsync"/> scans finalized
+/// <c>L1ToL2Enqueued</c> events, reads <c>getL1ToL2Message</c>, validates the canonical message,
+/// and reserves it for one sealed batch. The batcher must call
+/// <see cref="ConfirmL1MessagesConsumed"/> after durable persistence or
+/// <see cref="ReleaseL1MessageReservations"/> after failure.
 /// </para>
 /// <para>
-/// <strong>Outbound (L2-internal)</strong>: <see cref="EnqueueOutboundAsync"/>
-/// stages outbound messages in a local <see cref="L2Outbox"/> the L2 batcher
-/// consumes when sealing. Doesn't talk to L1.
+/// <strong>Outbound (L2-internal)</strong>: <see cref="EnqueueOutboundAsync"/> stages outbound
+/// messages in a local <see cref="L2Outbox"/> consumed by the batcher.
 /// </para>
 /// <para>
-/// <strong>Proofs</strong>: <see cref="GetMessageProofAsync"/> looks up
-/// finalized inclusion proofs in a caller-supplied
-/// <see cref="IL2KeyValueStore"/> (typically the same RocksDb-backed store the
-/// L2 RPC plugin writes to when batches finalize).
+/// <strong>Proofs</strong>: <see cref="GetMessageProofAsync"/> reads finalized inclusion proofs
+/// from a caller-supplied <see cref="IL2KeyValueStore"/>.
 /// </para>
 /// </remarks>
 public sealed class RpcMessageRouter : IMessageRouter, IDisposable
@@ -48,32 +43,24 @@ public sealed class RpcMessageRouter : IMessageRouter, IDisposable
     private readonly L2Outbox _outbox = new();
     private readonly IL2KeyValueStore _finalized;
     private readonly ConcurrentDictionary<ulong, byte> _knownNonces = new();
-    private readonly ConcurrentDictionary<ulong, byte> _locallyConsumed = new();
+    private readonly ConcurrentDictionary<ulong, CrossChainMessage> _reservedInbound = new();
+    private readonly ConcurrentDictionary<ulong, UInt256> _consumedInbound = new();
+    private readonly Lock _reservationGate = new();
     private readonly Lock _cacheGate = new();
     private List<CrossChainMessage>? _cachedInbound;
     private DateTime _cacheUntilUtc = DateTime.MinValue;
     private bool _disposed;
 
-    /// <summary>
-    /// Construct.
-    /// </summary>
+    /// <summary>Construct a SharedBridge message router.</summary>
     /// <param name="rpc">L1 JSON-RPC client.</param>
-    /// <param name="routerHash">Deployed <c>NeoHub.MessageRouter</c> hash.</param>
-    /// <param name="chainId">L2 chain id this router serves (for inbox lookups).</param>
-    /// <param name="knownInboundNonces">
-    /// Optional migration/recovery seed; production discovery comes from
-    /// <paramref name="eventScanner"/>.
-    /// </param>
-    /// <param name="finalized">
-    /// Caller-supplied finalized-proof store. Operators wire
-    /// <see cref="RocksDbKeyValueStore"/> here so messages remain queryable across
-    /// restarts. Pass <see langword="null"/> to use an in-memory store
-    /// (acceptable for devnet but proofs vanish on restart).
-    /// </param>
-    /// <param name="ownsFinalized">If true, <see cref="Dispose"/> disposes <paramref name="finalized"/>.</param>
+    /// <param name="routerHash">Deployed <c>NeoHub.SharedBridge</c> hash.</param>
+    /// <param name="chainId">L2 chain id this router serves.</param>
+    /// <param name="knownInboundNonces">Explicit recovery seed; normal discovery uses <paramref name="eventScanner"/>.</param>
+    /// <param name="finalized">Finalized-proof store; null selects an in-memory store for devnet/tests.</param>
+    /// <param name="ownsFinalized">If true, dispose <paramref name="finalized"/> with this router.</param>
     /// <param name="cacheTtl">Inbound-cache TTL (default 5s).</param>
-    /// <param name="ownsRpc">If true, <see cref="Dispose"/> disposes the rpc client.</param>
-    /// <param name="eventScanner">Optional durable finalized-event scanner; production supplies one.</param>
+    /// <param name="ownsRpc">If true, dispose <paramref name="rpc"/> with this router.</param>
+    /// <param name="eventScanner">Durable finalized-event scanner; production supplies one.</param>
     public RpcMessageRouter(
         JsonRpcClient rpc,
         UInt160 routerHash,
@@ -88,6 +75,9 @@ public sealed class RpcMessageRouter : IMessageRouter, IDisposable
         ArgumentNullException.ThrowIfNull(rpc);
         ArgumentNullException.ThrowIfNull(routerHash);
         ArgumentNullException.ThrowIfNull(knownInboundNonces);
+        if (routerHash.Equals(UInt160.Zero))
+            throw new ArgumentException("SharedBridge hash must not be zero", nameof(routerHash));
+        ChainIdValidator.ValidateL2(chainId);
         _rpc = rpc;
         _routerHash = routerHash;
         _chainId = chainId;
@@ -104,8 +94,8 @@ public sealed class RpcMessageRouter : IMessageRouter, IDisposable
             _finalized = finalized;
             _ownsFinalized = ownsFinalized;
         }
-        foreach (var n in knownInboundNonces)
-            RegisterInboundNonce(n);
+        foreach (var nonce in knownInboundNonces)
+            RegisterInboundNonce(nonce);
         if (_eventScanner is not null)
         {
             foreach (var nonce in _eventScanner.LoadTrackedNonces())
@@ -114,15 +104,10 @@ public sealed class RpcMessageRouter : IMessageRouter, IDisposable
     }
 
     /// <summary>
-    /// Open a production message router whose durable L1→L2 event store lives under
-    /// <see cref="NeoHubDeployReport.RelativeMessageRouterEventStoreDir"/>. Optionally opens
-    /// a durable finalized-proof store under <see cref="NeoHubDeployReport.RelativeRpcProofStoreDir"/>.
+    /// Open a production router whose durable event store lives under
+    /// <see cref="NeoHubDeployReport.RelativeMessageRouterEventStoreDir"/>. Optionally open a
+    /// durable finalized-proof store under <see cref="NeoHubDeployReport.RelativeRpcProofStoreDir"/>.
     /// </summary>
-    /// <remarks>
-    /// Owns the event-store RocksDB via the scanner. When <paramref name="openFinalizedProofStore"/>
-    /// is true, also opens and owns the RPC proofs RocksDB so outbound inclusion proofs survive
-    /// restarts. Caller still owns <paramref name="rpc"/> unless <paramref name="ownsRpc"/> is true.
-    /// </remarks>
     public static RpcMessageRouter OpenFromChainDirectory(
         string chainDirectory,
         JsonRpcClient rpc,
@@ -139,7 +124,7 @@ public sealed class RpcMessageRouter : IMessageRouter, IDisposable
         ArgumentNullException.ThrowIfNull(messageRouterHash);
         if (startHeight == 0)
             throw new ArgumentOutOfRangeException(
-                nameof(startHeight), "MessageRouter deployment height must be non-zero");
+                nameof(startHeight), "SharedBridge deployment height must be non-zero");
 
         var root = System.IO.Path.GetFullPath(chainDirectory);
         if (!System.IO.Directory.Exists(root))
@@ -182,10 +167,7 @@ public sealed class RpcMessageRouter : IMessageRouter, IDisposable
             eventScanner: scanner);
     }
 
-    /// <summary>
-    /// Count of L1→L2 inbound nonces known to this router (scanner + operator seed).
-    /// Offline ops surface for MessageRouter fanout readiness without an L1 scan.
-    /// </summary>
+    /// <summary>Count of discovered inbound nonces that are not confirmed consumed.</summary>
     public int KnownInboundNonceCount
     {
         get
@@ -195,18 +177,36 @@ public sealed class RpcMessageRouter : IMessageRouter, IDisposable
         }
     }
 
-    /// <summary>
-    /// Add an L1→L2 nonce to the known set. Production scanners call this for each
-    /// discovered event; operators may also seed nonces for migration/recovery.
-    /// </summary>
+    /// <summary>Count of inbound messages reserved for an unfinished batch.</summary>
+    public int ReservedInboundNonceCount
+    {
+        get
+        {
+            ThrowIfDisposed();
+            return _reservedInbound.Count;
+        }
+    }
+
+    /// <summary>Count of inbound messages confirmed from durable batches in this process.</summary>
+    public int ConsumedInboundNonceCount
+    {
+        get
+        {
+            ThrowIfDisposed();
+            return _consumedInbound.Count;
+        }
+    }
+
+    /// <summary>Explicitly register a recovery nonce; normal discovery uses the durable scanner.</summary>
     public bool RegisterInboundNonce(ulong nonce)
     {
         ThrowIfDisposed();
+        if (_consumedInbound.ContainsKey(nonce)) return false;
         _eventScanner?.TrackNonce(nonce);
         return RegisterDiscoveredNonce(nonce);
     }
 
-    /// <summary>Force a fresh L1 fanout on the next <see cref="DequeueL1MessagesAsync"/>.</summary>
+    /// <summary>Force a fresh L1 read on the next <see cref="DequeueL1MessagesAsync"/>.</summary>
     public void InvalidateInboundCache()
     {
         ThrowIfDisposed();
@@ -217,12 +217,7 @@ public sealed class RpcMessageRouter : IMessageRouter, IDisposable
         }
     }
 
-    /// <summary>
-    /// Record a finalized message proof. Operators wire this to the L2 settlement
-    /// plugin's "batch finalized" callback so future
-    /// <see cref="GetMessageProofAsync"/> calls return the proof bytes for any
-    /// message in that batch.
-    /// </summary>
+    /// <summary>Record a finalized message proof for later RPC retrieval.</summary>
     public void RecordFinalizedProof(UInt256 messageHash, ReadOnlyMemory<byte> proofBytes)
     {
         ThrowIfDisposed();
@@ -243,7 +238,6 @@ public sealed class RpcMessageRouter : IMessageRouter, IDisposable
 
         if (_eventScanner is not null)
         {
-            // Newly registered nonces invalidate the fanout cache via RegisterDiscoveredNonce.
             await _eventScanner.ScanAsync(
                     nonce => { RegisterDiscoveredNonce(nonce); },
                     cancellationToken)
@@ -267,19 +261,75 @@ public sealed class RpcMessageRouter : IMessageRouter, IDisposable
             }
         }
 
-        // Filter locally-consumed nonces (the L2 batcher's MarkConsumed-equivalent).
-        // Order: nonce ascending — replay protection is per-source-chain monotonic.
-        var dequeued = cached
-            .Where(m => !_locallyConsumed.ContainsKey(m.Nonce))
-            .OrderBy(m => m.Nonce)
-            .Take(maxMessages)
-            .ToArray();
+        lock (_reservationGate)
+        {
+            var dequeued = new List<CrossChainMessage>(Math.Min(maxMessages, cached.Count));
+            foreach (var message in cached.OrderBy(message => message.Nonce))
+            {
+                if (_consumedInbound.ContainsKey(message.Nonce)
+                    || _reservedInbound.ContainsKey(message.Nonce))
+                    continue;
+                if (!_reservedInbound.TryAdd(message.Nonce, message))
+                    throw new InvalidOperationException($"L1→L2 nonce {message.Nonce} changed during reservation");
+                dequeued.Add(message);
+                if (dequeued.Count == maxMessages) break;
+            }
+            return dequeued;
+        }
+    }
 
-        // Mark dequeued nonces locally consumed. The L2 batcher will include them in
-        // the next batch; subsequent DequeueL1MessagesAsync calls must not return
-        // them again (matches the in-memory L1MessageInbox.Dequeue contract).
-        foreach (var m in dequeued) _locallyConsumed[m.Nonce] = 1;
-        return dequeued;
+    /// <inheritdoc />
+    public void ConfirmL1MessagesConsumed(IReadOnlyList<CrossChainMessage> messages)
+    {
+        ThrowIfDisposed();
+        var snapshot = ValidateMessageIdentities(messages);
+        lock (_reservationGate)
+        {
+            foreach (var message in snapshot)
+            {
+                if (_consumedInbound.TryGetValue(message.Nonce, out var consumedHash)
+                    && !consumedHash.Equals(message.MessageHash))
+                    throw new InvalidDataException($"L1→L2 nonce {message.Nonce} conflicts with its consumed hash");
+                if (_reservedInbound.TryGetValue(message.Nonce, out var reserved)
+                    && !reserved.Equals(message))
+                    throw new InvalidDataException($"L1→L2 nonce {message.Nonce} differs from its reservation");
+            }
+            foreach (var message in snapshot)
+            {
+                _consumedInbound[message.Nonce] = message.MessageHash;
+                _reservedInbound.TryRemove(message.Nonce, out _);
+                _knownNonces.TryRemove(message.Nonce, out _);
+            }
+        }
+        foreach (var message in snapshot)
+            _eventScanner?.ForgetNonce(message.Nonce);
+        InvalidateInboundCache();
+    }
+
+    /// <inheritdoc />
+    public void ReleaseL1MessageReservations(IReadOnlyList<CrossChainMessage> messages)
+    {
+        ThrowIfDisposed();
+        var snapshot = ValidateMessageIdentities(messages);
+        lock (_reservationGate)
+        {
+            foreach (var message in snapshot)
+            {
+                if (_consumedInbound.TryGetValue(message.Nonce, out var consumedHash))
+                {
+                    if (!consumedHash.Equals(message.MessageHash))
+                        throw new InvalidDataException($"L1→L2 nonce {message.Nonce} conflicts with its consumed hash");
+                    continue;
+                }
+                if (!_reservedInbound.TryGetValue(message.Nonce, out var reserved)) continue;
+                if (!reserved.Equals(message))
+                    throw new InvalidDataException($"L1→L2 nonce {message.Nonce} differs from its reservation");
+                if (!_reservedInbound.TryRemove(message.Nonce, out _))
+                    throw new InvalidOperationException($"L1→L2 nonce {message.Nonce} disappeared during release");
+                _knownNonces.TryAdd(message.Nonce, 1);
+            }
+        }
+        InvalidateInboundCache();
     }
 
     /// <inheritdoc />
@@ -288,7 +338,7 @@ public sealed class RpcMessageRouter : IMessageRouter, IDisposable
         ThrowIfDisposed();
         cancellationToken.ThrowIfCancellationRequested();
         ArgumentNullException.ThrowIfNull(messages);
-        foreach (var m in messages) _outbox.Add(m);
+        foreach (var message in messages) _outbox.Add(message);
         return ValueTask.CompletedTask;
     }
 
@@ -316,82 +366,63 @@ public sealed class RpcMessageRouter : IMessageRouter, IDisposable
 
     private bool RegisterDiscoveredNonce(ulong nonce)
     {
+        if (_consumedInbound.ContainsKey(nonce)) return false;
         var added = _knownNonces.TryAdd(nonce, 1);
         if (added) InvalidateInboundCache();
         return added;
     }
 
-    private async Task<List<CrossChainMessage>> FetchInboundAsync(CancellationToken ct)
+    private async Task<List<CrossChainMessage>> FetchInboundAsync(CancellationToken cancellationToken)
     {
         var snapshot = _knownNonces.Keys
-            .Where(n => !_locallyConsumed.ContainsKey(n))
+            .Where(nonce => !_consumedInbound.ContainsKey(nonce) && !_reservedInbound.ContainsKey(nonce))
             .ToArray();
-        var fetchTasks = snapshot.Select(n => FetchOneAsync(n, ct)).ToArray();
+        var fetchTasks = snapshot.Select(nonce => FetchOneAsync(nonce, cancellationToken)).ToArray();
         var results = await Task.WhenAll(fetchTasks).ConfigureAwait(false);
-        return results.Where(r => r is not null).Cast<CrossChainMessage>().ToList();
+        return results.Where(result => result is not null).Cast<CrossChainMessage>().ToList();
     }
 
-    private async Task<CrossChainMessage?> FetchOneAsync(ulong nonce, CancellationToken ct)
+    private async Task<CrossChainMessage?> FetchOneAsync(ulong nonce, CancellationToken cancellationToken)
     {
-        // Lean SharedBridge ABI first; legacy MessageRouter getL1ToL2 as fallback.
-        var (bytes, leanAbi) = await FetchStoredMessageBytesAsync(nonce, ct).ConfigureAwait(false);
-        if (bytes.Length == 0) return null; // not stored — operator's known set is ahead of L1
-        var msg = DecodeMessage(bytes);
-        if (msg.SourceChainId != 0)
-            throw new InvalidDataException($"L1→L2 message {nonce} has source chain {msg.SourceChainId}");
-        if (msg.TargetChainId != _chainId)
+        var raw = await RpcContractReader.InvokeReadAsync(
+            _rpc, _routerHash, "getL1ToL2Message", new object[] { _chainId, nonce }, cancellationToken)
+            .ConfigureAwait(false);
+        var bytes = RpcContractReader.ParseByteArray(raw);
+        if (bytes.Length == 0) return null;
+        var message = DecodeMessage(bytes);
+        if (message.SourceChainId != 0)
+            throw new InvalidDataException($"L1→L2 message {nonce} has source chain {message.SourceChainId}");
+        if (message.TargetChainId != _chainId)
             throw new InvalidDataException(
-                $"L1→L2 message {nonce} targets chain {msg.TargetChainId}, expected {_chainId}");
-        if (msg.Nonce != nonce)
-            throw new InvalidDataException($"L1→L2 queue nonce {nonce} returned message nonce {msg.Nonce}");
-
-        // Legacy MessageRouter exposed L1 at-most-once via isConsumed. SharedBridge has no
-        // L1→L2 consume method; local ForgetNonce / ConfirmConsumed remain authoritative.
-        if (!leanAbi && await IsLegacyConsumedOnL1Async(msg.MessageHash, ct).ConfigureAwait(false))
-        {
-            _eventScanner?.ForgetNonce(nonce);
-            _knownNonces.TryRemove(nonce, out _);
-            return null;
-        }
-        return msg;
+                $"L1→L2 message {nonce} targets chain {message.TargetChainId}, expected {_chainId}");
+        if (message.MessageType != MessageType.Call)
+            throw new InvalidDataException(
+                $"L1→L2 message {nonce} has type {message.MessageType}, expected {MessageType.Call}");
+        if (message.Nonce != nonce)
+            throw new InvalidDataException($"L1→L2 queue nonce {nonce} returned message nonce {message.Nonce}");
+        return message;
     }
 
-    private async Task<(byte[] Bytes, bool LeanAbi)> FetchStoredMessageBytesAsync(
-        ulong nonce, CancellationToken ct)
+    private CrossChainMessage[] ValidateMessageIdentities(IReadOnlyList<CrossChainMessage> messages)
     {
-        try
+        ArgumentNullException.ThrowIfNull(messages);
+        var snapshot = messages.ToArray();
+        var unique = new HashSet<ulong>();
+        foreach (var message in snapshot)
         {
-            var leanRaw = await RpcContractReader.InvokeReadAsync(
-                _rpc, _routerHash, "getL1ToL2Message", new object[] { _chainId, nonce }, ct)
-                .ConfigureAwait(false);
-            // SharedBridge answered — empty means not stored; do not probe legacy ABI.
-            return (RpcContractReader.ParseByteArray(leanRaw), LeanAbi: true);
+            ArgumentNullException.ThrowIfNull(message);
+            if (message.SourceChainId != 0 || message.TargetChainId != _chainId
+                || message.MessageType != MessageType.Call)
+                throw new ArgumentException("message is not a SharedBridge L1→L2 call for this chain", nameof(messages));
+            if (message.MessageHash is null || !MessageHasher.HashMessage(message).Equals(message.MessageHash))
+                throw new InvalidDataException($"L1→L2 nonce {message.Nonce} has a non-canonical message hash");
+            if (!unique.Add(message.Nonce))
+                throw new ArgumentException($"duplicate L1→L2 nonce {message.Nonce}", nameof(messages));
         }
-        catch (RpcContractReadException ex) when (ex.IsMissingMethod)
-        {
-            // Only Neo core's exact missing-method response selects the legacy ABI.
-            // Contract faults and malformed successful responses must fail closed.
-        }
-
-        var legacyRaw = await RpcContractReader.InvokeReadAsync(
-            _rpc, _routerHash, "getL1ToL2", new object[] { _chainId, nonce }, ct)
-            .ConfigureAwait(false);
-        return (RpcContractReader.ParseByteArray(legacyRaw), LeanAbi: false);
+        return snapshot;
     }
 
-    private async Task<bool> IsLegacyConsumedOnL1Async(UInt256 messageHash, CancellationToken ct)
-    {
-        var consumedRaw = await RpcContractReader.InvokeReadAsync(
-            _rpc, _routerHash, "isConsumed", new object[] { messageHash }, ct)
-            .ConfigureAwait(false);
-        return RpcContractReader.ParseBoolean(consumedRaw);
-    }
-
-    /// <summary>
-    /// Decode a canonical message through the same encoder/decoder used to compute
-    /// <see cref="MessageHasher.HashMessage"/>. The queue-key binding is checked by
-    /// <see cref="FetchOneAsync"/> before a message can enter an L2 batch.
-    /// </summary>
+    /// <summary>Decode through the canonical encoder/decoder used for message hashing.</summary>
     public static CrossChainMessage DecodeMessage(ReadOnlySpan<byte> bytes)
         => MessageHasher.DecodeMessage(bytes);
 

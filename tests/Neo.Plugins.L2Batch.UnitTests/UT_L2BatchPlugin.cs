@@ -512,7 +512,72 @@ public class UT_L2BatchPlugin
         Assert.AreEqual(3UL, batch.L1Messages[0].Nonce);
         Assert.AreEqual(4UL, batch.L1Messages[1].Nonce);
         Assert.AreEqual(MessageType.Call, batch.L1Messages[0].MessageType);
-        Assert.AreEqual(0, router.Inbox.PendingCount, "dequeue must consume inbox");
+        Assert.AreEqual(0, router.Inbox.PendingCount, "reserved messages leave the ready queue");
+        Assert.AreEqual(0, router.Inbox.ReservedCount);
+        Assert.AreEqual(2, router.Inbox.ConsumedCount, "durable persistence confirms both messages");
+    }
+
+    [TestMethod]
+    public void WireL1MessageInbox_MessageRouter_ReleasesOnPersistFailureAndRetries()
+    {
+        using var router = new InMemoryMessageRouter();
+        router.Inbox.Enqueue(L1CallMessage(nonce: 3));
+        var sink = new DurableSink { FailBeforePersistOnce = true };
+        using var plugin = new L2BatchPlugin(OneBlockSettings());
+        plugin.WireL1MessageInbox(
+            chainId: 1001,
+            l1FinalizedHeight: static () => 9,
+            sequencerCommitteeHash: static () => CommitteeHash,
+            messageRouter: router);
+        plugin.WithSealedBatchSink(sink, 1001);
+
+        Assert.ThrowsExactly<InvalidOperationException>(
+            () => plugin.ProcessCommittedBlock(1, 1000, 11, NoTxs()));
+        Assert.AreEqual(1, router.Inbox.PendingCount, "failed persistence must release the reservation");
+        Assert.AreEqual(0, router.Inbox.ReservedCount);
+        Assert.AreEqual(0, router.Inbox.ConsumedCount);
+
+        plugin.ProcessCommittedBlock(1, 1000, 11, NoTxs());
+        Assert.AreEqual(3UL, sink.PersistedBatches.Single().L1Messages.Single().Nonce);
+        Assert.AreEqual(0, router.Inbox.PendingCount);
+        Assert.AreEqual(0, router.Inbox.ReservedCount);
+        Assert.AreEqual(1, router.Inbox.ConsumedCount);
+    }
+
+    [TestMethod]
+    public void WithSealedBatchSink_RestoresDurableConsumptionIntoFreshSources()
+    {
+        var sink = new DurableSink();
+        using (var router = new InMemoryMessageRouter())
+        {
+            var deposits = new InMemorySharedBridgeDepositSource(1001, L2BridgeHash);
+            deposits.Enqueue(DepositRecord(nonce: 2, amount: 100));
+            router.Inbox.Enqueue(L1CallMessage(nonce: 3));
+            using var plugin = new L2BatchPlugin(OneBlockSettings());
+            plugin.WireL1MessageInbox(
+                1001, static () => 9, static () => CommitteeHash,
+                deposits: deposits, messageRouter: router);
+            plugin.WithSealedBatchSink(sink, 1001);
+            plugin.ProcessCommittedBlock(1, 1000, 11, NoTxs());
+        }
+
+        var restartedDeposits = new InMemorySharedBridgeDepositSource(1001, L2BridgeHash);
+        restartedDeposits.Enqueue(DepositRecord(nonce: 2, amount: 100));
+        using var restartedRouter = new InMemoryMessageRouter();
+        restartedRouter.Inbox.Enqueue(L1CallMessage(nonce: 3));
+        using var restartedPlugin = new L2BatchPlugin(OneBlockSettings());
+        restartedPlugin.WireL1MessageInbox(
+            1001, static () => 9, static () => CommitteeHash,
+            deposits: restartedDeposits, messageRouter: restartedRouter);
+
+        restartedPlugin.WithSealedBatchSink(sink, 1001);
+
+        Assert.AreEqual(0, restartedDeposits.Peek(10).Count);
+        Assert.AreEqual(0, restartedRouter.Inbox.PendingCount);
+        Assert.AreEqual(0, restartedRouter.Inbox.ReservedCount);
+        Assert.AreEqual(1, restartedRouter.Inbox.ConsumedCount);
+        Assert.IsTrue(restartedRouter.Inbox.HasConsumed(0, 3));
+        Assert.AreEqual(1UL, restartedPlugin.LastAcknowledgedBatchNumber);
     }
 
     [TestMethod]
@@ -866,6 +931,15 @@ public class UT_L2BatchPlugin
             cancellationToken.ThrowIfCancellationRequested();
             CheckpointReadCount++;
             return ValueTask.FromResult(Checkpoint);
+        }
+
+        public ValueTask<IReadOnlyList<CrossChainMessage>> GetDurableL1MessagesAsync(
+            uint chainId,
+            CancellationToken cancellationToken = default)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            return ValueTask.FromResult<IReadOnlyList<CrossChainMessage>>(
+                PersistedBatches.SelectMany(batch => batch.L1Messages).ToArray());
         }
 
         public ValueTask<IReadOnlyCollection<ulong>> GetTrackedForcedInclusionNoncesAsync(

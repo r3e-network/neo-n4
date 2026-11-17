@@ -686,6 +686,29 @@ public sealed partial class CanonicalSettlementPipeline : IDisposable
             _profile.ChainId, cancellationToken);
     }
 
+    /// <summary>Return L1 messages from canonical durable artifacts without an L1 refresh.</summary>
+    public async ValueTask<IReadOnlyList<CrossChainMessage>> GetDurableL1MessagesAsync(
+        CancellationToken cancellationToken = default)
+    {
+        ThrowIfDisposed();
+        await _reconcileGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            var messages = new List<CrossChainMessage>();
+            await foreach (var artifact in _store.EnumerateCommittedAsync(
+                _profile.ChainId, cancellationToken))
+            {
+                ValidateCommittedArtifact(artifact);
+                messages.AddRange(artifact.ExecutionPayload.L1Messages);
+            }
+            return messages;
+        }
+        finally
+        {
+            ReleaseReconcileGate();
+        }
+    }
+
     /// <summary>Return the authenticated state root preceding batch 1.</summary>
     public async ValueTask<UInt256> GetInitialStateRootAsync(
         CancellationToken cancellationToken = default)

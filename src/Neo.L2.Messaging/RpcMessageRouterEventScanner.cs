@@ -8,15 +8,14 @@ using Neo.L2.Settlement.Rpc;
 namespace Neo.L2.Messaging;
 
 /// <summary>
-/// Durable Neo L1 event scanner for <c>L1ToL2Enqueued</c> on SharedBridge (lean) or legacy
-/// MessageRouter.
+/// Durable Neo L1 event scanner for SharedBridge <c>L1ToL2Enqueued</c> events.
 /// </summary>
 /// <remarks>
 /// See doc.md §10 / §15.1. Each observed inbound nonce is persisted before the block cursor
 /// advances so a crash can only replay a finalized block; it cannot skip an undiscovered
 /// L1→L2 message. The scanner verifies the persisted block hash before resuming and fails
-/// closed on a reorg. Event shape: <c>(targetChainId, nonce, sender, receiver)</c> — identical
-/// on SharedBridge and the deleted MessageRouter micro-contract.
+/// closed on a reorg. Event shape: <c>(targetChainId, nonce, sender, receiver)</c>.
+/// Consumed markers are reconciled from durable batch artifacts before the batcher accepts blocks.
 /// </remarks>
 public sealed class RpcMessageRouterEventScanner : IDisposable
 {

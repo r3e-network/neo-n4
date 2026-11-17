@@ -325,6 +325,15 @@ public interface ISealedBatchSink
         => GetLatestCheckpointAsync(cancellationToken);
 
     /// <summary>
+    /// Return every L1 message in contiguous durable batch artifacts. The batcher uses this
+    /// authoritative execution input history to close crash windows in source-side consumption
+    /// markers before accepting another block.
+    /// </summary>
+    ValueTask<IReadOnlyList<CrossChainMessage>> GetDurableL1MessagesAsync(
+        uint chainId,
+        CancellationToken cancellationToken = default);
+
+    /// <summary>
     /// Return forced-inclusion nonces already tracked by durable artifacts.
     /// </summary>
     ValueTask<IReadOnlyCollection<ulong>> GetTrackedForcedInclusionNoncesAsync(

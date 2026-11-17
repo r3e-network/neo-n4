@@ -105,29 +105,7 @@ public class UT_RpcMessageRouter
     }
 
     [TestMethod]
-    public async Task DequeueL1Messages_DropsL1ConsumedEntries()
-    {
-        var sender = UInt160.Parse("0x" + new string('1', 40));
-        var receiver = UInt160.Parse("0x" + new string('2', 40));
-        var (router, stub, rpc) = Build(genesisNonces: new ulong[] { 7 });
-        using var _ = rpc;
-
-        stub.Register((m, h, p) =>
-        {
-            if (m == "isConsumed") return StubRpcHandler.Boolean(true);
-            // Legacy MessageRouter path only — lean getL1ToL2Message is absent so Fetch falls back.
-            if (m == "getL1ToL2")
-                return StubRpcHandler.ByteArrayBase64(EncodeMessage(0, TestChainId, 7, sender, receiver,
-                    (byte)MessageType.Call, new byte[] { 0x01 }));
-            return null;
-        });
-
-        var dequeued = await router.DequeueL1MessagesAsync(TestChainId, maxMessages: 10);
-        Assert.AreEqual(0, dequeued.Count);
-    }
-
-    [TestMethod]
-    public async Task DequeueL1Messages_LeanSharedBridge_IgnoresLegacyIsConsumed()
+    public async Task DequeueL1Messages_SharedBridge_DoesNotQueryLegacyConsumed()
     {
         var sender = UInt160.Parse("0x" + new string('1', 40));
         var receiver = UInt160.Parse("0x" + new string('2', 40));
@@ -150,7 +128,7 @@ public class UT_RpcMessageRouter
     }
 
     [TestMethod]
-    public async Task DequeueL1Messages_LocalConsumeIsHonoredAcrossCalls()
+    public async Task DequeueL1Messages_ReservationIsHonoredAcrossCalls()
     {
         var sender = UInt160.Parse("0x" + new string('1', 40));
         var receiver = UInt160.Parse("0x" + new string('2', 40));
@@ -158,8 +136,7 @@ public class UT_RpcMessageRouter
         using var _ = rpc;
         stub.Register((m, h, p) =>
         {
-            if (m == "isConsumed") return StubRpcHandler.Boolean(false);
-            if (m == "getL1ToL2" || m == "getL1ToL2Message")
+            if (m == "getL1ToL2Message")
             {
                 var nonce = ulong.Parse(p[1]!["value"]!.AsString());
                 return StubRpcHandler.ByteArrayBase64(EncodeMessage(0, TestChainId, nonce, sender, receiver,
@@ -170,13 +147,43 @@ public class UT_RpcMessageRouter
 
         var first = await router.DequeueL1MessagesAsync(TestChainId, maxMessages: 10);
         Assert.AreEqual(3, first.Count);
-        // After Dequeue the inbox marks them locally consumed (matches L1MessageInbox.Dequeue contract).
+        Assert.AreEqual(3, router.ReservedInboundNonceCount);
+        Assert.AreEqual(0, router.ConsumedInboundNonceCount);
         var second = await router.DequeueL1MessagesAsync(TestChainId, maxMessages: 10);
-        Assert.AreEqual(0, second.Count, "subsequent Dequeue must not return already-dequeued nonces");
+        Assert.AreEqual(0, second.Count, "reserved nonces must not be offered twice");
     }
 
     [TestMethod]
-    public async Task DequeueL1Messages_LeanContractFault_DoesNotFallBackToLegacy()
+    public async Task DequeueL1Messages_ReleaseThenConfirm_ReoffersThenRetiresExactMessage()
+    {
+        var sender = UInt160.Parse("0x" + new string('1', 40));
+        var receiver = UInt160.Parse("0x" + new string('2', 40));
+        var (router, stub, rpc) = Build(genesisNonces: new ulong[] { 7 });
+        using var _ = rpc;
+        stub.Register((m, h, p) => m == "getL1ToL2Message"
+            ? StubRpcHandler.ByteArrayBase64(EncodeMessage(0, TestChainId, 7, sender, receiver,
+                (byte)MessageType.Call, new byte[] { 0xAB }))
+            : null);
+
+        var reserved = await router.DequeueL1MessagesAsync(TestChainId, maxMessages: 10);
+        Assert.AreEqual(1, router.ReservedInboundNonceCount);
+        router.ReleaseL1MessageReservations(reserved);
+        Assert.AreEqual(0, router.ReservedInboundNonceCount);
+
+        var retried = await router.DequeueL1MessagesAsync(TestChainId, maxMessages: 10);
+        Assert.AreEqual(1, retried.Count);
+        Assert.AreEqual(reserved[0].MessageHash, retried[0].MessageHash);
+        router.ConfirmL1MessagesConsumed(retried);
+        router.ConfirmL1MessagesConsumed(retried);
+        Assert.AreEqual(0, router.ReservedInboundNonceCount);
+        Assert.AreEqual(1, router.ConsumedInboundNonceCount);
+        Assert.AreEqual(0, router.KnownInboundNonceCount);
+        Assert.AreEqual(0, (await router.DequeueL1MessagesAsync(TestChainId, 10)).Count);
+        Assert.IsFalse(router.RegisterInboundNonce(7), "a confirmed nonce cannot be reintroduced manually");
+    }
+
+    [TestMethod]
+    public async Task DequeueL1Messages_CanonicalContractFault_DoesNotFallBack()
     {
         var sender = UInt160.Parse("0x" + new string('1', 40));
         var receiver = UInt160.Parse("0x" + new string('2', 40));
@@ -184,58 +191,39 @@ public class UT_RpcMessageRouter
         using var _ = rpc;
         stub.Register((m, h, p) =>
         {
-            if (m == "getL1ToL2Message") return StubRpcHandler.Fault("lean storage unavailable");
+            if (m == "getL1ToL2Message") return StubRpcHandler.Fault("canonical storage unavailable");
             if (m == "getL1ToL2")
                 return StubRpcHandler.ByteArrayBase64(EncodeMessage(0, TestChainId, 7, sender, receiver,
                     (byte)MessageType.Call, new byte[] { 0x01 }));
-            if (m == "isConsumed") return StubRpcHandler.Boolean(false);
             return null;
         });
 
         var ex = await Assert.ThrowsExactlyAsync<RpcContractReadException>(
             () => router.DequeueL1MessagesAsync(TestChainId, maxMessages: 10).AsTask());
 
-        Assert.AreEqual("lean storage unavailable", ex.FaultMessage);
+        Assert.AreEqual("canonical storage unavailable", ex.FaultMessage);
         Assert.IsFalse(ex.IsMissingMethod);
         Assert.IsFalse(stub.Captured.Any(call => call.Method == "getL1ToL2"));
     }
 
     [TestMethod]
-    public async Task DequeueL1Messages_LegacyContractFault_DoesNotBecomeMissingMessage()
-    {
-        var (router, stub, rpc) = Build(genesisNonces: new ulong[] { 7 });
-        using var _ = rpc;
-        stub.Register((m, h, p) =>
-            m == "getL1ToL2" ? StubRpcHandler.Fault("legacy storage corrupted") : null);
-
-        var ex = await Assert.ThrowsExactlyAsync<RpcContractReadException>(
-            () => router.DequeueL1MessagesAsync(TestChainId, maxMessages: 10).AsTask());
-
-        Assert.AreEqual("legacy storage corrupted", ex.FaultMessage);
-        Assert.IsFalse(ex.IsMissingMethod);
-    }
-
-    [TestMethod]
-    public async Task DequeueL1Messages_ConsumedStatusFault_FailsClosed()
+    public async Task DequeueL1Messages_MissingCanonicalMethod_FailsClosedWithoutFallback()
     {
         var sender = UInt160.Parse("0x" + new string('1', 40));
         var receiver = UInt160.Parse("0x" + new string('2', 40));
         var (router, stub, rpc) = Build(genesisNonces: new ulong[] { 7 });
         using var _ = rpc;
-        stub.Register((m, h, p) =>
-        {
-            if (m == "getL1ToL2")
-                return StubRpcHandler.ByteArrayBase64(EncodeMessage(0, TestChainId, 7, sender, receiver,
-                    (byte)MessageType.Call, new byte[] { 0x01 }));
-            if (m == "isConsumed") return StubRpcHandler.Fault("consumed status unavailable");
-            return null;
-        });
+        stub.Register((m, h, p) => m == "getL1ToL2"
+            ? StubRpcHandler.ByteArrayBase64(EncodeMessage(0, TestChainId, 7, sender, receiver,
+                (byte)MessageType.Call, new byte[] { 0x01 }))
+            : null);
 
         var ex = await Assert.ThrowsExactlyAsync<RpcContractReadException>(
             () => router.DequeueL1MessagesAsync(TestChainId, maxMessages: 10).AsTask());
 
-        Assert.AreEqual("consumed status unavailable", ex.FaultMessage);
-        Assert.IsFalse(ex.IsMissingMethod);
+        Assert.IsTrue(ex.IsMissingMethod);
+        Assert.AreEqual("getL1ToL2Message", ex.ContractMethod);
+        Assert.IsFalse(stub.Captured.Any(call => call.Method == "getL1ToL2"));
     }
 
     [TestMethod]

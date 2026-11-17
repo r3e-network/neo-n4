@@ -23,9 +23,10 @@ namespace Neo.Plugins.L2;
 /// <remarks>
 /// See doc.md §7.2 (Batcher) and §15.1 / §15.2 (transaction + deposit flow). This plugin owns
 /// the batcher's lifecycle but does NOT submit batches to NeoHub — that is
-/// <c>L2SettlementPlugin</c>'s job. SharedBridge deposits wired via
-/// <see cref="WithDepositSource"/> are drained into each batch and permanently confirmed only
-/// after durable seal persistence succeeds. The actual seal logic lives on
+/// <c>L2SettlementPlugin</c>'s job. SharedBridge deposits and canonical router calls are
+/// reserved into each batch and permanently confirmed only after durable seal persistence
+/// succeeds. Failed persistence releases reservations; startup reconciles source state from
+/// committed artifacts before accepting new blocks. The actual seal logic lives on
 /// <see cref="BatchSealer"/> so it can be unit-tested without a Neo node.
 /// </remarks>
 public sealed class L2BatchPlugin : Plugin
@@ -106,7 +107,7 @@ public sealed class L2BatchPlugin : Plugin
     /// <summary>
     /// Compose the production L1 inbox: SharedBridge deposits and/or MessageRouter traffic,
     /// plus block-context providers. Deposit drains call <c>ScanAsync</c> then <c>Drain</c>
-    /// so finalized L1 deposits are discovered at seal time. Deposit nonces are confirmed
+    /// so finalized L1 deposits are discovered at seal time. Both source families confirm
     /// only after durable seal persistence (see <see cref="PersistAndAcknowledge"/>).
     /// </summary>
     public void WireL1MessageInbox(
@@ -389,6 +390,7 @@ public sealed class L2BatchPlugin : Plugin
         ArgumentNullException.ThrowIfNull(initialStateRoot);
         var sealer = CreateSealer(chainId, initialStateRoot);
         sealer.RestoreCheckpoint(checkpoint);
+        RestoreDurableL1Messages(sink, chainId);
         _sink = sink;
         _sealer = sealer;
     }
@@ -615,43 +617,92 @@ public sealed class L2BatchPlugin : Plugin
         ISealedBatchSink sink,
         SealedBatch batch)
     {
+        var persistReturned = false;
         try
         {
             var postStateRoot = sink.PersistAsync(batch)
                 .AsTask().GetAwaiter().GetResult();
             ArgumentNullException.ThrowIfNull(postStateRoot);
+            persistReturned = true;
+
+            // Once PersistAsync returns, the batch is durable. Confirm both source families before
+            // clearing the sealer's pending batch so a source-side failure remains retryable.
+            ConfirmSharedBridgeDeposits(batch.L1Messages);
+            ConfirmMessageRouterMessages(batch.L1Messages);
             sealer.AcknowledgeExecution(batch.BatchNumber, postStateRoot);
-            ConfirmSharedBridgeDeposits(batch);
             DispatchSealed(this, OnBatchSealed, batch, _metrics);
         }
         catch
         {
-            // Durable persistence failed: return reserved SharedBridge deposits to the ready
-            // set so a retried seal can include them. MessageRouter dequeues are owned by
-            // that component's local-consumed set and are not rolled back here.
-            ReleaseSharedBridgeDepositReservations(batch);
+            // Before a successful PersistAsync return, release both reservation families. If the
+            // sink actually committed before throwing, its idempotent retry or startup recovery
+            // reconciles the same canonical batch before any later batch can be sealed.
+            if (!persistReturned)
+            {
+                ReleaseSharedBridgeDepositReservations(batch.L1Messages);
+                ReleaseMessageRouterReservations(batch.L1Messages);
+            }
             throw;
         }
     }
 
-    private void ConfirmSharedBridgeDeposits(SealedBatch batch)
+    private void RestoreDurableL1Messages(ISealedBatchSink sink, uint chainId)
+    {
+        if (_depositSource is null && _messageRouter is null) return;
+        var durable = sink.GetDurableL1MessagesAsync(chainId)
+            .AsTask().GetAwaiter().GetResult();
+        ArgumentNullException.ThrowIfNull(durable);
+        var seenSlots = new HashSet<(uint SourceChainId, ulong Nonce, MessageType Type)>();
+        foreach (var message in durable)
+        {
+            ArgumentNullException.ThrowIfNull(message);
+            if (message.SourceChainId != 0 || message.TargetChainId != chainId)
+                throw new InvalidDataException("durable L1 message has an invalid source or target chain");
+            if (message.MessageHash is null
+                || !Neo.L2.State.MessageHasher.HashMessage(message).Equals(message.MessageHash))
+                throw new InvalidDataException("durable L1 message has a non-canonical message hash");
+            if (!seenSlots.Add((message.SourceChainId, message.Nonce, message.MessageType)))
+                throw new InvalidDataException(
+                    $"durable L1 message slot ({message.SourceChainId},{message.Nonce},{message.MessageType}) is duplicated");
+        }
+        ConfirmSharedBridgeDeposits(durable);
+        ConfirmMessageRouterMessages(durable);
+    }
+
+    private void ConfirmSharedBridgeDeposits(IReadOnlyList<CrossChainMessage> messages)
     {
         if (_depositSource is null) return;
-        foreach (var message in batch.L1Messages)
+        foreach (var message in messages)
         {
-            if (message.MessageType == MessageType.Deposit && message.SourceChainId == 0)
+            if (IsDeposit(message))
                 _depositSource.ConfirmConsumed(message.Nonce);
         }
     }
 
-    private void ReleaseSharedBridgeDepositReservations(SealedBatch batch)
+    private void ReleaseSharedBridgeDepositReservations(IReadOnlyList<CrossChainMessage> messages)
     {
         if (_depositSource is null) return;
-        var nonces = batch.L1Messages
-            .Where(m => m.MessageType == MessageType.Deposit && m.SourceChainId == 0)
-            .Select(m => m.Nonce);
+        var nonces = messages.Where(IsDeposit).Select(message => message.Nonce);
         _depositSource.ReleaseReservations(nonces);
     }
+
+    private void ConfirmMessageRouterMessages(IReadOnlyList<CrossChainMessage> messages)
+    {
+        if (_messageRouter is null) return;
+        _messageRouter.ConfirmL1MessagesConsumed(messages.Where(IsRouterCall).ToArray());
+    }
+
+    private void ReleaseMessageRouterReservations(IReadOnlyList<CrossChainMessage> messages)
+    {
+        if (_messageRouter is null) return;
+        _messageRouter.ReleaseL1MessageReservations(messages.Where(IsRouterCall).ToArray());
+    }
+
+    private static bool IsDeposit(CrossChainMessage message)
+        => message.SourceChainId == 0 && message.MessageType == MessageType.Deposit;
+
+    private static bool IsRouterCall(CrossChainMessage message)
+        => message.SourceChainId == 0 && message.MessageType == MessageType.Call;
 
     private BatchSealer CreateSealer(uint chainId, UInt256 initialStateRoot)
     {

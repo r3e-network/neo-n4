@@ -29,9 +29,9 @@ namespace Neo.L2.IntegrationTests;
 /// real NeoVM execution, and committed in-memory chain state. No HTTP response stubs are used.
 /// </summary>
 /// <remarks>
-/// See doc.md §10 and §14.1. The lean path runs the pinned production SharedBridge NEF.
-/// Legacy and fault contracts are minimal NeoVM fixtures with real ABIs; their state is seeded
-/// directly because these read-only tests do not exercise wallet signing or consensus.
+/// See doc.md §10 and §14.1. The production path runs the pinned SharedBridge NEF and executes
+/// its real <c>sendMessage</c>. Minimal NeoVM probes verify that missing or faulting canonical
+/// methods fail closed even when a non-canonical fallback method could return valid bytes.
 /// </remarks>
 [TestClass]
 [DoNotParallelize]
@@ -40,11 +40,8 @@ public sealed class UT_RpcMessageRouter_RealNode
     private const uint ChainId = 4242;
     private const ulong Nonce = 1;
     private const int SharedBridgeContractId = 100;
-    private const int LegacyContractId = 101;
-    private const int ConsumedLegacyContractId = 102;
-    private const int FaultingLeanContractId = 103;
-    private const int FaultingLegacyContractId = 104;
-    private const int FaultingConsumedContractId = 105;
+    private const int NonCanonicalContractId = 101;
+    private const int FaultingCanonicalContractId = 103;
 
     private static readonly UInt160 MessageSender = UInt160.Parse("0x" + new string('1', 40));
     private static readonly UInt160 MessageReceiver = UInt160.Parse("0x" + new string('2', 40));
@@ -57,11 +54,8 @@ public sealed class UT_RpcMessageRouter_RealNode
     private static RpcServer? _server;
     private static Uri _endpoint = null!;
     private static UInt160 _sharedBridgeHash = null!;
-    private static UInt160 _legacyHash = null!;
-    private static UInt160 _consumedLegacyHash = null!;
-    private static UInt160 _faultingLeanHash = null!;
-    private static UInt160 _faultingLegacyHash = null!;
-    private static UInt160 _faultingConsumedHash = null!;
+    private static UInt160 _nonCanonicalHash = null!;
+    private static UInt160 _faultingCanonicalHash = null!;
 
     [ClassInitialize]
     public static void Initialize(TestContext _)
@@ -78,37 +72,17 @@ public sealed class UT_RpcMessageRouter_RealNode
                 NeoHubSharedBridge.Manifest);
             EnqueueSharedBridgeMessage(_system);
 
-            _legacyHash = InstallProbe(
+            _nonCanonicalHash = InstallProbe(
                 _system,
-                LegacyContractId,
-                "Neo.L2.Tests.LegacyRouter",
-                ReturnMessage("getL1ToL2"),
-                ReturnBoolean("isConsumed", value: false));
-            _consumedLegacyHash = InstallProbe(
+                NonCanonicalContractId,
+                "Neo.L2.Tests.NonCanonicalRouter",
+                ReturnMessage("getL1ToL2"));
+            _faultingCanonicalHash = InstallProbe(
                 _system,
-                ConsumedLegacyContractId,
-                "Neo.L2.Tests.ConsumedLegacyRouter",
-                ReturnMessage("getL1ToL2"),
-                ReturnBoolean("isConsumed", value: true));
-            _faultingLeanHash = InstallProbe(
-                _system,
-                FaultingLeanContractId,
-                "Neo.L2.Tests.FaultingLeanRouter",
+                FaultingCanonicalContractId,
+                "Neo.L2.Tests.FaultingCanonicalRouter",
                 Fault("getL1ToL2Message"),
-                ReturnMessage("getL1ToL2"),
-                ReturnBoolean("isConsumed", value: false));
-            _faultingLegacyHash = InstallProbe(
-                _system,
-                FaultingLegacyContractId,
-                "Neo.L2.Tests.FaultingLegacyRouter",
-                Fault("getL1ToL2"),
-                ReturnBoolean("isConsumed", value: false));
-            _faultingConsumedHash = InstallProbe(
-                _system,
-                FaultingConsumedContractId,
-                "Neo.L2.Tests.FaultingConsumedRouter",
-                ReturnMessage("getL1ToL2"),
-                Fault("isConsumed"));
+                ReturnMessage("getL1ToL2"));
 
             var port = ReserveLoopbackPort();
             _endpoint = new Uri($"http://127.0.0.1:{port}/");
@@ -151,7 +125,7 @@ public sealed class UT_RpcMessageRouter_RealNode
     }
 
     [TestMethod]
-    public async Task LeanSharedBridge_RealHttp_ReadsCanonicalMessage()
+    public async Task SharedBridge_RealHttp_ReadsCanonicalMessage()
     {
         var messages = await ReadMessagesAsync(_sharedBridgeHash);
 
@@ -168,54 +142,21 @@ public sealed class UT_RpcMessageRouter_RealNode
     }
 
     [TestMethod]
-    public async Task LegacyAbi_RealMissingMethodFault_FallsBackAndReadsMessage()
+    public async Task NonCanonicalAbi_RealMissingMethod_FailsClosedWithoutFallback()
     {
         using var rpc = CreateRpcClient();
-        var missing = await Assert.ThrowsExactlyAsync<RpcContractReadException>(async () =>
-        {
-            _ = await RpcContractReader.InvokeReadAsync(
-                rpc,
-                _legacyHash,
-                "getL1ToL2Message",
-                new object[] { ChainId, Nonce },
-                CancellationToken.None);
-        });
-        Assert.IsTrue(missing.IsMissingMethod);
-        Assert.AreEqual(
-            $"Method \"getL1ToL2Message\" with 2 parameter(s) doesn't exist in the contract {_legacyHash}.",
-            missing.FaultMessage);
+        using var router = CreateRouter(rpc, _nonCanonicalHash);
+        var exception = await Assert.ThrowsExactlyAsync<RpcContractReadException>(
+            () => router.DequeueL1MessagesAsync(ChainId, maxMessages: 10).AsTask());
 
-        using var router = CreateRouter(rpc, _legacyHash);
-        var messages = await router.DequeueL1MessagesAsync(ChainId, maxMessages: 10);
-        Assert.AreEqual(1, messages.Count);
-        Assert.AreEqual(Nonce, messages[0].Nonce);
-        CollectionAssert.AreEqual(new byte[] { 0xCA, 0xFE }, messages[0].Payload.ToArray());
+        Assert.IsTrue(exception.IsMissingMethod);
+        Assert.AreEqual("getL1ToL2Message", exception.ContractMethod);
     }
 
     [TestMethod]
-    public async Task LegacyAbi_RealConsumedTrue_DropsMessage()
+    public async Task CanonicalAbi_RealVmFault_DoesNotFallBack()
     {
-        var messages = await ReadMessagesAsync(_consumedLegacyHash);
-
-        Assert.AreEqual(0, messages.Count);
-    }
-
-    [TestMethod]
-    public async Task LeanAbi_RealVmFault_DoesNotFallBack()
-    {
-        await AssertVmFaultAsync(_faultingLeanHash, "getL1ToL2Message");
-    }
-
-    [TestMethod]
-    public async Task LegacyAbi_RealVmFault_DoesNotBecomeMissingMessage()
-    {
-        await AssertVmFaultAsync(_faultingLegacyHash, "getL1ToL2");
-    }
-
-    [TestMethod]
-    public async Task LegacyAbi_RealConsumedStatusFault_FailsClosed()
-    {
-        await AssertVmFaultAsync(_faultingConsumedHash, "isConsumed");
+        await AssertVmFaultAsync(_faultingCanonicalHash, "getL1ToL2Message");
     }
 
     private static async Task<IReadOnlyList<CrossChainMessage>> ReadMessagesAsync(UInt160 contractHash)
@@ -382,23 +323,15 @@ public sealed class UT_RpcMessageRouter_RealNode
         },
         script => script.EmitPush(CanonicalMessage));
 
-    private static ProbeMethod ReturnBoolean(string name, bool value) => new(
+    private static ProbeMethod Fault(string name) => new(
         name,
-        "Boolean",
-        new[] { new ProbeParameter("messageHash", "Hash256") },
-        script => script.EmitPush(value));
-
-    private static ProbeMethod Fault(string name)
-    {
-        var parameters = name == "isConsumed"
-            ? new[] { new ProbeParameter("messageHash", "Hash256") }
-            : new[]
-            {
-                new ProbeParameter("targetChainId", "Integer"),
-                new ProbeParameter("nonce", "Integer"),
-            };
-        return new ProbeMethod(name, "ByteArray", parameters, script => script.Emit(OpCode.ABORT));
-    }
+        "ByteArray",
+        new[]
+        {
+            new ProbeParameter("targetChainId", "Integer"),
+            new ProbeParameter("nonce", "Integer"),
+        },
+        script => script.Emit(OpCode.ABORT));
 
     private static ProtocolSettings CreateProtocolSettings() => ProtocolSettings.Default with
     {

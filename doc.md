@@ -1025,16 +1025,40 @@ cross-chain paymaster
 ## 10.1 L1 -> L2 Message
 
 ```text
-NeoHub.enqueueL1ToL2Message()
+SharedBridge.sendMessage(targetChainId, targetContract, messagePayload)
         ↓
-message stored in L1 queue
+canonical message stored in L1 queue
         ↓
-L2 node watches queue
+L2 node watches finalized queue events
         ↓
 L2 includes message in next batch
         ↓
 L2 contract executes deposit/call
 ```
+
+`SharedBridge.sendMessage` 存取的消息必须与 `Neo.L2.State.MessageHasher.EncodeMessage`
+逐字节一致，不得只保存原始 `messagePayload`。固定头为 61 bytes，消息编码如下：
+
+```text
+[0..3]   sourceChainId = 0                    uint32 LE（L1）
+[4..7]   targetChainId                        uint32 LE
+[8..15]  nonce                                uint64 LE
+[16..35] sender = Runtime.Transaction.Sender   UInt160（20B）
+[36..55] receiver = targetContract             UInt160（20B）
+[56]     messageType = MessageType.Call        1B（值为 2）
+[57..60] payloadLength                         int32 LE
+[61..]   messagePayload                        payloadLength bytes
+```
+
+消息摘要是对完整编码计算 `Hash256`（双 SHA-256）。`messagePayload` 不得为 null，最大为
+**65474 bytes**；加上 61-byte 头后，单个 storage value 恰为 Neo core 的 **65535-byte**
+上限。超限必须在分配 nonce 前拒绝，失败不得推进 nonce。`MessageHasher` 的通用解码上限
+不能替代这个链上入队边界。
+
+`RpcMessageRouter` 必须复用 `MessageHasher.DecodeMessage`，拒绝未知 message type 和畸形编码，
+并核对 `sourceChainId == 0`、`targetChainId` 等于本地链 ID、解码 nonce 等于队列键 nonce 后才能
+入站。旧合约保存的 raw payload 缺少可可靠恢复的 sender/receiver，RPC 必须 fail closed；
+已有旧格式队列的原地升级需要运营方迁移或处理，不能假定为无缝兼容。
 
 ## 10.2 L2 -> L1 Message
 

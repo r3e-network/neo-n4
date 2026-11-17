@@ -1,8 +1,8 @@
 # Neo N4 发布就绪缺口清单
 
 - 日期：2026-11-16
-- 基线：`master` @ `8e02a789a468c0d8dabcf5f9e3962df365d0186d` + 未提交 B-2 工作区修改
-- 范围：系统设计、架构规范与真实实现审计；RocksDB、强制包含、RPC ABI、真实 RPC、交易解析、原生执行器、Gateway outbox 的修复及本地验收；2026-11-17 继续完成 B-2 费用、大交易存储和解析边界的代码修复与本地复验
+- 基线：`master` @ `b5e3936a81993ae6b2a81f84dc286f3b293557d4` + 未提交 B-3 工作区修改
+- 范围：系统设计、架构规范与真实实现审计；RocksDB、强制包含、RPC ABI、真实 RPC、交易解析、原生执行器、Gateway outbox 的修复及本地验收；2026-11-17 继续完成 B-2 费用、大交易存储和解析边界，以及 B-3 SharedBridge canonical message ABI 的代码修复与本地复验
 - 发布流程权威清单：[`release-readiness-checklist.md`](../release-readiness-checklist.md)
 - 当前阶段状态权威来源：[`IMPLEMENTATION_STATUS.md`](../../IMPLEMENTATION_STATUS.md)
 
@@ -12,7 +12,7 @@
 
 **当前不能判定为主网就绪。** B-1 的 384-byte V2 队列身份绑定已完成本地代码／协议修复和列明验证，但未部署，也未在冻结候选 commit 上通过正式 CI 或独立审计。B-1 最终完整 .NET 解决方案实测 **2991 通过、0 失败、3 项条件跳过（2994）**，3 项均为实时 SDK 验收；SP1 五包完整非 ignored Rust 回归 **136 通过、0 失败、3 ignored**。三个 ignored 项另行实际执行：终端证明与错误 public-input 拒绝 **2/2**、Gateway 递归证明 **1/1** 通过。本地结果不替代精确修订部署、四语言实时 SDK、正式 CI 发布门禁、运维演练和独立审计证据。
 
-随后 B-2 的代码子项已在未部署工作区完成：生产正数 GAS fee 设置／读回、GAS 回调、交易解析上限和大 entry 续块存储。最新完整本地 .NET 回归为 **3002 通过、0 失败、4 项条件跳过（3006）**，包含 1 项未提供原生执行器路径的 opt-in 测试和 3 项实时 SDK 测试。真网 fee readback、有资金收费、RPC／CLI 压力测试以及 B-3／G 项仍未关闭，未触发 CI 或真实证明。
+随后 B-2 的代码子项已在未部署工作区完成：生产正数 GAS fee 设置／读回、GAS 回调、交易解析上限和大 entry 续块存储。B-3 的 SharedBridge `sendMessage` 已改为保存带 61-byte canonical header 的完整消息，payload 上限 65474 bytes，RPC 共享 canonical decoder 并核对 source／target／nonce。最新串行完整本地 .NET 回归为 **3009 通过、0 失败、4 项条件跳过（3013）**，包含 1 项未提供原生执行器路径的 opt-in 测试和 3 项实时 SDK 测试。首次默认并行运行有 1 项模拟 Gateway 文件队列 30 秒超时，隔离复验 1/1 通过，最终串行 Gateway 116/116 及全量均通过；这些都不是实际证明任务。真网 fee readback、有资金收费、RPC／CLI 压力测试、B-3 旧队列迁移、目的链交付、DA 独立恢复以及 G 项仍未关闭，未触发 CI 或真实证明。
 
 `IMPLEMENTATION_STATUS.md` 当前仍把所有阶段的 `Current-revision deployment evidence` 与 `Production-ready` 标为 ❌。2026 年 7 月的历史测试网证据仅适用于其记录的修订与场景，不能自动转移到当前工作区。
 
@@ -22,7 +22,7 @@
 
 | 项目 | 当前记录 |
 | --- | --- |
-| 主仓库 | `8e02a789a468c0d8dabcf5f9e3962df365d0186d`，另有未提交 B-2 修改 |
+| 主仓库 | `b5e3936a81993ae6b2a81f84dc286f3b293557d4`，另有未提交 B-3 修改 |
 | `external/neo` | `0a362a2bc7f3375c8f944c8bc4cf2d19edfff2d5` |
 | `external/neo-riscv-vm` | `6d3420cf650469728f54a2627f4df93156ca5051` |
 | `external/neo-vm-rs` | `afc2de3401d437613b881f3482d052e59ebfb2ec`；存在本轮之前已有的内容修改 |
@@ -40,12 +40,14 @@
 ## 3. 已取得的本地证据
 
 - [x] **RocksDB 原生 checkpoint 与安全恢复。** 备份拒绝缺少 `CURRENT`／`MANIFEST-*` 的源目录，避免把新空库误报为有效备份；备份校验精确 checkpoint，恢复验证解包数据库、保留无关节点文件，并在安装或最终校验失败时回滚。`Neo.L2.Persistence.UnitTests` **80/80**、`Neo.Stack.Cli.UnitTests` **217/217** 通过。运维限制见 [`persistence.md`](../persistence.md)。
-- [x] **RPC 旧 ABI 精确回退。** 只有 Neo core 的精确缺方法响应才回退；其他 VM 故障、消费状态故障及畸形响应不再被折叠成“消息不存在”。`Neo.L2.Messaging.UnitTests` **69/69**、`Neo.L2.Settlement.Rpc.UnitTests` **96/96** 通过。
-- [x] **真实 RPC 新旧 ABI 验收。** 真实 SharedBridge NEF/manifest 覆盖新 ABI；带真实 manifest 的最小 NeoVM 合约覆盖旧 ABI 和故障路径。新增进程隔离宿主用 N3 `Neo.SmartContract.Testing 3.10.1` 部署真实 RollupHub NEF，父测试以 N4 生产 RPC 客户端读取 nonce 0；两种 Neo core 不混在同一进程。`Neo.L2.IntegrationTests` **65/65** 通过。
+- [x] **RPC 旧 ABI 精确回退。** 只有 Neo core 的精确缺方法响应才回退；其他 VM 故障、消费状态故障及畸形响应不再被折叠成“消息不存在”。当前 `Neo.L2.Messaging.UnitTests` **74/74**、`Neo.L2.Settlement.Rpc.UnitTests` **96/96** 通过；新增用例还覆盖未知 message type、旧 raw payload 拒绝及 source／target／nonce 队列身份绑定。
+- [x] **真实 RPC 新旧 ABI 验收。** 真实 SharedBridge NEF/manifest 现在先实际执行生产 `sendMessage`，再经官方 Kestrel RPC 和生产 `RpcMessageRouter` 读取并校验 sender、receiver、完整 canonical bytes 与 message hash；带真实 manifest 的最小 NeoVM 合约覆盖旧 ABI 和故障路径。新增进程隔离宿主用 N3 `Neo.SmartContract.Testing 3.10.1` 部署真实 RollupHub NEF，父测试以 N4 生产 RPC 客户端读取 nonce 0；两种 Neo core 不混在同一进程。路由聚焦 **6/6**、完整 `Neo.L2.IntegrationTests` **65/65** 通过；legacy／fault probes 仍有预置 fixture，不是钱包／dBFT／有资金部署。
 - [x] **强制包含交易身份与队列一致性。** 修正 canonical tx ID、完整交易／P-256 点校验、提交者 witness、nonce 0 RPC、回滚标记与手工 Consume 顺序。真实 VM **381/381**，Neo 核心共享向量 **3/3**，Rust 共享向量 **2/2**；9 个共享向量覆盖合法重复 scope 项、真实非法曲线点、嵌套深度、截断和主动严格的非最短 varint 差异。
 - [x] **规范安全取舍已记录。** `doc.md` §15.4 现明确“任何人可记录逾期报告，只有 owner/governance 可授权暂停”，避免任意报告者造成链停摆；手工 Consume 归属到证明批次以便回滚。公开和内部交易上限统一为 Neo core 的 **102400 字节**。
 - [x] **B-2 费用与资源边界代码子项。** 生产部署强制正数 fee、设置后读回；RollupHub 只接受 sender 的等额原生 GAS，费用留存在自身。实测定位并修复三个链上根因：此前缺少 `OnNEP17Payment`，102400 字节数组与 null 比较触发 65536 字节 comparable-item 限制，完整 `60 + 102400` 字节 entry 超过 65535 字节单值限制。现直接校验长度并使用续块存储；最大交易已能入队并由 `getForcedInclusion` 按原编码重建，queue binding 不变。真实 VM 覆盖收费与回滚、非 GAS／错误金额、null／空／102401 拒绝、65475／65476 字节分界及最大 102400 字节交易。最大入队实测 **86,994,584,500 datoshi**，小交易为 **106,432,690 datoshi**；不是有资金目标网络钱包成本，不保证外层 L1 调用满足其交易上限。C# 哈希／execution payload 在交易复制、数组分配或 canonical parse 前执行 102400 字节限制，RPC 在 entry 切分前执行相同限制，但不能约束底层 HTTP／JSON 已发生的接收分配；Rust 外层 wire allowance 及最终 canonical parser 不变。
-- [x] **B-2 聚焦回归与当前 NEF。** `Neo.Hub.Deploy.UnitTests` **106/106**、`Neo.L2.Batch.UnitTests` **146/146**、`Neo.L2.ForcedInclusion.UnitTests` **46/46**、`NeoHub.Contracts.VmTests` **387/387** 通过。RollupHub NEF 当前为 **30808 bytes**，SHA-256 为 `ec5235244a559e4266c47236d7a1b3c21c152182a86d5fd985cfda5ff26d3b78`；这是工作区构建记录，不替代冻结候选的可复现发布工件。
+- [x] **B-2 时点聚焦回归与 NEF。** `Neo.Hub.Deploy.UnitTests` **106/106**、`Neo.L2.Batch.UnitTests` **146/146**、`Neo.L2.ForcedInclusion.UnitTests` **46/46**、`NeoHub.Contracts.VmTests` **387/387** 通过。RollupHub NEF 为 **30808 bytes**，SHA-256 为 `ec5235244a559e4266c47236d7a1b3c21c152182a86d5fd985cfda5ff26d3b78`；这是工作区构建记录，不替代冻结候选的可复现发布工件。
+- [x] **B-3 canonical message ABI 代码子项。** 原 `SharedBridge.sendMessage` 只保存 raw payload，sender 和 targetContract 仅在事件中，RPC 却按 61-byte canonical header 解码；旧真实 RPC 测试直接预置 canonical storage，因而假通过。现 storage 与 `MessageHasher.EncodeMessage` 对齐：L1 source 为 0、类型 `Call = 2`、多字节整数 little-endian。payload 上限 **65474 bytes**，完整值不超过 **65535 bytes**，null／超限在 nonce 分配前拒绝。RPC 共享 `MessageHasher.DecodeMessage`，拒绝未知类型和 raw payload，并核对 source／target／nonce；旧队列需要运营方迁移或处置。
+- [x] **B-3 聚焦回归与当前 SharedBridge NEF。** 新增真实 VM **2/2**、Messaging **74/74**、真实 HTTP/RPC **6/6** 通过；完整真实 VM 项目为 **389/389**。SharedBridge NEF 为 **13305 bytes**，SHA-256 `4277d303eeaec944c855bcec05afa39c92bb3314e4ca79113839453c43f0bf9a`。这是本地工作区构建记录，不改变 321-byte commitment、384-byte V2 public inputs、queue binding、Rust guest 或 ELF／VK，也不代表旧队列迁移、目的链交付、DA 独立恢复或生产部署完成。
 - [x] **RISC-V 原生执行路径。** 构建真实 `neo_riscv_host.dll`，原 10 项 RealNative 跳过测试全部执行通过；项目总计 **34/34**。
 - [x] **RISC-V freshness 工具链兼容。** 实测发现 `polkatool 0.32.0` 输出的字符串 `target-pointer-width` 与固定 `nightly-2026-08-28` 的数值目标规格不兼容；生成脚本现做精确规范化。WSL2 重建通过，重新生成的 `guest.polkavm` 与固定 blob 一致，SHA-256 为 `c350ee017776ca87133eb91df455b0fe293e609d008aceca73f5121e42e42916`。临时副本的 CRLF→LF 处理和最初失败日志均保留；正式 CI 仍未执行。
 - [x] **SP1 host-native 执行边界。** 构建真实 `neo-zkvm-executor.exe`，原跳过的 C#→Rust 进程边界测试执行通过；`Neo.L2.Executor.UnitTests` 总计 **125/125**。
@@ -54,11 +56,12 @@
 - [x] **终端与 Gateway 真实证明。** committed-vector **1/1**；终端真实证明和错误 public-input hash 拒绝 **2/2**，耗时 2598.49 秒；Gateway 递归 Groth16 证明及 host 验证 **1/1**，耗时 4927.21 秒。日志分别为 `test-groth16-release-vector.log`、`test-host-real-proof.log` 和 `test-gateway-real-recursive-proof.log`，均位于 `artifacts/b1-forced-queue-2026-11-17/`。这是本地 WSL2 证据，不替代 G-5 的正式 CI。
 - [x] **五包完整 Rust 非 ignored 回归。** `neo-execution-core`、`neo-zkvm-guest`、`neo-zkvm-host`、`neo-zkvm-gateway-guest`、`neo-zkvm-gateway-host` 合计 **136 通过／0 失败／3 ignored**；3 个 ignored 项即上述另行实际执行的真实证明门禁。首次完整运行发现 CLI 测试仍用 V1 求期望摘要，改为 authoritative V2 encoder 后聚焦 **2/2** 及全量复跑通过；失败日志保留为 `test-rust-sp1-all-initial-failure.log`。
 - [x] **Gateway outbox 写入前校验。** `SavePublication` 在写入活动检查点或变更 constituent 状态前，先检查全部已持久化 constituent 的精确 canonical bytes。缺失或冲突引用不再留下导致重启恢复失败的活动检查点；新增 2 项回归，`Neo.Plugins.L2Gateway.UnitTests` **116/116** 通过。
-- [x] **文档本地化门禁。** 补齐架构审计中文副本；专项检查 **1/1**，`Neo.Hub.Deploy.UnitTests` **103/103** 通过。
+- [x] **文档本地化门禁。** 已补齐架构审计及 B-2 的中英文文档同步；B-2 时点专项检查 **1/1**，`Neo.Hub.Deploy.UnitTests` **106/106** 通过。B-3 的中英文规范、实现状态与缺口清单同步也纳入本轮最终门禁，不以文档存在代替内容核对。
 - [x] **有限范围形式化复验。** 23 个 runner 的结果已复核，模型自测 **91/91** 通过。`formal-self-tests-rereviewed-sequential.log` 末尾附带的旧 batch-length 检查因源码锚点变化失败；更新后的 `formal-batch-length-rereviewed.log` 单独通过，因此不能把混合日志描述成一次完全成功的命令，也不能把这些有限模型当作全系统形式化证明。
 - [x] **条件化完整 .NET 回归。** 提供原生库与执行器路径后，38 个可执行测试程序集合计 **2991 通过／0 失败／3 跳过（2994）**；3 个跳过均为 .NET 实时 SDK。最终日志为 `test-solution-final-after-cli-test-fix.log`，SHA-256 为 `b2c26b07aeb09fd4c4e2bfeb66493077b9d3eba7b625b2507fc2db718e796848`。
 - [x] **B-2 文档与轻量形式化复验。** 当前 `Neo.Hub.Deploy.UnitTests` **106/106** 通过，包含中英文文档门禁。模型自测 **91/91** 通过；其中故意修改临时源码的负向用例会打印预期锚点失败，随后独立 `verify_batch_length.py` 实测通过。复核本轮改动未改变注册、队列指针、结算状态机与资产守恒抽象后，更新相应源码指纹，四个受影响 runner 均通过，batch-length 与 forced-inclusion 结果已刷新。这些手写有限模型不证明完整 NeoVM、费用、续块或 DoS 安全。
-- [x] **B-2 最新完整本地 .NET 回归。** 38 个可执行测试程序集合计 **3002 通过／0 失败／4 跳过（3006）**，1 项为未提供原生执行器路径的 opt-in 测试，3 项为实时 SDK；日志为 `artifacts/b2-forced-dos-2026-11-17/test-solution-final.log`。本轮未设置原生执行器环境，故不与上述 B-1 条件化结果混称；两次结果均不代表正式 CI。
+- [x] **B-2 时点完整本地 .NET 回归。** 38 个可执行测试程序集合计 **3002 通过／0 失败／4 跳过（3006）**，1 项为未提供原生执行器路径的 opt-in 测试，3 项为实时 SDK；日志为 `artifacts/b2-forced-dos-2026-11-17/test-solution-final.log`。该阶段未设置原生执行器环境，故不与上述 B-1 条件化结果混称；两次结果均不代表正式 CI。
+- [x] **B-3 最新完整本地 .NET 回归。** 最终串行运行中，38 个可执行测试程序集合计 **3009 通过／0 失败／4 跳过（3013）**，1 项为未提供原生执行器路径的 opt-in 测试，3 项为实时 SDK；日志为 `artifacts/b3-message-encoding-2026-11-17/test-solution-serial.log`。首次默认并行尝试有 1 项模拟 Gateway 文件队列等待结果超过 30 秒，隔离复验 **1/1** 通过，最终串行 Gateway **116/116** 与完整 solution 均通过；未因此修改 Gateway 生产代码，也未运行实际证明。本轮结果不与 B-1 条件化原生执行结果混称，不代表正式 CI。
 
 计数边界：真实 RPC 与共享向量聚焦计数均已包含在完整 .NET 的对应项目中；RISC-V 的 10 项已包含在项目 34 项中；SP1 原生执行器的 1 项已包含在执行器项目 125 项中，不得重复累加为独立总测试数。解决方案含 39 个测试类项目，其中 1 个是 SoftSeal 支持库；另有 1 个由集成测试构建的进程隔离 RPC 宿主，因此 `tests/**/*.csproj` 共 40 个。Rust 的 3 个 ignored 不计入 136 项非 ignored 通过数，其实际证明结果单独记录。
 
@@ -74,7 +77,10 @@
   - 实测修复了 NeoVM 65536 字节 comparable-item 比较限制和 Neo core 65535 字节单 storage value 限制：现直接检查交易长度，大 entry 使用续块存储，`getForcedInclusion` 重建原 canonical 编码，queue binding 只读根值头部。空／超限交易在链下分配与解析前拒绝；65475／65476 字节分界和最大 102400 字节交易均已由真实 VM 验证。
   - 本地 NeoVM 最大入队 gas 为 **86,994,584,500 datoshi**，小交易为 **106,432,690 datoshi**，只用于说明相对资源边界，不是完整 L1 钱包费用或目标网络价格。内层 102400 字节交易可入队，不代表携带它的外层 L1 调用可装入 Neo 102400 字节交易上限。
   - 关闭 B-2 仍要求在目标网络完成正数 fee readback、有资金收费／回滚、真实 RPC／CLI 压力与费用验收，确认外层交易大小、执行 gas、网络费和持续负载策略。本轮仅完成代码与本地 VM 证据，不宣称 DoS 面已关闭。
-- [ ] **B-3（既有 ABI 边界）：** SharedBridge 原始消息 payload 与 RPC 预期 61-byte canonical message header 的既有不一致、目的链交付、DA 独立恢复和生产部署仍需按精确修订完成协调修复与验收，不因本轮其他 RPC 用例通过而视为关闭。
+- [ ] **B-3（ABI 边界）：代码子项已本地验证；整体发布项保持开放。**
+  - 原缺陷是 SharedBridge `sendMessage` 仅保存 raw payload，而 RPC 预期 61-byte canonical message header；sender／targetContract 只在事件中，旧测试又直接预置 canonical storage，导致生产路径未被覆盖。现链上编码与 `MessageHasher.EncodeMessage` 对齐，source L1 = 0、`MessageType.Call = 2`，整数均为 little-endian。
+  - payload 上限为 **65474 bytes**，完整 storage value 不超过 **65535 bytes**；null／超限在 nonce 分配前拒绝。RPC 复用 `MessageHasher.DecodeMessage`，拒绝未知类型、raw payload 和 source／target／nonce 队列身份错配。新增真实 VM **2/2**、Messaging **74/74**、真实 HTTP/RPC **6/6** 通过，最终串行完整 .NET **3009 通过／0 失败／4 跳过（3013）**。
+  - 已有旧 raw-payload 队列无法可靠猜测 sender／receiver，必须迁移或由运营方处置，RPC 继续 fail closed，不宣称无缝原地升级。关闭整体 B-3 仍需旧队列迁移验收、目的链交付、DA 独立恢复、精确候选部署与独立审计；root publication 不等于目的链交付，本地代码通过不等于生产就绪。
 
 - [ ] **G-1：冻结并审阅精确发布修订。**
   - 当前证据来自 `HEAD` 加未提交工作区，且 `external/neo-vm-rs` 有既有内容修改，不能作为干净发布修订。
@@ -87,7 +93,7 @@
   - 对应流程：权威清单 §6；历史边界见 [`architecture-review-2026-10-25.md`](./architecture-review-2026-10-25.md)。
 
 - [ ] **G-3：完成真实 Neo.CLI／dBFT／钱包／有资金部署演练。**
-  - 本轮真实 RPC 测试使用内存链和直接预置状态，operator CLI 的既有预检也不是并发长驻节点或有资金演练。
+  - SharedBridge 真实 RPC 路径现在实际执行生产 `sendMessage`，但仍是内存链；legacy／fault probes 仍有直接预置 fixture。它们均未使用钱包签名、dBFT、资金或公网节点，operator CLI 的既有预检也不是并发长驻节点或有资金演练。
   - 关闭条件：在与固定 r3e core 对齐的已审阅 Neo.CLI/DBFTPlugin 部署上，从干净状态完成部署、治理初始化、各发布 proof type 的有效批次、存取款、负向路径、重启恢复和交易哈希/状态根留证。
   - 对应流程：权威清单 §4、§5；[`private-network-testing.md`](../private-network-testing.md)。
 

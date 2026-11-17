@@ -5,6 +5,39 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Fixed — SharedBridge canonical message ABI — 2026-11-17
+
+- `SharedBridge.sendMessage` previously stored only raw `messagePayload`, while the production RPC
+  decoder required a 61-byte canonical message header. Sender and target contract appeared only in
+  the event, so an actual production enqueue could not satisfy the decoder. The earlier real-RPC
+  test masked this mismatch by seeding canonical storage directly rather than invoking `sendMessage`.
+- The contract now stores the exact `MessageHasher.EncodeMessage` preimage: L1 source chain zero,
+  target chain, nonce, transaction sender, target contract, `MessageType.Call = 2`, and payload length,
+  with integers little-endian. Payloads are limited to 65474 bytes so the complete storage value is at
+  most Neo core's 65535-byte limit. Null and oversized payloads fail before nonce allocation.
+- `RpcMessageRouter` now delegates decoding and hash recomputation to `MessageHasher.DecodeMessage`,
+  rejects unknown message types and malformed encodings, and binds decoded source chain, target chain,
+  and nonce to the local queue query before inbox insertion. Raw legacy payloads fail closed rather
+  than being guessed into a new ABI. Existing old-format queues require operator migration or
+  disposition; this is not a claim of seamless in-place upgrade compatibility.
+- Real NeoVM tests compare complete contract storage against the off-chain canonical encoder at both
+  small and maximum payload sizes, and verify rejection without nonce consumption. The official Kestrel
+  RPC integration now executes production `sendMessage` before reading through `RpcMessageRouter`.
+  It remains an in-memory chain without wallet signing, dBFT, funded deployment, destination-chain
+  delivery, or independent DA recovery.
+- The 321-byte commitment, 384-byte V2 public inputs, queue binding, execution payload, Rust guests,
+  and ELF/VK pins were not changed. The generic 1 MiB message decoder and 4 MiB proof-payload limits
+  were not conflated with the tighter actual L1 storage boundary. No CI, deployment, or real proving
+  was triggered; this repair is not mainnet approval.
+- Focused evidence passed 2 new real-VM regressions, 74 Messaging tests, and 6 real HTTP/RPC tests.
+  The final serial local solution run passed 3,009 tests with zero failures and four conditional skips
+  (3,013 total): one opt-in native executor and three live-SDK tests. The initial default-parallel run
+  had one 30-second simulated Gateway file-queue timeout; that test passed in isolation and all 116
+  Gateway tests passed in the final serial run. These were file-response simulations, not real proving.
+- The regenerated SharedBridge NEF is 13305 bytes with SHA-256
+  `4277d303eeaec944c855bcec05afa39c92bb3314e4ca79113839453c43f0bf9a`. This identifies the locally
+  tested working-tree artifact, not a reviewed reproducible release candidate.
+
 ### Fixed — forced-inclusion fees and resource bounds — 2026-11-17
 
 - Production `neo-hub-deploy` now sets and reads back a positive RollupHub `setFee`; development-only

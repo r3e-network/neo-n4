@@ -20,18 +20,9 @@ public class UT_RpcMessageRouter
     private static byte[] EncodeMessage(uint sourceChainId, uint targetChainId, ulong nonce,
         UInt160 sender, UInt160 receiver, byte messageType, byte[] payload)
     {
-        var size = 4 + 4 + 8 + 20 + 20 + 1 + 4 + payload.Length;
-        var buf = new byte[size];
-        var span = buf.AsSpan();
-        BinaryPrimitives.WriteUInt32LittleEndian(span.Slice(0, 4), sourceChainId);
-        BinaryPrimitives.WriteUInt32LittleEndian(span.Slice(4, 4), targetChainId);
-        BinaryPrimitives.WriteUInt64LittleEndian(span.Slice(8, 8), nonce);
-        sender.GetSpan().CopyTo(span.Slice(16, 20));
-        receiver.GetSpan().CopyTo(span.Slice(36, 20));
-        span[56] = messageType;
-        BinaryPrimitives.WriteInt32LittleEndian(span.Slice(57, 4), payload.Length);
-        payload.CopyTo(span.Slice(61, payload.Length));
-        return buf;
+        var message = MessageBuilder.Build(
+            sourceChainId, targetChainId, nonce, sender, receiver, (MessageType)messageType, payload);
+        return Neo.L2.State.MessageHasher.EncodeMessage(message);
     }
 
     private static (RpcMessageRouter router, StubRpcHandler stub, JsonRpcClient rpc) Build(params ulong[] genesisNonces)
@@ -393,6 +384,52 @@ public class UT_RpcMessageRouter
         CollectionAssert.AreEqual(new byte[] { 0xCA, 0xFE }, decoded.Payload.ToArray());
         // MessageHash must be the recomputed canonical hash, not zero.
         Assert.AreNotEqual(UInt256.Zero, decoded.MessageHash);
+    }
+
+    [TestMethod]
+    public void DecodeMessage_RejectsUnknownMessageType()
+    {
+        var sender = UInt160.Parse("0x" + new string('1', 40));
+        var receiver = UInt160.Parse("0x" + new string('2', 40));
+        var bytes = EncodeMessage(0, 1, 1, sender, receiver, (byte)MessageType.Call, new byte[] { 0xAA });
+        bytes[56] = 0xFF;
+
+        Assert.ThrowsExactly<InvalidDataException>(() => RpcMessageRouter.DecodeMessage(bytes));
+    }
+
+    [TestMethod]
+    public async Task DequeueL1Messages_RejectsLegacyRawSharedBridgePayload()
+    {
+        var (router, stub, rpc) = Build(genesisNonces: new ulong[] { 7 });
+        using var _ = rpc;
+        stub.Register((m, h, p) => m == "getL1ToL2Message"
+            ? StubRpcHandler.ByteArrayBase64(new byte[] { 0xCA, 0xFE })
+            : null);
+
+        await Assert.ThrowsExactlyAsync<InvalidDataException>(
+            () => router.DequeueL1MessagesAsync(TestChainId, maxMessages: 10).AsTask());
+        Assert.IsFalse(stub.Captured.Any(call => call.Method == "getL1ToL2"));
+    }
+
+    [TestMethod]
+    [DataRow(1U, TestChainId, 7UL)]
+    [DataRow(0U, TestChainId + 1, 7UL)]
+    [DataRow(0U, TestChainId, 8UL)]
+    public async Task DequeueL1Messages_RejectsQueueIdentityMismatch(
+        uint sourceChainId, uint targetChainId, ulong encodedNonce)
+    {
+        var sender = UInt160.Parse("0x" + new string('1', 40));
+        var receiver = UInt160.Parse("0x" + new string('2', 40));
+        var (router, stub, rpc) = Build(genesisNonces: new ulong[] { 7 });
+        using var _ = rpc;
+        stub.Register((m, h, p) => m == "getL1ToL2Message"
+            ? StubRpcHandler.ByteArrayBase64(EncodeMessage(
+                sourceChainId, targetChainId, encodedNonce, sender, receiver,
+                (byte)MessageType.Call, new byte[] { 0xAA }))
+            : null);
+
+        await Assert.ThrowsExactlyAsync<InvalidDataException>(
+            () => router.DequeueL1MessagesAsync(TestChainId, maxMessages: 10).AsTask());
     }
 
     [TestMethod]

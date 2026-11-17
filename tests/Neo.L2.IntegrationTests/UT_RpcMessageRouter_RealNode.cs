@@ -1,5 +1,4 @@
 using System;
-using System.Buffers.Binary;
 using System.Collections.Generic;
 using System.Linq;
 using System.Net;
@@ -39,7 +38,7 @@ namespace Neo.L2.IntegrationTests;
 public sealed class UT_RpcMessageRouter_RealNode
 {
     private const uint ChainId = 4242;
-    private const ulong Nonce = 7;
+    private const ulong Nonce = 1;
     private const int SharedBridgeContractId = 100;
     private const int LegacyContractId = 101;
     private const int ConsumedLegacyContractId = 102;
@@ -47,7 +46,13 @@ public sealed class UT_RpcMessageRouter_RealNode
     private const int FaultingLegacyContractId = 104;
     private const int FaultingConsumedContractId = 105;
 
-    private static readonly byte[] CanonicalMessage = EncodeMessage();
+    private static readonly UInt160 MessageSender = UInt160.Parse("0x" + new string('1', 40));
+    private static readonly UInt160 MessageReceiver = UInt160.Parse("0x" + new string('2', 40));
+    private static readonly byte[] MessagePayload = new byte[] { 0xCA, 0xFE };
+    private static readonly CrossChainMessage CanonicalRecord = MessageBuilder.Build(
+        0, ChainId, Nonce, MessageSender, MessageReceiver, MessageType.Call, MessagePayload);
+    private static readonly byte[] CanonicalMessage =
+        Neo.L2.State.MessageHasher.EncodeMessage(CanonicalRecord);
     private static NeoSystem? _system;
     private static RpcServer? _server;
     private static Uri _endpoint = null!;
@@ -71,7 +76,7 @@ public sealed class UT_RpcMessageRouter_RealNode
                 SharedBridgeContractId,
                 NeoHubSharedBridge.Nef,
                 NeoHubSharedBridge.Manifest);
-            SeedSharedBridgeMessage(_system);
+            EnqueueSharedBridgeMessage(_system);
 
             _legacyHash = InstallProbe(
                 _system,
@@ -153,8 +158,13 @@ public sealed class UT_RpcMessageRouter_RealNode
         Assert.AreEqual(1, messages.Count);
         Assert.AreEqual(Nonce, messages[0].Nonce);
         Assert.AreEqual(ChainId, messages[0].TargetChainId);
+        Assert.AreEqual(MessageSender, messages[0].Sender);
+        Assert.AreEqual(MessageReceiver, messages[0].Receiver);
         Assert.AreEqual(MessageType.Call, messages[0].MessageType);
-        CollectionAssert.AreEqual(new byte[] { 0xCA, 0xFE }, messages[0].Payload.ToArray());
+        CollectionAssert.AreEqual(MessagePayload, messages[0].Payload.ToArray());
+        CollectionAssert.AreEqual(CanonicalMessage,
+            Neo.L2.State.MessageHasher.EncodeMessage(messages[0]));
+        Assert.AreEqual(CanonicalRecord.MessageHash, messages[0].MessageHash);
     }
 
     [TestMethod]
@@ -331,17 +341,34 @@ public sealed class UT_RpcMessageRouter_RealNode
         return hash;
     }
 
-    private static void SeedSharedBridgeMessage(NeoSystem system)
+    private static void EnqueueSharedBridgeMessage(NeoSystem system)
     {
-        var key = new byte[13];
-        key[0] = 0x21;
-        BinaryPrimitives.WriteUInt32LittleEndian(key.AsSpan(1, 4), ChainId);
-        BinaryPrimitives.WriteUInt64LittleEndian(key.AsSpan(5, 8), Nonce);
+        using var script = new ScriptBuilder();
+        script.EmitDynamicCall(_sharedBridgeHash, "sendMessage", ChainId, MessageReceiver, MessagePayload);
+        var transaction = new Neo.Network.P2P.Payloads.Transaction
+        {
+            Version = 0,
+            Nonce = 1,
+            SystemFee = 0,
+            NetworkFee = 0,
+            ValidUntilBlock = 1,
+            Signers =
+            [
+                new Neo.Network.P2P.Payloads.Signer
+                {
+                    Account = MessageSender,
+                    Scopes = Neo.Network.P2P.Payloads.WitnessScope.Global,
+                },
+            ],
+            Attributes = [],
+            Script = script.ToArray(),
+            Witnesses = [],
+        };
 
         using var snapshot = system.GetSnapshotCache();
-        snapshot.Add(
-            new StorageKey { Id = SharedBridgeContractId, Key = key },
-            new StorageItem(CanonicalMessage));
+        using var engine = ApplicationEngine.Run(
+            transaction.Script, snapshot, transaction, settings: system.Settings);
+        Assert.AreEqual(VMState.HALT, engine.State, engine.FaultException?.ToString());
         snapshot.Commit();
     }
 
@@ -371,23 +398,6 @@ public sealed class UT_RpcMessageRouter_RealNode
                 new ProbeParameter("nonce", "Integer"),
             };
         return new ProbeMethod(name, "ByteArray", parameters, script => script.Emit(OpCode.ABORT));
-    }
-
-    private static byte[] EncodeMessage()
-    {
-        var sender = UInt160.Parse("0x" + new string('1', 40));
-        var receiver = UInt160.Parse("0x" + new string('2', 40));
-        var payload = new byte[] { 0xCA, 0xFE };
-        var bytes = new byte[4 + 4 + 8 + 20 + 20 + 1 + 4 + payload.Length];
-        BinaryPrimitives.WriteUInt32LittleEndian(bytes.AsSpan(0, 4), 0);
-        BinaryPrimitives.WriteUInt32LittleEndian(bytes.AsSpan(4, 4), ChainId);
-        BinaryPrimitives.WriteUInt64LittleEndian(bytes.AsSpan(8, 8), Nonce);
-        sender.GetSpan().CopyTo(bytes.AsSpan(16, 20));
-        receiver.GetSpan().CopyTo(bytes.AsSpan(36, 20));
-        bytes[56] = (byte)MessageType.Call;
-        BinaryPrimitives.WriteInt32LittleEndian(bytes.AsSpan(57, 4), payload.Length);
-        payload.CopyTo(bytes.AsSpan(61));
-        return bytes;
     }
 
     private static ProtocolSettings CreateProtocolSettings() => ProtocolSettings.Default with

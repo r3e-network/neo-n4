@@ -446,4 +446,51 @@ public class UT_SharedBridge_Vm
             emitting, l2Sender, L2Asset, 2, AssetHash, recipient, 200);
         Assert.AreEqual((BigInteger)200, sb.GetLockedBalance(ChainA, AssetHash), "legitimate withdrawal still pays");
     }
+
+    [TestMethod]
+    public void SendMessage_StoresCanonicalMessageHashPreimage()
+    {
+        var stack = Deploy();
+        var target = UInt160.Parse("0x" + new string('2', 40));
+        var payload = new byte[] { 0xCA, 0xFE };
+
+        var nonce = stack.Bridge.SendMessage(ChainA, target, payload);
+        var encoded = stack.Bridge.GetL1ToL2Message(ChainA, nonce)!;
+        var expected = new byte[61 + payload.Length];
+        BinaryPrimitives.WriteUInt32LittleEndian(expected.AsSpan(0, 4), 0);
+        BinaryPrimitives.WriteUInt32LittleEndian(expected.AsSpan(4, 4), ChainA);
+        BinaryPrimitives.WriteUInt64LittleEndian(expected.AsSpan(8, 8), 1);
+        stack.Engine.Sender.GetSpan().CopyTo(expected.AsSpan(16, 20));
+        target.GetSpan().CopyTo(expected.AsSpan(36, 20));
+        expected[56] = 2; // Neo.L2.MessageType.Call
+        BinaryPrimitives.WriteInt32LittleEndian(expected.AsSpan(57, 4), payload.Length);
+        payload.CopyTo(expected.AsSpan(61));
+
+        Assert.AreEqual((BigInteger)1, nonce);
+        Assert.AreEqual((BigInteger)1, stack.Bridge.GetL1ToL2Nonce(ChainA));
+        CollectionAssert.AreEqual(expected, encoded,
+            "storage must be the exact preimage consumed by Neo.L2.State.MessageHasher");
+    }
+
+    [TestMethod]
+    public void SendMessage_EnforcesStorageBoundWithoutConsumingNonce()
+    {
+        var stack = Deploy();
+        var target = UInt160.Parse("0x" + new string('2', 40));
+        var maximumPayload = new byte[65_535 - 61];
+        Array.Fill(maximumPayload, (byte)0xA5);
+
+        var nonce = stack.Bridge.SendMessage(ChainA, target, maximumPayload);
+        var encoded = stack.Bridge.GetL1ToL2Message(ChainA, nonce)!;
+        Assert.AreEqual(65_535, encoded.Length);
+        Assert.AreEqual(65_535 - 61,
+            BinaryPrimitives.ReadInt32LittleEndian(encoded.AsSpan(57, 4)));
+        CollectionAssert.AreEqual(maximumPayload, encoded.AsSpan(61).ToArray());
+
+        var exception = Assert.ThrowsExactly<TestException>(() =>
+            stack.Bridge.SendMessage(ChainA, target, new byte[65_535 - 60]));
+        StringAssert.Contains(exception.Message, "message payload exceeds 65474 bytes");
+        Assert.AreEqual((BigInteger)1, stack.Bridge.GetL1ToL2Nonce(ChainA),
+            "a rejected message must not advance the queue nonce");
+    }
 }

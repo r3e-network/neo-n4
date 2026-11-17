@@ -1,5 +1,4 @@
 using System;
-using System.Buffers.Binary;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Linq;
@@ -338,6 +337,13 @@ public sealed class RpcMessageRouter : IMessageRouter, IDisposable
         var (bytes, leanAbi) = await FetchStoredMessageBytesAsync(nonce, ct).ConfigureAwait(false);
         if (bytes.Length == 0) return null; // not stored — operator's known set is ahead of L1
         var msg = DecodeMessage(bytes);
+        if (msg.SourceChainId != 0)
+            throw new InvalidDataException($"L1→L2 message {nonce} has source chain {msg.SourceChainId}");
+        if (msg.TargetChainId != _chainId)
+            throw new InvalidDataException(
+                $"L1→L2 message {nonce} targets chain {msg.TargetChainId}, expected {_chainId}");
+        if (msg.Nonce != nonce)
+            throw new InvalidDataException($"L1→L2 queue nonce {nonce} returned message nonce {msg.Nonce}");
 
         // Legacy MessageRouter exposed L1 at-most-once via isConsumed. SharedBridge has no
         // L1→L2 consume method; local ForgetNonce / ConfirmConsumed remain authoritative.
@@ -382,47 +388,12 @@ public sealed class RpcMessageRouter : IMessageRouter, IDisposable
     }
 
     /// <summary>
-    /// Decode the canonical L1→L2 message encoding (matches
-    /// <c>NeoHub.MessageRouter.EncodeMessage</c>):
-    /// <c>[4B sourceChainId LE][4B targetChainId LE][8B nonce LE][20B sender][20B receiver][1B messageType][4B payloadLen LE][payload]</c>.
+    /// Decode a canonical message through the same encoder/decoder used to compute
+    /// <see cref="MessageHasher.HashMessage"/>. The queue-key binding is checked by
+    /// <see cref="FetchOneAsync"/> before a message can enter an L2 batch.
     /// </summary>
     public static CrossChainMessage DecodeMessage(ReadOnlySpan<byte> bytes)
-    {
-        const int FixedHeader = 4 + 4 + 8 + 20 + 20 + 1 + 4;
-        if (bytes.Length < FixedHeader)
-            throw new InvalidDataException($"L1→L2 message too short ({bytes.Length} < {FixedHeader})");
-        var sourceChainId = BinaryPrimitives.ReadUInt32LittleEndian(bytes.Slice(0, 4));
-        var targetChainId = BinaryPrimitives.ReadUInt32LittleEndian(bytes.Slice(4, 4));
-        var nonce = BinaryPrimitives.ReadUInt64LittleEndian(bytes.Slice(8, 8));
-        var sender = new UInt160(bytes.Slice(16, 20));
-        var receiver = new UInt160(bytes.Slice(36, 20));
-        var messageType = (MessageType)bytes[56];
-        var payloadLen = BinaryPrimitives.ReadInt32LittleEndian(bytes.Slice(57, 4));
-        if (payloadLen < 0)
-            throw new InvalidDataException($"L1→L2 message payloadLen {payloadLen} negative");
-        if (bytes.Length != FixedHeader + payloadLen)
-            throw new InvalidDataException(
-                $"L1→L2 message size {bytes.Length} != expected {FixedHeader + payloadLen} for payloadLen={payloadLen}");
-        var payload = bytes.Slice(FixedHeader, payloadLen).ToArray();
-
-        // Recompute the canonical hash via MessageBuilder/MessageHasher so the decoded
-        // record matches what the on-chain ledger committed to. A drift between the
-        // contract's hash convention and the off-chain hasher would break inclusion
-        // proofs; we deliberately recompute rather than trust an off-wire hash.
-        var unhashed = new CrossChainMessage
-        {
-            SourceChainId = sourceChainId,
-            TargetChainId = targetChainId,
-            Nonce = nonce,
-            Sender = sender,
-            Receiver = receiver,
-            MessageType = messageType,
-            Payload = payload,
-            MessageHash = UInt256.Zero,
-        };
-        var hash = MessageHasher.HashMessage(unhashed);
-        return unhashed with { MessageHash = hash };
-    }
+        => MessageHasher.DecodeMessage(bytes);
 
     /// <inheritdoc />
     public void Dispose()

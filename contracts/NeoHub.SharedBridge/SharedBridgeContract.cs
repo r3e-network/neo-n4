@@ -52,6 +52,8 @@ public class SharedBridgeContract : SmartContract
 
     private const byte AssetTypeGas = 0;
     private const byte AssetTypeNeo = 1;
+    private const int L1ToL2MessageHeaderSize = 61;
+    private const int MaxL1ToL2MessagePayloadSize = ushort.MaxValue - L1ToL2MessageHeaderSize;
     public const int MappingSize = 20 + 4 + 20 + 6; // 50 bytes
 
     #region Events
@@ -699,6 +701,9 @@ public class SharedBridgeContract : SmartContract
         ExecutionEngine.Assert(!IsPaused(), "network paused");
         ExecutionEngine.Assert(targetChainId > 0, "targetChainId 0 is reserved for L1");
         ExecutionEngine.Assert(targetContract.IsValid && !targetContract.IsZero, "invalid target contract");
+        ExecutionEngine.Assert(messagePayload is not null, "message payload required");
+        ExecutionEngine.Assert(messagePayload.Length <= MaxL1ToL2MessagePayloadSize,
+            "message payload exceeds 65474 bytes");
 
         var sender = Runtime.Transaction.Sender;
         ExecutionEngine.Assert(sender.IsValid && !sender.IsZero, "invalid sender");
@@ -706,7 +711,7 @@ public class SharedBridgeContract : SmartContract
 
         var nonce = NextL1ToL2Nonce(targetChainId);
         var key = L1ToL2MsgKey(targetChainId, nonce);
-        Storage.Put(key, messagePayload);
+        Storage.Put(key, EncodeL1ToL2Message(targetChainId, targetContract, sender, nonce, messagePayload));
         OnL1ToL2Enqueued(targetChainId, nonce, sender, targetContract);
         return nonce;
     }
@@ -962,6 +967,24 @@ public class SharedBridgeContract : SmartContract
         key[4] = (byte)(chainId >> 24);
         WriteUInt160(key, 5, asset);
         return key;
+    }
+
+    private static byte[] EncodeL1ToL2Message(
+        uint targetChainId, UInt160 targetContract, UInt160 sender, ulong nonce, byte[] payload)
+    {
+        // Neo.L2.State.MessageHasher.EncodeMessage (doc.md §10): source L1 = 0,
+        // target chain, nonce, sender, receiver, Call = 2, payload length, payload.
+        var buffer = new byte[L1ToL2MessageHeaderSize + payload.Length];
+        WriteUInt32(buffer, 0, 0);
+        WriteUInt32(buffer, 4, targetChainId);
+        WriteUInt64(buffer, 8, nonce);
+        WriteUInt160(buffer, 16, sender);
+        WriteUInt160(buffer, 36, targetContract);
+        buffer[56] = 2;
+        WriteUInt32(buffer, 57, (uint)payload.Length);
+        var position = L1ToL2MessageHeaderSize;
+        CopyBytes(payload, buffer, ref position, payload.Length);
+        return buffer;
     }
 
     private static byte[] EncodeDeposit(UInt160 asset, BigInteger amount, UInt160 recipient, UInt160 sender, ulong nonce)

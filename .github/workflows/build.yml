@@ -413,8 +413,8 @@ jobs:
   #     on both, and neither test restates the other's expected digest.
   #   * `neo-zkvm-gateway-guest` — the recursive Gateway guest, whose
   #     `public_input_reconstruction_matches_authoritative_execution_core` test
-  #     rebuilds the 352-byte public-input preimage and compares it against
-  #     `neo_execution_core::hashing::hash_public_inputs_with_forced`. The guest
+  #     rebuilds the 384-byte V2 public-input preimage and compares it against
+  #     `neo_execution_core::hashing::hash_public_inputs_v2`. The guest
   #     is an independent re-implementation of that layout, so a fork between the
   #     two is invisible to either side's own tests; only the cross-crate
   #     comparison catches it. This is the guard for the P0-2 class.

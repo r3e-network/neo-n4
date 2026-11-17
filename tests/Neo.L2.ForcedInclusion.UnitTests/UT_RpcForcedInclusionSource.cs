@@ -339,6 +339,21 @@ public class UT_RpcForcedInclusionSource
     }
 
     [TestMethod]
+    public void DecodeEntry_RejectsEmptyNegativeAndOversizedTransactionLengths()
+    {
+        var sender = UInt160.Parse("0x" + new string('1', 40));
+        foreach (var length in new[] { -1, 0, TransactionHasher.MaxSerializedTransactionBytes + 1 })
+        {
+            var bytes = new byte[60];
+            sender.GetSpan().CopyTo(bytes);
+            BinaryPrimitives.WriteInt32LittleEndian(bytes.AsSpan(52, 4), length);
+            var exception = Assert.ThrowsExactly<InvalidDataException>(
+                () => RpcForcedInclusionSource.DecodeEntry(0, bytes));
+            StringAssert.Contains(exception.Message, length.ToString());
+        }
+    }
+
+    [TestMethod]
     public void DecodeEntry_RoundTripsKnownEncoding()
     {
         var sender = UInt160.Parse("0x" + new string('1', 40));

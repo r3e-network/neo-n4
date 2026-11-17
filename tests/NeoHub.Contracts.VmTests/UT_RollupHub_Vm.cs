@@ -319,10 +319,13 @@ public class UT_RollupHub_Vm
         hub.RegisterChain(ChainId, BuildChainConfig(ChainId), GenesisStateRoot);
         var oversized = new byte[102401];
 
-        // NeoVM can apply its smaller comparable-stack-item bound before the contract's
-        // 102400-byte parser limit; both paths must fault atomically without queue mutation.
-        Assert.ThrowsExactly<TestException>(() => hub.EnqueueForcedTransaction(
+        var exception = Assert.ThrowsExactly<TestException>(() => hub.EnqueueForcedTransaction(
             ChainId, oversized, new UInt256(R(0xF1))));
+        StringAssert.Contains(exception.Message, "tx too large");
+        Assert.ThrowsExactly<TestException>(() => hub.EnqueueForcedTransaction(
+            ChainId, null!, new UInt256(R(0xF2))));
+        Assert.ThrowsExactly<TestException>(() => hub.EnqueueForcedTransaction(
+            ChainId, Array.Empty<byte>(), new UInt256(R(0xF3))));
         Assert.AreEqual((BigInteger)0, hub.GetPendingForcedCount(ChainId));
     }
 
@@ -371,6 +374,173 @@ public class UT_RollupHub_Vm
             ChainId, transaction.Bytes, transaction.Hash));
         StringAssert.Contains(exception.Message, "duplicate transaction signer");
         Assert.AreEqual((BigInteger)0, hub.GetPendingForcedCount(ChainId));
+    }
+
+    [TestMethod]
+    public void ForcedInclusion_FeeDefaultsToZeroAndOnlyOwnerCanSetIt()
+    {
+        var (engine, hub, owner) = Deploy();
+        Assert.AreEqual((BigInteger)0, hub.Fee);
+
+        engine.SetTransactionSigners(TestEngine.Bob);
+        Assert.ThrowsExactly<TestException>(() => hub.Fee = 1);
+        engine.SetTransactionSigners(owner);
+
+        Assert.ThrowsExactly<TestException>(() => hub.Fee = -1);
+        hub.Fee = long.MaxValue;
+        Assert.AreEqual((BigInteger)long.MaxValue, hub.Fee);
+        hub.Fee = 0;
+        Assert.AreEqual((BigInteger)0, hub.Fee);
+    }
+
+    [TestMethod]
+    public void ForcedInclusion_EnqueueChargesNativeGasAndInsufficientFundsRollBackQueue()
+    {
+        var (engine, hub, owner) = Deploy();
+        const long fee = 100_000;
+        hub.Fee = fee;
+        hub.RegisterChain(ChainId, BuildChainConfig(ChainId), GenesisStateRoot);
+        var senderBefore = engine.Native.GAS.BalanceOf(owner);
+        var transaction = RealTransaction(70);
+
+        Assert.AreEqual((BigInteger)0, hub.EnqueueForcedTransaction(
+            ChainId, transaction.Bytes, transaction.Hash));
+        Assert.AreEqual(senderBefore - fee, engine.Native.GAS.BalanceOf(owner));
+        Assert.AreEqual((BigInteger)fee, engine.Native.GAS.BalanceOf(hub.Hash));
+        Assert.AreEqual((BigInteger)1, hub.GetPendingForcedCount(ChainId));
+
+        engine.SetTransactionSigners(TestEngine.Bob);
+        var bobBefore = engine.Native.GAS.BalanceOf(TestEngine.Bob.Account);
+        var unfundedTransaction = RealTransaction(71);
+        var exception = Assert.ThrowsExactly<TestException>(() => hub.EnqueueForcedTransaction(
+            ChainId, unfundedTransaction.Bytes, unfundedTransaction.Hash));
+        StringAssert.Contains(exception.Message, "GAS fee transfer failed");
+        engine.SetTransactionSigners(owner);
+        Assert.AreEqual(bobBefore, engine.Native.GAS.BalanceOf(TestEngine.Bob.Account));
+        Assert.AreEqual((BigInteger)fee, engine.Native.GAS.BalanceOf(hub.Hash));
+        Assert.AreEqual((BigInteger)1, hub.GetPendingForcedCount(ChainId));
+        Assert.AreEqual((BigInteger)0, hub.GetNextForcedNonce(ChainId)); // next to consume (head)
+        Assert.AreEqual(0, hub.GetForcedInclusion(ChainId, 1)!.Length);
+    }
+
+    [TestMethod]
+    public void ForcedInclusion_RejectsNonGasAndIncorrectFeePayments()
+    {
+        var (engine, hub, owner) = Deploy();
+        const long fee = 100_000;
+        hub.Fee = fee;
+        var gasBefore = engine.Native.GAS.BalanceOf(owner);
+        var neoBefore = engine.Native.NEO.BalanceOf(owner);
+
+        var nonGas = Assert.ThrowsExactly<TestException>(() =>
+            engine.Native.NEO.Transfer(owner, hub.Hash, BigInteger.One));
+        StringAssert.Contains(nonGas.Message, "only native GAS fees accepted");
+        var incorrectFee = Assert.ThrowsExactly<TestException>(() =>
+            engine.Native.GAS.Transfer(owner, hub.Hash, fee - 1));
+        StringAssert.Contains(incorrectFee.Message, "incorrect forced-inclusion fee");
+        Assert.AreEqual(gasBefore, engine.Native.GAS.BalanceOf(owner));
+        Assert.AreEqual(neoBefore, engine.Native.NEO.BalanceOf(owner));
+        Assert.AreEqual((BigInteger)0, engine.Native.GAS.BalanceOf(hub.Hash));
+    }
+
+    private static (byte[] Bytes, UInt256 Hash) LargeTransaction(int size)
+    {
+        var transaction = RealTransaction(
+            72,
+            attributes:
+            [
+                new Neo.Network.P2P.Payloads.OracleResponse
+                {
+                    Id = 1,
+                    Code = Neo.Network.P2P.Payloads.OracleResponseCode.Success,
+                    Result = new byte[36_798],
+                },
+            ]);
+        var full = ParseNeoTransaction(transaction.Bytes);
+        byte[] Serialize()
+        {
+            using var stream = new MemoryStream();
+            using (var writer = new BinaryWriter(stream, System.Text.Encoding.UTF8, leaveOpen: true))
+                ((Neo.IO.ISerializable)full).Serialize(writer);
+            return stream.ToArray();
+        }
+
+        // Both script lengths use a three-byte varint in this size range, so the
+        // serialized maximum gives a direct, independently measured fixed overhead.
+        full.Script = new byte[ushort.MaxValue];
+        var fixedLength = Serialize().Length - ushort.MaxValue;
+        full.Script = new byte[size - fixedLength];
+        var bytes = Serialize();
+        Assert.AreEqual(size, bytes.Length);
+        Assert.AreNotEqual(transaction.Hash, full.Hash,
+            "changing Script must invalidate Neo core's cached transaction id");
+        return (bytes, full.Hash);
+    }
+
+    private static void AssertCanonicalEntry(NeoHubRollupHub hub, ulong nonce, (byte[] Bytes, UInt256 Hash) transaction)
+    {
+        var entry = hub.GetForcedInclusion(ChainId, nonce);
+        Assert.IsNotNull(entry);
+        Assert.AreEqual(60 + transaction.Bytes.Length, entry.Length);
+        Assert.AreEqual(transaction.Bytes.Length, BinaryPrimitives.ReadInt32LittleEndian(entry.AsSpan(52, 4)));
+        CollectionAssert.AreEqual(transaction.Hash.GetSpan().ToArray(), entry.AsSpan(20, 32).ToArray());
+        CollectionAssert.AreEqual(transaction.Bytes, entry.AsSpan(56, transaction.Bytes.Length).ToArray());
+    }
+
+    [TestMethod]
+    [DataRow(65_475)] // 60 + tx = Neo core's maximum 65535-byte storage value.
+    [DataRow(65_476)] // The first entry that needs a continuation value.
+    public void ForcedInclusion_StorageValueBoundary_RoundTripsCanonicalEntry(int size)
+    {
+        var (_, hub, _) = Deploy();
+        hub.RegisterChain(ChainId, BuildChainConfig(ChainId), GenesisStateRoot);
+        var transaction = LargeTransaction(size);
+        Assert.AreEqual((BigInteger)0, hub.EnqueueForcedTransaction(
+            ChainId, transaction.Bytes, transaction.Hash));
+        AssertCanonicalEntry(hub, 0, transaction);
+        var expectedBinding = new UInt256(QueueBinding(ChainId, 0, (0, transaction.Hash)));
+        Assert.AreEqual(expectedBinding, hub.ComputeForcedQueueBinding(ChainId, 0, 1));
+        Assert.IsFalse(hub.ReportCensorship(ChainId, 0));
+    }
+
+    [TestMethod]
+    public void ForcedInclusion_EnqueueAcceptsExactMaximumAndBoundsObservedGas()
+    {
+        var (engine, hub, _) = Deploy();
+        hub.RegisterChain(ChainId, BuildChainConfig(ChainId), GenesisStateRoot);
+        var maximum = LargeTransaction(Neo.Network.P2P.Payloads.Transaction.MaxTransactionSize);
+        Assert.AreEqual((BigInteger)0, hub.EnqueueForcedTransaction(
+            ChainId, maximum.Bytes, maximum.Hash));
+        var maximumGas = engine.FeeConsumed.Value;
+        Assert.IsTrue(maximumGas > 0);
+        Console.WriteLine($"102400-byte forced-inclusion enqueue consumed {maximumGas} datoshi in NeoVM.");
+        AssertCanonicalEntry(hub, 0, maximum);
+        var expectedBinding = new UInt256(QueueBinding(ChainId, 0, (0, maximum.Hash)));
+        Assert.AreEqual(expectedBinding, hub.ComputeForcedQueueBinding(ChainId, 0, 1));
+        Assert.IsFalse(hub.ReportCensorship(ChainId, 0));
+
+        var small = RealTransaction(73);
+        engine.Fee = 100_000_000_000L;
+        Assert.AreEqual((BigInteger)1, hub.EnqueueForcedTransaction(
+            ChainId, small.Bytes, small.Hash));
+        var requiredGas = engine.FeeConsumed.Value;
+        Assert.IsTrue(requiredGas > 1);
+        Console.WriteLine($"Small forced-inclusion enqueue consumed {requiredGas} datoshi in NeoVM.");
+
+        engine.Fee = requiredGas - 1;
+        var exception = Assert.ThrowsExactly<TestException>(() => hub.EnqueueForcedTransaction(
+            ChainId, small.Bytes, small.Hash));
+        Assert.AreEqual(Neo.VM.VMState.FAULT, exception.State);
+        engine.Fee = 100_000_000_000L;
+        Assert.AreEqual((BigInteger)2, hub.GetPendingForcedCount(ChainId));
+        Assert.AreEqual((BigInteger)0, hub.GetNextForcedNonce(ChainId));
+        Assert.AreEqual(0, hub.GetForcedInclusion(ChainId, 2)!.Length);
+
+        engine.Fee = requiredGas;
+        Assert.AreEqual((BigInteger)2, hub.EnqueueForcedTransaction(
+            ChainId, small.Bytes, small.Hash));
+        Assert.AreEqual((BigInteger)3, hub.GetPendingForcedCount(ChainId));
+        Assert.AreEqual((BigInteger)0, hub.GetNextForcedNonce(ChainId));
     }
 
     private static byte[] ParserVector(string name)

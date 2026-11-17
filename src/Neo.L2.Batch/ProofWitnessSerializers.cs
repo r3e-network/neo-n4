@@ -25,8 +25,10 @@ public static class ExecutionPayloadSerializer
     /// <summary>Maximum accepted encoded execution payload size (64 MiB).</summary>
     public const int MaxEncodedBytes = 64 * 1024 * 1024;
 
-    /// <summary>Maximum accepted transaction size (16 MiB).</summary>
-    public const int MaxTransactionBytes = 16 * 1024 * 1024;
+    /// <summary>Maximum serialized Neo transaction size. The Rust payload reader retains
+    /// its larger outer wire allowance before its canonical transaction parser enforces the
+    /// same final limit; the native entry point rejects impossible transactions up front.</summary>
+    public const int MaxTransactionBytes = TransactionHasher.MaxSerializedTransactionBytes;
 
     /// <summary>Maximum accepted L1-message payload size (4 MiB).</summary>
     public const int MaxMessagePayloadBytes = 4 * 1024 * 1024;

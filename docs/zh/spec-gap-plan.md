@@ -185,9 +185,10 @@ KMS 的实操样例。所有 CLI 都输出规范 hex;生产热路径
   - `IMPLEMENTATION_STATUS.md` 增加显式的"生产可读性审计"章节,把
     生产级 vs MVP 形态 vs 参照脚手架(运维必须替换)vs 计划打印器(CLI
     并未真正签名/提交)vs 设计上仓外项 一一编目。
-  - `NeoHub.ForcedInclusion` 出货真正可配置的反垃圾费
-    (`SetFee` / `SetFeeRecipient` / 仅允许原生 GAS 的 `SetGasToken`)；替代 NEP-17 会被拒绝，默认 0 = 保留无费
-    的 legacy。关掉"无费 MVP"的标注。
+  - 合并后的 `RollupHub` 通过 `setFee` / `getFee` 提供原生 GAS 反垃圾费。默认 0 仅供开发；
+    生产部署强制正数 fee、设置并读回。`OnNEP17Payment` 只接受交易 sender 支付的等额 GAS，
+    费用留存在 RollupHub，没有可配置 token 或 recipient。大 entry 使用续块存储，链下路径统一执行
+    102400 字节交易上限，关闭旧“无费 MVP”标注而不开放任意 token 回调。
   - `NeoHub.GovernanceFraudVerifier` 仅作为离线审计用 v1/v2 结构验证器出货。解码规范的 101 字节
     `FraudProofPayload`,校验长度 / 版本 / 是否声称真实差异,并发出
     accept/reject 事件(带原因码)供审计工具诊断。它不能触发回滚/罚没，

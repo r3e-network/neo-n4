@@ -45,6 +45,7 @@ public static class LiveDeployCommand
     public static async Task<int> RunAsync(string[] args)
     {
         ArgumentNullException.ThrowIfNull(args);
+        RejectUnsupportedForcedInclusionFeeRecipient(args);
 
         var rpcEndpoint = ParseAndValidateRpcEndpoint(ArgUtil.Get(args, "--rpc", DefaultRpc));
         var rpcUrl = rpcEndpoint.AbsoluteUri;
@@ -99,10 +100,6 @@ public static class LiveDeployCommand
             ArgUtil.Get(args, "--l2-payout-relay-account", sender.ToString()),
             addressVersion,
             "--l2-payout-relay-account");
-        var forcedInclusionFeeRecipient = ParseRequiredAccount(
-            ArgUtil.Get(args, "--forced-inclusion-fee-recipient", sender.ToString()),
-            addressVersion,
-            "--forced-inclusion-fee-recipient");
         var ownerAddress = sender.ToAddress(addressVersion);
         var gasHash = UInt160.Parse(ArgUtil.Get(args, "--gas-hash", DefaultGasHash));
         ValidateNativeGasHash(gasHash);
@@ -131,7 +128,7 @@ public static class LiveDeployCommand
         Console.WriteLine($"  gateway global-root vkey (raw): 0x{Convert.ToHexString(gatewayProgramVKey.GetSpan()).ToLowerInvariant()}");
         Console.WriteLine($"  gateway global-root replay domain: {gatewayReplayDomain}");
         Console.WriteLine($"  gateway aggregation backend: 0x{GatewayRecursiveAggregationBackend:x2}");
-        Console.WriteLine($"  forced inclusion fee: {forcedInclusionFee} ({forcedInclusionFeeRecipient})");
+        Console.WriteLine($"  forced inclusion fee: {forcedInclusionFee} datoshi (collected by RollupHub)");
         Console.WriteLine($"  governance council: {governanceThreshold}-of-{governanceCouncil.Count}");
         Console.WriteLine($"  dryRun: {dryRun}");
         Console.WriteLine($"  steps: {bundle.Invocations.Count}");
@@ -200,7 +197,6 @@ public static class LiveDeployCommand
             foreach (var action in BuildPostDeployCalls(
                 predicted,
                 gasHash,
-                forcedInclusionFeeRecipient,
                 forcedInclusionFee,
                 sp1ProgramVKey,
                 l2ChainId,
@@ -241,7 +237,6 @@ public static class LiveDeployCommand
                 predicted,
                 sender,
                 gasHash,
-                forcedInclusionFeeRecipient,
                 forcedInclusionFee,
                 sp1ProgramVKey,
                 l2ChainId,
@@ -348,6 +343,16 @@ public static class LiveDeployCommand
             throw new FormatException(
                 "--forced-inclusion-fee must be a positive integer in smallest GAS units.");
         return fee;
+    }
+
+    internal static void RejectUnsupportedForcedInclusionFeeRecipient(string[] args)
+    {
+        ArgumentNullException.ThrowIfNull(args);
+        const string option = "--forced-inclusion-fee-recipient";
+        if (!args.Any(arg => arg.Equals(option, StringComparison.Ordinal)
+                || arg.StartsWith(option + "=", StringComparison.Ordinal))) return;
+        throw new InvalidOperationException(
+            "--forced-inclusion-fee-recipient is unsupported: native GAS fees are collected by RollupHub itself, not a configurable recipient.");
     }
 
     internal static IReadOnlyList<NeoECPoint> ParseGovernanceCouncil(string value)
@@ -797,7 +802,6 @@ public static class LiveDeployCommand
     internal static IReadOnlyList<PostDeployCall> BuildPostDeployCalls(
         IReadOnlyDictionary<string, UInt160> h,
         UInt160 gasHash,
-        UInt160 forcedInclusionFeeRecipient,
         long forcedInclusionFee,
         UInt256 sp1ProgramVKey,
         uint l2ChainId,
@@ -808,8 +812,6 @@ public static class LiveDeployCommand
         ArgumentNullException.ThrowIfNull(h);
         ArgumentNullException.ThrowIfNull(sp1ProgramVKey);
         ValidateNativeGasHash(gasHash);
-        if (forcedInclusionFeeRecipient == UInt160.Zero)
-            throw new ArgumentException("Forced-inclusion fee recipient must not be zero.", nameof(forcedInclusionFeeRecipient));
         if (forcedInclusionFee <= 0)
             throw new ArgumentOutOfRangeException(nameof(forcedInclusionFee), "Forced-inclusion fee must be positive.");
         if (l2ChainId == 0) throw new ArgumentOutOfRangeException(nameof(l2ChainId));
@@ -831,6 +833,8 @@ public static class LiveDeployCommand
 
         var calls = new List<PostDeployCall>
         {
+            CheckedCall("RollupHub.SetForcedInclusionFee", rollupHub, "setFee",
+                IntegerCheck("RollupHub.GetForcedInclusionFee", rollupHub, "getFee", forcedInclusionFee), forcedInclusionFee),
             CheckedCall("RollupHub.SetGovernanceController", rollupHub, "setGovernanceController",
                 HashCheck("RollupHub.GetGovernanceController", rollupHub, "getGovernanceController", governance), governance),
             CheckedCall("SharedBridge.SetSettlementManager", sharedBridge, "setSettlementManager",
@@ -901,7 +905,6 @@ public static class LiveDeployCommand
         IReadOnlyDictionary<string, UInt160> h,
         UInt160 owner,
         UInt160 gasHash,
-        UInt160 forcedInclusionFeeRecipient,
         long forcedInclusionFee,
         UInt256 sp1ProgramVKey,
         uint l2ChainId,
@@ -914,6 +917,9 @@ public static class LiveDeployCommand
         ArgumentNullException.ThrowIfNull(h);
         ArgumentNullException.ThrowIfNull(sp1ProgramVKey);
         ArgumentNullException.ThrowIfNull(fraudReplayDomain);
+        ValidateNativeGasHash(gasHash);
+        if (forcedInclusionFee <= 0)
+            throw new ArgumentOutOfRangeException(nameof(forcedInclusionFee), "Forced-inclusion fee must be positive.");
         if (l2ChainId == 0) throw new ArgumentOutOfRangeException(nameof(l2ChainId));
         if (fraudReplayDomain == UInt256.Zero)
             throw new ArgumentException("Fraud replay domain must not be zero.", nameof(fraudReplayDomain));
@@ -935,6 +941,7 @@ public static class LiveDeployCommand
         return
         [
             HashCheck("RollupHub.GetOwner", rollupHub, "getOwner", owner),
+            IntegerCheck("RollupHub.GetForcedInclusionFee", rollupHub, "getFee", forcedInclusionFee),
             IntegerCheck("GovernanceController.GetCouncilCount", governance, "getCouncilCount", governanceCouncilCount),
             IntegerCheck("GovernanceController.GetThreshold", governance, "getThreshold", governanceThreshold),
             HashCheck("RollupHub.GetGovernanceController", rollupHub, "getGovernanceController", governance),

@@ -248,10 +248,12 @@ honest "is everything correctly and completely implemented?" audit):
     audit" section catalogueing what's production-ready vs. MVP shapes
     vs. reference scaffolding (operator must replace) vs. plan-printers
     (CLI doesn't actually sign/submit) vs. out-of-repo-by-design.
-  - `NeoHub.ForcedInclusion` ships a real configurable spam-control amount
-    (`SetFee` / `SetFeeRecipient` / native-GAS-only `SetGasToken`); substitute
-    NEP-17 contracts are rejected and default 0 preserves fee-free development.
-    Closes the "fee-free MVP" callout without adding an arbitrary-token callback surface.
+  - Consolidated `RollupHub` provides native-GAS-only spam control through
+    `setFee` / `getFee`. Default 0 is development-only; production deployment
+    requires a positive fee, sets it and reads it back. `OnNEP17Payment` accepts
+    only exact GAS payment by the transaction sender; funds remain in RollupHub
+    with no configurable token or recipient. Large entries use continuation
+    storage and off-chain paths enforce the 102400-byte transaction bound.
   - `NeoHub.GovernanceFraudVerifier` ships as an advisory structural fraud
     verifier for offline audit tooling. It decodes the canonical 101-byte `FraudProofPayload`,
     validates length / version / claims-a-real-discrepancy, emits

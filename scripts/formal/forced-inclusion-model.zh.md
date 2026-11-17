@@ -23,7 +23,9 @@ RollupHub 反审查 FIFO 队列的归纳安全模型：`EnqueueForcedTransaction
 不回绕守卫作为 load-bearing 边界，并明确报告该反例，不声称保护当前合约未覆盖的域。
 模型不证明交易唯一性、签名有效性、DA 纳入、批次 public-input 绑定或并发生产者/消费者；
 这些是独立义务。`forcedInclusionCount` 与批次 public-input 的绑定在此作为信任假设，
-由 public-input 测试和结算模型覆盖。
+由 public-input 测试和结算模型覆盖。2026-11-17 在原生 GAS 回调与 entry 续块修复后复核，
+队列指针转移保持不变。费用授权、交易解析、续块重建和资源限制均不属于本模型，需独立
+实现测试；本模型不证明 DoS 抵抗能力。
 
 ## 复现
 

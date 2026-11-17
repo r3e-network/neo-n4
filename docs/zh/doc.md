@@ -1236,8 +1236,8 @@ Canonical confirmation:
 1. User submits tx directly to NeoHub forced inclusion queue
 2. L2 sequencer must include it before deadline
 3. If not included, anyone may submit an unattributed (zero-address) overdue report
-4. NeoHub pauses L2 batch finalization; a fallback sequencer can include the tx
-5. Governance independently verifies finalized dBFT block/view evidence
+4. NeoHub records the report; only owner/governance may escalate it to pause finalization
+5. While paused, a fallback sequencer can include the tx; governance independently verifies finalized dBFT block/view evidence
 6. Only governance may name and slash the responsible sequencer in a separate action
 ```
 
@@ -1246,12 +1246,36 @@ Canonical confirmation:
 dBFT 证据的候选归因，governance 必须独立复核后调用 owner-gated
 `SlashReportedCensorship`。没有充分归因证据时，链保持暂停/后备包含状态而不自动处罚任何成员。
 
-生产 spam control 只能使用 Neo N3 L1 的原生 GAS 合约；`SetGasToken`、部署参数、
-`SetFee`、`IsProductionReady` 与实际 enqueue 都必须拒绝任意替代 NEP-17，避免治理误配或
-恶意 fee token 回调扩大重入面。enqueue 以 `Runtime.Transaction.Sender` 作为经过
-`CheckWitness` 的 submitter 与 GAS 付款账户，不能把入口 invocation script 的
-`Runtime.CallingScriptHash` 误当作 EOA。`Consume` 在只读查询 finalized transaction root 前先写入
+生产 spam control 由合并后的 `RollupHub` 使用 `setFee` / `getFee` 管理，费用 token 固定为
+Neo N3 L1 原生 GAS，不存在 `SetGasToken`、`SetFeeRecipient` 或 `IsProductionReady` 配置面。
+合约默认 fee 为 0，仅供开发环境；生产 `neo-hub-deploy` 强制正数 fee，在部署后设置并读回验证。
+enqueue 以 `Runtime.Transaction.Sender` 作为经过 `CheckWitness` 的 submitter 与 GAS 付款账户，
+不能把入口 invocation script 的 `Runtime.CallingScriptHash` 误当作 EOA。GAS `Transfer` 必须成功，
+`OnNEP17Payment` 再独立验证调用合约为原生 GAS、金额恰为当前正数 fee 且付款人是交易 sender；
+费用留存在 RollupHub，不再设置可配置 recipient。任何人都能记录逾期报告，但只有 owner/governance 的
+`CheckWitness` 能把报告升级为暂停；无权限调用不会暂停链。这是防止任意报告者造成链停摆的明确
+安全取舍，不能再写成“任何人报告后自动暂停”。强制交易编码上限为 Neo core 的 102400 字节。
+
+链上存储和解析均有额外资源边界。直接检查交易长度，避免将最大 102400 字节的数组与 null 比较而
+触发 NeoVM 的 65536 字节 comparable-item 限制。完整 forced entry 为 `60 + txLen` 字节；超过
+Neo core 单 storage value 65535 字节上限时，根值保存前 65535 字节，续块存入独立前缀。
+`getForcedInclusion` 透明重建原 `20B sender + 32B txHash + 4B txLen + tx + 4B deadline` 编码；
+queue binding 仅校验根值头部并读取 txHash，不复制大交易正文。C# 交易哈希在复制／canonical parse 前、
+execution payload 在交易数组分配前拒绝空交易及超过 102400 字节的交易；forced-entry RPC 解码在
+entry 切分前执行相同上限，但不能限制底层 HTTP/JSON 响应已经发生的分配。Rust/guest 外层
+wire allowance 保持兼容，最终 canonical parser 继续执行同一交易上限。真实 NeoVM 测试已覆盖
+65475／65476 字节交易存储分界及最大 102400 字节交易；最大交易入队实测 86,994,584,500 datoshi，
+小交易为 106,432,690 datoshi。这些是本地合约调用 gas，不是目标网络完整钱包交易成本，也不保证
+携带最大 inner transaction 的外层 L1 调用能装入 Neo 的 102400 字节交易上限。
+
+`Consume` 只能消费当前 queue head，在只读查询 finalized transaction root 前先写入
 at-most-once 标记；任何未终局 batch、错误 proof 或外调 fault 都依赖 NeoVM 原子回滚清除该标记。
+Merkle proof 成功后递增 head，并把这次消费累加到该证明所属 batch 的 forced count，使回滚
+同时恢复 head 与所有 consumed 标记。证明结算还必须执行 §8.3 的 V2 队列身份绑定：对非空
+forced 集合，L1 从真实 queue head 开始逐项读取 storage entry 中的 canonical txHash，按连续
+nonce 重算 `forcedQueueBinding`，只有与 public inputs 完全一致才允许按 count 推进 head；V1
+非空 forced 集合直接拒绝。Merkle leafIndex/canonical siblings 继续证明交易属于 finalized
+txRoot，queue binding 则另外证明它们就是待消费的 L1 队列项，两者不能相互替代。
 
 ---
 

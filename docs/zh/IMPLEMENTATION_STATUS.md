@@ -23,10 +23,13 @@
   生产组合还要求 witness 与 forced-inclusion event cursor 都由显式
   durable store 提供。重试仍通过不可变工件和原子状态提交恢复，测试/自定义 `Wire` 保留
   caller-owned 依赖注入边界。
-- `NeoHub.ForcedInclusion` 的生产 spam-control token 固定为 Neo N3 原生 GAS；部署、
-  `SetGasToken`、非零 `SetFee`、`IsProductionReady` 和 enqueue 都拒绝替代 NEP-17。
-  enqueue 向经过 witness 的 `Runtime.Transaction.Sender` 收费并提交该身份，不把入口 script
-  hash 当成 EOA；nonce/entry 与 consume 重放标记采用外调前写入、FAULT 原子回滚，避免恶意回调复用状态。
+- 合并后的 `RollupHub` 通过 `setFee` / `getFee` 管理生产 spam control，费用 token 固定为 Neo N3
+  原生 GAS；不再有 `SetGasToken`、`SetFeeRecipient` 或可配置 recipient，费用留存在 RollupHub。
+  合约默认 fee 为 0，仅供开发；生产 `neo-hub-deploy` 强制正数 fee，执行设置并以 `getFee` 读回验证。
+  `OnNEP17Payment` 只接受交易 sender 支付的等额原生 GAS；enqueue 以经过 witness 的
+  `Runtime.Transaction.Sender` 作为提交者，不把入口 script hash 当成 EOA。nonce/entry 与 consume
+  重放标记采用外调前写入、FAULT 原子回滚，避免恶意回调复用状态。大 entry 使用续块遵守 Neo core
+  65535 字节单值上限，`getForcedInclusion` 的 canonical 编码与 V2 队列绑定不变。
 - 当前 solution 含 38 个 .NET 测试项目。2026-07-15 串行全量 TRX 运行发现 2,591 项：
   2,587 通过、0 失败；1 项真实原生 executor 和 3 项精确部署 live SDK 测试因缺少外部
   fixture 明确未执行。英文矩阵的每行数字均来自该次 runner 输出，而不是历史估算。

@@ -99,11 +99,12 @@ and every open release gate still apply:
   `DepositEnqueued` scanning, `GetDeposit` materialization into the canonical
   `CrossChainMessage` + `DepositPayload`, and batcher drain via `Peek` /
   `ConfirmConsumed` (SharedBridge does not enqueue MessageRouter).
-- **Forced-inclusion spam control** — `NeoHub.ForcedInclusion` charges a configurable amount of
-  Neo N3 native GAS per enqueue (`SetFee` / `SetFeeRecipient` / `SetGasToken`); every deploy,
-  configuration, readiness, and enqueue path rejects substitute NEP-17 contracts. CEI ordering
-  plus atomic fault rollback prevents nonce reuse and partial state; default 0 preserves the
-  fee-free development path.
+- **Forced-inclusion spam control** — consolidated `RollupHub` charges `setFee` / `getFee`
+  in native GAS only; the fee remains in RollupHub and there is no configurable token or recipient.
+  Contract default 0 is development-only: production deployment requires a positive fee, sets it,
+  and reads it back. `OnNEP17Payment` accepts only exact native-GAS payment by the transaction sender.
+  CEI ordering plus atomic fault rollback prevents nonce reuse and partial state. Entries preserve
+  their canonical RPC encoding while continuation values respect Neo core's 65535-byte storage bound.
 - **Audit pipeline** — 6 invariant checks (continuity / proof-validity /
   public-input hash / no-zero-proof / DA availability / batch range).
 - **CLI tooling** — `neo-stack` plan-printers + `validate` subcommand;
@@ -242,8 +243,9 @@ The framework is **architecturally complete + sufficient for a devnet** with
 real cryptographic primitives, real persistence, real test coverage. It is
 **not** a turnkey mainnet deployment — operators targeting production must
 (a) replace the reference / in-memory scaffolding through the documented
-plug-in seams, (b) wire production fee config on `ForcedInclusion`
-(`SetFee` / `SetFeeRecipient` / native-GAS-only `SetGasToken`) to enable spam control,
+plug-in seams, (b) deploy `RollupHub` with a positive native-GAS fee through
+`neo-hub-deploy`, which sets and verifies `setFee` / `getFee`, and validate funded
+enqueue cost and outer-transaction limits on the target network to enable spam control,
 (c) use the `*WithProof` variants of `SettlementManager.VerifyWithdrawalLeaf*`
 and `EmergencyManager.EscapeHatchExit` (the no-proof variants are
 intentional single-leaf fast paths, only valid when the relevant tree has

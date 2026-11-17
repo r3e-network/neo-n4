@@ -319,13 +319,13 @@ public sealed class RpcForcedInclusionSource : IForcedInclusionSource, IDisposab
         var sender = new UInt160(bytes.Slice(0, 20));
         var txHash = new UInt256(bytes.Slice(20, 32));
         var txLen = BinaryPrimitives.ReadInt32LittleEndian(bytes.Slice(52, 4));
-        if (txLen < 0)
-            throw new InvalidDataException($"forced-tx entry txLen {txLen} negative");
-        // Cap txLen at 1 MiB to prevent OOM from malicious L1 responses.
-        // Real transactions are typically < 100 KiB; the generous cap handles
-        // edge cases while preventing a crafted 2^31-1 allocation.
-        if (txLen > 1024 * 1024)
-            throw new InvalidDataException($"forced-tx entry txLen {txLen} exceeds 1 MiB cap");
+        if (txLen <= 0)
+            throw new InvalidDataException($"forced-tx entry txLen {txLen} must be positive");
+        if (txLen > TransactionHasher.MaxSerializedTransactionBytes)
+        {
+            throw new InvalidDataException(
+                $"forced-tx entry txLen {txLen} exceeds the {TransactionHasher.MaxSerializedTransactionBytes}-byte Neo transaction limit");
+        }
         if (bytes.Length != FixedHeader + txLen + FixedTrailer)
             throw new InvalidDataException(
                 $"forced-tx entry size {bytes.Length} != expected {FixedHeader + txLen + FixedTrailer} for txLen={txLen}");

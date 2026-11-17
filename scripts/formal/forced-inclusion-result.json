@@ -130,8 +130,8 @@
     "contiguous nonces, and stored transaction hashes into publicInputHash"
   ],
   "source": "D:\\Git\\neo-n4\\contracts\\NeoHub.RollupHub\\RollupHubContract.cs",
-  "scriptSha256": "31d13be4b48c819eba955724caad9d21a596d963c93f4b3ce293b65edad20c8f",
-  "specSha256": "1419cc700489674bfed61c7333f17c482463ddc6ab695a10c2dbc27732afc03c",
-  "sourceSha256": "f49e61686fc6b14e40b0fe4624771f6abad7f307eb8aef1faef80ad830d3833e",
+  "scriptSha256": "29ac6f7072c0afa685043e328dcf1d2711d499684f13fee31baac4f9db4d4466",
+  "specSha256": "1f20809ecdff09bd91c2f53bae6c8d42ae9f8f20be96d0f71a7e9ef72c3186e5",
+  "sourceSha256": "7affa989e4663bc23c00366b4d1a66519e00981e463fd9a02a4b0b95f3561183",
   "exitCode": 0
 }

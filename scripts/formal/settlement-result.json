@@ -149,8 +149,8 @@
     "no governance rollback, reconfiguration or concurrency transitions"
   ],
   "source": "D:\\Git\\neo-n4\\contracts\\NeoHub.RollupHub\\RollupHubContract.cs",
-  "scriptSha256": "eff941102b8f1572e93251a1526a32cdbc64e0aa66c9f268a7179203cd0f35c7",
-  "specSha256": "1419cc700489674bfed61c7333f17c482463ddc6ab695a10c2dbc27732afc03c",
-  "sourceSha256": "f49e61686fc6b14e40b0fe4624771f6abad7f307eb8aef1faef80ad830d3833e",
+  "scriptSha256": "ef462df2653fc2a529eec2af183fd290b02bb975034860eeaa52610b7fdfbb82",
+  "specSha256": "1f20809ecdff09bd91c2f53bae6c8d42ae9f8f20be96d0f71a7e9ef72c3186e5",
+  "sourceSha256": "7affa989e4663bc23c00366b4d1a66519e00981e463fd9a02a4b0b95f3561183",
   "exitCode": 0
 }

@@ -101,9 +101,12 @@ auth gates. Operators are responsible for:
   `neo-hub-deploy`'s default bundle. Deploy CI should refuse a registration
   whose `bridgeKind == 0`.
 - **Forced-inclusion anti-spam configuration** — development deployments may
-  remain fee-free, but production `neo-hub-deploy` requires a positive fee,
-  GAS token, accountable fee recipient, bond/slash wiring, and a successful
-  `ForcedInclusion.IsProductionReady` post-deploy check. Do not bypass that gate.
+  use RollupHub's default fee of zero, but production `neo-hub-deploy` requires a positive fee,
+  sets it through `setFee`, and verifies it through `getFee` after deployment. The fee token is
+  native GAS and funds remain in RollupHub; there is no configurable token or recipient. Its
+  `OnNEP17Payment` accepts only the exact fee paid by the transaction sender. Large entries use
+  continuation storage to respect Neo core's 65535-byte value limit. Operators must still measure
+  funded target-network costs and outer-transaction fit before setting production fee policy.
 - **Verifier-upgrade governance** — use `RegisterVerifierViaProposal` (with
   council threshold + timelock) rather than the owner-only `RegisterVerifier`
   for production upgrades.

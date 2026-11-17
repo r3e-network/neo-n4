@@ -5,6 +5,39 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Fixed — forced-inclusion fees and resource bounds — 2026-11-17
+
+- Production `neo-hub-deploy` now sets and reads back a positive RollupHub `setFee`; development-only
+  default zero remains. Native GAS is fixed, fees stay in RollupHub, and the removed fee-recipient option
+  fails explicitly. `OnNEP17Payment` verifies the native GAS caller, exact positive amount, and transaction
+  sender, closing the previously missing callback that made every non-zero fee transfer roll back.
+- Removed the nullable-array comparison that faulted at the NeoVM 65536-byte comparable-item limit.
+  Forced entries now use continuation values when `60 + txLen` exceeds Neo core's 65535-byte single-value
+  limit. Small-entry storage, the 321-byte commitment header, 384-byte V2 public inputs, queue binding,
+  and canonical RPC reconstruction remain unchanged; no proof program or ELF/VK pin was changed.
+- Transaction hashing and C# execution-payload validation reject empty and greater-than-102400-byte
+  transactions before their transaction-copy/allocation and canonical-parsing paths; forced-entry RPC
+  decoding enforces the same bound before entry slicing, but cannot bound prior HTTP/JSON response
+  allocation. Rust's outer wire allowance remains compatible with its final canonical parser bound.
+- Real NeoVM regressions cover native-GAS debit and rollback, wrong token/amount rejection, null/empty
+  and 102401-byte rejection, the 65475/65476-byte storage boundary, maximum-size RPC reconstruction,
+  queue identity and censorship reads. Local enqueue gas was 86,994,584,500 datoshi at 102400 bytes and
+  106,432,690 datoshi for a small entry. These are not funded target-network wallet-cost measurements,
+  and accepting a maximum-size inner transaction does not guarantee its outer L1 invocation will fit
+  within Neo's transaction-size limit.
+- Focused suites passed 106 deploy, 146 batch, 46 forced-inclusion, and 387 real-VM tests. The complete
+  local solution passed 3,002 tests with zero failures and four conditional skips: one opt-in native
+  executor and three live-SDK tests. B-2 funded deployment, target-network fee readback, and live RPC/CLI
+  pressure acceptance remain open; no CI, deployment, or real proving was triggered.
+- Re-reviewed the registration, FIFO, settlement, and asset-conservation model correspondence after
+  these changes and refreshed their reviewed-source pins and affected reports. All 91 lightweight
+  formal self-tests and the five affected/independently-rerun arithmetic and state-machine runners
+  passed; the batch-length runner's expected drift negative control is not a production failure.
+  These handwritten scoped models do not prove fee authorization, chunk reconstruction, or DoS resistance.
+- The current locally rebuilt RollupHub NEF is 30,808 bytes with SHA-256
+  `ec5235244a559e4266c47236d7a1b3c21c152182a86d5fd985cfda5ff26d3b78`. This identifies the
+  tested working-tree artifact, not a reviewed or reproducible release candidate.
+
 ### Fixed — forced-queue identity binding in V2 proofs — 2026-11-17
 
 - Added the 384-byte V2 public-input domain. The 321-byte commitment header and `publicInputHash` at

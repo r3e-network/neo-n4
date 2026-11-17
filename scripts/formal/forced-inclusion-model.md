@@ -34,7 +34,10 @@ It does not prove transaction uniqueness, signature validity, DA inclusion, or c
 producer/consumer behavior; those are separate proof obligations. The V2 batch's
 `forcedInclusionCount` and `forcedQueueBinding` are trusted here. Cross-language tests and
 the settlement model cover the 384-byte public-input domain and the binding reconstructed
-from contiguous L1 queue nonces and stored transaction hashes.
+from contiguous L1 queue nonces and stored transaction hashes. The 2026-11-17 review retained
+the same queue-pointer transitions after the native-GAS callback and entry-continuation fixes.
+Fee authorization, transaction parsing, chunk reconstruction and resource limits are outside
+this model and require their own implementation tests; it does not establish DoS resistance.
 
 ## Reproduce
 

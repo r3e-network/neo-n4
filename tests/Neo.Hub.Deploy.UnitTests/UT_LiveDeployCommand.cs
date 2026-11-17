@@ -184,6 +184,21 @@ public class UT_LiveDeployCommand
     }
 
     [TestMethod]
+    public void ForcedInclusionFeeRecipient_IsRejectedInsteadOfSilentlyIgnored()
+    {
+        LiveDeployCommand.RejectUnsupportedForcedInclusionFeeRecipient([]);
+        LiveDeployCommand.RejectUnsupportedForcedInclusionFeeRecipient(
+            ["--forced-inclusion-fee", "100000"]);
+        var exception = Assert.ThrowsExactly<InvalidOperationException>(() =>
+            LiveDeployCommand.RejectUnsupportedForcedInclusionFeeRecipient(
+                ["--forced-inclusion-fee-recipient", "0x0000000000000000000000000000000000000001"]));
+        StringAssert.Contains(exception.Message, "RollupHub itself");
+        Assert.ThrowsExactly<InvalidOperationException>(() =>
+            LiveDeployCommand.RejectUnsupportedForcedInclusionFeeRecipient(
+                ["--forced-inclusion-fee-recipient=0x0000000000000000000000000000000000000001"]));
+    }
+
+    [TestMethod]
     public void ParseGovernanceCouncilAndThreshold_RequireDistinctThresholdMultisig()
     {
         var council = GovernanceCouncil();
@@ -460,7 +475,6 @@ public class UT_LiveDeployCommand
         var actions = LiveDeployCommand.BuildPostDeployCalls(
             hashes,
             hashes["Gas"],
-            hashes["Owner"],
             100_000,
             programVKey,
             1001,
@@ -470,23 +484,29 @@ public class UT_LiveDeployCommand
         Assert.IsTrue(actions.All(static action => action.CompletionCheck is not null),
             "every production post-deploy mutation must be resumable from its exact target state");
 
-        Assert.AreEqual(8, actions.Length);
-        Assert.AreEqual("RollupHub.SetGovernanceController", actions[0].Name);
-        Assert.AreEqual("SharedBridge.SetSettlementManager", actions[1].Name);
-        Assert.AreEqual("SharedBridge.SetEmergencyManager", actions[2].Name);
-        Assert.AreEqual("RollupHub.SetSharedBridge", actions[3].Name);
-        Assert.AreEqual("ZkVerifier.RegisterVerificationKey.Sp1", actions[4].Name);
-        Assert.AreEqual("ZkVerifier.RegisterProofVerifier.Sp1", actions[5].Name);
-        Assert.AreEqual("ZkVerifier.DisableEnvelopeOnlyPermanently.Sp1", actions[6].Name);
-        Assert.AreEqual("ZkVerifier.LockProofSystemConfiguration.Sp1", actions[7].Name);
+        Assert.AreEqual(9, actions.Length);
+        Assert.AreEqual("RollupHub.SetForcedInclusionFee", actions[0].Name);
+        Assert.AreEqual("RollupHub.SetGovernanceController", actions[1].Name);
+        Assert.AreEqual("SharedBridge.SetSettlementManager", actions[2].Name);
+        Assert.AreEqual("SharedBridge.SetEmergencyManager", actions[3].Name);
+        Assert.AreEqual("RollupHub.SetSharedBridge", actions[4].Name);
+        Assert.AreEqual("ZkVerifier.RegisterVerificationKey.Sp1", actions[5].Name);
+        Assert.AreEqual("ZkVerifier.RegisterProofVerifier.Sp1", actions[6].Name);
+        Assert.AreEqual("ZkVerifier.DisableEnvelopeOnlyPermanently.Sp1", actions[7].Name);
+        Assert.AreEqual("ZkVerifier.LockProofSystemConfiguration.Sp1", actions[8].Name);
 
+        using (var expected = new ScriptBuilder())
+        {
+            expected.EmitDynamicCall(hashes["RollupHub"], "setFee", 100_000L);
+            CollectionAssert.AreEqual(expected.ToArray(), actions[0].Script);
+        }
         using (var expected = new ScriptBuilder())
         {
             expected.EmitDynamicCall(
                 hashes["SharedBridge"],
                 "setSettlementManager",
                 hashes["RollupHub"]);
-            CollectionAssert.AreEqual(expected.ToArray(), actions[1].Script);
+            CollectionAssert.AreEqual(expected.ToArray(), actions[2].Script);
         }
         using (var expected = new ScriptBuilder())
         {
@@ -494,7 +514,7 @@ public class UT_LiveDeployCommand
                 hashes["RollupHub"],
                 "setSharedBridge",
                 hashes["SharedBridge"]);
-            CollectionAssert.AreEqual(expected.ToArray(), actions[3].Script);
+            CollectionAssert.AreEqual(expected.ToArray(), actions[4].Script);
         }
         using (var expected = new ScriptBuilder())
         {
@@ -504,9 +524,9 @@ public class UT_LiveDeployCommand
                 (byte)1,
                 programVKey,
                 true);
-            CollectionAssert.AreEqual(expected.ToArray(), actions[4].Script);
+            CollectionAssert.AreEqual(expected.ToArray(), actions[5].Script);
         }
-        Assert.IsTrue(actions[4].Script.AsSpan().IndexOf(programVKey.GetSpan()) >= 0);
+        Assert.IsTrue(actions[5].Script.AsSpan().IndexOf(programVKey.GetSpan()) >= 0);
     }
 
     [TestMethod]
@@ -518,7 +538,6 @@ public class UT_LiveDeployCommand
             LiveDeployCommand.BuildPostDeployCalls(
                 hashes,
                 hashes["Gas"],
-                hashes["Owner"],
                 100_000,
                 new UInt256(AsymmetricProgramVKey),
                 1001,
@@ -535,7 +554,6 @@ public class UT_LiveDeployCommand
         var actions = LiveDeployCommand.BuildPostDeployCalls(
             hashes,
             hashes["Gas"],
-            hashes["Owner"],
             100_000,
             new UInt256(AsymmetricProgramVKey),
             1001,
@@ -544,8 +562,9 @@ public class UT_LiveDeployCommand
             GatewayReplayDomain);
         Assert.IsFalse(actions.Any(a => a.Name.Contains("MessageRouter", StringComparison.Ordinal)));
         Assert.IsFalse(actions.Any(a => a.Name.Contains("ChainRegistry", StringComparison.Ordinal)));
-        Assert.IsFalse(actions.Any(a => a.Name.Contains("ForcedInclusion", StringComparison.Ordinal)));
+        Assert.IsFalse(actions.Any(a => a.Name.StartsWith("ForcedInclusion.", StringComparison.Ordinal)));
         Assert.IsFalse(actions.Any(a => a.Name.StartsWith("SettlementManager.", StringComparison.Ordinal)));
+        Assert.IsTrue(actions.Any(a => a.Name == "RollupHub.SetForcedInclusionFee"));
     }
 
     [TestMethod]
@@ -564,7 +583,6 @@ public class UT_LiveDeployCommand
         var action = LiveDeployCommand.BuildPostDeployCalls(
                 hashes,
                 hashes["Gas"],
-                hashes["Owner"],
                 100_000,
                 new UInt256(AsymmetricProgramVKey),
                 1001,
@@ -581,6 +599,35 @@ public class UT_LiveDeployCommand
     }
 
     [TestMethod]
+    public async Task ForcedInclusionFeePostDeploy_RequiresExactReadback()
+    {
+        var hashes = LeanContractHashes();
+        var action = LiveDeployCommand.BuildPostDeployCalls(
+            hashes,
+            hashes["Gas"],
+            100_000,
+            new UInt256(AsymmetricProgramVKey),
+            1001,
+            FraudReplayDomain,
+            GatewayProgramVKey,
+            GatewayReplayDomain).Single(item => item.Name == "RollupHub.SetForcedInclusionFee");
+
+        Assert.IsNotNull(action.CompletionCheck);
+        var rpc = new StubRpcClient(IntegerResult(100_000));
+        Assert.IsTrue(await LiveDeployCommand.IsPostDeployActionCompleteAsync(action.CompletionCheck, rpc));
+        using (var expected = new ScriptBuilder())
+        {
+            expected.EmitDynamicCall(hashes["RollupHub"], "getFee", CallFlags.ReadOnly);
+            CollectionAssert.AreEqual(expected.ToArray(), Convert.FromBase64String(
+                (string)rpc.Calls.Single().Parameters[0]!));
+        }
+        Assert.IsFalse(await LiveDeployCommand.IsPostDeployActionCompleteAsync(
+            action.CompletionCheck, new StubRpcClient(IntegerResult(0))));
+        Assert.IsFalse(await LiveDeployCommand.IsPostDeployActionCompleteAsync(
+            action.CompletionCheck, new StubRpcClient(IntegerResult(100_001))));
+    }
+
+    [TestMethod]
     public async Task BuildSmokeChecks_AllLeanPostconditionsPassAndQueryUsesRawVKeyBytes()
     {
         var hashes = LeanContractHashes();
@@ -589,7 +636,6 @@ public class UT_LiveDeployCommand
             hashes,
             hashes["Owner"],
             hashes["Gas"],
-            hashes["Owner"],
             100_000,
             programVKey,
             1001,
@@ -615,6 +661,7 @@ public class UT_LiveDeployCommand
         }
 
         await smokes["RollupHub.GetOwner"].RunAsync(new StubRpcClient(HashResult(hashes["Owner"])));
+        await smokes["RollupHub.GetForcedInclusionFee"].RunAsync(new StubRpcClient(IntegerResult(100_000)));
         await smokes["RollupHub.GetGovernanceController"].RunAsync(new StubRpcClient(HashResult(hashes["GovernanceController"])));
         await smokes["RollupHub.GetSharedBridge"].RunAsync(new StubRpcClient(HashResult(hashes["SharedBridge"])));
         await smokes["SharedBridge.GetSettlementManager"].RunAsync(new StubRpcClient(HashResult(hashes["RollupHub"])));
@@ -635,7 +682,6 @@ public class UT_LiveDeployCommand
             hashes,
             hashes["Owner"],
             hashes["Gas"],
-            hashes["Owner"],
             100_000,
             programVKey,
             1001,
@@ -648,6 +694,8 @@ public class UT_LiveDeployCommand
         var mismatches = new (string Name, System.Text.Json.JsonElement Result)[]
         {
             ("RollupHub.GetOwner", HashResult(UInt160.Zero)),
+            ("RollupHub.GetForcedInclusionFee", IntegerResult(0)),
+            ("RollupHub.GetForcedInclusionFee", IntegerResult(100_001)),
             ("ZkVerifier.IsVerificationKeyRegistered.Sp1", BooleanResult(false)),
             ("ZkVerifier.IsEnvelopeOnlyLocked.Sp1", BooleanResult(false)),
             ("ZkVerifier.IsEnvelopeOnlyAllowed.Sp1", BooleanResult(true)),
@@ -662,6 +710,28 @@ public class UT_LiveDeployCommand
             await Assert.ThrowsExactlyAsync<InvalidOperationException>(() =>
                 smokes[name].RunAsync(new StubRpcClient(result)),
                 $"{name} mismatch must abort the deployment command");
+        }
+    }
+
+    [TestMethod]
+    public void BuildSmokeChecks_RejectNonPositiveProductionFee()
+    {
+        var hashes = LeanContractHashes();
+        foreach (var fee in new[] { 0L, -1L })
+        {
+            Assert.ThrowsExactly<ArgumentOutOfRangeException>(() =>
+                LiveDeployCommand.BuildSmokeChecks(
+                    hashes,
+                    hashes["Owner"],
+                    hashes["Gas"],
+                    fee,
+                    new UInt256(AsymmetricProgramVKey),
+                    1001,
+                    FraudReplayDomain,
+                    GatewayProgramVKey,
+                    GatewayReplayDomain,
+                    2,
+                    2));
         }
     }
 

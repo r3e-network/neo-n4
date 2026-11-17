@@ -18,6 +18,9 @@ namespace Neo.L2.Batch;
 /// </remarks>
 public static class TransactionHasher
 {
+    /// <summary>Maximum serialized transaction size accepted by Neo N3 and N4.</summary>
+    public const int MaxSerializedTransactionBytes = Transaction.MaxTransactionSize;
+
     /// <summary>
     /// Hash <paramref name="serializedTx"/> to its canonical transaction id.
     /// </summary>
@@ -27,6 +30,14 @@ public static class TransactionHasher
     /// </exception>
     public static UInt256 Hash(ReadOnlyMemory<byte> serializedTx)
     {
+        if (serializedTx.IsEmpty)
+            throw new ArgumentException("transaction bytes must not be empty", nameof(serializedTx));
+        if (serializedTx.Length > MaxSerializedTransactionBytes)
+        {
+            throw new ArgumentException(
+                $"transaction exceeds the {MaxSerializedTransactionBytes}-byte Neo transaction limit",
+                nameof(serializedTx));
+        }
         try
         {
             return serializedTx.ToArray().AsSerializable<Transaction>().Hash;

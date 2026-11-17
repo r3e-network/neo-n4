@@ -232,6 +232,57 @@ public class UT_ProofWitnessArtifact
     }
 
     [TestMethod]
+    public void ExecutionPayload_EnforcesNeoTransactionSizeBeforeDecoding()
+    {
+        Assert.AreEqual(
+            Neo.Network.P2P.Payloads.Transaction.MaxTransactionSize,
+            ExecutionPayloadSerializer.MaxTransactionBytes);
+        var maximum = SamplePayload() with
+        {
+            Transactions = [new byte[ExecutionPayloadSerializer.MaxTransactionBytes]],
+        };
+        var encoded = ExecutionPayloadSerializer.Encode(maximum);
+        Assert.AreEqual(maximum, ExecutionPayloadSerializer.Decode(encoded));
+
+        var oversized = maximum with
+        {
+            Transactions = [new byte[ExecutionPayloadSerializer.MaxTransactionBytes + 1]],
+        };
+        Assert.ThrowsExactly<ArgumentException>(() => ExecutionPayloadSerializer.Encode(oversized));
+
+        var malformed = new byte[encoded.Length + 1];
+        encoded.CopyTo(malformed, 0);
+        BinaryPrimitives.WriteUInt32LittleEndian(
+            malformed.AsSpan(encoded.Length - ExecutionPayloadSerializer.MaxTransactionBytes - 4, 4),
+            (uint)ExecutionPayloadSerializer.MaxTransactionBytes + 1);
+        AssertDecodeFails(malformed);
+    }
+
+    [TestMethod]
+    public void TransactionHasher_RejectsEmptyAndOversizedBeforeParsing()
+    {
+        Assert.ThrowsExactly<ArgumentException>(() => TransactionHasher.Hash(ReadOnlyMemory<byte>.Empty));
+        Assert.ThrowsExactly<ArgumentException>(() => TransactionHasher.Hash(
+            new byte[TransactionHasher.MaxSerializedTransactionBytes + 1]));
+        var valid = SampleSignedTransaction(42);
+        Assert.AreEqual(
+            ParseTransactionHash(valid),
+            TransactionHasher.Hash(valid));
+    }
+
+    private static UInt256 ParseTransactionHash(ReadOnlyMemory<byte> bytes)
+    {
+        var transaction = new Neo.Network.P2P.Payloads.Transaction
+        {
+            Signers = [], Attributes = [], Witnesses = [],
+        };
+        var reader = new Neo.IO.MemoryReader(bytes);
+        ((Neo.IO.ISerializable)transaction).Deserialize(ref reader);
+        Assert.AreEqual(bytes.Length, reader.Position);
+        return transaction.Hash;
+    }
+
+    [TestMethod]
     public void Artifact_RoundTripsAndEmbedsCanonicalPublicInputs()
     {
         var artifact = SampleArtifact();

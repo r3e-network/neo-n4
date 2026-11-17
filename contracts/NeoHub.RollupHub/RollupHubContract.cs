@@ -51,6 +51,8 @@ public class RollupHubContract : SmartContract
     private const byte PrefixConsumedRevertBatch = 0x4A;    // 0x4A + proposalId(8B) -> 1
     private const byte PrefixConsumedSetChainActive = 0x4B; // 0x4B + proposalId(8B) -> 1
     private const byte PrefixConsumedUpdateChain = 0x4C;   // 0x4C + proposalId(8B) -> 1
+    private const byte PrefixForcedTxChunk = 0x4D;          // 0x4D + chainId(4B) + nonce(8B) + index(1B) -> entry continuation
+    private const int MaxForcedEntryChunkBytes = ushort.MaxValue; // Neo core ApplicationEngine.MaxStorageValueSize
 
     // Gateway / SharedBridge (doc.md §4) — reserved lean prefixes matching historical SettlementManager layout.
     private const byte PrefixGatewayFinalizedRecord = 0x09;   // 0x09 + chainId(4) + batch(8) -> 64B record
@@ -320,8 +322,10 @@ public class RollupHubContract : SmartContract
     public static ulong EnqueueForcedTransaction(uint chainId, byte[] transactionBytes, UInt256 transactionHash)
     {
         ExecutionEngine.Assert(chainId > 0, "chainId 0 reserved for L1");
-        ExecutionEngine.Assert(transactionBytes != null && transactionBytes.Length > 0, "transaction empty");
-        ExecutionEngine.Assert(transactionBytes!.Length <= MaxEncodedTxBytes, "tx too large");
+        // SIZE rejects null without comparing a potentially 102400-byte ByteString, whose
+        // comparison would exceed NeoVM's 65536-byte comparable-item limit.
+        ExecutionEngine.Assert(transactionBytes.Length > 0, "transaction empty");
+        ExecutionEngine.Assert(transactionBytes.Length <= MaxEncodedTxBytes, "tx too large");
         ExecutionEngine.Assert(!transactionHash.Equals(UInt256.Zero), "transaction hash zero");
         ExecutionEngine.Assert(IsActive(chainId), "chain inactive");
         AssertChainNotPaused(chainId);
@@ -339,9 +343,8 @@ public class RollupHubContract : SmartContract
         ExecutionEngine.Assert(deadlineUnixSec >= nowSec, "forced-inclusion deadline overflow");
 
         var tail = GetForcedTail(chainId);
-        var key = ForcedTxKey(chainId, tail);
         var payload = EncodeForcedEntry(submitter, transactionHash, txBytes, deadlineUnixSec);
-        Storage.Put(key, payload);
+        StoreForcedEntry(chainId, tail, payload);
         Storage.Put(ForcedTailKey(chainId), (BigInteger)(tail + 1));
 
         var fee = GetFee();
@@ -378,7 +381,7 @@ public class RollupHubContract : SmartContract
         var entry = Storage.Get(ForcedTxKey(chainId, nonce));
         ExecutionEngine.Assert(entry != null, "entry not found");
         var encodedEntry = (byte[])entry!;
-        ExecutionEngine.Assert(encodedEntry.Length >= 60, "entry malformed");
+        ValidateForcedEntryHeader(encodedEntry);
         var txHash = ReadUInt256(encodedEntry, 20);
 
         var key = ForcedConsumedKey(chainId, nonce);
@@ -411,11 +414,8 @@ public class RollupHubContract : SmartContract
         ExecutionEngine.Assert(!IsConsumed(chainId, nonce), "already consumed");
         var reportedKey = ForcedReportedKey(chainId, nonce);
         ExecutionEngine.Assert(Storage.Get(reportedKey) == null, "censorship already reported");
-        var rawEntry = Storage.Get(ForcedTxKey(chainId, nonce));
-        ExecutionEngine.Assert(rawEntry != null, "entry not found");
-
-        var entry = (byte[])rawEntry!;
-        ExecutionEngine.Assert(entry.Length >= 60, "entry malformed");
+        var entry = ReadForcedEntry(chainId, nonce);
+        ExecutionEngine.Assert(entry.Length > 0, "entry not found");
         var deadline = ReadUInt32(entry, entry.Length - 4);
         var nowSec = (uint)(Runtime.Time / 1000u);
         if (nowSec < deadline) return false;
@@ -448,13 +448,13 @@ public class RollupHubContract : SmartContract
     /// <summary>
     /// Return the canonical encoded forced-inclusion entry, or an empty array when absent.
     /// Layout: 20-byte sender, 32-byte canonical transaction id, 4-byte LE transaction length,
-    /// full signed transaction, and 4-byte LE absolute deadline.
+    /// full signed transaction, and 4-byte LE absolute deadline. Large entries are transparently
+    /// reconstructed from storage values bounded by Neo core's 65535-byte limit.
     /// </summary>
     [Safe]
     public static byte[] GetForcedInclusion(uint chainId, ulong nonce)
     {
-        var raw = Storage.Get(ForcedTxKey(chainId, nonce));
-        return raw == null ? new byte[0] : (byte[])raw;
+        return ReadForcedEntry(chainId, nonce);
     }
 
     /// <summary>True if (chainId, nonce) has been marked consumed.</summary>
@@ -485,6 +485,15 @@ public class RollupHubContract : SmartContract
         ExecutionEngine.Assert(Runtime.CheckWitness(GetOwner()), "not authorized");
         ExecutionEngine.Assert(fee >= 0, "fee must be non-negative");
         Storage.Put(new byte[] { PrefixForcedFee }, fee);
+    }
+
+    /// <summary>Accept only the exact native-GAS forced-inclusion fee paid by the transaction sender.</summary>
+    public static void OnNEP17Payment(UInt160 from, BigInteger amount, object? data)
+    {
+        ExecutionEngine.Assert(Runtime.CallingScriptHash == GAS.Hash, "only native GAS fees accepted");
+        var fee = GetFee();
+        ExecutionEngine.Assert(fee > 0 && amount == fee, "incorrect forced-inclusion fee");
+        ExecutionEngine.Assert(from == Runtime.Transaction.Sender, "fee payer must be transaction sender");
     }
 
     /// <summary>Get the deadline window in seconds for forced transaction inclusion.</summary>
@@ -523,6 +532,60 @@ public class RollupHubContract : SmartContract
         buf[pos++] = (byte)deadlineUnixSec; buf[pos++] = (byte)(deadlineUnixSec >> 8);
         buf[pos++] = (byte)(deadlineUnixSec >> 16); buf[pos++] = (byte)(deadlineUnixSec >> 24);
         return buf;
+    }
+
+    private static void StoreForcedEntry(uint chainId, ulong nonce, byte[] entry)
+    {
+        ExecutionEngine.Assert(entry.Length >= 60 && entry.Length <= 60 + MaxEncodedTxBytes,
+            "entry size mismatch");
+        var firstLength = entry.Length > MaxForcedEntryChunkBytes
+            ? MaxForcedEntryChunkBytes
+            : entry.Length;
+        Storage.Put(ForcedTxKey(chainId, nonce), ReadBytes(entry, 0, firstLength));
+        var offset = firstLength;
+        for (var chunkIndex = 1; offset < entry.Length; chunkIndex++)
+        {
+            var remaining = entry.Length - offset;
+            var length = remaining > MaxForcedEntryChunkBytes ? MaxForcedEntryChunkBytes : remaining;
+            Storage.Put(ForcedTxChunkKey(chainId, nonce, chunkIndex), ReadBytes(entry, offset, length));
+            offset += length;
+        }
+    }
+
+    private static int ValidateForcedEntryHeader(byte[] entry)
+    {
+        ExecutionEngine.Assert(entry.Length >= 60, "entry malformed");
+        var txLength = ReadUInt32(entry, 52);
+        ExecutionEngine.Assert(txLength > 0 && txLength <= MaxEncodedTxBytes, "entry length mismatch");
+        var fullLength = 60 + (int)txLength;
+        var rootLength = fullLength > MaxForcedEntryChunkBytes ? MaxForcedEntryChunkBytes : fullLength;
+        ExecutionEngine.Assert(entry.Length == rootLength, "entry length mismatch");
+        return fullLength;
+    }
+
+    private static byte[] ReadForcedEntry(uint chainId, ulong nonce)
+    {
+        var raw = Storage.Get(ForcedTxKey(chainId, nonce));
+        if (raw == null) return new byte[0];
+        var first = (byte[])raw;
+        var fullLength = ValidateForcedEntryHeader(first);
+        if (first.Length == fullLength) return first;
+
+        var entry = new byte[fullLength];
+        for (var index = 0; index < first.Length; index++) entry[index] = first[index];
+        var offset = first.Length;
+        for (var chunkIndex = 1; offset < fullLength; chunkIndex++)
+        {
+            var rawChunk = Storage.Get(ForcedTxChunkKey(chainId, nonce, chunkIndex));
+            ExecutionEngine.Assert(rawChunk != null, "entry chunk missing");
+            var chunk = (byte[])rawChunk!;
+            var remaining = fullLength - offset;
+            var expectedLength = remaining > MaxForcedEntryChunkBytes ? MaxForcedEntryChunkBytes : remaining;
+            ExecutionEngine.Assert(chunk.Length == expectedLength, "entry chunk length mismatch");
+            for (var index = 0; index < chunk.Length; index++) entry[offset + index] = chunk[index];
+            offset += chunk.Length;
+        }
+        return entry;
     }
 
     /// <summary>
@@ -1971,10 +2034,8 @@ public class RollupHubContract : SmartContract
             var raw = Storage.Get(ForcedTxKey(chainId, nonce));
             ExecutionEngine.Assert(raw != null, "forced queue entry not found");
             var entry = (byte[])raw!;
-            ExecutionEngine.Assert(entry.Length >= 60, "entry malformed");
-            var txLength = ReadUInt32(entry, 52);
-            ExecutionEngine.Assert(txLength <= MaxEncodedTxBytes && entry.Length == 60 + (int)txLength,
-                "entry length mismatch");
+            // The queue identity needs only nonce and txHash; do not reconstruct large bodies.
+            ValidateForcedEntryHeader(entry);
             WriteUInt64(buf, pos, nonce);
             var txHash = (byte[])ReadUInt256(entry, 20);
             for (var i = 0; i < 32; i++) buf[pos + 8 + i] = txHash[i];
@@ -2027,6 +2088,14 @@ public class RollupHubContract : SmartContract
     private static byte[] BatchDAKey(uint id, ulong num) => Append4And8(PrefixBatchDA, id, num);
     private static byte[] BatchForcedCountKey(uint id, ulong num) => Append4And8(PrefixBatchForcedCount, id, num);
     private static byte[] ForcedTxKey(uint id, ulong nonce) => Append4And8(PrefixForcedTx, id, nonce);
+    private static byte[] ForcedTxChunkKey(uint id, ulong nonce, int chunkIndex)
+    {
+        var prefix = Append4And8(PrefixForcedTxChunk, id, nonce);
+        var key = new byte[prefix.Length + 1];
+        for (var index = 0; index < prefix.Length; index++) key[index] = prefix[index];
+        key[prefix.Length] = (byte)chunkIndex;
+        return key;
+    }
     private static byte[] ForcedConsumedKey(uint id, ulong nonce) => Append4And8(PrefixForcedConsumed, id, nonce);
     private static byte[] GovernanceConsumedKey(byte prefix, ulong proposalId)
     {

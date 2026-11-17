@@ -23,7 +23,7 @@ L2 费用模型继承 N3，GAS 为费用 token，委员会治理，无独立 tok
 - `doc.md` §9 / §9.3 Fee Abstraction：GAS 是默认费用；Paymaster 提供 dApp sponsored / stablecoin 替代支付。
 - `doc.md` §13.2 Policy："**L2 可本地配置 fee policy，但 bridge/security policy 由 NeoHub 管控**"——本表面受此授权，且定价规则须委员会治理。
 - `doc.md` §13.1 `L2FeeContract`：管理 sequencer / prover / DA fee。
-- 安全约束（`doc.md` ~1430-1432）：L2 spam control 只接受 L1 原生 GAS；`SetGasToken`/`SetFee` 等必须拒绝任意替代 NEP-17，防治理误配与恶意回调。
+- L1 强制包含安全约束（`doc.md` §15.4）：合并后的 `RollupHub` 只收取原生 GAS，使用 `setFee` / `getFee`，默认 0 仅供开发；生产部署强制正数 fee 并读回，`OnNEP17Payment` 只接受交易 sender 支付的等额 GAS。费用留存在 RollupHub，没有可配置 token 或 recipient；大 entry 使用续块，链下交易处理执行 102400 字节上限，但不替代 RPC 接收缓冲限制。此 L1 反垃圾费不是本设计的 L2 执行定价表面。
 
 ## 3. 设计目标（最小、继承 N3、委员会治理）
 

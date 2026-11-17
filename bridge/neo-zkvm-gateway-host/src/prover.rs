@@ -300,9 +300,9 @@ fn load_child_proof(
     let mut supplement = [0u8; PUBLIC_INPUT_SUPPLEMENT_BYTES];
     supplement[..32].copy_from_slice(&sidecar.l1_message_hash);
     supplement[32..64].copy_from_slice(&sidecar.block_context_hash);
-    // `forced_inclusion_count` is the trailing field of the canonical 352-byte public-input
-    // preimage. The 321-byte commitment cannot carry it, so it travels in the supplement.
+    // V2 binds both the number and exact identity of the consumed queue entries.
     supplement[64..68].copy_from_slice(&sidecar.forced_inclusion_count.to_le_bytes());
+    supplement[68..100].copy_from_slice(&sidecar.forced_queue_binding);
     Ok(LoadedChildProof {
         proof,
         public_input_supplement: supplement,
@@ -364,13 +364,16 @@ mod tests {
         );
         let proof_bytes = bincode::serialize(&proof).unwrap();
         let sidecar = neo_zkvm_gateway_guest::encode_child_sidecar(
-            7,
-            42,
-            &[0x51; 32],
-            &[0x61; 32],
-            &[0x71; 32],
-            5,
-            &proof_bytes,
+            &neo_zkvm_gateway_guest::RecursiveChildSidecar {
+                chain_id: 7,
+                batch_number: 42,
+                public_input_hash: [0x51; 32],
+                l1_message_hash: [0x61; 32],
+                block_context_hash: [0x71; 32],
+                forced_inclusion_count: 5,
+                forced_queue_binding: [0x81; 32],
+                proof_bytes,
+            },
         )
         .unwrap();
         let directory = tempfile::tempdir().unwrap();
@@ -380,6 +383,7 @@ mod tests {
         assert_eq!(loaded.public_input_supplement[..32], [0x61; 32]);
         assert_eq!(loaded.public_input_supplement[32..64], [0x71; 32]);
         assert_eq!(loaded.public_input_supplement[64..68], 5u32.to_le_bytes());
+        assert_eq!(loaded.public_input_supplement[68..100], [0x81; 32]);
         assert!(matches!(loaded.proof.proof, SP1Proof::Core(_)));
     }
 

@@ -10,10 +10,10 @@ namespace Neo.L2.State.UnitTests;
 /// One cross-language canonical-encoding case.
 /// </summary>
 /// <remarks>
-/// The <c>publicInputsHex</c> field holds the 352-byte canonical public-input preimage and
-/// <c>publicInputHash</c> holds its SHA-256. The bytes are produced by the .NET production
-/// encoder (<c>StateRootCalculator.EncodePublicInputs</c>); the Rust side verifies the same
-/// bytes against <c>neo_execution_core::hashing::hash_public_inputs_with_forced</c>.
+/// The <c>publicInputsHex</c> field holds the 384-byte canonical V2 public-input preimage and
+/// <c>publicInputHash</c> holds its Hash256. The bytes are produced by the .NET production
+/// encoder (<c>StateRootCalculator.EncodePublicInputs</c>); the shared Rust parity suite checks
+/// the corresponding current V2 encoding against <c>hash_public_inputs_v2</c>.
 /// </remarks>
 public sealed class CanonicalEncodingCase
 {
@@ -65,9 +65,14 @@ public sealed class UT_CanonicalEncodingFixture
     /// <summary>Path of the shared fixture, relative to the repository root.</summary>
     private const string FixtureRelativePath = "sdk/conformance/vectors/canonical-encoding-v1.json";
 
-    private static PublicInputs MakeInputs(uint chainId, ulong batchNumber, uint forcedInclusionCount) => new()
+    private static PublicInputs MakeInputs(
+        uint chainId,
+        ulong batchNumber,
+        uint forcedInclusionCount,
+        UInt256? forcedQueueBinding = null) => new()
     {
         ChainId = chainId,
+        ForcedQueueBinding = forcedQueueBinding ?? ForcedQueueBinding.Compute(chainId, 0, []),
         BatchNumber = batchNumber,
         FirstBlock = 100,
         LastBlock = 200,
@@ -90,18 +95,25 @@ public sealed class UT_CanonicalEncodingFixture
     private static IEnumerable<(string Name, PublicInputs Inputs)> Cases()
     {
         yield return ("default", MakeInputs(1099, 7, 0));
-        yield return ("forced-inclusions", MakeInputs(1099, 8, 3));
+        var forcedEntries = new (ulong Nonce, UInt256 TxHash)[]
+        {
+            (7, Root(0xA3)),
+            (8, Root(0xA4)),
+            (9, Root(0xA5)),
+        };
+        yield return ("forced-inclusions", MakeInputs(
+            1099, 8, 3, ForcedQueueBinding.Compute(1099, 7, forcedEntries)));
         yield return ("max-u64-batch", MakeInputs(uint.MaxValue, ulong.MaxValue, 0));
         yield return ("chain-id-zero", MakeInputs(0, 0, 0));
     }
 
     [TestMethod]
-    public void Preimage_Is352Bytes_AndHashesToTheRecordedValue()
+    public void Preimage_Is384Bytes_AndHashesToTheRecordedValue()
     {
         foreach (var (name, inputs) in Cases())
         {
             var preimage = StateRootCalculator.EncodePublicInputs(inputs);
-            Assert.AreEqual(352, preimage.Length, $"{name}: the canonical preimage is 352 bytes");
+            Assert.AreEqual(384, preimage.Length, $"{name}: the canonical preimage is 384 bytes");
 
             var hash = StateRootCalculator.HashPublicInputs(inputs);
             Assert.AreEqual(
@@ -122,7 +134,7 @@ public sealed class UT_CanonicalEncodingFixture
             ?? throw new InvalidOperationException("fixture did not deserialize");
 
         Assert.AreEqual("neo-n4-canonical-encoding/v1", fixture.Schema);
-        Assert.AreEqual(352, fixture.PublicInputsSize);
+        Assert.AreEqual(384, fixture.PublicInputsSize);
         Assert.AreEqual(Cases().Count(), fixture.Cases.Count, "the fixture must carry every case");
 
         var expected = Cases().ToDictionary(c => c.Name, c => c.Inputs, StringComparer.Ordinal);
@@ -132,7 +144,7 @@ public sealed class UT_CanonicalEncodingFixture
             var inputs = expected[testCase.Name];
 
             var preimage = StateRootCalculator.EncodePublicInputs(inputs);
-            Assert.AreEqual(352, preimage.Length);
+            Assert.AreEqual(384, preimage.Length);
             Assert.AreEqual(
                 testCase.PublicInputsHex,
                 Convert.ToHexString(preimage),

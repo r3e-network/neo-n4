@@ -98,8 +98,9 @@ they are not independent proof that production executes those guards.
 
 `UT_BatchSerializer` independently exercises oversized proof rejection, exact-limit
 acceptance, oversized declared length rejection and trailing-byte rejection. The
-full Batch suite most recently passed 136 cases; this is regression evidence only.
-The public-inputs domain is 352 bytes (ForcedInclusionCount at 348); it is not the
+full Batch suite most recently passed 144 cases; this is regression evidence only.
+The current V2 public-inputs domain is 384 bytes (ForcedInclusionCount at 348 and
+ForcedQueueBinding at 352); the historical V1 domain is 352 bytes. Neither is the
 321-byte commitment header modeled here.
 
 ## Open system-level work

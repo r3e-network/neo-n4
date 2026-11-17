@@ -361,37 +361,24 @@ public sealed class RpcMessageRouter : IMessageRouter, IDisposable
             // SharedBridge answered — empty means not stored; do not probe legacy ABI.
             return (RpcContractReader.ParseByteArray(leanRaw), LeanAbi: true);
         }
-        catch (InvalidOperationException)
+        catch (RpcContractReadException ex) when (ex.IsMissingMethod)
         {
-            // Method absent on legacy MessageRouter deployments.
+            // Only Neo core's exact missing-method response selects the legacy ABI.
+            // Contract faults and malformed successful responses must fail closed.
         }
 
-        try
-        {
-            var legacyRaw = await RpcContractReader.InvokeReadAsync(
-                _rpc, _routerHash, "getL1ToL2", new object[] { _chainId, nonce }, ct)
-                .ConfigureAwait(false);
-            return (RpcContractReader.ParseByteArray(legacyRaw), LeanAbi: false);
-        }
-        catch (InvalidOperationException)
-        {
-            return (Array.Empty<byte>(), LeanAbi: true);
-        }
+        var legacyRaw = await RpcContractReader.InvokeReadAsync(
+            _rpc, _routerHash, "getL1ToL2", new object[] { _chainId, nonce }, ct)
+            .ConfigureAwait(false);
+        return (RpcContractReader.ParseByteArray(legacyRaw), LeanAbi: false);
     }
 
     private async Task<bool> IsLegacyConsumedOnL1Async(UInt256 messageHash, CancellationToken ct)
     {
-        try
-        {
-            var consumedRaw = await RpcContractReader.InvokeReadAsync(
-                _rpc, _routerHash, "isConsumed", new object[] { messageHash }, ct)
-                .ConfigureAwait(false);
-            return RpcContractReader.ParseBoolean(consumedRaw);
-        }
-        catch (InvalidOperationException)
-        {
-            return false;
-        }
+        var consumedRaw = await RpcContractReader.InvokeReadAsync(
+            _rpc, _routerHash, "isConsumed", new object[] { messageHash }, ct)
+            .ConfigureAwait(false);
+        return RpcContractReader.ParseBoolean(consumedRaw);
     }
 
     /// <summary>

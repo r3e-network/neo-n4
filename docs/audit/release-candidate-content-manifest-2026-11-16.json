@@ -1,0 +1,814 @@
+{
+  "schemaVersion": 1,
+  "kind": "neo-n4-uncommitted-candidate-content-baseline",
+  "generatedAt": "2026-11-17T01:25:14+08:00",
+  "headCommit": "318b2931c47a5e4554536d7a11be2a1969000e04",
+  "candidateState": "uncommitted-worktree-content-baseline",
+  "cleanReleaseCandidate": false,
+  "review": {
+    "mainTreeDiffReviewed": true,
+    "dirtySubmoduleContentsAudited": false,
+    "independentSecurityAudit": false
+  },
+  "contentSet": {
+    "algorithm": "SHA-256 over UTF-8 compact, key-sorted JSON of mainTreeChangedFiles and submodules",
+    "sha256": "6ae0cc329525c987eee7d144185485156678e8246ece76841927c57860da176b",
+    "mainTreeChangedFileCount": 63,
+    "submoduleCount": 5,
+    "dirtySubmoduleCount": 2,
+    "manifestExcludedFromOwnHash": true
+  },
+  "verificationEvidence": "docs/audit/release-readiness-evidence-2026-11-16.json",
+  "mainTreeChangedFiles": [
+    {
+      "path": "CHANGELOG.md",
+      "status": " M",
+      "sha256": "934074eefb74fc7b93f8a73e6cf4fb02b5706196f20c4d491b4320123b9527f3",
+      "sizeBytes": 755435
+    },
+    {
+      "path": "IMPLEMENTATION_STATUS.md",
+      "status": " M",
+      "sha256": "590c776077c8921bdacf317460bc9a1ad35c98716f79a234ad59d08b539fae75",
+      "sizeBytes": 86999
+    },
+    {
+      "path": "TECH_STACK.md",
+      "status": " M",
+      "sha256": "5c18df1dbbdc9e8f897cf3860be713d8870d9b3ef5712299a3cebe6f1f492afb",
+      "sizeBytes": 12371
+    },
+    {
+      "path": "bridge/neo-execution-core/src/transaction.rs",
+      "status": " M",
+      "sha256": "06ab708149571565d925924c9536e071d10c2555782102cd04a3971f73ee2c13",
+      "sizeBytes": 13436
+    },
+    {
+      "path": "bridge/neo-execution-core/tests/transaction_parser_vectors.rs",
+      "status": "??",
+      "sha256": "ddbfbe285787a139e2721e0439ac9b16f3d5650aa97c26a337b1044ed886772b",
+      "sizeBytes": 1979
+    },
+    {
+      "path": "bridge/neo-zkvm-gateway-guest/batch_vk_manifest.rs",
+      "status": " M",
+      "sha256": "67c7be032f3674326c426de6cd1516c88d0a6a06a9130f23bf7d741de1f821f9",
+      "sizeBytes": 688
+    },
+    {
+      "path": "bridge/neo-zkvm-gateway-guest/vk_manifest.rs",
+      "status": " M",
+      "sha256": "1ee0445938126e4274bf5328d9d6f4c1e6daa96d1d673dc020b15372975ebaa9",
+      "sizeBytes": 662
+    },
+    {
+      "path": "bridge/neo-zkvm-guest/tests/fixtures/native_transition_v1.hex",
+      "status": " M",
+      "sha256": "f3b88afbfbb9b2b1bb7f5554261d376fe39010c68468a98e7ed57d4acd7c8c4f",
+      "sizeBytes": 7130
+    },
+    {
+      "path": "bridge/neo-zkvm-guest/tests/fixtures/stateful_batch_v1.hex",
+      "status": " M",
+      "sha256": "f47ac50819030cb81f126e835a13a83b32ce40c37aa75a2dbb8ce8775cd32823",
+      "sizeBytes": 4038
+    },
+    {
+      "path": "bridge/neo-zkvm-guest/vk_manifest.rs",
+      "status": " M",
+      "sha256": "5aaa4892f8fb851e1216cb5fa35c368dab7e3f65c900cf763555ed392d726094",
+      "sizeBytes": 1005
+    },
+    {
+      "path": "contracts/NeoHub.RollupHub/RollupHubContract.cs",
+      "status": " M",
+      "sha256": "6da0adb41e4a2462d69467864cc380f96f9e1dc1ac262e09cd050ff9d7db260e",
+      "sizeBytes": 96018
+    },
+    {
+      "path": "contracts/NeoHub.Sp1Groth16Verifier/Sp1Groth16VerifierContract.cs",
+      "status": " M",
+      "sha256": "64d35fd81d09b0079395872f3edcf6de7af22472b6da217a4cb6e091df06e1bf",
+      "sizeBytes": 15485
+    },
+    {
+      "path": "doc.md",
+      "status": " M",
+      "sha256": "2b013fd86c495d4edcbb028bd355a6e9589d92b97127b54e2b71ab449cbba69f",
+      "sizeBytes": 79251
+    },
+    {
+      "path": "docs/INCIDENT_RESPONSE.md",
+      "status": " M",
+      "sha256": "4c5a7a388fc19f2ae7a752ac1770912d21bfe2e17f3213d7c305c4495e5456ed",
+      "sizeBytes": 37792
+    },
+    {
+      "path": "docs/audit/release-readiness-evidence-2026-11-16.json",
+      "status": "??",
+      "sha256": "72a9546d2dd6062e3d16acf8820d8667ae75e7c4eefacba13df6fcaeec263335",
+      "sizeBytes": 24556
+    },
+    {
+      "path": "docs/audit/release-readiness-gaps-2026-11-16.md",
+      "status": "??",
+      "sha256": "17d6d9231646e991dba770ab005915d850d374a2292b1ff1a9aa58e2039b7588",
+      "sizeBytes": 18143
+    },
+    {
+      "path": "docs/persistence.md",
+      "status": " M",
+      "sha256": "db6f55224a859f4a859a82a48687d419541f987d321f9e2c88b6c4409e3de13c",
+      "sizeBytes": 16651
+    },
+    {
+      "path": "docs/private-network-testing.md",
+      "status": " M",
+      "sha256": "220ba2593149ae5e31d8e04e1f0abb054c96c9e7bd1a3689590241c5effc9b96",
+      "sizeBytes": 8151
+    },
+    {
+      "path": "docs/testing-approach.md",
+      "status": " M",
+      "sha256": "9ded28b4c4222391017995ee8ea48d0e23ba923a19eff48ba4c8f7d151e9ff7a",
+      "sizeBytes": 14568
+    },
+    {
+      "path": "docs/zh/CHANGELOG.md",
+      "status": " M",
+      "sha256": "1eb99845754d690bf167659072afc9a3d1b7c1c088972e0423c693375150e1c2",
+      "sizeBytes": 32037
+    },
+    {
+      "path": "docs/zh/INCIDENT_RESPONSE.md",
+      "status": " M",
+      "sha256": "d7388cb9098e2d2ad9f11ea677e8e1c095390a53f9ac08d5e9ecbeba097e49a6",
+      "sizeBytes": 5906
+    },
+    {
+      "path": "docs/zh/TECH_STACK.md",
+      "status": " M",
+      "sha256": "33055e621f0e5b10522cd7aaada7eb244ce09b8ac47c0a82bdb1f2b27beaf373",
+      "sizeBytes": 2488
+    },
+    {
+      "path": "docs/zh/audit/architecture-review-2026-10-25.md",
+      "status": "??",
+      "sha256": "08ea1499349dfd025a8c6b817a16defc05b3899707afb242c4c0494698ba37f0",
+      "sizeBytes": 17731
+    },
+    {
+      "path": "docs/zh/audit/release-readiness-gaps-2026-11-16.md",
+      "status": "??",
+      "sha256": "a19783d038bb4bc9c92aed2e74a9e0f4f245fc7992643dcec8678d5e913e6778",
+      "sizeBytes": 18569
+    },
+    {
+      "path": "docs/zh/persistence.md",
+      "status": " M",
+      "sha256": "b7e00b983d24a043a84079b54bdaad3788c6846d7887a05e0ad1503852643f98",
+      "sizeBytes": 14243
+    },
+    {
+      "path": "docs/zh/private-network-testing.md",
+      "status": " M",
+      "sha256": "a386e274435522bef62f913a3f868516428b96613bc2e269ae8e9db2d68307f8",
+      "sizeBytes": 4936
+    },
+    {
+      "path": "docs/zh/testing-approach.md",
+      "status": " M",
+      "sha256": "c1efe8ab5081fd2b0f07dbf6ace70528d31cfb9650cdf9bbd8b0f95193994482",
+      "sizeBytes": 13461
+    },
+    {
+      "path": "scripts/ci/verify_riscv_zkvm_local.ps1",
+      "status": "??",
+      "sha256": "a2a98eb7641286f873fc235ff49753fccf7e3107f03d37f4483040d0a7b63724",
+      "sizeBytes": 8922
+    },
+    {
+      "path": "src/Neo.L2.Batch/TransactionHasher.cs",
+      "status": " M",
+      "sha256": "d9d01325d0371d1bdfccdcbbbf0602786d30051820cf7232a4292443e57033ea",
+      "sizeBytes": 1757
+    },
+    {
+      "path": "src/Neo.L2.ForcedInclusion/RpcForcedInclusionEventScanner.cs",
+      "status": " M",
+      "sha256": "f1c7cbcfbf821498e94bb7f4dd00661384ebe3f56c6a4e36ba44219f7b1d3cb6",
+      "sizeBytes": 16598
+    },
+    {
+      "path": "src/Neo.L2.ForcedInclusion/RpcForcedInclusionSource.cs",
+      "status": " M",
+      "sha256": "5a7a68a3c1402ec68c775fdd3a4772fc0c37500d21bfac44e5f1e4ca3beefe2c",
+      "sizeBytes": 15759
+    },
+    {
+      "path": "src/Neo.L2.Messaging/RpcMessageRouter.cs",
+      "status": " M",
+      "sha256": "db0cbf779dbd6fc04451e56e587645378d4e2cddb5c48aa0b587ab4f5dcbc88d",
+      "sizeBytes": 18262
+    },
+    {
+      "path": "src/Neo.L2.Persistence/RocksDbKeyValueStore.cs",
+      "status": " M",
+      "sha256": "ae6e993191764a3898fd366cd1f908f3f4ef0ecabd541ebda19f2d11e6f7d32a",
+      "sizeBytes": 16726
+    },
+    {
+      "path": "src/Neo.L2.Settlement.Rpc/RpcContractReader.cs",
+      "status": " M",
+      "sha256": "aa8718bf735f3585ed748797025e794c79ea0982b0d924ce1757b749d43cc138",
+      "sizeBytes": 9559
+    },
+    {
+      "path": "src/Neo.L2.Settlement.Rpc/RpcForcedInclusionFinalizationClient.cs",
+      "status": " M",
+      "sha256": "ed21b4fea4660fa2e2c4b0b3d980e07dd507f9c70d8b9038118affd7351e2923",
+      "sizeBytes": 11950
+    },
+    {
+      "path": "src/Neo.Plugins.L2Gateway/GatewayOutbox.cs",
+      "status": " M",
+      "sha256": "5e91640f0599499c6c1d8a49beae1dc7afba3e52c6284745c0414c3e89dd07c4",
+      "sizeBytes": 25987
+    },
+    {
+      "path": "tests/Neo.L2.Batch.UnitTests/Neo.L2.Batch.UnitTests.csproj",
+      "status": " M",
+      "sha256": "f07a4890b987d1d1e56c80b29b16c2027c81e27bdf9111891cdb13f5d6d7e0f0",
+      "sizeBytes": 1475
+    },
+    {
+      "path": "tests/Neo.L2.Batch.UnitTests/UT_NeoCoreTransactionParserVectors.cs",
+      "status": "??",
+      "sha256": "42fbb73ffd52678856c7f99f49c454ba270197bf4d31177467929b81f703c65b",
+      "sizeBytes": 2771
+    },
+    {
+      "path": "tests/Neo.L2.ForcedInclusion.UnitTests/StubRpcHandler.cs",
+      "status": " M",
+      "sha256": "33d019668ce37a46f66fee5643c804faa1b9c1a8a40a3dfd8b828ca6ff205b3a",
+      "sizeBytes": 3836
+    },
+    {
+      "path": "tests/Neo.L2.ForcedInclusion.UnitTests/UT_RpcForcedInclusionEventScanner.cs",
+      "status": " M",
+      "sha256": "bb6846797644224f5597c5467b2ea34dc068d6e35acd35e38a9c876d67318ac9",
+      "sizeBytes": 16279
+    },
+    {
+      "path": "tests/Neo.L2.ForcedInclusion.UnitTests/UT_RpcForcedInclusionSource.cs",
+      "status": " M",
+      "sha256": "3348b8013a115832d48cc41c7364f3afd8c071dd8a6eebdcea000068984a1e6c",
+      "sizeBytes": 16545
+    },
+    {
+      "path": "tests/Neo.L2.IntegrationTests/Neo.L2.IntegrationTests.csproj",
+      "status": " M",
+      "sha256": "9dfd88f604d511b377af1e59ad5757577a55c90165d3faca505211973bbe1959",
+      "sizeBytes": 4321
+    },
+    {
+      "path": "tests/Neo.L2.IntegrationTests/UT_E2E_L1RpcPollers_FullStack.cs",
+      "status": " M",
+      "sha256": "04379427a20e536a59f15dc47d467049a674457d3a6ed5a914e2fcf67fc241b0",
+      "sizeBytes": 22840
+    },
+    {
+      "path": "tests/Neo.L2.IntegrationTests/UT_RpcForcedInclusion_RealContract.cs",
+      "status": "??",
+      "sha256": "a19e744bceb1b4dbd48d515121c44941cd24736cb5c959f2a3f58c21b40b60e3",
+      "sizeBytes": 7157
+    },
+    {
+      "path": "tests/Neo.L2.IntegrationTests/UT_RpcMessageRouter_RealNode.cs",
+      "status": "??",
+      "sha256": "9489ae5e5ab35f15047723b6b176b001eb0a5dc33038463b7629ba090d3de188",
+      "sizeBytes": 15159
+    },
+    {
+      "path": "tests/Neo.L2.Messaging.UnitTests/StubRpcHandler.cs",
+      "status": " M",
+      "sha256": "9febf9603485dd97e774b60525fd0bb752f02fa359579c9adbcced5dff51e98d",
+      "sizeBytes": 4012
+    },
+    {
+      "path": "tests/Neo.L2.Messaging.UnitTests/UT_RpcMessageRouter.cs",
+      "status": " M",
+      "sha256": "548fcd6032e85c760dc1c27c3269addc65a3e21f4272b3f56d177843024a1d78",
+      "sizeBytes": 18810
+    },
+    {
+      "path": "tests/Neo.L2.Persistence.UnitTests/UT_RocksDbBackup.cs",
+      "status": "??",
+      "sha256": "cf10616619687f628b42eb578ee8a1e33c6765f05e10c9ea6e23936015f70735",
+      "sizeBytes": 2727
+    },
+    {
+      "path": "tests/Neo.L2.Settlement.Rpc.UnitTests/UT_RpcForcedInclusionFinalizationClient.cs",
+      "status": " M",
+      "sha256": "9306ededd498722fe2c0a1ba9015b0fcd35ec675e6cf8589f93765418a3fa81a",
+      "sizeBytes": 17419
+    },
+    {
+      "path": "tests/Neo.L2.Settlement.Rpc.UnitTests/UT_RpcSettlementClient.cs",
+      "status": " M",
+      "sha256": "bde8a1c932880e85a4bf2f49f9c39a9978a4af15b998b185f48359797a50d0d9",
+      "sizeBytes": 24552
+    },
+    {
+      "path": "tests/Neo.Plugins.L2Gateway.UnitTests/UT_GatewayOutbox.cs",
+      "status": " M",
+      "sha256": "65774336725ff4126dd9fe0ca1e8506887e21cd459a206826bcffe3d0986d6d4",
+      "sizeBytes": 11096
+    },
+    {
+      "path": "tests/Neo.Plugins.L2Gateway.UnitTests/UT_Sp1GatewayProofProver.cs",
+      "status": " M",
+      "sha256": "298dd28e2b5a15953cd1f6863f8c349615a819a824e31d4c1c126162e11c0398",
+      "sizeBytes": 18658
+    },
+    {
+      "path": "tests/Neo.Stack.Cli.UnitTests/UT_RocksdbBackupRestoreCommands.cs",
+      "status": "??",
+      "sha256": "3e03b7c2281d2b1d595ab2c39b797c35041d53aae18949ea565265ca2936c0c5",
+      "sizeBytes": 6915
+    },
+    {
+      "path": "tests/NeoHub.Contracts.RpcTestHost/NeoHub.Contracts.RpcTestHost.csproj",
+      "status": "??",
+      "sha256": "bd67add798e5881c61c3d8b028ed687ec61d6caa1adf6b80ba81966110031674",
+      "sizeBytes": 639
+    },
+    {
+      "path": "tests/NeoHub.Contracts.RpcTestHost/Program.cs",
+      "status": "??",
+      "sha256": "7de8c45e4c8fd9813a2079f3f33e44bf7d0e69625d22f848872fbbe63c4e5012",
+      "sizeBytes": 5240
+    },
+    {
+      "path": "tests/NeoHub.Contracts.VmTests/NeoHub.Contracts.VmTests.csproj",
+      "status": " M",
+      "sha256": "9b9cbb106c7bb9421f0d09cee6dfef0451a0edf371e25f7c90066652cf2cc12f",
+      "sizeBytes": 1475
+    },
+    {
+      "path": "tests/NeoHub.Contracts.VmTests/TestingArtifacts/NeoHubRollupHub.artifacts.cs",
+      "status": " M",
+      "sha256": "30960b2d664d3724dc82ed1e416712989ce2fc85decd693323f67cbd491d6fd4",
+      "sizeBytes": 64969
+    },
+    {
+      "path": "tests/NeoHub.Contracts.VmTests/TestingArtifacts/NeoHubSp1Groth16Verifier.artifacts.cs",
+      "status": " M",
+      "sha256": "c18882e3aa5e2ac1d51b264130e3434bdbb74d60890a00ce1d37a0efcaad8bde",
+      "sizeBytes": 6463
+    },
+    {
+      "path": "tests/NeoHub.Contracts.VmTests/UT_RollupHub_Vm.cs",
+      "status": " M",
+      "sha256": "2d54fd721ceebf7568513bc3062205cc605e678518a6250f43beec7d253de9d0",
+      "sizeBytes": 53133
+    },
+    {
+      "path": "tests/Shared/neo_transaction_parser_vectors.hex",
+      "status": "??",
+      "sha256": "687dc39d23033758fa915ebe1f942141680b83b4a134d9321e34c095148273d7",
+      "sizeBytes": 1898
+    },
+    {
+      "path": "tests/fixtures/sp1-groth16-positive-vector-v1.json",
+      "status": " M",
+      "sha256": "e5d063c3aabe0f72bad668fc89604061943a3159bb7c8a810eaa3b137a90b5f0",
+      "sizeBytes": 1671
+    },
+    {
+      "path": "tools/Neo.Stack.Cli/Commands/RocksdbBackupCommand.cs",
+      "status": " M",
+      "sha256": "293d918565ed3f19408444cf79a15090f766787ed938463f7834d7d129935785",
+      "sizeBytes": 5379
+    },
+    {
+      "path": "tools/Neo.Stack.Cli/Commands/RocksdbRestoreCommand.cs",
+      "status": " M",
+      "sha256": "e1942e1f9b553a2c271965b104a87faf69728034eedd86cb4e8311ff41f9140b",
+      "sizeBytes": 6620
+    }
+  ],
+  "submodules": [
+    {
+      "path": "external/neo",
+      "commit": "0a362a2bc7f3375c8f944c8bc4cf2d19edfff2d5",
+      "dirty": false,
+      "changedFiles": []
+    },
+    {
+      "path": "external/neo-devpack-dotnet",
+      "commit": "82117c4799fde63e8c230e9e9696b66d794c6ed7",
+      "dirty": false,
+      "changedFiles": []
+    },
+    {
+      "path": "external/neo-zkvm",
+      "commit": "a428ff964699e3979c13e6e50876cad16f64d9e2",
+      "dirty": false,
+      "changedFiles": []
+    },
+    {
+      "path": "external/neo-riscv-vm",
+      "commit": "6d3420cf650469728f54a2627f4df93156ca5051",
+      "dirty": true,
+      "changedFiles": [
+        {
+          "path": "scripts/regenerate-guest-blob.sh",
+          "status": " M",
+          "sha256": "03d24d3126eb8f4e321fe7e6bdf13f6aa35c09bd54bd13f95c6ce7acd3a65a17",
+          "sizeBytes": 2718
+        }
+      ]
+    },
+    {
+      "path": "external/neo-vm-rs",
+      "commit": "afc2de3401d437613b881f3482d052e59ebfb2ec",
+      "dirty": true,
+      "changedFiles": [
+        {
+          "path": "benches/semantics.rs",
+          "status": " M",
+          "sha256": "7ac2bf8c1e9974615074a97223803eb4a59b6b7a3922aebe0279f8328ba71264",
+          "sizeBytes": 3860
+        },
+        {
+          "path": "src/abi/callback_codec.rs",
+          "status": " M",
+          "sha256": "7450ea42fe809fc53522671637c2c5ff4913cb8f1823a0dca203f96edaffe98c",
+          "sizeBytes": 11272
+        },
+        {
+          "path": "src/abi/cursor.rs",
+          "status": " M",
+          "sha256": "b045503212812f4414a685dbe653808d18608205c91f5b86a6f78810546ca8c7",
+          "sizeBytes": 1942
+        },
+        {
+          "path": "src/abi/execution.rs",
+          "status": " M",
+          "sha256": "cef92cf2e125e69d876b65b3ae3f6a5f6ae8e72038623a0683ddbb4214b92433",
+          "sizeBytes": 3814
+        },
+        {
+          "path": "src/abi/fast_codec.rs",
+          "status": " M",
+          "sha256": "8627aac0e51ecf5f43f88698224eda2f39a0163b5652920d780bd714a6f8595d",
+          "sizeBytes": 15474
+        },
+        {
+          "path": "src/abi/mod.rs",
+          "status": " M",
+          "sha256": "b44e2769d8dbacffa8d3117a6254f95afdd88b1850db8a79950523edff111a9c",
+          "sizeBytes": 1742
+        },
+        {
+          "path": "src/abi/result_codec.rs",
+          "status": " M",
+          "sha256": "45b31361d9cdac8609c4f27d1ab8bfe000d932f66e00a7e469801cf2cb9c132e",
+          "sizeBytes": 5401
+        },
+        {
+          "path": "src/abi/stack_value.rs",
+          "status": " M",
+          "sha256": "e1620fafe194bc3d2e9b237e38b623cb52bffaa3fad9010b45d45f749becc74c",
+          "sizeBytes": 34715
+        },
+        {
+          "path": "src/host/syscall.rs",
+          "status": " M",
+          "sha256": "c3377d52fe0f9991f159d7fc4566d9abe05e4509e2a098da3f6394120fe7211a",
+          "sizeBytes": 6083
+        },
+        {
+          "path": "src/interpreter/executor/byte_ops.rs",
+          "status": " M",
+          "sha256": "473327e0b2bd95c97c24347449ec3e7d69908ae711e20a2e12b3d4a84106e80e",
+          "sizeBytes": 3236
+        },
+        {
+          "path": "src/interpreter/executor/compound_ops.rs",
+          "status": " M",
+          "sha256": "6894ab323b29c446ba91cac950dfb89ddf94cb9bacbfb8c30b7612db9cb61689",
+          "sizeBytes": 28373
+        },
+        {
+          "path": "src/interpreter/executor/control.rs",
+          "status": " M",
+          "sha256": "07a9b8f4d320b264c8262805de88b99585252f37c7e66a6bcaee3648ae8845a3",
+          "sizeBytes": 4693
+        },
+        {
+          "path": "src/interpreter/executor/mod.rs",
+          "status": " M",
+          "sha256": "aad874042d7f098c3964a97fd643f6db06f20938b3af9b88b84488f616e63571",
+          "sizeBytes": 29274
+        },
+        {
+          "path": "src/interpreter/executor/numeric_ops.rs",
+          "status": " M",
+          "sha256": "d210a5e0b9f644cc900465ab089147140924ec1eef626661703c7228bea8d91e",
+          "sizeBytes": 7313
+        },
+        {
+          "path": "src/interpreter/executor/push_ops.rs",
+          "status": " M",
+          "sha256": "1ba13c18ab1879b9dce23bc5f530cc519eed370aa298f93b8f01f03fde2159dd",
+          "sizeBytes": 6674
+        },
+        {
+          "path": "src/interpreter/executor/result_ops.rs",
+          "status": " M",
+          "sha256": "9a02e866d1f2e2d042c185aa7f41bf68293b78fea169d80c6fdfd56fbdc6c159",
+          "sizeBytes": 3429
+        },
+        {
+          "path": "src/interpreter/executor/slot_ops.rs",
+          "status": " M",
+          "sha256": "ae8a27d440d8e8a1c561d524f36d9ba07a021ef0035779914eb82a7348cf5461",
+          "sizeBytes": 11564
+        },
+        {
+          "path": "src/interpreter/executor/stack_ops.rs",
+          "status": " M",
+          "sha256": "7f045c297d8a33999544d987e409f447fe431105695614541d74551a71854f0b",
+          "sizeBytes": 1496
+        },
+        {
+          "path": "src/interpreter/helpers/bridge.rs",
+          "status": " M",
+          "sha256": "27a7b54a7b0c224ebecfb2ce4c3f168ccfe1b085482ba997453f5a02d45691d1",
+          "sizeBytes": 12578
+        },
+        {
+          "path": "src/interpreter/helpers/mod.rs",
+          "status": " M",
+          "sha256": "a6000fcb397366ebcd22bf6b39441258ebc6f2ff0432c07c1674c61f2412b675",
+          "sizeBytes": 3431
+        },
+        {
+          "path": "src/interpreter/helpers/retained.rs",
+          "status": " M",
+          "sha256": "30ad5348ad65adc9fb4284fd044a489c0ecd28afdb6f7524fede695722f91891",
+          "sizeBytes": 15608
+        },
+        {
+          "path": "src/interpreter/helpers/values.rs",
+          "status": " M",
+          "sha256": "bc5880024e8fd00b6eff19ad5d8d3fb38edde5b32cee310f4c9b0ba5d776d068",
+          "sizeBytes": 8696
+        },
+        {
+          "path": "src/interpreter/mod.rs",
+          "status": " M",
+          "sha256": "a921847b3b51d684927296a8f6fd32d1568ec4576d64021038dcb0bae4036632",
+          "sizeBytes": 586
+        },
+        {
+          "path": "src/interpreter/runtime_types.rs",
+          "status": " M",
+          "sha256": "1b68b8faa8aa894528350c86268e66ab87ef99e527ff0e6bc7f0cdeda544212d",
+          "sizeBytes": 13486
+        },
+        {
+          "path": "src/interpreter/state.rs",
+          "status": " M",
+          "sha256": "923527d6edd429ccc3d8549a2f8b2b4ebbb6c63eb54fbdd09ebb68693cd133ac",
+          "sizeBytes": 3795
+        },
+        {
+          "path": "src/interpreter/state/call_stack.rs",
+          "status": " M",
+          "sha256": "bc02fa24140928f9c0d8f58ce90b5a34cef62fad2c2380d72d1e5e7d9ca2fb61",
+          "sizeBytes": 5123
+        },
+        {
+          "path": "src/interpreter/state/try_stack.rs",
+          "status": " M",
+          "sha256": "63c184ea716227d505c3b84932085ab0e26716850ced3df1202e67d12f0eb5b5",
+          "sizeBytes": 2323
+        },
+        {
+          "path": "src/lib.rs",
+          "status": " M",
+          "sha256": "14d4136e41482daf88ad8013a8c255ab94f99ccb83fb9e3616c5d273ff1decb7",
+          "sizeBytes": 3176
+        },
+        {
+          "path": "src/runtime/mod.rs",
+          "status": " M",
+          "sha256": "5c42f8301389db88f6e4caccb25d7eb5ccc975c03368b0adc52ac3848d8e720e",
+          "sizeBytes": 14512
+        },
+        {
+          "path": "src/runtime/ops/arithmetic.rs",
+          "status": " M",
+          "sha256": "13baa801a8c82957e1966acedf62e81477c90ed27dd3823941433847aa6b43a1",
+          "sizeBytes": 1702
+        },
+        {
+          "path": "src/runtime/ops/bytes.rs",
+          "status": " M",
+          "sha256": "b3296b025661ce1fb4c8a2f995898a753119b4218d72a0c65c966640e2fedb58",
+          "sizeBytes": 1613
+        },
+        {
+          "path": "src/runtime/ops/collections.rs",
+          "status": " M",
+          "sha256": "483791b41a501f8afe20c6166f10b87fa574cd27be4c4d66109e0a9e7094f0ff",
+          "sizeBytes": 5665
+        },
+        {
+          "path": "src/runtime/ops/comparison.rs",
+          "status": " M",
+          "sha256": "1f895787681020d84fec54d37045291afa087d9495bf05f6ff0a5b91b6c3b805",
+          "sizeBytes": 1066
+        },
+        {
+          "path": "src/runtime/ops/conversion.rs",
+          "status": " M",
+          "sha256": "b697596e1893ca89f1524f6883d6b9cca6f8bdd6b1a175ed15e3fb0285cecb3d",
+          "sizeBytes": 522
+        },
+        {
+          "path": "src/runtime/ops/mod.rs",
+          "status": " M",
+          "sha256": "b29f707c5ba4e34c921d20681f07b967be72fd05d6eb5e80f89a43d6102192c7",
+          "sizeBytes": 3726
+        },
+        {
+          "path": "src/runtime/ops/stack.rs",
+          "status": " M",
+          "sha256": "05bc530bd473ca731e57571ca8235e3893cfbad958dd220006edd42316ef52f7",
+          "sizeBytes": 2476
+        },
+        {
+          "path": "src/runtime/pending_exception.rs",
+          "status": " M",
+          "sha256": "f51e2f4309a7113ab605088e986d5f2425066f979e8d23b1824f4bbcfb0c2b49",
+          "sizeBytes": 1355
+        },
+        {
+          "path": "src/semantics/arithmetic.rs",
+          "status": " M",
+          "sha256": "7d1341a3bf330ff158d48aed22ea9f3f16ac8298d9c5d99da1d8fc60a47aa6ec",
+          "sizeBytes": 9897
+        },
+        {
+          "path": "src/semantics/collections.rs",
+          "status": " M",
+          "sha256": "49b3fbdb8bc515c210c4ba3a65db46aeead9f6972ae8306dfb7238c126e7c7a9",
+          "sizeBytes": 13642
+        },
+        {
+          "path": "src/semantics/comparison.rs",
+          "status": " M",
+          "sha256": "f6b9825490dbcf63497a1e1bbab1a48a05ad7910749b6f423138613f290ab9ae",
+          "sizeBytes": 5123
+        },
+        {
+          "path": "src/semantics/conversion.rs",
+          "status": " M",
+          "sha256": "7e2d9a7f25e15e9c81c39d51af9d021861a78c2ebd5800093438a03340a3750a",
+          "sizeBytes": 3273
+        },
+        {
+          "path": "src/semantics/mod.rs",
+          "status": " M",
+          "sha256": "e212fc035d51be08af140f5aa1fe6c492f7cfeabcd552fc05ffe58ec80a39064",
+          "sizeBytes": 527
+        },
+        {
+          "path": "src/semantics/numeric.rs",
+          "status": " M",
+          "sha256": "9d937a6975f8048534c84c96cfd23c8e38a7b29517730a19d7b4cb0638f8867c",
+          "sizeBytes": 6211
+        },
+        {
+          "path": "src/semantics/splice.rs",
+          "status": " M",
+          "sha256": "686f2b9effd277ea261afb734b2582670b83f8d496615d85375fa6f4cec14d39",
+          "sizeBytes": 4218
+        },
+        {
+          "path": "src/semantics/stack.rs",
+          "status": " M",
+          "sha256": "04e2d1a2e10e3b7c323484cffac07214ff31a275de66c5df881c14feb98048f4",
+          "sizeBytes": 3841
+        },
+        {
+          "path": "src/semantics/stack_shape.rs",
+          "status": " M",
+          "sha256": "67c808e2086e499abec2cc6475efc725698ab20348d13a0571b588fc2eff25b0",
+          "sizeBytes": 2408
+        },
+        {
+          "path": "src/vm/exception_handling.rs",
+          "status": " M",
+          "sha256": "08cb488ce4dd1c4fa2cfde1fb6602a7267f0e5ead9146c4d3670e42034575787",
+          "sizeBytes": 2571
+        },
+        {
+          "path": "src/vm/graph.rs",
+          "status": " M",
+          "sha256": "2b85c152ed7db15d24051f2c0a5e41e7c6f2ddebc54c05e16320a35af14354be",
+          "sizeBytes": 7219
+        },
+        {
+          "path": "src/vm/instruction.rs",
+          "status": " M",
+          "sha256": "15390b2b647f94bf3b91a8f4465dd80f59bed328e50dde7e0e3310349f291d19",
+          "sizeBytes": 13035
+        },
+        {
+          "path": "src/vm/limits.rs",
+          "status": " M",
+          "sha256": "9ffd7f568c2d95dbb5c2700dc8d668ae6b232d3d3b25357ef19df22bef1539b9",
+          "sizeBytes": 2682
+        },
+        {
+          "path": "src/vm/mod.rs",
+          "status": " M",
+          "sha256": "710064b82c0afe500340d12aa8dac582848fa1a99f92d898ffeb343e2199c50c",
+          "sizeBytes": 849
+        },
+        {
+          "path": "src/vm/opcode.rs",
+          "status": " M",
+          "sha256": "5aa6d9c2c097f0bc813c520466c8f203ddcce7b8a8cf7c283ad537ecee92227b",
+          "sizeBytes": 14945
+        },
+        {
+          "path": "src/vm/ordered_dictionary.rs",
+          "status": " M",
+          "sha256": "3e4a5737e65aa3bede65a25a41d6ace0719a5a1f946391a7c09a9ec5515452d3",
+          "sizeBytes": 5223
+        },
+        {
+          "path": "src/vm/script_validation.rs",
+          "status": " M",
+          "sha256": "b861f857098a276c53050dfb10f629f48db83f0e04ca795393111d1ea11fae2f",
+          "sizeBytes": 8414
+        },
+        {
+          "path": "tests/abi_opcode_semantics.rs",
+          "status": " M",
+          "sha256": "781d2c694a78fe3c44f163deed52f376b6b882a7acb5a402008e6c20d1fb885d",
+          "sizeBytes": 11573
+        },
+        {
+          "path": "tests/boundary_codecs.rs",
+          "status": " M",
+          "sha256": "9dbcb1a38961d06f757c193c3d9d6c632ec278efd80b30f6be0ca6bc8aa616c4",
+          "sizeBytes": 1630
+        },
+        {
+          "path": "tests/interpreter_smoke.rs",
+          "status": " M",
+          "sha256": "3ba3ac28e6866ae149b7ae50f1d4a311b6208178f556f30f37f5264e997335d9",
+          "sizeBytes": 3842
+        },
+        {
+          "path": "tests/official_neo_vm_3_9_vmut.rs",
+          "status": " M",
+          "sha256": "845f3852cc545678d4055a04590f78f341fa961d5389b967b9eddd55fbe2aa4f",
+          "sizeBytes": 13450
+        },
+        {
+          "path": "tests/runtime_opcode_ops.rs",
+          "status": " M",
+          "sha256": "13d3ba449aa4d333e71e69b8504cc7b27ecf727e971c569553d97717163c6bf9",
+          "sizeBytes": 3810
+        },
+        {
+          "path": "tests/shared_semantics.rs",
+          "status": " M",
+          "sha256": "9af7dbfaaad4f345006b5db7f76cd72d425138ab8fc879fbc92f5d580287ea4b",
+          "sizeBytes": 11667
+        },
+        {
+          "path": "tests/source_layout.rs",
+          "status": " M",
+          "sha256": "a91d33296ed2dc2c66601d4f62b1c07c1dddb6077595ab50c786dac1c56a7034",
+          "sizeBytes": 37044
+        }
+      ]
+    }
+  ],
+  "boundaries": [
+    "清单不包含自身，以避免内容指纹自引用；打包补丁仍包含此清单的完整字节。",
+    "external/neo-vm-rs 的 61 个既有 dirty 文件仅盘点，不审阅、不修改，也不混入候选补丁。",
+    "external/neo-riscv-vm 仅纳入本轮实际复现并验证的 regenerate-guest-blob.sh 工具链兼容修复，以独立子模块补丁交付。",
+    "未创建 commit 或 tag；内容指纹不是干净发布修订或生产批准。"
+  ]
+}

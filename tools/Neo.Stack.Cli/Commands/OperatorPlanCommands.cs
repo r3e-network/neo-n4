@@ -650,9 +650,18 @@ internal static class SubmitBatchCommand
                 return 6;
             }
 
+            var rawForcedCount = ArgUtil.Get(args, "--forced-inclusion-count", "0");
+            if (!uint.TryParse(rawForcedCount, out var forcedInclusionCount)
+                || forcedInclusionCount > ForcedQueueBinding.MaxEntriesPerBatch)
+            {
+                Console.Error.WriteLine(
+                    $"--forced-inclusion-count must be an integer in [0, {ForcedQueueBinding.MaxEntriesPerBatch}]");
+                return 6;
+            }
+
             var atomicFinalize = ArgUtil.HasFlag(args, "--atomic-finalize")
                 || commitment.ProofType == ProofType.Zk;
-            var method = atomicFinalize ? "submitAndFinalizeBatch" : "submitBatch";
+            var method = atomicFinalize ? "submitAndFinalizeBatchV2" : "submitBatchV2";
 
             using var scriptBuilder = new ScriptBuilder();
             scriptBuilder.EmitDynamicCall(
@@ -662,7 +671,7 @@ internal static class SubmitBatchCommand
                 bytes,
                 l1MessageHash.GetSpan().ToArray(),
                 blockContextHash.GetSpan().ToArray(),
-                0u);
+                forcedInclusionCount);
 
             var broadcastRc = await OperatorTransactionBroadcaster.BroadcastAsync(
                 args,

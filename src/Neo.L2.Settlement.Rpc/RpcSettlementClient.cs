@@ -18,7 +18,7 @@ public sealed class RpcSettlementClient
 {
     /// <summary>Delegate for signing+sending a RollupHub settlement transaction.</summary>
     /// <remarks>
-    /// <paramref name="method"/> is <c>submitBatch</c> or <c>submitAndFinalizeBatch</c>.
+    /// <paramref name="method"/> is <c>submitBatchV2</c> or <c>submitAndFinalizeBatchV2</c>.
     /// The contract binds <c>publicInputHash</c> from the commitment plus
     /// <paramref name="l1MessageHash"/>, <paramref name="blockContextHash"/>, and
     /// <paramref name="forcedInclusionCount"/>.
@@ -55,14 +55,14 @@ public sealed class RpcSettlementClient
         L2BatchCommitment commitment,
         PublicInputs publicInputs,
         CancellationToken cancellationToken = default)
-        => SubmitAsync("submitBatch", commitment, publicInputs, cancellationToken);
+        => SubmitAsync("submitBatchV2", commitment, publicInputs, cancellationToken);
 
     /// <inheritdoc />
     public ValueTask<UInt256> SubmitAndFinalizeBatchAsync(
         L2BatchCommitment commitment,
         PublicInputs publicInputs,
         CancellationToken cancellationToken = default)
-        => SubmitAsync("submitAndFinalizeBatch", commitment, publicInputs, cancellationToken);
+        => SubmitAsync("submitAndFinalizeBatchV2", commitment, publicInputs, cancellationToken);
 
     private async ValueTask<UInt256> SubmitAsync(
         string method,

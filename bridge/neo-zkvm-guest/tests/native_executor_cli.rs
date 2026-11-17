@@ -85,7 +85,7 @@ trait PublicInputsHash {
 
 impl PublicInputsHash for neo_execution_core::ProofWitnessArtifact {
     fn public_inputs_hash(&self) -> [u8; 32] {
-        neo_execution_core::hash_public_inputs(
+        neo_execution_core::hash_public_inputs_v2(
             self.public_inputs.chain_id,
             self.public_inputs.batch_number,
             self.public_inputs.first_block,
@@ -100,6 +100,8 @@ impl PublicInputsHash for neo_execution_core::ProofWitnessArtifact {
             &self.public_inputs.l1_message_hash,
             &self.public_inputs.da_commitment,
             &self.public_inputs.block_context_hash,
+            self.public_inputs.forced_inclusion_count,
+            &self.public_inputs.forced_queue_binding,
         )
     }
 }

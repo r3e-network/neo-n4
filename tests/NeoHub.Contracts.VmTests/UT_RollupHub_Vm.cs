@@ -33,7 +33,7 @@ public class UT_RollupHub_Vm
     /// are distinct, so any encoder that swaps their tail positions computes a different digest.
     /// </summary>
     private const string CanonicalPublicInputHashHex =
-        "034f85e7b09682466547018fefe98ea82dd0582ba29ee7998807fe1ec023f0bc";
+        "e39cc50e4aaae615ddfad843af68fdde16c9fb49aa0644f2d21410c85469c9b7";
 
     /// <summary>Digest of the same shared bytes assembled in the pre-fix (swapped) tail order
     /// header ‖ daCommitment ‖ l1MessageHash ‖ blockContextHash — computed independently of both
@@ -42,18 +42,44 @@ public class UT_RollupHub_Vm
     private const string SwappedPublicInputHashHex =
         "8d68e62ccddbc753fad17dc3e61486b6c28765576456839a60453382e524bb9a";
 
-    /// <summary>
-    /// Canonical transaction hash, mirroring the contract's `HashTransaction`
-    /// (double SHA-256 over the encoded transaction bytes).
-    ///
-    /// `EnqueueForcedTransaction` asserts that the supplied hash matches the encoded
-    /// transaction, so a fixture that passes an arbitrary constant is rejected. The
-    /// fixture must therefore derive the hash the same way the contract does.
-    /// </summary>
-    private static UInt256 TxHashOf(byte[] tx)
+    /// <summary>Use Neo core's own signed transaction and canonical identifier as the fixture.</summary>
+    private static (byte[] Bytes, UInt256 Hash) RealTransaction(
+        uint nonce,
+        byte witnessByte = 0,
+        int signerCount = 1,
+        Neo.Network.P2P.Payloads.TransactionAttribute[]? attributes = null,
+        bool duplicateSigners = false)
     {
-        var first = Neo.Cryptography.Helper.Sha256(tx);
-        return new UInt256(Neo.Cryptography.Helper.Sha256(first));
+        var signers = new Neo.Network.P2P.Payloads.Signer[signerCount];
+        var witnesses = new Neo.Network.P2P.Payloads.Witness[signerCount];
+        for (var index = 0; index < signerCount; index++)
+        {
+            signers[index] = new Neo.Network.P2P.Payloads.Signer
+            {
+                Account = UInt160.Parse("0x" + (duplicateSigners ? 1 : index + 1).ToString("x40")),
+                Scopes = Neo.Network.P2P.Payloads.WitnessScope.CalledByEntry,
+            };
+            witnesses[index] = new Neo.Network.P2P.Payloads.Witness
+            {
+                InvocationScript = witnessByte == 0 ? Array.Empty<byte>() : new byte[] { witnessByte },
+                VerificationScript = Array.Empty<byte>(),
+            };
+        }
+        var transaction = new Neo.Network.P2P.Payloads.Transaction
+        {
+            Nonce = nonce,
+            SystemFee = 1_000_000,
+            NetworkFee = 1_000_000,
+            ValidUntilBlock = 1_000,
+            Signers = signers,
+            Attributes = attributes ?? Array.Empty<Neo.Network.P2P.Payloads.TransactionAttribute>(),
+            Script = new byte[] { 0x01 },
+            Witnesses = witnesses,
+        };
+        using var stream = new MemoryStream();
+        using (var writer = new BinaryWriter(stream, System.Text.Encoding.UTF8, leaveOpen: true))
+            ((Neo.IO.ISerializable)transaction).Serialize(writer);
+        return (stream.ToArray(), transaction.Hash);
     }
 
     private static byte[] R(byte fill) { var b = new byte[32]; for (var i = 0; i < 32; i++) b[i] = fill; return b; }
@@ -78,7 +104,9 @@ public class UT_RollupHub_Vm
         byte[] postState,
         byte proofType = 3,
         byte[]? proof = null,
-        uint forcedInclusionCount = 0)
+        uint forcedInclusionCount = 0,
+        byte[]? txRoot = null,
+        byte[]? forcedQueueBinding = null)
     {
         proof ??= [0x01, 0x02, 0x03];
         var c = new byte[ProofBytesOffset + proof.Length];
@@ -88,7 +116,7 @@ public class UT_RollupHub_Vm
         BinaryPrimitives.WriteUInt64LittleEndian(c.AsSpan(OffLastBlock, 8), batch * 10);
         preState.CopyTo(c.AsSpan(OffPreState, 32));
         postState.CopyTo(c.AsSpan(OffPostState, 32));
-        R(0xAA).CopyTo(c.AsSpan(OffTxRoot, 32));
+        (txRoot ?? R(0xAA)).CopyTo(c.AsSpan(OffTxRoot, 32));
         R(0xBB).CopyTo(c.AsSpan(OffReceiptRoot, 32));
         R(0xCC).CopyTo(c.AsSpan(OffWithdrawal, 32));
         R(0xDD).CopyTo(c.AsSpan(OffL2ToL1, 32));
@@ -100,26 +128,44 @@ public class UT_RollupHub_Vm
 
         var l1msg = new byte[32];
         var blkctx = new byte[32];
-        var pubInputHash = Hash256(BuildPublicInputsBuffer(c, l1msg, blkctx, forcedInclusionCount));
+        var pubInputHash = Hash256(BuildPublicInputsBuffer(
+            c, l1msg, blkctx, forcedInclusionCount, forcedQueueBinding));
         pubInputHash.CopyTo(c.AsSpan(OffPublicInputHash, 32));
 
         return (c, l1msg, blkctx);
     }
 
-    /// <summary>
-    /// The canonical 352-byte public-inputs preimage (BatchSerializer.EncodePublicInputs layout):
-    /// header fields up to l2ToL2MessageRoot, then l1MessageHash, then the commitment's
-    /// daCommitment, then blockContextHash, then forcedInclusionCount (u32 LE).
-    /// </summary>
-    private static byte[] BuildPublicInputsBuffer(byte[] commitment, byte[] l1msg, byte[] blkctx, uint forcedInclusionCount = 0)
+    /// <summary>Build either historical V1 (no binding) or V2 (explicit queue binding).</summary>
+    private static byte[] BuildPublicInputsBuffer(
+        byte[] commitment, byte[] l1msg, byte[] blkctx, uint forcedInclusionCount = 0,
+        byte[]? forcedQueueBinding = null)
     {
-        var buf = new byte[352];
+        var buf = new byte[forcedQueueBinding is null ? 352 : 384];
         commitment.AsSpan(0, 252).CopyTo(buf.AsSpan(0, 252));
         l1msg.CopyTo(buf.AsSpan(252, 32));
         commitment.AsSpan(OffDaCommitment, 32).CopyTo(buf.AsSpan(284, 32));
         blkctx.CopyTo(buf.AsSpan(316, 32));
         BinaryPrimitives.WriteUInt32LittleEndian(buf.AsSpan(348, 4), forcedInclusionCount);
+        forcedQueueBinding?.CopyTo(buf.AsSpan(352, 32));
         return buf;
+    }
+
+    /// <summary>Independent test encoder for the queue nonce / txHash binding.</summary>
+    private static byte[] QueueBinding(
+        uint chainId, ulong startNonce, params (ulong Nonce, UInt256 TxHash)[] entries)
+    {
+        var domain = "neo-n4/forced-queue/v1\0"u8.ToArray();
+        var bytes = new byte[domain.Length + 16 + 40 * entries.Length];
+        domain.CopyTo(bytes, 0);
+        BinaryPrimitives.WriteUInt32LittleEndian(bytes.AsSpan(23, 4), chainId);
+        BinaryPrimitives.WriteUInt64LittleEndian(bytes.AsSpan(27, 8), startNonce);
+        BinaryPrimitives.WriteUInt32LittleEndian(bytes.AsSpan(35, 4), (uint)entries.Length);
+        for (var index = 0; index < entries.Length; index++)
+        {
+            BinaryPrimitives.WriteUInt64LittleEndian(bytes.AsSpan(39 + 40 * index, 8), entries[index].Nonce);
+            entries[index].TxHash.GetSpan().CopyTo(bytes.AsSpan(47 + 40 * index, 32));
+        }
+        return Hash256(bytes);
     }
 
     private static byte[] BuildChainConfig(uint chainId, byte securityLevel = 3, bool active = true)
@@ -244,55 +290,317 @@ public class UT_RollupHub_Vm
     }
 
     [TestMethod]
-    public void ForcedInclusion_Enqueue_IncrementsPendingCount()
+    public void ForcedInclusion_Enqueue_IncrementsPendingCountAndReturnsCanonicalEntry()
     {
-        var (_, hub, _) = Deploy();
+        var (_, hub, owner) = Deploy();
         hub.RegisterChain(ChainId, BuildChainConfig(ChainId), GenesisStateRoot);
         Assert.AreEqual((BigInteger)0, hub.GetPendingForcedCount(ChainId));
         Assert.AreEqual((BigInteger)0, hub.GetNextForcedNonce(ChainId));
 
-        var txBytes = new byte[] { 0x01, 0x02 };
-        var txHash = TxHashOf(txBytes);
-        var nonce = hub.EnqueueForcedTransaction(ChainId, txBytes, txHash);
+        var transaction = RealTransaction(7, witnessByte: 0x51);
+        var nonce = hub.EnqueueForcedTransaction(ChainId, transaction.Bytes, transaction.Hash);
+        Assert.IsTrue(nonce.HasValue);
+        var entry = hub.GetForcedInclusion(ChainId, (ulong)(long)nonce.Value);
 
-        Assert.AreEqual((BigInteger)0, nonce);
+        Assert.AreEqual((BigInteger)0, nonce.Value);
         Assert.AreEqual((BigInteger)1, hub.GetPendingForcedCount(ChainId));
+        Assert.IsNotNull(entry);
+        Assert.AreEqual(60 + transaction.Bytes.Length, entry.Length);
+        CollectionAssert.AreEqual(owner.GetSpan().ToArray(), entry.AsSpan(0, 20).ToArray());
+        CollectionAssert.AreEqual(transaction.Hash.GetSpan().ToArray(), entry.AsSpan(20, 32).ToArray());
+        CollectionAssert.AreEqual(transaction.Bytes, entry.AsSpan(56, transaction.Bytes.Length).ToArray());
+        Assert.AreEqual(0, hub.GetForcedInclusion(ChainId, 99)!.Length);
     }
 
     [TestMethod]
-    public void SubmitAndFinalizeBatch_ConsumesForcedInclusionCount()
+    public void ForcedInclusion_EnqueueRejectsTransactionsAboveNeoCoreSizeLimit()
+    {
+        var (_, hub, _) = Deploy();
+        hub.RegisterChain(ChainId, BuildChainConfig(ChainId), GenesisStateRoot);
+        var oversized = new byte[102401];
+
+        // NeoVM can apply its smaller comparable-stack-item bound before the contract's
+        // 102400-byte parser limit; both paths must fault atomically without queue mutation.
+        Assert.ThrowsExactly<TestException>(() => hub.EnqueueForcedTransaction(
+            ChainId, oversized, new UInt256(R(0xF1))));
+        Assert.AreEqual((BigInteger)0, hub.GetPendingForcedCount(ChainId));
+    }
+
+    [TestMethod]
+    public void ForcedInclusion_TransactionId_ExcludesWitnessAndRejectsFullTransactionHash256()
+    {
+        var (_, hub, _) = Deploy();
+        hub.RegisterChain(ChainId, BuildChainConfig(ChainId), GenesisStateRoot);
+        var first = RealTransaction(8, witnessByte: 0x01);
+        var changedWitness = RealTransaction(8, witnessByte: 0x02);
+        Assert.AreEqual(first.Hash, changedWitness.Hash);
+        Assert.AreNotEqual(first.Hash, new UInt256(Hash256(first.Bytes)));
+
+        Assert.AreEqual((BigInteger)0, hub.EnqueueForcedTransaction(ChainId, first.Bytes, first.Hash));
+        Assert.AreEqual((BigInteger)1, hub.EnqueueForcedTransaction(
+            ChainId, changedWitness.Bytes, changedWitness.Hash));
+        Assert.ThrowsExactly<TestException>(() => hub.EnqueueForcedTransaction(
+            ChainId, first.Bytes, new UInt256(Hash256(first.Bytes))));
+    }
+
+    [TestMethod]
+    public void ForcedInclusion_RejectsShortEncodedAttributeCountAboveLimit()
+    {
+        var (_, hub, _) = Deploy();
+        hub.RegisterChain(ChainId, BuildChainConfig(ChainId), GenesisStateRoot);
+        var transaction = RealTransaction(
+            9,
+            signerCount: 16,
+            attributes: [new Neo.Network.P2P.Payloads.HighPriorityAttribute()]);
+
+        // With 16 signers, one-byte attribute count 1 exceeds the remaining limit of zero.
+        var exception = Assert.ThrowsExactly<TestException>(() => hub.EnqueueForcedTransaction(
+            ChainId, transaction.Bytes, transaction.Hash));
+        StringAssert.Contains(exception.Message, "transaction collection exceeds limit");
+        Assert.AreEqual((BigInteger)0, hub.GetPendingForcedCount(ChainId));
+    }
+
+    [TestMethod]
+    public void ForcedInclusion_RejectsDuplicateSignerAccounts()
+    {
+        var (_, hub, _) = Deploy();
+        hub.RegisterChain(ChainId, BuildChainConfig(ChainId), GenesisStateRoot);
+        var transaction = RealTransaction(10, signerCount: 2, duplicateSigners: true);
+
+        var exception = Assert.ThrowsExactly<TestException>(() => hub.EnqueueForcedTransaction(
+            ChainId, transaction.Bytes, transaction.Hash));
+        StringAssert.Contains(exception.Message, "duplicate transaction signer");
+        Assert.AreEqual((BigInteger)0, hub.GetPendingForcedCount(ChainId));
+    }
+
+    private static byte[] ParserVector(string name)
+    {
+        var path = Path.Combine(AppContext.BaseDirectory, "TestingVectors", "neo_transaction_parser_vectors.hex");
+        var line = File.ReadLines(path)
+            .Where(line => line.Length > 0 && !line.StartsWith('#'))
+            .Select(line => line.Split('|'))
+            .Single(parts => parts[0] == name);
+        return Convert.FromHexString(line[3]);
+    }
+
+    private static Neo.Network.P2P.Payloads.Transaction ParseNeoTransaction(byte[] bytes)
+    {
+        var transaction = new Neo.Network.P2P.Payloads.Transaction
+        {
+            Signers = [], Attributes = [], Witnesses = [],
+        };
+        var reader = new Neo.IO.MemoryReader(bytes);
+        ((Neo.IO.ISerializable)transaction).Deserialize(ref reader);
+        Assert.AreEqual(bytes.Length, reader.Position);
+        return transaction;
+    }
+
+    [TestMethod]
+    [DataRow("nested_depth_3", true)]
+    [DataRow("nested_depth_4", false)]
+    [DataRow("duplicate_allowed_contracts", true)]
+    [DataRow("duplicate_allowed_groups", true)]
+    [DataRow("invalid_allowed_group", false)]
+    [DataRow("invalid_witness_group", false)]
+    [DataRow("invalid_called_by_group", false)]
+    [DataRow("truncated", false)]
+    [DataRow("noncanonical_varint", false)]
+    public void RollupHub_TransactionParserGoldenVectors_MatchNeoCore(string name, bool accepted)
+    {
+        var (_, hub, _) = Deploy();
+        hub.RegisterChain(ChainId, BuildChainConfig(ChainId), GenesisStateRoot);
+        var bytes = ParserVector(name);
+        if (accepted)
+        {
+            var transaction = ParseNeoTransaction(bytes);
+            Assert.AreEqual((BigInteger)0, hub.EnqueueForcedTransaction(ChainId, bytes, transaction.Hash));
+            CollectionAssert.AreEqual(bytes,
+                hub.GetForcedInclusion(ChainId, 0)!.AsSpan(56, bytes.Length).ToArray());
+            return;
+        }
+        var expectedError = name switch
+        {
+            "nested_depth_4" => "witness condition nesting too deep",
+            "invalid_allowed_group" or "invalid_witness_group" or "invalid_called_by_group" =>
+                "Failed to decompress ECPoint",
+            "truncated" => "truncated transaction",
+            "noncanonical_varint" => "non-canonical transaction varint",
+            _ => throw new ArgumentOutOfRangeException(nameof(name)),
+        };
+        // These shared fixtures end in witnessCount=1 and two empty script lengths.
+        // Compute the identifier directly so malformed signers can still reach the target check.
+        var expectedHash = new UInt256(SHA256.HashData(bytes.AsSpan(0, bytes.Length - 3)));
+        var exception = Assert.ThrowsExactly<TestException>(() => hub.EnqueueForcedTransaction(
+            ChainId, bytes, expectedHash));
+        StringAssert.Contains(exception.Message, expectedError);
+        Assert.AreEqual((BigInteger)0, hub.GetPendingForcedCount(ChainId));
+    }
+
+    [TestMethod]
+    public void Consume_RequiresQueueHeadAndRollbackRestoresEveryManualConsumption()
+    {
+        var (_, hub, _) = Deploy();
+        hub.RegisterChain(ChainId, BuildChainConfig(ChainId), GenesisStateRoot);
+        var first = RealTransaction(21);
+        var second = RealTransaction(22);
+        hub.EnqueueForcedTransaction(ChainId, first.Bytes, first.Hash);
+        hub.EnqueueForcedTransaction(ChainId, second.Bytes, second.Hash);
+
+        var pair = new byte[64];
+        first.Hash.GetSpan().CopyTo(pair);
+        second.Hash.GetSpan().CopyTo(pair.AsSpan(32));
+        var transactionRoot = new UInt256(Hash256(pair));
+        var (commitment, messageHash, contextHash) = BuildCommitment(1, GenesisState, R(0x27));
+        transactionRoot.GetSpan().CopyTo(commitment.AsSpan(OffTxRoot, 32));
+        Hash256(BuildPublicInputsBuffer(commitment, messageHash, contextHash))
+            .CopyTo(commitment.AsSpan(OffPublicInputHash, 32));
+        hub.SubmitAndFinalizeBatch(commitment, messageHash, contextHash, 0u);
+
+        var exception = Assert.ThrowsExactly<TestException>(() => hub.Consume(
+            ChainId, 1, 1, new object[] { first.Hash }, 1));
+        StringAssert.Contains(exception.Message, "forced transaction queue order");
+        Assert.IsFalse(hub.IsConsumed(ChainId, 1));
+        Assert.AreEqual((BigInteger)0, hub.GetNextForcedNonce(ChainId));
+        Assert.AreEqual((BigInteger)2, hub.GetPendingForcedCount(ChainId));
+
+        hub.Consume(ChainId, 1, 0, new object[] { second.Hash }, 0);
+        Assert.AreEqual((BigInteger)1, hub.GetNextForcedNonce(ChainId));
+        Assert.AreEqual((BigInteger)1, hub.GetPendingForcedCount(ChainId));
+        hub.Consume(ChainId, 1, 1, new object[] { first.Hash }, 1);
+        Assert.AreEqual((BigInteger)0, hub.GetPendingForcedCount(ChainId));
+
+        hub.RevertBatch(ChainId, 1);
+        Assert.AreEqual((BigInteger)0, hub.GetNextForcedNonce(ChainId));
+        Assert.AreEqual((BigInteger)2, hub.GetPendingForcedCount(ChainId));
+        Assert.IsFalse(hub.IsConsumed(ChainId, 0));
+        Assert.IsFalse(hub.IsConsumed(ChainId, 1));
+    }
+
+    private static void AssertQueueUnchanged(NeoHubRollupHub hub, int pendingCount, ulong batchNumber = 1)
+    {
+        Assert.AreEqual((BigInteger)0, hub.GetNextForcedNonce(ChainId));
+        Assert.AreEqual((BigInteger)pendingCount, hub.GetPendingForcedCount(ChainId));
+        for (ulong nonce = 0; nonce < (ulong)pendingCount; nonce++)
+            Assert.IsFalse(hub.IsConsumed(ChainId, nonce));
+        Assert.AreEqual((BigInteger)0, hub.GetBatchStatus(ChainId, batchNumber));
+        Assert.AreEqual((BigInteger)0, hub.GetLatestFinalizedBatchNumber(ChainId));
+        Assert.AreEqual(GenesisStateRoot, hub.GetCanonicalStateRoot(ChainId));
+        Assert.IsFalse(hub.IsBatchDAAvailable(ChainId, batchNumber));
+        Assert.AreEqual(UInt256.Zero, hub.GetBatchDACommitment(ChainId, batchNumber));
+    }
+
+    [TestMethod]
+    public void SubmitAndFinalizeBatchV2_MaliciousProver_RejectsAttackerQueueIdentity()
+    {
+        var (_, hub, _) = Deploy();
+        hub.RegisterChain(ChainId, BuildChainConfig(ChainId), GenesisStateRoot);
+        var queuedFirst = RealTransaction(1);
+        var queuedSecond = RealTransaction(2);
+        hub.EnqueueForcedTransaction(ChainId, queuedFirst.Bytes, queuedFirst.Hash);
+        hub.EnqueueForcedTransaction(ChainId, queuedSecond.Bytes, queuedSecond.Hash);
+
+        // The stub deliberately accepts proof bytes: this isolates the L1 storage check and does
+        // not claim that an attacker can forge an SP1 proof. The queue identity must fail closed.
+        var attackerFirst = RealTransaction(101);
+        var attackerSecond = RealTransaction(102);
+        var pair = attackerFirst.Hash.GetSpan().ToArray()
+            .Concat(attackerSecond.Hash.GetSpan().ToArray()).ToArray();
+        var attackerBinding = QueueBinding(
+            ChainId, 0, (0, attackerFirst.Hash), (1, attackerSecond.Hash));
+        var (commitment, messageHash, contextHash) = BuildCommitment(
+            1, GenesisState, R(0x20), forcedInclusionCount: 2, txRoot: Hash256(pair),
+            forcedQueueBinding: attackerBinding);
+        Assert.ThrowsExactly<TestException>(() =>
+            hub.SubmitAndFinalizeBatchV2(commitment, messageHash, contextHash, 2u));
+
+        AssertQueueUnchanged(hub, 2);
+    }
+
+    [TestMethod]
+    public void SubmitAndFinalizeBatchV2_RejectsEveryMismatchedQueueBindingAtomically()
+    {
+        var (_, hub, _) = Deploy();
+        hub.RegisterChain(ChainId, BuildChainConfig(ChainId), GenesisStateRoot);
+        var first = RealTransaction(1);
+        var second = RealTransaction(2);
+        var unrelated = RealTransaction(101);
+        hub.EnqueueForcedTransaction(ChainId, first.Bytes, first.Hash);
+        hub.EnqueueForcedTransaction(ChainId, second.Bytes, second.Hash);
+
+        var wrongBindings = new[]
+        {
+            QueueBinding(ChainId, 0, (0, unrelated.Hash), (1, second.Hash)),
+            QueueBinding(ChainId, 0, (0, first.Hash), (2, second.Hash)),
+            QueueBinding(ChainId, 1, (1, first.Hash), (2, second.Hash)),
+            R(0x77),
+        };
+        foreach (var binding in wrongBindings)
+        {
+            var (commitment, messageHash, contextHash) = BuildCommitment(
+                1, GenesisState, R(0x20), forcedInclusionCount: 2, forcedQueueBinding: binding);
+            Assert.ThrowsExactly<TestException>(() =>
+                hub.SubmitAndFinalizeBatchV2(commitment, messageHash, contextHash, 2u));
+            AssertQueueUnchanged(hub, 2);
+        }
+    }
+
+    [TestMethod]
+    public void SubmitAndFinalizeBatchV2_ConsumesContiguousQueueAndV1CannotAdvanceIt()
     {
         var (_, hub, _) = Deploy();
         hub.RegisterChain(ChainId, BuildChainConfig(ChainId), GenesisStateRoot);
 
-        hub.EnqueueForcedTransaction(ChainId, [0x01], TxHashOf([0x01]));
-        hub.EnqueueForcedTransaction(ChainId, [0x02], TxHashOf([0x02]));
+        var first = RealTransaction(1);
+        var second = RealTransaction(2);
+        hub.EnqueueForcedTransaction(ChainId, first.Bytes, first.Hash);
+        hub.EnqueueForcedTransaction(ChainId, second.Bytes, second.Hash);
         Assert.AreEqual((BigInteger)2, hub.GetPendingForcedCount(ChainId));
 
-        var postState = R(0x20);
-        var (c, l1msg, blkctx) = BuildCommitment(1, GenesisState, postState, proofType: 3);
-        // Count 0 preserves the existing public-input hash domain used by BuildCommitment.
-        hub.SubmitAndFinalizeBatch(c, l1msg, blkctx, 0u);
-        Assert.AreEqual((BigInteger)2, hub.GetPendingForcedCount(ChainId));
-
-        // Underflow must fail closed when claiming more than pending.
-        var (c2, l1msg2, blkctx2) = BuildCommitment(2, postState, R(0x30), proofType: 3);
+        var (legacy, legacyMessage, legacyContext) = BuildCommitment(
+            1, GenesisState, R(0x20), forcedInclusionCount: 2);
         Assert.ThrowsExactly<TestException>(() =>
-            hub.SubmitAndFinalizeBatch(c2, l1msg2, blkctx2, 3u));
+            hub.SubmitAndFinalizeBatch(legacy, legacyMessage, legacyContext, 2u));
+        AssertQueueUnchanged(hub, 2);
+
+        var binding = QueueBinding(ChainId, 0, (0, first.Hash), (1, second.Hash));
+        Assert.AreEqual(new UInt256(binding), hub.ComputeForcedQueueBinding(ChainId, 0, 2));
+        var (c, l1msg, blkctx) = BuildCommitment(
+            1, GenesisState, R(0x20), forcedInclusionCount: 2, forcedQueueBinding: binding);
+        hub.SubmitAndFinalizeBatchV2(c, l1msg, blkctx, 2u);
+        Assert.AreEqual((BigInteger)0, hub.GetPendingForcedCount(ChainId));
+        Assert.AreEqual((BigInteger)2, hub.GetNextForcedNonce(ChainId));
+        Assert.AreEqual((BigInteger)3, hub.GetBatchStatus(ChainId, 1));
+        Assert.IsTrue(hub.IsConsumed(ChainId, 0));
+        Assert.IsTrue(hub.IsConsumed(ChainId, 1));
     }
 
     [TestMethod]
-    public void SubmitAndFinalizeBatch_AcceptsTheSharedCanonicalEncodingVector()
+    public void ComputeForcedQueueBinding_RejectsUnderflowAndBatchLimit()
     {
-        // Pins the compiled contract to the shared golden bytes: BatchSerializer feeds the same
-        // preimage to UT_CanonicalEncodingParity, and canonical_encoding_parity.rs feeds it to
-        // hash_public_inputs. A contract that rebuilds the preimage in the wrong tail order
-        // computes SwappedPublicInputHashHex and rejects this commitment.
+        var (_, hub, _) = Deploy();
+        hub.RegisterChain(ChainId, BuildChainConfig(ChainId), GenesisStateRoot);
+        var empty = QueueBinding(ChainId, 0);
+        Assert.AreEqual(new UInt256(empty), hub.ComputeForcedQueueBinding(ChainId, 0, 0));
+        Assert.ThrowsExactly<TestException>(() => hub.ComputeForcedQueueBinding(ChainId, 1, 0));
+        Assert.ThrowsExactly<TestException>(() => hub.ComputeForcedQueueBinding(ChainId, 0, 1));
+        Assert.ThrowsExactly<TestException>(() => hub.ComputeForcedQueueBinding(ChainId, 0, 257));
+
+        var first = RealTransaction(1);
+        hub.EnqueueForcedTransaction(ChainId, first.Bytes, first.Hash);
+        var expected = QueueBinding(ChainId, 0, (0, first.Hash));
+        Assert.AreEqual(new UInt256(expected), hub.ComputeForcedQueueBinding(ChainId, 0, 1));
+        Assert.ThrowsExactly<TestException>(() => hub.ComputeForcedQueueBinding(ChainId, 1, 1));
+    }
+
+    [TestMethod]
+    public void SubmitAndFinalizeBatchV2_AcceptsTheSharedCanonicalEncodingVector()
+    {
+        // The shared 384-byte V2 preimage is also checked by BatchSerializer and the Rust lane.
         var (engine, hub, _) = Deploy();
         hub.RegisterChain(ChainId, BuildChainConfig(ChainId, securityLevel: 1), new UInt256(R(0x10))); // Settled accepts Multisig
 
         var commitment = BuildSharedVectorCommitment(Hex(CanonicalPublicInputHashHex));
-        hub.SubmitAndFinalizeBatch(commitment, R(0xB1), R(0xC2), 0u);
+        hub.SubmitAndFinalizeBatchV2(commitment, R(0xB1), R(0xC2), 0u);
 
         Assert.AreEqual((BigInteger)3, hub.GetBatchStatus(ChainId, 1));
         Assert.AreEqual(new UInt256(R(0xA1)), hub.GetCanonicalStateRoot(ChainId));
@@ -811,13 +1119,17 @@ public class UT_RollupHub_Vm
         var (_, hub, _) = Deploy();
         hub.RegisterChain(ChainId, BuildChainConfig(ChainId), GenesisStateRoot);
 
-        hub.EnqueueForcedTransaction(ChainId, [0x01], TxHashOf([0x01]));
-        hub.EnqueueForcedTransaction(ChainId, [0x02], TxHashOf([0x02]));
+        var first = RealTransaction(1);
+        var second = RealTransaction(2);
+        hub.EnqueueForcedTransaction(ChainId, first.Bytes, first.Hash);
+        hub.EnqueueForcedTransaction(ChainId, second.Bytes, second.Hash);
         Assert.AreEqual((BigInteger)2, hub.GetPendingForcedCount(ChainId));
 
+        var binding = QueueBinding(ChainId, 0, (0, first.Hash), (1, second.Hash));
         var postState = R(0x20);
-        var (c, l1msg, blkctx) = BuildCommitment(1, GenesisState, postState, proofType: 3, forcedInclusionCount: 2);
-        hub.SubmitAndFinalizeBatch(c, l1msg, blkctx, 2u);
+        var (c, l1msg, blkctx) = BuildCommitment(1, GenesisState, postState, proofType: 3,
+            forcedInclusionCount: 2, forcedQueueBinding: binding);
+        hub.SubmitAndFinalizeBatchV2(c, l1msg, blkctx, 2u);
         Assert.AreEqual((BigInteger)0, hub.GetPendingForcedCount(ChainId)); // consumed
 
         hub.RevertBatch(ChainId, 1);
@@ -826,10 +1138,65 @@ public class UT_RollupHub_Vm
 
         // The replacement batch can re-consume the restored transactions.
         var replacement = R(0x30);
-        var (c2, l1msg2, blkctx2) = BuildCommitment(1, GenesisState, replacement, proofType: 3, forcedInclusionCount: 2);
-        hub.SubmitAndFinalizeBatch(c2, l1msg2, blkctx2, 2u);
+        var (c2, l1msg2, blkctx2) = BuildCommitment(1, GenesisState, replacement, proofType: 3,
+            forcedInclusionCount: 2, forcedQueueBinding: binding);
+        hub.SubmitAndFinalizeBatchV2(c2, l1msg2, blkctx2, 2u);
         Assert.AreEqual((BigInteger)0, hub.GetPendingForcedCount(ChainId));
         Assert.AreEqual(new UInt256(replacement), hub.GetCanonicalStateRoot(ChainId));
+        Assert.IsTrue(hub.IsConsumed(ChainId, 0));
+        Assert.IsTrue(hub.IsConsumed(ChainId, 1));
+    }
+
+    [TestMethod]
+    public void RevertBatch_RestoresConsumedFlagsForEveryRestoredNonce()
+    {
+        var (_, hub, _) = Deploy();
+        hub.RegisterChain(ChainId, BuildChainConfig(ChainId), GenesisStateRoot);
+        var first = RealTransaction(11);
+        var second = RealTransaction(12);
+        hub.EnqueueForcedTransaction(ChainId, first.Bytes, first.Hash);
+        hub.EnqueueForcedTransaction(ChainId, second.Bytes, second.Hash);
+        var binding = QueueBinding(ChainId, 0, (0, first.Hash), (1, second.Hash));
+        var postState = R(0x21);
+        var (commitment, messageHash, contextHash) = BuildCommitment(
+            1, GenesisState, postState, forcedInclusionCount: 2, forcedQueueBinding: binding);
+        hub.SubmitAndFinalizeBatchV2(commitment, messageHash, contextHash, 2u);
+        Assert.IsTrue(hub.IsConsumed(ChainId, 0));
+        Assert.IsTrue(hub.IsConsumed(ChainId, 1));
+
+        hub.RevertBatch(ChainId, 1);
+
+        Assert.IsFalse(hub.IsConsumed(ChainId, 0));
+        Assert.IsFalse(hub.IsConsumed(ChainId, 1));
+        Assert.AreEqual((BigInteger)2, hub.GetPendingForcedCount(ChainId));
+    }
+
+    [TestMethod]
+    public void RevertBatch_LatestFinalizedWithPendingSuccessor_RequiresNewestFirst()
+    {
+        var (_, hub, _) = Deploy();
+        hub.RegisterChain(ChainId, BuildChainConfig(ChainId), GenesisStateRoot);
+        var transaction = RealTransaction(13);
+        hub.EnqueueForcedTransaction(ChainId, transaction.Bytes, transaction.Hash);
+        var binding = QueueBinding(ChainId, 0, (0, transaction.Hash));
+        var postState = R(0x22);
+        var (finalized, messageHash, contextHash) = BuildCommitment(
+            1, GenesisState, postState, forcedInclusionCount: 1, forcedQueueBinding: binding);
+        hub.SubmitAndFinalizeBatchV2(finalized, messageHash, contextHash, 1u);
+        var (pending, pendingMessageHash, pendingContextHash) = BuildCommitment(
+            2, postState, R(0x32));
+        hub.SubmitBatch(pending, pendingMessageHash, pendingContextHash, 0u);
+
+        Assert.ThrowsExactly<TestException>(() => hub.RevertBatch(ChainId, 1));
+        Assert.AreEqual((BigInteger)1, hub.GetLatestFinalizedBatchNumber(ChainId));
+        Assert.AreEqual(new UInt256(postState), hub.GetCanonicalStateRoot(ChainId));
+        Assert.AreEqual((BigInteger)1, hub.GetBatchStatus(ChainId, 2));
+        Assert.IsTrue(hub.IsConsumed(ChainId, 0));
+
+        hub.RevertBatch(ChainId, 2);
+        hub.RevertBatch(ChainId, 1);
+        Assert.IsFalse(hub.IsConsumed(ChainId, 0));
+        Assert.AreEqual((BigInteger)0, hub.GetNextForcedNonce(ChainId));
     }
 
     private static byte[] Hex(string value)

@@ -4,20 +4,21 @@ using Neo.L2.Batch;
 namespace Neo.L2.IntegrationTests;
 
 /// <summary>
-/// CI gate: C# public-inputs wire size must stay locked to the Wave-2 352-byte domain
-/// (348 historical layout ‖ forcedInclusionCount u32 LE).
+/// CI gate: the current C# public-inputs domain is the 384-byte V2 layout
+/// (348 historical bytes ‖ forcedInclusionCount u32 LE ‖ forcedQueueBinding 32 bytes).
 /// </summary>
 /// <remarks>
-/// Paired with <c>bridge/neo-execution-core/tests/canonical_encoding_parity.rs</c> which asserts
-/// the shared hex fixture is 352 bytes and hashes equal <c>hash_public_inputs</c>.
-/// See docs/audit/architecture-iteration-2026-09-07-wave2.md.
+/// Paired with <c>bridge/neo-execution-core/tests/canonical_encoding_parity.rs</c>, which asserts
+/// the shared V2 fixture hashes equal <c>hash_public_inputs_v2</c>. The legacy 352-byte V1 domain
+/// remains available only for explicitly versioned historical artifacts.
 /// </remarks>
 [TestClass]
 public class UT_PublicInputsWireDigestGate
 {
     [TestMethod]
-    public void PublicInputsSize_Is352ByteDomain()
+    public void PublicInputsSize_Is384ByteV2Domain()
     {
-        Assert.AreEqual(352, BatchSerializer.PublicInputsSize);
+        Assert.AreEqual(384, BatchSerializer.PublicInputsSize);
+        Assert.AreEqual(352, BatchSerializer.LegacyPublicInputsSize);
     }
 }

@@ -34,6 +34,7 @@ public class UT_AttestationMessage
         var inputs = new PublicInputs
         {
             ChainId = 1099,
+            ForcedQueueBinding = ForcedQueueBinding.Compute(1099, 0, []),
             BatchNumber = 1,
             FirstBlock = 1,
             LastBlock = 1,

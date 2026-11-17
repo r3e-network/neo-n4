@@ -687,6 +687,8 @@ public class UT_ProofWitnessStore
         var inputs = new PublicInputs
         {
             ChainId = payload.ChainId,
+            ForcedInclusionCount = checked((uint)payload.ForcedInclusions.Count),
+            ForcedQueueBinding = ForcedQueueBinding.FromProofs(payload.ChainId, payload.ForcedInclusions),
             BatchNumber = payload.BatchNumber,
             FirstBlock = payload.FirstBlock,
             LastBlock = payload.LastBlock,

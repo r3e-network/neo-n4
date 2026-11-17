@@ -2,7 +2,7 @@
   "schema": "neo-n4/forced-inclusion-model/v1",
   "wholeSystemVerified": false,
   "scope": "inductive safety of the RollupHub forced-inclusion FIFO queue abstraction",
-  "solver": "5.3.1",
+  "solver": "4.15.3",
   "obligations": [
     {
       "name": "initial_invariant",
@@ -58,7 +58,7 @@
       "expected": "sat",
       "actual": "sat",
       "passed": true,
-      "witness": "[count = 0, tail = 0, head = 0]"
+      "witness": "[tail = 0, count = 0, head = 0]"
     },
     {
       "name": "consume_preserves_invariant",
@@ -89,7 +89,7 @@
       "expected": "sat",
       "actual": "sat",
       "passed": true,
-      "witness": "[count = 1, tail = 0, head = 0]"
+      "witness": "[tail = 0, count = 1, head = 0]"
     },
     {
       "name": "enqueue_tail_strictly_increases",
@@ -102,7 +102,7 @@
       "expected": "sat",
       "actual": "sat",
       "passed": true,
-      "witness": "[count = 1, tail = 0, head = 0]"
+      "witness": "[tail = 0, count = 1, head = 0]"
     },
     {
       "name": "negative_control_tail_wrap",
@@ -124,13 +124,14 @@
     "handwritten C#/NeoVM correspondence, not an extracted transition relation",
     "head/tail counters live in the uint64 domain (BigInteger storage, ulong reads)",
     "enqueue and consume are the only writers of the queue pointers",
-    "consume count is a non-negative integer; the 352-byte public-input domain bounds it",
+    "V2 uses a 384-byte public-input domain; historical V1 uses 352 bytes",
     "atomic fault rollback, no reentrancy, no concurrent enqueue/consume",
-    "each batch seals forcedInclusionCount into the public-input hash (replay-bound)"
+    "V2 seals count plus the queue binding rebuilt from the current L1 head,",
+    "contiguous nonces, and stored transaction hashes into publicInputHash"
   ],
   "source": "D:\\Git\\neo-n4\\contracts\\NeoHub.RollupHub\\RollupHubContract.cs",
-  "scriptSha256": "961a925b47715d2089b75bb35f344f9f4e01d910553f3846d560d4a8291f8c47",
-  "specSha256": "e296ce61e8fe4a64a81adf1b72be0f0ccafaf826c4b81b415eb5edf409d02816",
-  "sourceSha256": "aedd099439d7d715a11b326172e92b6c03f27c6ebef455db0a9183a1e67e650c",
+  "scriptSha256": "31d13be4b48c819eba955724caad9d21a596d963c93f4b3ce293b65edad20c8f",
+  "specSha256": "1419cc700489674bfed61c7333f17c482463ddc6ab695a10c2dbc27732afc03c",
+  "sourceSha256": "f49e61686fc6b14e40b0fe4624771f6abad7f307eb8aef1faef80ad830d3833e",
   "exitCode": 0
 }

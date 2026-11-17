@@ -16,7 +16,7 @@ namespace Neo.L2.ForcedInclusion;
 /// Production <see cref="IForcedInclusionSource"/> backed by a real Neo L1 RPC
 /// endpoint. Discovers finalized enqueue events through an optional durable scanner,
 /// polls <c>NeoHub.ForcedInclusion</c>'s <c>[Safe]</c> read methods for each tracked
-/// nonce, and returns unconsumed entries deadline-ordered to the L2 batcher.
+/// nonce, and returns unconsumed entries in queue-nonce order to the L2 batcher.
 /// </summary>
 /// <remarks>
 /// <para>
@@ -194,10 +194,9 @@ public sealed class RpcForcedInclusionSource : IForcedInclusionSource, IDisposab
             }
         }
 
-        // L1 consumption is filtered during FetchPendingAsync. Drain order: deadline asc.
+        // Queue identity is proven by contiguous nonce and txHash, never by deadline reordering.
         return drained
-            .OrderBy(e => e.DeadlineUnixSeconds)
-            .ThenBy(e => e.Nonce)
+            .OrderBy(e => e.Nonce)
             .Take(max)
             .ToArray();
     }
@@ -281,14 +280,28 @@ public sealed class RpcForcedInclusionSource : IForcedInclusionSource, IDisposab
 
     private async Task<ForcedInclusionEntry?> FetchEntryAsync(ulong nonce, CancellationToken ct)
     {
-        // Two parallel reads: GetEntry fetches the encoded payload; IsConsumed drops entries
-        // already confirmed by permissionless consumption after settlement finality.
-        var entryTask = RpcContractReader.InvokeReadAsync(_rpc, _registryHash, "getEntry", new object[] { ChainId, nonce }, ct).AsTask();
-        var consumedTask = RpcContractReader.InvokeReadAsync(_rpc, _registryHash, "isConsumed", new object[] { ChainId, nonce }, ct).AsTask();
-        await Task.WhenAll(entryTask, consumedTask).ConfigureAwait(false);
+        var consumedTask = RpcContractReader.InvokeReadAsync(
+            _rpc, _registryHash, "isConsumed", new object[] { ChainId, nonce }, ct).AsTask();
+        Neo.Json.JToken? entryResult;
+        try
+        {
+            entryResult = await RpcContractReader.InvokeReadAsync(
+                _rpc, _registryHash, "getForcedInclusion", new object[] { ChainId, nonce }, ct)
+                .ConfigureAwait(false);
+        }
+        catch (RpcContractReadException exception) when (exception.IsMissingMethod)
+        {
+            // Compatibility is limited to the exact legacy missing-method fault. Any contract
+            // execution failure must remain fatal rather than being hidden by a second ABI read.
+            await consumedTask.ConfigureAwait(false);
+            entryResult = await RpcContractReader.InvokeReadAsync(
+                _rpc, _registryHash, "getEntry", new object[] { ChainId, nonce }, ct)
+                .ConfigureAwait(false);
+        }
+        await consumedTask.ConfigureAwait(false);
 
         if (RpcContractReader.ParseBoolean(consumedTask.Result)) return null;
-        var entryBytes = RpcContractReader.ParseByteArray(entryTask.Result);
+        var entryBytes = RpcContractReader.ParseByteArray(entryResult);
         if (entryBytes.Length == 0) return null; // L1 returns empty bytes when nonce not stored
         return DecodeEntry(nonce, entryBytes);
     }

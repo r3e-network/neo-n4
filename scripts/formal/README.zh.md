@@ -92,9 +92,9 @@ gateway-outbox-liveness-result.json / l2-bridge-result.json / settlement-result.
 长度相等和非法长度排除描述的是模型守卫本身，不能独立证明生产代码执行这些守卫。
 
 `UT_BatchSerializer` 独立测试超限证明拒绝、最大长度接受、超限声明长度拒绝、
-尾随字节拒绝。最近完整 Batch 测试为 136 项通过，只是回归证据。
-PublicInputs 是 352 字节（ForcedInclusionCount 在偏移 348），不是这里建模的
-321 字节 commitment 头部。
+尾随字节拒绝。最近完整 Batch 测试为 144 项通过，只是回归证据。
+当前 V2 PublicInputs 域为 384 字节（ForcedInclusionCount 在偏移 348，ForcedQueueBinding
+在偏移 352）；历史 V1 域为 352 字节。两者都不是这里建模的 321 字节 commitment 头部。
 
 ## 尚未完成的系统工作
 

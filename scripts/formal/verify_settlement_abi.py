@@ -2,11 +2,10 @@
 
 Proves that every settlement method doc.md §3.2 declares is implemented on the deployed
 RollupHub contract, by parsing the contract manifest embedded in the regenerated
-TestingArtifacts (the same NEF/manifest the VmTests execute against). Revert and lock are
-recorded as newly implemented; submitBatch/submitAndFinalizeBatch are recorded as a
-documented, deliberate parameter superset (forcedInclusionCount is sealed into the 352-byte
-public-inputs domain per the batch-spec model). A handwritten abstraction, NOT verification
-of C#/NeoVM. See settlement-abi-model.md.
+TestingArtifacts (the same NEF/manifest the VmTests execute against). The original submit
+methods remain zero-consumption V1 compatibility entry points; the V2 methods bind the exact
+forced-queue range in the 384-byte public-inputs domain. A handwritten abstraction, NOT
+verification of C#/NeoVM. See settlement-abi-model.md.
 """
 import argparse
 import json
@@ -20,8 +19,10 @@ SPEC = ROOT / "doc.md"
 
 # doc.md §3.2 settlement surface: method -> declared parameter count.
 DOC_SETTLEMENT_SURFACE = {
-    "submitBatch": 4,               # (commitmentBytes, l1MessageHash, blockContextHash, forcedInclusionCount)
-    "submitAndFinalizeBatch": 4,    # (commitmentBytes, l1MessageHash, blockContextHash, forcedInclusionCount)
+    "submitBatch": 4,               # legacy V1: non-zero forcedInclusionCount is rejected
+    "submitAndFinalizeBatch": 4,    # legacy V1: non-zero forcedInclusionCount is rejected
+    "submitBatchV2": 4,             # queue identity is recomputed from contract storage
+    "submitAndFinalizeBatchV2": 4,  # queue identity is recomputed from contract storage
     "finalizeBatch": 2,             # (chainId, batchNumber)
     "revertBatch": 2,               # (chainId, batchNumber)
     "publishGatewayGlobalRoot": None,  # long tail; existence-checked
@@ -46,8 +47,7 @@ def obligations(manifest):
     methods = {m["name"]: len(m.get("parameters", [])) for m in manifest["abi"]["methods"]}
 
     # Every doc-declared settlement method must exist on the deployed contract with the
-    # doc-declared parameter count (doc.md §3.2 records the 4th forcedInclusionCount parameter
-    # that the 352-byte public-inputs domain seals in).
+    # doc-declared parameter count. V2 seals the queue identity recomputed from L1 storage.
     for name, declared in DOC_SETTLEMENT_SURFACE.items():
         if name not in methods:
             yield f"doc_method_implemented_{name}", False, True
@@ -79,8 +79,9 @@ def run(artifacts=ARTIFACTS, spec=SPEC):
               "trustedAssumptions": [
                   "handwritten correspondence: doc.md §3.2 method list vs the generated contract manifest",
                   "the manifest is the same NEF/manifest the VmTests execute against (TestingArtifacts)",
-                  "submitBatch/submitAndFinalizeBatch deliberately supersede the doc signature with a",
-                  "4th forcedInclusionCount parameter sealed into the 352-byte public-inputs domain",
+                  "V1 submit methods are legacy zero-consumption entry points",
+                  "V2 submit methods seal forcedInclusionCount and storage-derived forcedQueueBinding",
+                  "the V2 public-inputs domain is 384 bytes; the historical V1 domain is 352 bytes",
                   "publishGatewayGlobalRoot's long tail is existence-checked, not arity-checked",
                   "post-lock authorization relies on Runtime.CheckWitness of the GovernanceController",
                   "contract; relay-proposal execution semantics live in GovernanceController"],

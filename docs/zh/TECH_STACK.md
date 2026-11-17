@@ -1,4 +1,4 @@
-﻿# 中文版本：Neo N4 — Tech Stack at a Glance
+# 中文版本：Neo N4 — Tech Stack at a Glance
 
 > 对应英文文档：[TECH_STACK.md](../../TECH_STACK.md)
 > 维护规则：英文文档发生结构、命令、路径、接口、合约数量、测试证据或安全结论变更时，本中文版本必须同步更新。
@@ -21,6 +21,7 @@
 - L1 core 基于上游 `master-n3`，维护分支为 `r3e/neo-n3-core`；只承载不能由可部署合约或插件实现的最小 hook。
 - L2 core 基于上游 `master`，维护分支为 `r3e/neo-n4-core`；本仓库 `external/neo` submodule 使用该分支。
 - NeoHub 是 `contracts/NeoHub.*` 中的可部署 L1 合约套件，不是 L1 原生合约集合。
+- 当前 `tests/**/*.csproj` 共 40 个项目，其中 `Neo.L2.sln` 含 39 个测试项目；额外的进程隔离 N3 RPC 宿主由集成测试通过项目引用构建，不单独加入解决方案。
 
 ## 维护检查清单
 

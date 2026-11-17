@@ -75,6 +75,12 @@ log。内置 signer 从 `NEO_N4_OPERATOR_WIF` 读取 WIF；生产 HSM/KMS 使用
 的 `--signer-command`，不会改变交易构造。详见
 [Operator signer-command 协议](./operator-signer-command-protocol.md)。
 
+`submit-batch` 生产广播使用四参数 `submitBatchV2` / `submitAndFinalizeBatchV2` ABI：
+`commitmentBytes`、`l1MessageHash`、`blockContextHash` 与 `forcedInclusionCount`。
+`--forced-inclusion-count` 默认 `0`，最大 256。RollupHub 仅从自身已校验的 storage entries
+推导 forced-queue binding，签名端不提供 binding。旧 V1 方法仅供零消费的迁移路径使用，
+拒绝非零 forced count。
+
 不依赖 L1 的进程内完整 demo,见 `tools/Neo.L2.Devnet`:
 
 ```bash
@@ -250,7 +256,7 @@ chainMode + daMode + proofType + 安全标签):
 
 每个模板所发射的 `securityLevel` ⇄ `proofType` 配对不是风格选择:
 `SettlementManager.IsProofTypeCompatible`(NeoHub §3.2)会拒绝任何不在接受集合内的
-配对,于是配置不匹配的链在第一个 `submitBatch` 上就 fault。`ProofRouting.AcceptsProofType`
+配对,于是配置不匹配的链在第一个 `submitBatchV2` 上就 fault。`ProofRouting.AcceptsProofType`
 是这条规则的链下镜像,`neo-stack validate` 会在配置与之矛盾时告警。没有任何层级接受
 `proofType: None` —— 合约里没有 `None` 行,`VerifierRegistry.WriteVerifier` 拒绝 proof
 type `0`,批量证明器也拒绝构造 `None` artifact。
@@ -268,11 +274,11 @@ type `0`,批量证明器也拒绝构造 `None` artifact。
 有效性证明在承诺上「超额交付」,因此批量在证明验证通过时即终结,不走挑战窗口。
 要起一条真正乐观的链,需设置 `proofType: Optimistic`,**并且**在部署器加锁之前向
 `NeoHub.VerifierRegistry` 注册 Optimistic 的 verifier 路由。`neo-hub-deploy` 只注册
-Zk 路由并随后一次性锁定 registry,所以对该 hub 提交 Optimistic 承诺会在 `submitBatch`
+Zk 路由并随后一次性锁定 registry,所以对该 hub 提交 Optimistic 承诺会在 `submitBatchV2`
 里以 `no verifier for proof type` fault。
 
 路由存在之后,`NeoHub.OptimisticChallenge` 强制一个挑战窗口,期间任何方都可以提交
-欺诈证明:`submitBatch` 打开窗口,`Challengeable` 批量只能由 `OptimisticChallenge`
+欺诈证明:`submitBatchV2` 打开窗口,`Challengeable` 批量只能由 `OptimisticChallenge`
 自己终结;经 `Challenge(chainId, batchNumber, challenger, fraudProofBytes,
 fraudVerifier)` 提交,把实际密码学校验委派给由 `fraudVerifier` 参数指定的合约。
 
@@ -641,7 +647,7 @@ L2:      ── L1MessageInbox 出队 → DepositProcessor 铸 L2 GAS
                                  ↓
          证明者产生证明(Multisig / Optimistic / ZK)
                                  ↓
-L1:      SettlementManager.SubmitBatch(commitmentBytes, l1MessageHash, blockContextHash)
+L1:      SettlementManager.SubmitBatchV2(commitmentBytes, l1MessageHash, blockContextHash, forcedInclusionCount)
                                  ↓
          Verifier 派发 → 最终化 → 更新规范状态根
                                  ↓
@@ -776,7 +782,7 @@ bootstrap 所观察并写入签名 deployment manifest 的值；batch 1 的 `pre
 
 `RegisterChain` 一返回,L2 就活了 —— 排序器 + 批处理器 + 证明者插件开始产出批次
 (上文 5 命令路径里的 `start-sequencer` / `start-batcher` / `start-prover`),
-每批次的 commitment 经 L1 上的 `SettlementManager.SubmitBatch` 流通。
+每批次的 commitment 经 L1 上的 `SettlementManager.SubmitBatchV2` 流通。
 
 ---
 
@@ -864,7 +870,7 @@ L1 结算并发布匹配的 `*.proof.ack`，daemon 才开始清理。watch/archi
 崩溃后幂等恢复。
 
 Gateway 守护进程只接受 tuple 派生的 sidecar 文件名，使用 commitment 与 sidecar 中
-补充的两个 hash 重建完整 332-byte public inputs，以编译期 batch VK 递归验证全部
+补充的两个 hash、forced count 与 forced queue binding 重建完整 384-byte V2 public inputs，以编译期 batch VK 递归验证全部
 compressed proof，最后输出 host 已验证的 356-byte Gateway Groth16，并最后发布 result manifest。
 重启时，只有在精确核对 manifest/工件并再次执行终端 Groth16 验证后，完整 result 才能
 幂等跳过；没有 marker 时，只清理 regular non-symlink orphan 后重新证明。batch daemon
@@ -891,7 +897,7 @@ post-state 与 public-input hash；随后 SP1 在 zkVM 内重新执行生成的 
 因此证明绑定 HALT/FAULT、gas、receipt、storage/event effects、post-state、提款/消息根
 与结算 public inputs。篡改任一绑定字节都会被 native 校验或 proof verification 拒绝。
 
-链上结算 tx 经 `NeoHub.SettlementManager.SubmitBatch` 提交 `<name>.proof.bin`、
+链上结算 tx 经 `NeoHub.SettlementManager.SubmitBatchV2` 提交 `<name>.proof.bin`、
 `<name>.proof.vk` 和 public-input 承诺。`VerifierRegistry` 派发到已注册 verifier,
 证明通过则链最终化。
 

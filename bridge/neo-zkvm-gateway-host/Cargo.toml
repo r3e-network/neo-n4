@@ -13,6 +13,7 @@ native-gnark = ["neo-zkvm-host/native-gnark", "sp1-sdk/native-gnark"]
 test-only-vk = ["neo-zkvm-gateway-guest/test-only-vk"]
 
 [dependencies]
+indexmap = { workspace = true }
 bincode = "1.3"
 hex = { workspace = true }
 neo-zkvm-gateway-guest = { path = "../neo-zkvm-gateway-guest" }
@@ -29,6 +30,7 @@ sp1-sdk = { version = "=6.2.1", features = ["blocking"] }
 sp1-verifier = { version = "=6.2.1", features = ["std"] }
 
 [build-dependencies]
+indexmap = { workspace = true }
 hex = "0.4"
 libc = "0.2"
 serde_json = { workspace = true }

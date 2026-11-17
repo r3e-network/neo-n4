@@ -53,6 +53,7 @@ public class UT_E2E_AuditPipeline
             var inputs = new PublicInputs
             {
                 ChainId = chainId,
+                ForcedQueueBinding = ForcedQueueBinding.Compute(chainId, 0, []),
                 BatchNumber = i,
                 FirstBlock = (i - 1) * 10,
                 LastBlock = (i - 1) * 10 + 9,

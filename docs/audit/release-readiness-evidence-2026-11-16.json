@@ -1,0 +1,724 @@
+{
+  "schemaVersion": 1,
+  "kind": "neo-n4-local-release-readiness-evidence",
+  "generatedAt": "2026-11-17T01:24:20+08:00",
+  "scope": {
+    "description": "当前工作区的系统设计／实现审计与本机验收证据，不是独立安全审计、完整协议闭环或主网发布批准。",
+    "mainnetReady": false,
+    "cleanReleaseCandidate": false,
+    "ciRunUrl": null,
+    "liveDeploymentEvidence": null,
+    "independentAuditEvidence": null
+  },
+  "revision": {
+    "branch": "master",
+    "commit": "318b2931c47a5e4554536d7a11be2a1969000e04",
+    "worktreeDirty": true,
+    "submodules": [
+      {
+        "path": "external/neo",
+        "commit": "0a362a2bc7f3375c8f944c8bc4cf2d19edfff2d5",
+        "dirty": false
+      },
+      {
+        "path": "external/neo-riscv-vm",
+        "commit": "6d3420cf650469728f54a2627f4df93156ca5051",
+        "dirty": true,
+        "currentChange": "仅 scripts/regenerate-guest-blob.sh 的目标规格兼容修复；以独立子模块补丁纳入候选。"
+      },
+      {
+        "path": "external/neo-vm-rs",
+        "commit": "afc2de3401d437613b881f3482d052e59ebfb2ec",
+        "dirty": true
+      }
+    ]
+  },
+  "environment": {
+    "operatingSystem": "Windows",
+    "dotnetSdk": "10.0.115",
+    "testTargetFramework": "net10.0",
+    "testConfiguration": "Debug",
+    "nativeArtifactConfiguration": "Release"
+  },
+  "verification": {
+    "nugetForceRestore": {
+      "result": "passed",
+      "workingDirectory": "D:\\Git\\neo-n4",
+      "command": "dotnet restore Neo.L2.sln --force -p:NuGetAudit=false --nologo",
+      "parallelism": "default",
+      "singleNodeWorkaroundUsed": false,
+      "prerequisites": [
+        "在当前进程补齐 ProgramData、ProgramFiles、ProgramW6432。",
+        "执行 dotnet build-server shutdown，避免复用携带旧环境的 MSBuild 工作节点。"
+      ],
+      "boundary": "使用本机现有 NuGet 缓存；不代表固定发布修订已在干净机器或容器完成还原。"
+    },
+    "fullDotnetSuite": {
+      "result": "passed",
+      "workingDirectory": "D:\\Git\\neo-n4",
+      "command": "dotnet test Neo.L2.sln --no-restore -p:NuGetAudit=false --nologo",
+      "requiredEnvironment": {
+        "NEO_RISCV_NATIVE_TESTS": "1",
+        "NEO_ZKVM_EXECUTOR": "D:\\Git\\neo-n4\\target\\release\\neo-zkvm-executor.exe",
+        "NEO_N4_REQUIRE_FRESH_MANIFESTS": "1"
+      },
+      "totals": {
+        "failed": 0,
+        "passed": 2983,
+        "skipped": 3,
+        "total": 2986
+      },
+      "projectCount": 38,
+      "projectCountMeaning": "38 个实际执行的测试程序集；解决方案另有 1 个 SoftSeal 测试支持项目，tests/ 下另有 1 个由集成测试构建的进程隔离 RPC 宿主。",
+      "projects": [
+        {
+          "testAssembly": "Neo.Plugins.L2Metrics.UnitTests.dll",
+          "failed": 0,
+          "passed": 31,
+          "skipped": 0,
+          "total": 31
+        },
+        {
+          "testAssembly": "Neo.L2.Abstractions.UnitTests.dll",
+          "failed": 0,
+          "passed": 94,
+          "skipped": 0,
+          "total": 94
+        },
+        {
+          "testAssembly": "Neo.Plugins.L2Prover.UnitTests.dll",
+          "failed": 0,
+          "passed": 21,
+          "skipped": 0,
+          "total": 21
+        },
+        {
+          "testAssembly": "Neo.External.Bridge.Cli.UnitTests.dll",
+          "failed": 0,
+          "passed": 16,
+          "skipped": 0,
+          "total": 16
+        },
+        {
+          "testAssembly": "Neo.L2.Sdk.UnitTests.dll",
+          "failed": 0,
+          "passed": 32,
+          "skipped": 3,
+          "total": 35
+        },
+        {
+          "testAssembly": "Neo.L2.Telemetry.UnitTests.dll",
+          "failed": 0,
+          "passed": 117,
+          "skipped": 0,
+          "total": 117
+        },
+        {
+          "testAssembly": "Neo.L2.Explore.UnitTests.dll",
+          "failed": 0,
+          "passed": 14,
+          "skipped": 0,
+          "total": 14
+        },
+        {
+          "testAssembly": "Neo.L2.Persistence.UnitTests.dll",
+          "failed": 0,
+          "passed": 80,
+          "skipped": 0,
+          "total": 80
+        },
+        {
+          "testAssembly": "Neo.Plugins.L2Rpc.UnitTests.dll",
+          "failed": 0,
+          "passed": 46,
+          "skipped": 0,
+          "total": 46
+        },
+        {
+          "testAssembly": "Neo.L2.Proving.UnitTests.dll",
+          "failed": 0,
+          "passed": 91,
+          "skipped": 0,
+          "total": 91
+        },
+        {
+          "testAssembly": "Neo.Plugins.L2Gateway.UnitTests.dll",
+          "failed": 0,
+          "passed": 116,
+          "skipped": 0,
+          "total": 116
+        },
+        {
+          "testAssembly": "NeoHub.Contracts.VmTests.dll",
+          "failed": 0,
+          "passed": 378,
+          "skipped": 0,
+          "total": 378
+        },
+        {
+          "testAssembly": "Neo.L2.Audit.UnitTests.dll",
+          "failed": 0,
+          "passed": 60,
+          "skipped": 0,
+          "total": 60
+        },
+        {
+          "testAssembly": "Neo.L2.Faucet.Cli.UnitTests.dll",
+          "failed": 0,
+          "passed": 13,
+          "skipped": 0,
+          "total": 13
+        },
+        {
+          "testAssembly": "NeoHub.Sp1Groth16Verifier.UnitTests.dll",
+          "failed": 0,
+          "passed": 11,
+          "skipped": 0,
+          "total": 11
+        },
+        {
+          "testAssembly": "Neo.L2.Bridge.Cli.UnitTests.dll",
+          "failed": 0,
+          "passed": 34,
+          "skipped": 0,
+          "total": 34
+        },
+        {
+          "testAssembly": "Neo.L2.ForcedInclusion.UnitTests.dll",
+          "failed": 0,
+          "passed": 45,
+          "skipped": 0,
+          "total": 45
+        },
+        {
+          "testAssembly": "Neo.L2.Settlement.Rpc.UnitTests.dll",
+          "failed": 0,
+          "passed": 96,
+          "skipped": 0,
+          "total": 96
+        },
+        {
+          "testAssembly": "Neo.L2.Gateway.Rpc.UnitTests.dll",
+          "failed": 0,
+          "passed": 36,
+          "skipped": 0,
+          "total": 36
+        },
+        {
+          "testAssembly": "Neo.L2.Sequencer.UnitTests.dll",
+          "failed": 0,
+          "passed": 48,
+          "skipped": 0,
+          "total": 48
+        },
+        {
+          "testAssembly": "Neo.L2.Censorship.UnitTests.dll",
+          "failed": 0,
+          "passed": 18,
+          "skipped": 0,
+          "total": 18
+        },
+        {
+          "testAssembly": "Neo.L2.Messaging.UnitTests.dll",
+          "failed": 0,
+          "passed": 69,
+          "skipped": 0,
+          "total": 69
+        },
+        {
+          "testAssembly": "Neo.L2.ExternalBridge.UnitTests.dll",
+          "failed": 0,
+          "passed": 17,
+          "skipped": 0,
+          "total": 17
+        },
+        {
+          "testAssembly": "Neo.L2.Challenge.UnitTests.dll",
+          "failed": 0,
+          "passed": 121,
+          "skipped": 0,
+          "total": 121
+        },
+        {
+          "testAssembly": "Neo.Plugins.L2DA.UnitTests.dll",
+          "failed": 0,
+          "passed": 122,
+          "skipped": 0,
+          "total": 122
+        },
+        {
+          "testAssembly": "Neo.L2.Bridge.UnitTests.dll",
+          "failed": 0,
+          "passed": 105,
+          "skipped": 0,
+          "total": 105
+        },
+        {
+          "testAssembly": "Neo.L2.State.UnitTests.dll",
+          "failed": 0,
+          "passed": 153,
+          "skipped": 0,
+          "total": 153
+        },
+        {
+          "testAssembly": "Neo.Plugins.L2Batch.UnitTests.dll",
+          "failed": 0,
+          "passed": 70,
+          "skipped": 0,
+          "total": 70
+        },
+        {
+          "testAssembly": "Neo.Plugins.L2Bridge.UnitTests.dll",
+          "failed": 0,
+          "passed": 15,
+          "skipped": 0,
+          "total": 15
+        },
+        {
+          "testAssembly": "Neo.L2.Batch.UnitTests.dll",
+          "failed": 0,
+          "passed": 144,
+          "skipped": 0,
+          "total": 144
+        },
+        {
+          "testAssembly": "Sample.CounterChainExecutor.UnitTests.dll",
+          "failed": 0,
+          "passed": 25,
+          "skipped": 0,
+          "total": 25
+        },
+        {
+          "testAssembly": "Neo.L2.Executor.RiscV.UnitTests.dll",
+          "failed": 0,
+          "passed": 34,
+          "skipped": 0,
+          "total": 34
+        },
+        {
+          "testAssembly": "Neo.L2.Executor.UnitTests.dll",
+          "failed": 0,
+          "passed": 125,
+          "skipped": 0,
+          "total": 125
+        },
+        {
+          "testAssembly": "Neo.L2.Devnet.UnitTests.dll",
+          "failed": 0,
+          "passed": 30,
+          "skipped": 0,
+          "total": 30
+        },
+        {
+          "testAssembly": "Neo.Hub.Deploy.UnitTests.dll",
+          "failed": 0,
+          "passed": 103,
+          "skipped": 0,
+          "total": 103
+        },
+        {
+          "testAssembly": "Neo.Stack.Cli.UnitTests.dll",
+          "failed": 0,
+          "passed": 216,
+          "skipped": 0,
+          "total": 216
+        },
+        {
+          "testAssembly": "Neo.L2.IntegrationTests.dll",
+          "failed": 0,
+          "passed": 64,
+          "skipped": 0,
+          "total": 64
+        },
+        {
+          "testAssembly": "Neo.Plugins.L2Settlement.UnitTests.dll",
+          "failed": 0,
+          "passed": 173,
+          "skipped": 0,
+          "total": 173
+        }
+      ],
+      "skippedTests": [
+        "N3Node_BaseRpcMethodsMatchDeploymentFixture",
+        "N4Node_BaseRpcMethodsMatchDeploymentFixture",
+        "N4Node_AllTypedL2QueriesAndWrongChainFailureMatchDeploymentFixture"
+      ],
+      "skipReason": "3 项均为未配置实时端点或部署 fixture 的 .NET 实时 SDK 验收。",
+      "sourceLog": {
+        "path": "artifacts/audit-2026-11-16/full-dotnet-current.log",
+        "sha256": "fe682d175a4c710217a61331f05d700f1694cf13465807ede42d945dfb5b48a0"
+      },
+      "manifestFreshnessRecovery": {
+        "initialFailure": "ZkVerifier 与 GovernanceController 的既有 manifest 时间戳早于源码，严格门禁首次运行出现 6 项失败。",
+        "initialFailureLog": {
+          "path": "artifacts/audit-2026-11-16/full-dotnet-current-freshness-failure.log",
+          "sha256": "badabe3c81a1e8429329f0e5df2f2f906bd8601c0fc9b54a066b45085bf076b0"
+        },
+        "regenerationLog": {
+          "path": "artifacts/audit-2026-11-16/stale-manifest-regeneration.log",
+          "sha256": "0a1e202e12e700a531b55b3ea7d4422a31648c86080bced6c679063917fb6770"
+        },
+        "compiler": "3.9.1+82117c4799fde63e8c230e9e9696b66d794c6ed7",
+        "contentChange": false,
+        "note": "重新编译后两份 NEF、manifest 与 artifacts.cs 的 SHA-256 均与刷新前一致；未关闭 freshness 门禁。"
+      }
+    },
+    "gatewaySp1StressRegression": {
+      "scope": "模拟文件队列的测试时序与故障诊断加固；不执行真实 SP1/Gateway 证明。",
+      "productionProofValidationChanged": false,
+      "interpretation": "基线和加固后均为 48/48；这是稳定性回归，不声称独立复现了首次完整套件中的超时。",
+      "before": {
+        "passed": 48,
+        "failed": 0,
+        "iterations": 48,
+        "workers": 4,
+        "maxIterationSeconds": 1.5,
+        "summaryPath": "artifacts/candidate-2026-11-16/gateway-stress-before.json",
+        "summarySha256": "5476a699e08b96845a116321ced411970a259db6c22a2994370c2a219f444d11",
+        "logSha256": "c29075f2b19567886436eaf09610115e829818a28e3fa271094271934f4964b6"
+      },
+      "after": {
+        "passed": 48,
+        "failed": 0,
+        "iterations": 48,
+        "workers": 4,
+        "maxIterationSeconds": 1.89,
+        "summaryPath": "artifacts/candidate-2026-11-16/gateway-stress-after.json",
+        "summarySha256": "402bfb7a723fa6525373fc946f61c214539d3442e6cb6ad1c4afa113812dbf28",
+        "logSha256": "2aeed80fddda84e48580180ec045fc8a6c18c996a47297da232d01f60cd773b2"
+      }
+    },
+    "preForcedInclusionAuditBaseline": {
+      "totals": {
+        "failed": 0,
+        "passed": 2955,
+        "skipped": 3,
+        "total": 2958
+      },
+      "sourceLog": {
+        "path": "artifacts/audit-2026-11-16/full-dotnet-current.log",
+        "sha256": "904d46f017a477f3c3012ad8be26e7435a5cecfc366cb8c9b4c55f8c84a6c26b"
+      },
+      "interpretation": "本轮强制包含与解析修复前的历史基线，不代表最终候选。"
+    },
+    "forcedInclusionAndTransactionAudit": {
+      "result": "local-regression-passed-protocol-gap-open",
+      "realNeoVm": {
+        "passed": 378,
+        "failed": 0,
+        "includedIn": "fullDotnetSuite"
+      },
+      "neoCoreParserVectors": {
+        "passed": 3,
+        "failed": 0,
+        "includedIn": "fullDotnetSuite"
+      },
+      "rpcRealContractProcessIsolation": {
+        "passed": 1,
+        "failed": 0,
+        "includedIn": "fullDotnetSuite"
+      },
+      "rpcIsolationBoundary": "宿主用 Neo.SmartContract.Testing 3.10.1 部署真实 RollupHub NEF；父测试使用 N4 生产 JsonRpcClient 和 RpcForcedInclusionSource。N3 合约宿主与 N4 库运行在不同进程，不声称两者共用同一 Neo core。",
+      "rustParserVectors": {
+        "passed": 2,
+        "failed": 0,
+        "command": "cargo test -p neo-execution-core --test transaction_parser_vectors",
+        "logPath": "artifacts/audit-2026-11-16/rust-transaction-parser-vectors.log",
+        "logSha256": "323b98569678e4f84194faa33f7c94e4fbfd1f6eaf0e553ab24dceacd435bd9e"
+      },
+      "sharedVectorFile": {
+        "path": "tests/Shared/neo_transaction_parser_vectors.hex",
+        "vectorCount": 9,
+        "sha256": "687dc39d23033758fa915ebe1f942141680b83b4a134d9321e34c095148273d7"
+      },
+      "closedDefects": [
+        "强制入列交易 ID 改为 Neo 无见证前缀的单次 SHA-256，不再对有见证完整交易做 double-SHA256。",
+        "完整解析 signer/attribute/witness，并通过 native ECPoint 解码拒绝非法 P-256 allowed groups 与 Group/CalledByGroup 条件。",
+        "手工 Consume 只能消费当前 queue head；proof 所属 batch 的回滚同时恢复 head 和所有 consumed 标记。",
+        "RPC 新旧 ABI、nonce 0、finalized transaction-root 回退与四字段事件解析已对齐。",
+        "公开与内部交易上限统一为 Neo core 的 102400 字节；NeoVM 更小的可比较对象限制仍可能先行 fault。"
+      ],
+      "specDecision": "doc.md §15.4 明确任何人可记录逾期证据，只有 owner/governance 可授权暂停，以防任意报告者造成链停摆；不是权限开放自动暂停。",
+      "openReleaseBlocker": {
+        "id": "B-1",
+        "severity": "high",
+        "status": "open",
+        "issue": "352-byte public inputs 只绑定 forcedInclusionCount；prover 验证前导交易、canonical Merkle path 与批次内 nonce 唯一，但不证明 nonce/txHash 等于 L1 queue head 的待消费条目。",
+        "impact": "恶意 prover 可在证明中选择与队列头不同的强制交易，同时让 L1 按 count 消费队列，形成审查或跳过风险。",
+        "verificationBoundary": "已从生产 prover 和 RollupHub 路径静态确认；尚未构造 malicious-prover 跨层端到端复现。手工 Consume 的顺序修复不等于关闭该缺口。",
+        "requiredFix": "协调 spec、prover/submitter 与 L1 验证，直接绑定 queue nonce、entry txHash 和对应 finalized txRoot 的 canonical proof；不得未经协调重定义 352-byte canonical encoding。"
+      }
+    },
+    "riscvGuestFreshness": {
+      "result": "passed",
+      "environment": "Ubuntu 24.04 WSL2；本地工具链；不是正式 GitHub Actions 发布门禁。",
+      "toolchain": "nightly-2026-08-28",
+      "polkatoolVersion": "0.32.0",
+      "guestBlobSha256": "c350ee017776ca87133eb91df455b0fe293e609d008aceca73f5121e42e42916",
+      "regeneratedMatchesPinnedBlob": true,
+      "sourceFix": "将 polkatool 0.32.0 的字符串 target-pointer-width 规范化为固定 rustc 要求的 u16 数值。",
+      "shellScriptLineEndingNormalization": {
+        "path": "external/neo-riscv-vm/scripts/regenerate-guest-blob.sh",
+        "scope": "temporary WSL verification copy only",
+        "applied": true,
+        "beforeSha256": "03d24d3126eb8f4e321fe7e6bdf13f6aa35c09bd54bd13f95c6ce7acd3a65a17",
+        "afterSha256": "4a83024c1be36c5eb1b3911003428d35e18ee59404b2c1654e62cba2ee36f944",
+        "contentChange": "CRLF to LF only"
+      },
+      "steps": [
+        {
+          "name": "riscv-nightly-install",
+          "command": [
+            "rustup",
+            "toolchain",
+            "install",
+            "nightly-2026-08-28",
+            "--profile",
+            "minimal",
+            "--component",
+            "rust-src"
+          ],
+          "exitCode": 0,
+          "durationSeconds": 2.998,
+          "logPath": "/mnt/d/Git/neo-n4/artifacts/real-proof-2026-11-16/riscv-nightly-install.log",
+          "logSha256": "ffc2bcf7d15284e97e81d44d8fafeb76a806d809f0cd72009bb39349c27f9b65"
+        },
+        {
+          "name": "polkatool-version",
+          "command": [
+            "polkatool",
+            "--version"
+          ],
+          "exitCode": 0,
+          "durationSeconds": 0.005,
+          "logPath": "/mnt/d/Git/neo-n4/artifacts/real-proof-2026-11-16/polkatool-version.log",
+          "logSha256": "b220616f2b113af7e7250b42ffd41b9c7f227a7bea5f895e9516e5ba85af55f8"
+        },
+        {
+          "name": "riscv-guest-freshness",
+          "command": [
+            "bash",
+            "external/neo-riscv-vm/scripts/regenerate-guest-blob.sh"
+          ],
+          "exitCode": 0,
+          "durationSeconds": 16.335,
+          "logPath": "/mnt/d/Git/neo-n4/artifacts/real-proof-2026-11-16/riscv-guest-freshness.log",
+          "logSha256": "0ae2d03ba23f3ee66a81e53f685944cd82b06f9b898de14eaacb5e91ad49b4c2"
+        }
+      ],
+      "resultEvidence": {
+        "path": "artifacts/real-proof-2026-11-16/riscv-freshness-result.json",
+        "sha256": "a72712980104a25a35611ab6208be993c58fc79e94026e4bada4c364bb7a687c"
+      },
+      "preservedFailureEvidence": [
+        "artifacts/real-proof-2026-11-16/riscv-freshness-crlf-failure-result.json",
+        "artifacts/real-proof-2026-11-16/riscv-freshness-pointer-width-failure-result.json"
+      ],
+      "boundary": "证明当前固定 guest 源码可重建且 blob 未漂移；不提供 PolkaVM validity prover、正式 CI 或生产验收。"
+    },
+    "sp1AndGatewayPinSynchronization": {
+      "result": "local-pin-fixture-host-and-neovm-verification-passed",
+      "semanticChange": "允许 Neo 本身允许的重复 AllowedContracts／AllowedGroups；witness 根深度为 3，复合子节点逐层递减。",
+      "batch": {
+        "guestElfSha256": "6012144d9908577289712cff9ad1488e2322f9eaf5b86b3c87180aa07ca20be6",
+        "programVkeyHex": "000e959c9df6444d89b31597fda8b8dd446b296d59714886a436308790511627",
+        "programVkeyWords": [
+          122342990,
+          2106659682,
+          912438015,
+          1519095252,
+          593054570,
+          1707418138,
+          1215062287,
+          273749543
+        ]
+      },
+      "gateway": {
+        "guestElfSha256": "db8545a55851890fbbad39efae6a5bff2fd1baa6df95603ca7fcfe7439432c13",
+        "programVkeyHex": "00d7f506177149b7b7628f08653a309527a4a3da85b1b2a9c1c648a048c13101",
+        "pinVerificationLog": {
+          "path": "artifacts/final-proof-2026-11-16/gateway-pin-verification.log",
+          "sha256": "fae39cd07714c898a048768359b7d92901c95c1eb76132ecf711082ff17004b6"
+        }
+      },
+      "verifierContract": {
+        "compiler": "3.9.1+82117c4799fde63e8c230e9e9696b66d794c6ed7",
+        "nefBytes": 2940,
+        "nefSha256": "da36969fa7fb51fda44981ba0e239fdf9484d0ed0bf3ac8b3c0163adff76d833",
+        "testingArtifactSha256": "c18882e3aa5e2ac1d51b264130e3434bdbb74d60890a00ce1d37a0efcaad8bde",
+        "regenerationLog": {
+          "path": "artifacts/audit-2026-11-16/sp1-contract-artifact-regeneration.log",
+          "sha256": "03a2f848b27a5f0d3d5f9b4ff4e69b470d68e3da73d316044bacc9343f84760d"
+        },
+        "unitTests": {
+          "passed": 11,
+          "failed": 0,
+          "skipped": 0
+        },
+        "unitTestLog": {
+          "path": "artifacts/audit-2026-11-16/sp1-contract-complete-tests.log",
+          "sha256": "76e57ab0b116c318133536e220fcc87f571e3b31b06bc8a1336d48c5e08a92e1"
+        }
+      },
+      "canonicalWitnesses": {
+        "fixtures": [
+          {
+            "path": "bridge/neo-zkvm-guest/tests/fixtures/stateful_batch_v1.hex",
+            "canonicalReencodingMatches": true,
+            "contentHashValidated": true,
+            "decodedSha256": "5fdf34ca3644f4e6c5fb5261be07d89d86b70131e8031108bf22e23a5a9759e2"
+          },
+          {
+            "path": "bridge/neo-zkvm-guest/tests/fixtures/native_transition_v1.hex",
+            "canonicalReencodingMatches": true,
+            "contentHashValidated": true,
+            "decodedSha256": "536ef067ac3e10a70f5caafada66e4b6e2e812ce01caf569f501bb2748b3da92"
+          }
+        ],
+        "verification": {
+          "path": "artifacts/audit-2026-11-16/rekey-fixture-verification.json",
+          "sha256": "1d243d44395b94e27d16f31a814136e3408ac90d46f48cbcdc8b627cd7337d00"
+        }
+      },
+      "positiveGroth16Vector": {
+        "path": "tests/fixtures/sp1-groth16-positive-vector-v1.json",
+        "sha256": "e5d063c3aabe0f72bad668fc89604061943a3159bb7c8a810eaa3b137a90b5f0",
+        "proofBytes": 356,
+        "proofSha256": "e605714eb8bf2e69dd7ff3495ff8322ab73fc647280ac8a1cef3a45fb804b12d",
+        "publicInputHashHex": "d6773793e0ab4e952e25dbae22a866875c0665c4a079fd165536c670b493fec2",
+        "witnessSha256": "536ef067ac3e10a70f5caafada66e4b6e2e812ce01caf569f501bb2748b3da92",
+        "structuralAndHashVerification": {
+          "path": "artifacts/final-proof-2026-11-16/groth16-vector-verification.json",
+          "sha256": "a0ffd8aa2e694a46713b8013ff73a779c3ebd8eeb169009f4686635284f93ed1"
+        },
+        "realHostVerification": {
+          "passed": 1,
+          "failed": 0,
+          "ignored": 0,
+          "log": {
+            "path": "artifacts/final-proof-2026-11-16/groth16-vector-host-verification.log",
+            "sha256": "3b5dbb9e354d4517c1904314d4c17c8c1311d9bd2292266f1ec1ccfdd73bed91"
+          }
+        }
+      },
+      "parserAndGuestFocusedRustTests": {
+        "passed": 71,
+        "failed": 0,
+        "ignored": 0,
+        "log": {
+          "path": "artifacts/audit-2026-11-16/pin-fixture-rust-tests.log",
+          "sha256": "ada58dc0c27f43b93e8c9121269fe91a3c645e1319a162fed80a81f0fe639671"
+        }
+      },
+      "proofBoundary": "本条目只记录 pin、fixture、真实 host 向量与 NeoVM 合约验证；最终候选的终端批次与递归 Gateway 证明由打包后的 WSL2 门禁单独留证，不提前声称通过。"
+    }
+  },
+  "b1ForcedQueueClosure20261117": {
+    "recordedDate": "2026-11-17",
+    "status": "local-code-and-protocol-fix-verified-release-gates-open",
+    "historicalEvidencePreserved": true,
+    "mainnetReady": false,
+    "cleanReleaseCandidate": false,
+    "baseCommit": "318b2931c47a5e4554536d7a11be2a1969000e04",
+    "worktreeDirtyAtVerification": true,
+    "protocol": {
+      "commitmentHeaderBytes": 321,
+      "publicInputHashOffset": 284,
+      "historicalV1PublicInputBytes": 352,
+      "v2PublicInputBytes": 384,
+      "forcedQueueBindingOffset": 352,
+      "maxForcedInclusionsPerBatch": 256,
+      "emptyRule": "startNonce=0 且 count=0",
+      "rpcMethods": ["submitBatchV2", "submitAndFinalizeBatchV2"],
+      "closure": "RollupHub 从已验证的真实 queue-head storage entry 独立重算 binding；Rust 验证前导位置、canonical Merkle path、连续 nonce 和 txHash。V1 非零 forced count 拒绝。"
+    },
+    "pins": {
+      "batchElfSha256": "786c5c54f4cdc4973ffe758c396c172fd1e83164869b5fc38746b0414539875e",
+      "batchVkeyHex": "008e89f1d4ee95f6d7b7a5b35fbc872e31a96a43d6cfa6b53e0ed1da868329a8",
+      "gatewayElfSha256": "eccc1234940b9460cce07d81e8a0f14667ce589570c5c78852118ecc97ff1e90",
+      "gatewayVkeyHex": "00e675b187495f38275f21c6849569f568e94acce8485a5d3083d275ed6dee20"
+    },
+    "artifacts": {
+      "nativeExecutorSha256": "cfcdf502b495f8707e7ff66c89db5c8de5a05fe51a70ca422c85a54737321db0",
+      "sp1NefSha256": "74338991466f333ed4462f3f31f4ba2fc04e891c529d34f19fb8dc29710db8b0",
+      "sp1ManifestSha256": "b051cb9d9316639e2bc060e94fb95c7735f5eb404391299790d4e75093d45279",
+      "rollupHubNefSha256": "d3008eea576dbc1a3018ad0a821196858ada54641618bdcdaf71f07a56bc5e25",
+      "rollupHubManifestSha256": "8ab2087d7dec18a6a442a18e2c044044f01d10507477b1c5e0a3d74f392b217b",
+      "positiveVectorJsonSha256": "99233c41b7a7bc1adfa33ea4bd11c621663a1da59e656fa56670f813b1294d3b",
+      "positiveProofSha256": "11c1418ae20d723175816acab0e90d72f09d8e8a24bd2f10b644a207b70c7450"
+    },
+    "dotnetFinal": {
+      "projectCount": 38,
+      "passed": 2991,
+      "failed": 0,
+      "skipped": 3,
+      "total": 2994,
+      "logPath": "artifacts/b1-forced-queue-2026-11-17/test-solution-final-after-cli-test-fix.log",
+      "logSha256": "b2c26b07aeb09fd4c4e2bfeb66493077b9d3eba7b625b2507fc2db718e796848"
+    },
+    "rustSp1FivePackages": {
+      "passed": 136,
+      "failed": 0,
+      "ignored": 3,
+      "logPath": "artifacts/b1-forced-queue-2026-11-17/test-rust-sp1-all-final.log",
+      "logSha256": "2c2ded6d136e763e32484cedb5b653a686fb07bdbb663804ddeef5b6a2d635c0",
+      "initialFailure": "native_executor_cli 测试仍以 V1 求期望 public-input hash；改用 authoritative V2 encoder 后聚焦 2/2 与五包全量复跑通过。",
+      "initialFailureLogPath": "artifacts/b1-forced-queue-2026-11-17/test-rust-sp1-all-initial-failure.log",
+      "initialFailureLogSha256": "8464e48c466a445df46479013a891a335a7e375e307c1483ea271fb78c15a1ea"
+    },
+    "realProofGates": {
+      "committedVector": {
+        "passed": 1,
+        "failed": 0,
+        "logPath": "artifacts/b1-forced-queue-2026-11-17/test-groth16-release-vector.log"
+      },
+      "terminal": {
+        "passed": 2,
+        "failed": 0,
+        "executed": ["prove_and_verify_real_zk_proof", "verify_rejects_mismatched_public_input_hash"],
+        "durationSeconds": 2598.49,
+        "logPath": "artifacts/b1-forced-queue-2026-11-17/test-host-real-proof.log",
+        "logSha256": "e85f2bc4a7149e6d6d5bfa007b88dd47ee84f8fa01feb4d83cb5f9138edf455e"
+      },
+      "gatewayRecursive": {
+        "passed": 1,
+        "failed": 0,
+        "executed": ["proves_and_host_verifies_real_recursive_gateway_groth16"],
+        "durationSeconds": 4927.21,
+        "logPath": "artifacts/b1-forced-queue-2026-11-17/test-gateway-real-recursive-proof.log",
+        "logSha256": "bd8dae77fab67a4951e1f2a433caef3bdb62ff3d626a1feae91d5b7358e7884f"
+      }
+    },
+    "formal": {
+      "selfTestsPassed": 91,
+      "selfTestsFailed": 0,
+      "boundary": "formal-self-tests-rereviewed-sequential.log 尾部旧 batch-length 检查失败；修正后由 formal-batch-length-rereviewed.log 单独通过。混合日志不是一次完全成功的命令。"
+    },
+    "ciRunUrl": null,
+    "liveDeploymentEvidence": null,
+    "independentAuditEvidence": null,
+    "boundary": "仅关闭当前工作区已识别的 B-1 实现缺口；G-1～G-8 及其他开放项不因此关闭。本地真实证明不替代精确候选 commit 的正式 CI workspace release、终端、Gateway 与 RISC-V freshness 发布门禁。"
+  },
+  "nativeArtifacts": [
+    {
+      "path": "target/release/neo-zkvm-executor.exe",
+      "configuration": "Release",
+      "sizeBytes": 984064,
+      "sha256": "d46c8e4a0e28cdbed0b1639aa9ac131494ca4c3ff75d63105b78af2f03b91fa2"
+    },
+    {
+      "path": "external/neo-riscv-vm/target/release/neo_riscv_host.dll",
+      "configuration": "Release",
+      "sizeBytes": 1369600,
+      "sha256": "490d1561fe62ea865bf35d199f1059e07c9faa2df344447b06564f32b7dcf486"
+    }
+  ],
+  "notCovered": [
+    "正式 CI 中精确候选 commit 的真实 SP1 终端批次、Gateway 递归与 RISC-V freshness 发布门禁；本地 WSL2 结果不替代该门禁。",
+    "PolkaVM validity prover。",
+    "Neo.CLI、dBFT、钱包签名、有资金交易及公网或生产节点。",
+    "Rust、TypeScript、Python 实时 SDK 与四语言实时发布门禁。",
+    "生产 DA、密钥治理、迁移、备份恢复与应急演练。",
+    "精确候选 commit 的独立安全审计、干净环境构建和负责人签核。"
+  ]
+}

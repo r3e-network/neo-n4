@@ -276,7 +276,7 @@ internal sealed class L2SettlementProductionComposition : IDisposable
                 throw new InvalidOperationException(
                     "settlement submission target differs from the configured RollupHub");
             ArgumentException.ThrowIfNullOrWhiteSpace(method);
-            if (method is not ("submitBatch" or "submitAndFinalizeBatch"))
+            if (method is not ("submitBatchV2" or "submitAndFinalizeBatchV2"))
                 throw new InvalidOperationException(
                     $"unsupported RollupHub settlement method '{method}'");
             ArgumentNullException.ThrowIfNull(commitmentBytes);

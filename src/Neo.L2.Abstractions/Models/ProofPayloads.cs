@@ -53,10 +53,16 @@ public sealed record PublicInputs
 
     /// <summary>
     /// Contiguous forced-inclusion entries consumed by this batch. Forwarded to
-    /// <c>RollupHub.submitBatch</c> / <c>submitAndFinalizeBatch</c> as the consume count,
-    /// and always appended (u32 LE) to the 352-byte public-input hash preimage.
+    /// <c>RollupHub.submitBatchV2</c> / <c>submitAndFinalizeBatchV2</c> as the consume count,
+    /// and always appended (u32 LE) at offset 348 of the public-input preimage.
     /// </summary>
     public uint ForcedInclusionCount { get; init; }
+
+    /// <summary>
+    /// Hash256 binding of the exact contiguous queue nonces and transaction hashes consumed.
+    /// Null is reserved for the historical 352-byte V1 decoder; production must provide V2.
+    /// </summary>
+    public required UInt256? ForcedQueueBinding { get; init; }
 }
 
 /// <summary>

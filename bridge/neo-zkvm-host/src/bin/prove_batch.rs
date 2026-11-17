@@ -656,20 +656,22 @@ fn publish_gateway_sidecar(
             "terminal and compressed proofs committed different public-input hashes".into(),
         );
     }
-    let sidecar = neo_zkvm_gateway_guest::encode_child_sidecar(
-        recursive.chain_id,
-        recursive.batch_number,
-        &recursive.public_input_hash,
-        &recursive.l1_message_hash,
-        &recursive.block_context_hash,
-        recursive.forced_inclusion_count,
-        &recursive.proof_bytes,
-    )
-    .map_err(|error| format!("encode recursive child sidecar: {error}"))?;
+    let child = neo_zkvm_gateway_guest::RecursiveChildSidecar {
+        chain_id: recursive.chain_id,
+        batch_number: recursive.batch_number,
+        public_input_hash: recursive.public_input_hash,
+        l1_message_hash: recursive.l1_message_hash,
+        block_context_hash: recursive.block_context_hash,
+        forced_inclusion_count: recursive.forced_inclusion_count,
+        forced_queue_binding: recursive.forced_queue_binding,
+        proof_bytes: recursive.proof_bytes,
+    };
+    let sidecar = neo_zkvm_gateway_guest::encode_child_sidecar(&child)
+        .map_err(|error| format!("encode recursive child sidecar: {error}"))?;
     let filename = neo_zkvm_gateway_guest::canonical_child_sidecar_filename(
-        recursive.chain_id,
-        recursive.batch_number,
-        &recursive.public_input_hash,
+        child.chain_id,
+        child.batch_number,
+        &child.public_input_hash,
     );
     publish_exact_atomic(&directory.join(filename), &sidecar)
 }
@@ -1216,7 +1218,7 @@ fn recover_or_clean_existing_proof(
 fn expected_public_input_hash(request_bytes: &[u8]) -> Result<[u8; 32], String> {
     let artifact = neo_execution_core::parse_proof_witness_artifact(request_bytes)
         .map_err(|error| format!("parse proof witness artifact: {error}"))?;
-    Ok(neo_execution_core::hash_public_inputs_with_forced(
+    Ok(neo_execution_core::hash_public_inputs_v2(
         artifact.public_inputs.chain_id,
         artifact.public_inputs.batch_number,
         artifact.public_inputs.first_block,
@@ -1232,6 +1234,7 @@ fn expected_public_input_hash(request_bytes: &[u8]) -> Result<[u8; 32], String> 
         &artifact.public_inputs.da_commitment,
         &artifact.public_inputs.block_context_hash,
         artifact.public_inputs.forced_inclusion_count,
+        &artifact.public_inputs.forced_queue_binding,
     ))
 }
 

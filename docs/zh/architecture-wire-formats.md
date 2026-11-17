@@ -10,7 +10,7 @@
 
 1. [为什么需要规范线协议格式?](#1-为什么需要规范线协议格式)
 2. [`L2BatchCommitment` —— 已封装批次(321 + N 字节)](#2-l2batchcommitment--已封装批次321--n-字节)
-3. [`PublicInputs` —— 证明 public input 承诺(332 字节)](#3-publicinputs--证明-public-input-承诺332-字节)
+3. [`PublicInputs` —— 证明 public input 承诺(384 字节)](#3-publicinputs--证明-public-input-承诺384-字节)
 4. [`L2ChainConfig` —— 注册表存储的链 config(91 字节)](#4-l2chainconfig--注册表存储的链-config91-字节)
 5. [`ExternalCrossChainMessage` —— 外链桥(102 + N 字节)](#5-externalcrosschainmessage--外链桥102--n-字节)
 6. [`DepositPayload` —— L1→L2 桥(44 + amountLen 字节)](#6-depositpayload--l1l2-桥44--amountlen-字节)
@@ -55,25 +55,26 @@ NeoHub `SettlementManager` 读取的线协议格式。每个封装好的 L2 批�
 
 ---
 
-## 3. `PublicInputs` —— 证明 public input 承诺(332 字节)
+## 3. `PublicInputs` —— 证明 public input 承诺(384 字节)
 
-证明者把这些字节作为证明的 public input 承诺起来。L1 验证器从链上承诺字段重算这个
-哈希,与证明声称的 public-input 比对。不一致 → 拒绝。
+当前 V2 字节是证明者的公开语句。L1 验证器从 commitment、调用方提供的消息／上下文哈希，
+以及合约 storage 中的强制包含队列重算 Hash256，再与证明声称的 public input 比对。
+不一致 → 拒绝。
 
-源码:同上文件,`PublicInputs` 段。
+源码：[`PublicInputsSerializer.cs`](../../src/Neo.L2.Abstractions/Models/PublicInputsSerializer.cs)。
 
 <p align="center">
-  <img src="../figures/architecture/byte-layout-publicinputs.svg" alt="PublicInputs 字节布局:12 字段共 332 字节(定长;无变长后缀)。与 L2BatchCommitment 共享 9 字段(chainId、batchNumber、preStateRoot、postStateRoot、txRoot、receiptRoot、withdrawalRoot、l2ToL1MessageRoot、l2ToL2MessageRoot、daCommitment),但多 2 个 PublicInputs 专有字段(偏移 236 的 l1MessageHash 和偏移 300 的 blockContextHash,带星标)—— 这是证明者承诺的内容,取代 L2BatchCommitment 的 firstBlock+lastBlock" width="900">
+  <img src="../figures/architecture/byte-layout-publicinputs.svg" alt="PublicInputs V2 字节布局：16 个字段共 384 字节，定长。firstBlock 与 lastBlock 位于偏移 12 和 20，forcedInclusionCount 位于 348，forcedQueueBinding 位于 352。L1 从连续 head nonce 与存储的交易哈希独立重建队列绑定" width="900">
 </p>
 
-**为什么有两套不同布局?**
-`L2BatchCommitment` 在面向公开字段里携带 `firstBlock` + `lastBlock`(块区间);
-`PublicInputs` 改成携带 `l1MessageHash` + `blockContextHash`。块区间是给 L1 消费方
-的元数据;消息+上下文哈希是证明者真正承诺的内容。两者共享同一 chainId +
-batchNumber + 7 个相同的根哈希;L1 上的 publicInputHash 把它们绑在一起。
+**两套布局的关系。** V2 与 batch commitment 绑定同一链、批次号、块区间、状态根、
+交易／收据根、消息根和 DA commitment，并额外包含 `l1MessageHash`、`blockContextHash`、
+`forcedInclusionCount` 与 `forcedQueueBinding`。commitment 只在偏移 284 保存其 32 字节
+`publicInputHash`。
 
-12 个字段 ×(主要是)32 字节的哈希让此格式即使从非 Rust / 非 C# 实现也容易逐字节
-验证(对索引器、区块浏览器、报警工具有用)。
+16 个字段都使用固定整数宽度；Hash256（双 SHA-256）覆盖恰好 384 字节。历史 V1 域仍为
+352 字节，不含队列身份。非空强制队列消费必须使用 `submitBatchV2` 或
+`submitAndFinalizeBatchV2`；V1 会拒绝。
 
 ---
 

@@ -37,7 +37,7 @@ internal static class TemplateCatalog
             Name: "rollup",
             // proofType=Zk, not Optimistic: VerifierRegistry is keyed by proof type and the production
             // bundle registers only the Zk route before locking the registry one-way, so an Optimistic
-            // commitment faults in submitBatch with "no verifier for proof type" (the OptimisticVerifier
+            // commitment faults in submitBatchV2 with "no verifier for proof type" (the OptimisticVerifier
             // doc.md §3.2 lists is unimplemented). Zk under an Optimistic label over-delivers, which is
             // exactly what SettlementManager.IsProofTypeCompatible accepts.
             ChainMode: "L2RollupMode", DaMode: "NeoFS", ProofType: "Zk",

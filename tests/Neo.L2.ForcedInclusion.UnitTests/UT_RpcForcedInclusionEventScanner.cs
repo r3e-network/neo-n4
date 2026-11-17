@@ -126,7 +126,7 @@ public class UT_RpcForcedInclusionEventScanner
         var consumed = false;
         stub.Register((method, _, _) => method switch
         {
-            "getEntry" => StubRpcHandler.ByteArrayBase64(entry),
+            "getForcedInclusion" => StubRpcHandler.ByteArrayBase64(entry),
             "isConsumed" => StubRpcHandler.Boolean(consumed),
             _ => null,
         });
@@ -174,30 +174,55 @@ public class UT_RpcForcedInclusionEventScanner
     }
 
     [TestMethod]
-    public async Task Scan_ConsolidatedRollupHubEvent_FailsClosedWithoutAdvancingCursor()
+    public async Task Scan_ConsolidatedRollupHubEvent_DiscoversNonceZeroAndAdvancesCursor()
     {
         using var store = new InMemoryKeyValueStore();
         var (rpc, stub) = BuildRpc();
         using var _ = rpc;
-        var incompatible = true;
         stub.RegisterRpc((method, parameters) => method switch
         {
             "getblockcount" => new JNumber(12),
+            "getblockhash" => new JString(Block10Hash.ToString()),
             "getblock" => Block(),
-            "getapplicationlog" => incompatible ? ConsolidatedApplicationLog(ContractHash) : ApplicationLog(ChainId, 7, ContractHash),
+            "getapplicationlog" => ConsolidatedApplicationLog(ContractHash),
             _ => null,
         });
         using var scanner = new RpcForcedInclusionEventScanner(
             rpc, ContractHash, ChainId, store, startHeight: 10, finalityDepth: 1);
 
-        var error = await Assert.ThrowsExactlyAsync<InvalidDataException>(async () =>
-            await scanner.ScanAsync(_ => Assert.Fail("incompatible event exposed a nonce")));
-        StringAssert.Contains(error.Message, "ForcedTransactionEnqueued");
-        Assert.AreEqual(0, scanner.LoadTrackedNonces().Count);
-        incompatible = false;
         var observed = new List<ulong>();
         Assert.AreEqual(1, await scanner.ScanAsync(observed.Add));
-        CollectionAssert.AreEqual(new ulong[] { 7 }, observed);
+        CollectionAssert.AreEqual(new ulong[] { 0 }, observed);
+        CollectionAssert.AreEqual(new ulong[] { 0 }, scanner.LoadTrackedNonces().ToArray());
+        Assert.AreEqual(0, await scanner.ScanAsync(_ => Assert.Fail("cursor replayed a committed event")));
+    }
+
+    [TestMethod]
+    public async Task Scan_MalformedConsolidatedPayload_FailsClosedWithoutAdvancingCursor()
+    {
+        using var store = new InMemoryKeyValueStore();
+        var (rpc, stub) = BuildRpc();
+        using var _ = rpc;
+        var malformed = true;
+        stub.RegisterRpc((method, parameters) => method switch
+        {
+            "getblockcount" => new JNumber(12),
+            "getblock" => Block(),
+            "getapplicationlog" => malformed
+                ? ApplicationLog(ChainId, 0, ContractHash, "ForcedTransactionEnqueued", fieldCount: 3)
+                : ConsolidatedApplicationLog(ContractHash),
+            _ => null,
+        });
+        using var scanner = new RpcForcedInclusionEventScanner(
+            rpc, ContractHash, ChainId, store, startHeight: 10, finalityDepth: 1);
+
+        await Assert.ThrowsExactlyAsync<InvalidDataException>(async () =>
+            await scanner.ScanAsync(_ => Assert.Fail("malformed event exposed a nonce")));
+        Assert.AreEqual(0, scanner.LoadTrackedNonces().Count);
+        malformed = false;
+        var observed = new List<ulong>();
+        Assert.AreEqual(1, await scanner.ScanAsync(observed.Add));
+        CollectionAssert.AreEqual(new ulong[] { 0 }, observed);
         Assert.AreEqual(2, stub.RpcCaptured.Count(call => call.Method == "getblock"));
     }
 
@@ -222,20 +247,12 @@ public class UT_RpcForcedInclusionEventScanner
 
     private static JObject ConsolidatedApplicationLog(UInt160 eventContract)
     {
-        var log = ApplicationLog(ChainId, 0, eventContract);
-        var execution = (JObject)((JArray)log["executions"]!)[0]!;
-        var notification = (JObject)((JArray)execution["notifications"]!)[0]!;
-        notification["eventname"] = "ForcedTransactionEnqueued";
-        notification["state"] = new JObject
-        {
-            ["type"] = "Array",
-            ["value"] = new JArray
-            {
-                Integer(ChainId), Integer(0UL),
-                new JObject { ["type"] = "ByteString", ["value"] = Convert.ToBase64String(TransactionHash.GetSpan()) },
-            },
-        };
-        return log;
+        return ApplicationLog(
+            ChainId,
+            0,
+            eventContract,
+            "ForcedTransactionEnqueued",
+            sender: UInt160.Parse("0x" + new string('1', 40)));
     }
 
     private static (JsonRpcClient Rpc, StubRpcHandler Stub) BuildRpc()
@@ -280,35 +297,54 @@ public class UT_RpcForcedInclusionEventScanner
         },
     };
 
-    private static JObject ApplicationLog(uint chainId, ulong nonce, UInt160 eventContract) => new()
+    private static JObject ApplicationLog(
+        uint chainId,
+        ulong nonce,
+        UInt160 eventContract,
+        string eventName = "ForcedTxEnqueued",
+        int fieldCount = 4,
+        UInt160? sender = null)
     {
-        ["executions"] = new JArray
+        var fields = new JArray
         {
+            Integer(chainId),
+            Integer(nonce),
             new JObject
             {
-                ["vmstate"] = "HALT",
-                ["notifications"] = new JArray
+                ["type"] = "ByteString",
+                ["value"] = sender is null ? "" : Convert.ToBase64String(sender.GetSpan()),
+            },
+            new JObject
+            {
+                ["type"] = "ByteString",
+                ["value"] = sender is null ? "" : Convert.ToBase64String(TransactionHash.GetSpan()),
+            },
+        };
+        while (fields.Count > fieldCount) fields.RemoveAt(fields.Count - 1);
+        return new JObject
+        {
+            ["executions"] = new JArray
+            {
+                new JObject
                 {
-                    new JObject
+                    ["vmstate"] = "HALT",
+                    ["notifications"] = new JArray
                     {
-                        ["contract"] = eventContract.ToString(),
-                        ["eventname"] = "ForcedTxEnqueued",
-                        ["state"] = new JObject
+                        new JObject
                         {
-                            ["type"] = "Array",
-                            ["value"] = new JArray
+                            ["contract"] = eventContract.ToString(),
+                            ["eventname"] = eventName,
+                            ["state"] = new JObject
                             {
-                                Integer(chainId),
-                                Integer(nonce),
-                                new JObject { ["type"] = "ByteString", ["value"] = "" },
-                                new JObject { ["type"] = "ByteString", ["value"] = "" },
+                                ["type"] = "Array",
+                                ["value"] = fields,
                             },
                         },
                     },
                 },
             },
-        },
-    };
+        };
+    }
 
     private static JObject Integer<T>(T value) where T : IFormattable => new()
     {

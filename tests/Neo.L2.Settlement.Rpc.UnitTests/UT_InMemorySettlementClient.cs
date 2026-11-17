@@ -40,6 +40,7 @@ public class UT_InMemorySettlementClient
     private static PublicInputs SamplePublicInputs() => new()
     {
         ChainId = 1001,
+        ForcedQueueBinding = ForcedQueueBinding.Compute(1001, 0, []),
         BatchNumber = 1,
         FirstBlock = 10,
         LastBlock = 12,

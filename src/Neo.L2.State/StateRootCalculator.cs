@@ -67,10 +67,7 @@ public static class StateRootCalculator
     }
 
     /// <summary>
-    /// Compute the canonical hash that gets put into <see cref="L2BatchCommitment.PublicInputHash"/>.
-    /// </summary>
-    /// <summary>
-    /// Encode the canonical 352-byte public-input preimage.
+    /// Encode the canonical 384-byte V2 public-input preimage.
     /// </summary>
     /// <remarks>
     /// <para>
@@ -83,50 +80,15 @@ public static class StateRootCalculator
     /// "mirror as oracle" pattern the 2026-10-21 audit flagged.
     /// </para>
     /// <para>
-    /// Layout (352 bytes, little-endian):
+    /// Layout (384 bytes, little-endian):
     /// <c>chainId(4) ‖ batchNumber(8) ‖ firstBlock(8) ‖ lastBlock(8)
-    /// ‖ 10×32 roots ‖ forcedInclusionCount(4)</c>
+    /// ‖ 10×32 roots ‖ forcedInclusionCount(4) ‖ forcedQueueBinding(32)</c>
     /// </para>
     /// </remarks>
-    public static byte[] EncodePublicInputs(PublicInputs inputs)
-    {
-        ArgumentNullException.ThrowIfNull(inputs);
-        // Defense-in-depth: all 10 root fields are UInt256 (reference type) — null in
-        // any one would crash inside WriteRoot's GetSpan(). Same iter-154/155 pattern.
-        ArgumentNullException.ThrowIfNull(inputs.PreStateRoot);
-        ArgumentNullException.ThrowIfNull(inputs.PostStateRoot);
-        ArgumentNullException.ThrowIfNull(inputs.TxRoot);
-        ArgumentNullException.ThrowIfNull(inputs.ReceiptRoot);
-        ArgumentNullException.ThrowIfNull(inputs.WithdrawalRoot);
-        ArgumentNullException.ThrowIfNull(inputs.L2ToL1MessageRoot);
-        ArgumentNullException.ThrowIfNull(inputs.L2ToL2MessageRoot);
-        ArgumentNullException.ThrowIfNull(inputs.L1MessageHash);
-        ArgumentNullException.ThrowIfNull(inputs.DACommitment);
-        ArgumentNullException.ThrowIfNull(inputs.BlockContextHash);
-        // Use the canonical encoding from BatchSerializer-equivalent layout (352 bytes).
-        var buffer = new byte[4 + 8 + 8 + 8 + 10 * 32 + 4];
-        var pos = 0;
-        BinaryPrimitives.WriteUInt32LittleEndian(buffer.AsSpan(pos, 4), inputs.ChainId); pos += 4;
-        BinaryPrimitives.WriteUInt64LittleEndian(buffer.AsSpan(pos, 8), inputs.BatchNumber); pos += 8;
-        BinaryPrimitives.WriteUInt64LittleEndian(buffer.AsSpan(pos, 8), inputs.FirstBlock); pos += 8;
-        BinaryPrimitives.WriteUInt64LittleEndian(buffer.AsSpan(pos, 8), inputs.LastBlock); pos += 8;
+    public static byte[] EncodePublicInputs(PublicInputs inputs) =>
+        PublicInputsSerializer.Encode(inputs);
 
-        WriteRoot(buffer, ref pos, inputs.PreStateRoot);
-        WriteRoot(buffer, ref pos, inputs.PostStateRoot);
-        WriteRoot(buffer, ref pos, inputs.TxRoot);
-        WriteRoot(buffer, ref pos, inputs.ReceiptRoot);
-        WriteRoot(buffer, ref pos, inputs.WithdrawalRoot);
-        WriteRoot(buffer, ref pos, inputs.L2ToL1MessageRoot);
-        WriteRoot(buffer, ref pos, inputs.L2ToL2MessageRoot);
-        WriteRoot(buffer, ref pos, inputs.L1MessageHash);
-        WriteRoot(buffer, ref pos, inputs.DACommitment);
-        WriteRoot(buffer, ref pos, inputs.BlockContextHash);
-        BinaryPrimitives.WriteUInt32LittleEndian(buffer.AsSpan(pos, 4), inputs.ForcedInclusionCount); pos += 4;
-
-        return buffer;
-    }
-
-    /// <summary>Hash of the canonical 352-byte public-input preimage.</summary>
+    /// <summary>Hash of the canonical 384-byte V2 public-input preimage.</summary>
     public static UInt256 HashPublicInputs(PublicInputs inputs) =>
         new(Crypto.Hash256(EncodePublicInputs(inputs)));
 

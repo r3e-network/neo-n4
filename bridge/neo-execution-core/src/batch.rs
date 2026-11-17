@@ -5,8 +5,9 @@ use alloc::{
 
 use crate::{
     hashing::{
-        events_hash, hash_block_context, hash_l1_messages, hash_public_inputs_with_forced, hash256,
-        keyed_state_root_from_map, merkle_root, receipt_hash, storage_delta_hash,
+        events_hash, forced_queue_binding, hash_block_context, hash_l1_messages,
+        hash_public_inputs_v2, hash256, keyed_state_root_from_map, merkle_root, receipt_hash,
+        storage_delta_hash,
     },
     native::{apply_l1_inbox_v1, derive_outbound_roots_v1},
     transaction::parse_transaction,
@@ -99,6 +100,7 @@ fn validate_forced_inclusions(
             "forced-inclusion count exceeds the batch transaction count",
         ));
     }
+    forced_queue_binding(payload.chain_id, proofs)?;
     let transaction_hashes: Vec<UInt256> = transactions.iter().map(|tx| tx.hash).collect();
     let mut nonces = BTreeSet::new();
     for (index, proof) in proofs.iter().enumerate() {
@@ -291,8 +293,9 @@ where
         block_context_hash: hash_block_context(&payload.block_context),
         forced_inclusion_count: u32::try_from(payload.forced_inclusions.len())
             .map_err(|_| ExecutionError::Invalid("forced-inclusion count exceeds u32"))?,
+        forced_queue_binding: forced_queue_binding(payload.chain_id, &payload.forced_inclusions)?,
     };
-    let public_input_hash = hash_public_inputs_with_forced(
+    let public_input_hash = hash_public_inputs_v2(
         public_inputs.chain_id,
         public_inputs.batch_number,
         public_inputs.first_block,
@@ -308,6 +311,7 @@ where
         &public_inputs.da_commitment,
         &public_inputs.block_context_hash,
         public_inputs.forced_inclusion_count,
+        &public_inputs.forced_queue_binding,
     );
     Ok(ComputedBatchState {
         batch: ComputedBatch {

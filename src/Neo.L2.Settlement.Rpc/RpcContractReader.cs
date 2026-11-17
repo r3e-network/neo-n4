@@ -45,8 +45,8 @@ public static class RpcContractReader
 
     /// <summary>
     /// Call a Neo N3 contract read method via <c>invokefunction</c> and return the top
-    /// stack item. Throws <see cref="InvalidOperationException"/> if the VM faults or
-    /// the stack is empty.
+    /// stack item. Throws <see cref="RpcContractReadException"/> with the VM fault details,
+    /// or <see cref="InvalidOperationException"/> for malformed responses and empty stacks.
     /// </summary>
     /// <param name="rpc">L1 JSON-RPC client.</param>
     /// <param name="contractHash">Deployed contract script hash.</param>
@@ -72,7 +72,14 @@ public static class RpcContractReader
             throw new InvalidOperationException($"invokefunction({method}) returned non-object");
         var state = obj["state"]?.AsString();
         if (state != "HALT")
-            throw new InvalidOperationException($"{method} faulted: state={state}");
+        {
+            throw new RpcContractReadException(
+                contractHash,
+                method,
+                args.Length,
+                state,
+                obj["exception"]?.AsString());
+        }
         if (obj["stack"] is not JArray stack || stack.Count == 0)
             throw new InvalidOperationException($"{method} returned empty stack");
         return stack[0];
@@ -163,4 +170,49 @@ public static class RpcContractReader
         if (bytes.Length != 32) throw new InvalidOperationException($"expected 32 bytes, got {bytes.Length}");
         return new UInt256(bytes);
     }
+}
+
+
+/// <summary>
+/// Describes a Neo VM failure returned by an <c>invokefunction</c> read call.
+/// </summary>
+/// <remarks>
+/// See doc.md §10 and §14.1. Callers can distinguish the canonical missing-method
+/// response used for ABI compatibility from contract execution failures that must propagate.
+/// </remarks>
+public sealed class RpcContractReadException : InvalidOperationException
+{
+    private readonly string _missingMethodMessage;
+
+    internal RpcContractReadException(
+        UInt160 contractHash,
+        string method,
+        int parameterCount,
+        string? vmState,
+        string? faultMessage)
+        : base($"{method} faulted: state={vmState ?? "<null>"}, exception={faultMessage ?? "<none>"}")
+    {
+        ArgumentNullException.ThrowIfNull(contractHash);
+        ContractMethod = method;
+        VmState = vmState;
+        FaultMessage = faultMessage;
+        _missingMethodMessage =
+            $"Method \"{method}\" with {parameterCount} parameter(s) doesn't exist in the contract {contractHash}.";
+    }
+
+    /// <summary>Contract method whose invocation failed.</summary>
+    public string ContractMethod { get; }
+
+    /// <summary>Neo VM state returned by the RPC server.</summary>
+    public string? VmState { get; }
+
+    /// <summary>Server-provided VM fault message, if present.</summary>
+    public string? FaultMessage { get; }
+
+    /// <summary>
+    /// True only for Neo core's exact missing-method fault for this contract, method, and arity.
+    /// </summary>
+    public bool IsMissingMethod
+        => string.Equals(VmState, "FAULT", StringComparison.Ordinal)
+            && string.Equals(FaultMessage?.Trim(), _missingMethodMessage, StringComparison.Ordinal);
 }

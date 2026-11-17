@@ -143,7 +143,7 @@ pub fn prove(request_bytes: &[u8]) -> Result<ProofResult, String> {
 pub fn prove_compressed(request_bytes: &[u8]) -> Result<RecursiveChildProofResult, String> {
     let artifact = neo_execution_core::parse_proof_witness_artifact(request_bytes)
         .map_err(|error| format!("parse proof witness artifact: {error}"))?;
-    let expected_public_input_hash = neo_execution_core::hash_public_inputs_with_forced(
+    let expected_public_input_hash = neo_execution_core::hash_public_inputs_v2(
         artifact.public_inputs.chain_id,
         artifact.public_inputs.batch_number,
         artifact.public_inputs.first_block,
@@ -159,6 +159,7 @@ pub fn prove_compressed(request_bytes: &[u8]) -> Result<RecursiveChildProofResul
         &artifact.public_inputs.da_commitment,
         &artifact.public_inputs.block_context_hash,
         artifact.public_inputs.forced_inclusion_count,
+        &artifact.public_inputs.forced_queue_binding,
     );
 
     let prover = ProverClient::builder().cpu().build();
@@ -205,6 +206,7 @@ pub fn prove_compressed(request_bytes: &[u8]) -> Result<RecursiveChildProofResul
         l1_message_hash: artifact.public_inputs.l1_message_hash,
         block_context_hash: artifact.public_inputs.block_context_hash,
         forced_inclusion_count: artifact.public_inputs.forced_inclusion_count,
+        forced_queue_binding: artifact.public_inputs.forced_queue_binding,
         proof_bytes,
     })
 }

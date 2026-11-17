@@ -94,6 +94,64 @@ public class UT_GatewayOutbox
         return plugin;
     }
 
+    private static GatewayPublicationCheckpoint Publication(L2BatchCommitment constituent)
+    {
+        var aggregator = new BinaryTreeAggregator(new MerklePathRoundProver());
+        aggregator.Submit(constituent);
+        var commitment = aggregator.Aggregate()
+            ?? throw new InvalidOperationException("test aggregate was not created");
+        return new GatewayPublicationCheckpoint
+        {
+            BatchEpoch = 77,
+            Commitment = commitment,
+            Binding = GatewayProofBindingSerializer.Create(
+                MessageRouter,
+                ReplayDomain,
+                77,
+                commitment,
+                1,
+                VerificationKey),
+            Proof = ReadOnlyMemory<byte>.Empty,
+            State = GatewayOutboxState.Proving,
+            RetryCount = 0,
+            StartedAtUnixMilliseconds = 1,
+        };
+    }
+
+    [TestMethod]
+    public void SavePublication_MissingConstituent_DoesNotPersistInvalidCheckpoint()
+    {
+        using var outbox = new PersistentGatewayOutbox(
+            new InMemoryKeyValueStore(),
+            ownsStore: true);
+        var checkpoint = Publication(Batch(1001, 7));
+
+        Assert.ThrowsExactly<InvalidDataException>(() => outbox.SavePublication(checkpoint));
+
+        var recovery = outbox.Recover();
+        Assert.IsNull(recovery.Publication);
+        Assert.AreEqual(0, recovery.Sealed.Count);
+    }
+
+    [TestMethod]
+    public void SavePublication_ConflictingConstituent_PreservesOriginalSealedItem()
+    {
+        using var outbox = new PersistentGatewayOutbox(
+            new InMemoryKeyValueStore(),
+            ownsStore: true);
+        var original = Batch(1001, 7);
+        var checkpoint = Publication(original);
+        var conflicting = original with { Proof = new byte[] { 0x32 } };
+        outbox.Enqueue(conflicting);
+
+        Assert.ThrowsExactly<InvalidDataException>(() => outbox.SavePublication(checkpoint));
+
+        var recovery = outbox.Recover();
+        Assert.IsNull(recovery.Publication);
+        Assert.AreEqual(1, recovery.Sealed.Count);
+        Assert.AreEqual(conflicting, recovery.Sealed[0]);
+    }
+
     [TestMethod]
     public void Enqueue_IsKeyedIdempotentAndRejectsConflictingReuse()
     {

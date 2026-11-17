@@ -1,0 +1,158 @@
+# 中文版本：Neo N4 发布就绪缺口清单
+
+> 对应原始报告：[docs/audit/release-readiness-gaps-2026-11-16.md](../../audit/release-readiness-gaps-2026-11-16.md)
+> 原始报告本身即为中文；本文件完整同步其内容与结论。原始报告发生变更时，本文件必须同步更新。
+> 本清单记录 2026-11-16 当前工作区的时点证据，不代表后续修订已经完成独立审计或生产验收。
+
+- 日期：2026-11-16
+- 基线：`master` @ `318b2931c47a5e4554536d7a11be2a1969000e04` + 未提交工作区修改
+- 范围：系统设计、架构规范与真实实现审计；RocksDB、强制包含、RPC ABI、真实 RPC、交易解析、原生执行器、Gateway outbox 的修复及本地验收
+- 发布流程权威清单：[`release-readiness-checklist.md`](../release-readiness-checklist.md)
+- 当前阶段状态权威来源：[`IMPLEMENTATION_STATUS.md`](../../../IMPLEMENTATION_STATUS.md)
+
+本清单是当前工作区的时点证据，不是独立安全审计报告，也不是主网发布批准。
+
+## 1. 结论与判定口径
+
+**当前不能判定为主网就绪。** B-1 的 384-byte V2 队列身份绑定已完成本地代码／协议修复和列明验证，但未部署，也未在冻结候选 commit 上通过正式 CI 或独立审计。最终完整 .NET 解决方案实测 **2991 通过、0 失败、3 项条件跳过（2994）**，3 项均为实时 SDK 验收；SP1 五包完整非 ignored Rust 回归 **136 通过、0 失败、3 ignored**。三个 ignored 项另行实际执行：终端证明与错误 public-input 拒绝 **2/2**、Gateway 递归证明 **1/1** 通过。本地结果不替代精确修订部署、四语言实时 SDK、正式 CI 发布门禁、运维演练和独立审计证据。
+
+`IMPLEMENTATION_STATUS.md` 当前仍把所有阶段的 `Current-revision deployment evidence` 与 `Production-ready` 标为 ❌。2026 年 7 月的历史测试网证据仅适用于其记录的修订与场景，不能自动转移到当前工作区。
+
+以下 B 项记录已确认的代码／协议风险与生产边界；G 项是发布证据缺口，不表示存在同等级的代码漏洞。
+
+## 2. 本次验收基线
+
+| 项目 | 当前记录 |
+| --- | --- |
+| 主仓库 | `318b2931c47a5e4554536d7a11be2a1969000e04`，另有未提交修改 |
+| `external/neo` | `0a362a2bc7f3375c8f944c8bc4cf2d19edfff2d5` |
+| `external/neo-riscv-vm` | `6d3420cf650469728f54a2627f4df93156ca5051` |
+| `external/neo-vm-rs` | `afc2de3401d437613b881f3482d052e59ebfb2ec`；存在本轮之前已有的内容修改 |
+| 原生执行器 | Windows release 构建；测试使用当前工作区源码，不是已批准的发布工件 |
+| 节点范围 | 进程内 `NeoSystem`、官方 Kestrel `RpcServer`、真实 NeoVM、内存链 |
+| 未覆盖节点范围 | 完整 Neo.CLI、钱包签名、dBFT 共识、有资金交易、公网或生产节点 |
+
+本轮原生测试二进制 SHA-256 如下。它们只标识本次实际执行的文件，不构成发布 pin 的批准：
+
+| 工件 | SHA-256 |
+| --- | --- |
+| `target/release/neo-zkvm-executor.exe` | `cfcdf502b495f8707e7ff66c89db5c8de5a05fe51a70ca422c85a54737321db0` |
+| `external/neo-riscv-vm/target/release/neo_riscv_host.dll` | `490d1561fe62ea865bf35d199f1059e07c9faa2df344447b06564f32b7dcf486` |
+
+## 3. 已取得的本地证据
+
+- [x] **RocksDB 原生 checkpoint 与安全恢复。** 备份拒绝缺少 `CURRENT`／`MANIFEST-*` 的源目录，避免把新空库误报为有效备份；备份校验精确 checkpoint，恢复验证解包数据库、保留无关节点文件，并在安装或最终校验失败时回滚。`Neo.L2.Persistence.UnitTests` **80/80**、`Neo.Stack.Cli.UnitTests` **217/217** 通过。运维限制见 [`persistence.md`](../persistence.md)。
+- [x] **RPC 旧 ABI 精确回退。** 只有 Neo core 的精确缺方法响应才回退；其他 VM 故障、消费状态故障及畸形响应不再被折叠成“消息不存在”。`Neo.L2.Messaging.UnitTests` **69/69**、`Neo.L2.Settlement.Rpc.UnitTests` **96/96** 通过。
+- [x] **真实 RPC 新旧 ABI 验收。** 真实 SharedBridge NEF/manifest 覆盖新 ABI；带真实 manifest 的最小 NeoVM 合约覆盖旧 ABI 和故障路径。新增进程隔离宿主用 N3 `Neo.SmartContract.Testing 3.10.1` 部署真实 RollupHub NEF，父测试以 N4 生产 RPC 客户端读取 nonce 0；两种 Neo core 不混在同一进程。`Neo.L2.IntegrationTests` **65/65** 通过。
+- [x] **强制包含交易身份与队列一致性。** 修正 canonical tx ID、完整交易／P-256 点校验、提交者 witness、nonce 0 RPC、回滚标记与手工 Consume 顺序。真实 VM **381/381**，Neo 核心共享向量 **3/3**，Rust 共享向量 **2/2**；9 个共享向量覆盖合法重复 scope 项、真实非法曲线点、嵌套深度、截断和主动严格的非最短 varint 差异。
+- [x] **规范安全取舍已记录。** `doc.md` §15.4 现明确“任何人可记录逾期报告，只有 owner/governance 可授权暂停”，避免任意报告者造成链停摆；手工 Consume 归属到证明批次以便回滚。公开和内部交易上限统一为 Neo core 的 **102400 字节**；NeoVM 更小的可比较对象限制仍可能先拒绝输入。
+- [x] **RISC-V 原生执行路径。** 构建真实 `neo_riscv_host.dll`，原 10 项 RealNative 跳过测试全部执行通过；项目总计 **34/34**。
+- [x] **RISC-V freshness 工具链兼容。** 实测发现 `polkatool 0.32.0` 输出的字符串 `target-pointer-width` 与固定 `nightly-2026-08-28` 的数值目标规格不兼容；生成脚本现做精确规范化。WSL2 重建通过，重新生成的 `guest.polkavm` 与固定 blob 一致，SHA-256 为 `c350ee017776ca87133eb91df455b0fe293e609d008aceca73f5121e42e42916`。临时副本的 CRLF→LF 处理和最初失败日志均保留；正式 CI 仍未执行。
+- [x] **SP1 host-native 执行边界。** 构建真实 `neo-zkvm-executor.exe`，原跳过的 C#→Rust 进程边界测试执行通过；`Neo.L2.Executor.UnitTests` 总计 **125/125**。
+- [x] **SP1／Gateway 派生工件同步。** 当前 V2 队列绑定迁移已实际重建并刷新全部 ELF／VK pin、canonical witness、验证器 NEF／C# 测试工件和正例 Groth16 向量。批次 ELF SHA-256 为 `786c5c54f4cdc4973ffe758c396c172fd1e83164869b5fc38746b0414539875e`，VK 为 `008e89f1d4ee95f6d7b7a5b35fbc872e31a96a43d6cfa6b53e0ed1da868329a8`；Gateway ELF SHA-256 为 `eccc1234940b9460cce07d81e8a0f14667ce589570c5c78852118ecc97ff1e90`，VK 为 `00e675b187495f38275f21c6849569f568e94acce8485a5d3083d275ed6dee20`。SP1 NEF（2940 bytes）SHA-256 为 `74338991466f333ed4462f3f31f4ba2fc04e891c529d34f19fb8dc29710db8b0`，RollupHub NEF（29639 bytes）为 `d3008eea576dbc1a3018ad0a821196858ada54641618bdcdaf71f07a56bc5e25`。真实 host committed-vector **1/1**、完整 SP1 合约单元测试 **11/11** 通过。
+- [x] **B-1 V2 跨层修复。** 384-byte V2 在偏移 352 追加真实队列绑定；L1 从已验证 storage entry 独立重算，生产 RPC 切换到四参数 V2 方法，V1 非零 forced count 拒绝。真实 VM 覆盖恶意 prover 的错误 queue identity、nonce／txHash、V1 非零消费和原子回滚。
+- [x] **终端与 Gateway 真实证明。** committed-vector **1/1**；终端真实证明和错误 public-input hash 拒绝 **2/2**，耗时 2598.49 秒；Gateway 递归 Groth16 证明及 host 验证 **1/1**，耗时 4927.21 秒。日志分别为 `test-groth16-release-vector.log`、`test-host-real-proof.log` 和 `test-gateway-real-recursive-proof.log`，均位于 `artifacts/b1-forced-queue-2026-11-17/`。这是本地 WSL2 证据，不替代 G-5 的正式 CI。
+- [x] **五包完整 Rust 非 ignored 回归。** `neo-execution-core`、`neo-zkvm-guest`、`neo-zkvm-host`、`neo-zkvm-gateway-guest`、`neo-zkvm-gateway-host` 合计 **136 通过／0 失败／3 ignored**；3 个 ignored 项即上述另行实际执行的真实证明门禁。首次完整运行发现 CLI 测试仍用 V1 求期望摘要，改为 authoritative V2 encoder 后聚焦 **2/2** 及全量复跑通过；失败日志保留为 `test-rust-sp1-all-initial-failure.log`。
+- [x] **Gateway outbox 写入前校验。** `SavePublication` 在写入活动检查点或变更 constituent 状态前，先检查全部已持久化 constituent 的精确 canonical bytes。缺失或冲突引用不再留下导致重启恢复失败的活动检查点；新增 2 项回归，`Neo.Plugins.L2Gateway.UnitTests` **116/116** 通过。
+- [x] **文档本地化门禁。** 补齐架构审计中文副本；专项检查 **1/1**，`Neo.Hub.Deploy.UnitTests` **103/103** 通过。
+- [x] **有限范围形式化复验。** 23 个 runner 的结果已复核，模型自测 **91/91** 通过。`formal-self-tests-rereviewed-sequential.log` 末尾附带的旧 batch-length 检查因源码锚点变化失败；更新后的 `formal-batch-length-rereviewed.log` 单独通过，因此不能把混合日志描述成一次完全成功的命令，也不能把这些有限模型当作全系统形式化证明。
+- [x] **条件化完整 .NET 回归。** 提供原生库与执行器路径后，38 个可执行测试程序集合计 **2991 通过／0 失败／3 跳过（2994）**；3 个跳过均为 .NET 实时 SDK。最终日志为 `test-solution-final-after-cli-test-fix.log`，SHA-256 为 `b2c26b07aeb09fd4c4e2bfeb66493077b9d3eba7b625b2507fc2db718e796848`。
+
+计数边界：真实 RPC 与共享向量聚焦计数均已包含在完整 .NET 的对应项目中；RISC-V 的 10 项已包含在项目 34 项中；SP1 原生执行器的 1 项已包含在执行器项目 125 项中，不得重复累加为独立总测试数。解决方案含 39 个测试类项目，其中 1 个是 SoftSeal 支持库；另有 1 个由集成测试构建的进程隔离 RPC 宿主，因此 `tests/**/*.csproj` 共 40 个。Rust 的 3 个 ignored 不计入 136 项非 ignored 通过数，其实际证明结果单独记录。
+
+## 4. 发布前必须关闭的缺口
+
+- [ ] **B-1（高严重性）：代码／协议子项已完成本地验证；精确候选发布验收保持开放。**
+  - 原缺陷是 352-byte public inputs 只绑定 count，RollupHub 按 count 推进队列而不验证 prover 选择的 nonce／txHash。现在 321-byte commitment header 与偏移 284 的 `publicInputHash` 不变，V2 扩为 384 bytes，在偏移 352 追加 `forcedQueueBinding`；历史 V1 非零 forced count 拒绝，不静默重定义旧编码。
+  - binding 为 `Hash256("neo-n4/forced-queue/v1\0" ‖ chainId u32 LE ‖ startNonce u64 LE ‖ count u32 LE ‖ 每项 nonce u64 LE + txHash 32B)`。非空集合从真实 L1 head 连续消费，每批最多 256 项；空集合仅允许 `startNonce=0、count=0`。
+  - RollupHub 从已验证 storage entry 独立重算 binding；Rust 验证前导位置、canonical Merkle path、连续 nonce 和 txHash；RPC 使用四参数 `submitBatchV2`／`submitAndFinalizeBatchV2`。恶意 queue identity、错误 nonce／txHash、V1 非零消费及回滚均有真实 VM 负向回归。
+  - 本节列明的本地 .NET、Rust、跨语言与真实证明结果已通过，但不等于已部署或正式 CI 通过。关闭发布项仍要求 G-1 的精确候选冻结与审阅、G-2 独立审计、G-3 部署演练及 G-5 的候选 commit 正式 CI 门禁。
+- [ ] **B-2（中严重性，生产 DoS 策略未验收）：** 默认 forced fee 为 0。L1 执行费、网络费和 Storage.Put gas 仍存在，不能声称交易“完全无成本”；但生产是否强制非零 fee、解析 gas 上限和大交易压力测试尚无验收证据，不能仅凭长度上限宣称 DoS 面已关闭。
+- [ ] **B-3（既有 ABI 边界）：** SharedBridge 原始消息 payload 与 RPC 预期 61-byte canonical message header 的既有不一致、目的链交付、DA 独立恢复和生产部署仍需按精确修订完成协调修复与验收，不因本轮其他 RPC 用例通过而视为关闭。
+
+- [ ] **G-1：冻结并审阅精确发布修订。**
+  - 当前证据来自 `HEAD` 加未提交工作区，且 `external/neo-vm-rs` 有既有内容修改，不能作为干净发布修订。
+  - 关闭条件：确定发布 commit、子模块 commit 和 tag；审阅全部差异；确认 lockfile、manifest 与生成工件无验证后漂移；记录可复现 NEF、manifest、VK、原生二进制哈希。
+  - 对应流程：权威清单 §1、§3。
+
+- [ ] **G-2：取得当前修订的独立安全审计与负责人签核。**
+  - 本轮是代码修复与本地验证，不是独立审计；2026-10-25 架构评审也只代表其历史时点。
+  - 关闭条件：独立安全审计覆盖精确候选修订，合约、prover、watcher/operator、安全负责人完成签核，所有阻断发现有关闭证据。
+  - 对应流程：权威清单 §6；历史边界见 [`architecture-review-2026-10-25.md`](./architecture-review-2026-10-25.md)。
+
+- [ ] **G-3：完成真实 Neo.CLI／dBFT／钱包／有资金部署演练。**
+  - 本轮真实 RPC 测试使用内存链和直接预置状态，operator CLI 的既有预检也不是并发长驻节点或有资金演练。
+  - 关闭条件：在与固定 r3e core 对齐的已审阅 Neo.CLI/DBFTPlugin 部署上，从干净状态完成部署、治理初始化、各发布 proof type 的有效批次、存取款、负向路径、重启恢复和交易哈希/状态根留证。
+  - 对应流程：权威清单 §4、§5；[`private-network-testing.md`](../private-network-testing.md)。
+
+- [ ] **G-4：通过四语言实时 SDK 门禁。**
+  - 当前 `NEO_SDK_LIVE`、N3/N4 RPC、N4 chain ID 和运营方 fixture 均未配置；完整 .NET 回归仍有 3 项实时 SDK 跳过。本轮也没有执行 Rust、TypeScript、Python 的实时套件。
+  - 关闭条件：提供与目标部署匹配的端点、chain ID 和运营方 fixture，执行 `--mode live --require-live --require-all-languages`；四种 SDK 均实际执行各自 3 项测试，保留非零 discovered/executed 计数及离线、实时 JSON 摘要。实时套件只读，不广播交易。
+  - 对应流程：[`sdk-conformance.md`](../sdk-conformance.md)；权威清单 §6。
+
+- [ ] **G-5：在精确候选修订上通过真实证明发布门禁。**
+  - 本地 SP1 终端真实证明与错误 public-input hash 拒绝 **2/2**、Gateway 递归证明及 host 验证 **1/1** 已实际执行通过；RISC-V RealNative 仍不提供 PolkaVM validity prover。上述 WSL2 结果不替代精确候选 commit 的正式 CI。
+  - 关闭条件：在发布候选 commit 上手动 dispatch `build`，使 workspace release、terminal batch proof、recursive Gateway proof 三条 `sp1-release-gates` 全部真实通过；同时要求 `riscv-guest-freshness` 通过。mock/dummy、过期 nightly 或 release dispatch 中的跳过均不能替代。
+  - 对应流程：[`testing-approach.md`](../testing-approach.md)；权威清单 §2、§6。
+
+- [ ] **G-6：关闭生产 DA、密钥治理和迁移演练证据。**
+  - 当前本地测试没有提供生产 NeoFS/L1/DAC 凭据、独立取回验证、HSM/KMS 托管证明或不可升级合约迁移演练。
+  - 关闭条件：按发布 DA profile 验证独立取回与不可用时的 fail-closed 应对；复核 owner/council 阈值、timelock、HSM/KMS；演练治理提案、暂停、SharedBridge 迁移、seal、新套件切换及资产/根对账。
+  - 对应流程：权威清单 §4、§5、§7；`IMPLEMENTATION_STATUS.md` 的 operator-supplied 边界。
+
+- [ ] **G-7：完成生产形态的备份恢复与运维应急演练。**
+  - RocksDB 单元和 CLI 测试已经覆盖安全恢复算法，但不等于真实节点布局下的停机、恢复、重启和告警演练。
+  - 关闭条件：在隔离的已审阅节点副本上演练 checkpoint、归档、恢复、回滚、节点重启和状态对账；确认无关节点文件保留，并记录恢复时间、日志和负责人签核。
+  - 对应流程：[`persistence.md`](../persistence.md)、[`INCIDENT_RESPONSE.md`](../INCIDENT_RESPONSE.md)；权威清单 §5、§7。
+
+- [ ] **G-8：复核历史测试网的 SharedBridge 治理重定向。**
+  - `IMPLEMENTATION_STATUS.md` 记录链 `20260716` 的配置仍指向 legacy SharedBridge，需要治理 retarget 或新链注册；本轮未进行实时链上复核。
+  - 关闭条件：若复用该链，完成指向 fixed SharedBridge 的治理 retarget 并留存 HALT、readback 和存取款 smoke；若注册新链，则记录新链精确部署与配置证据，不能沿用旧链结论。
+  - 对应来源：`IMPLEMENTATION_STATUS.md` 的 Public testnet evidence 和未关闭 operator gates。
+
+## 5. 非阻塞工程改进
+
+- [x] **提供可重复的 Windows 原生验收入口。** 新增 `scripts/ci/verify_riscv_zkvm_local.ps1`，自动定位 Cargo／.NET、构建原生库、复制 RISC-V DLL 并设置测试环境变量，退出时恢复调用者环境，成功时输出工件 SHA-256。本机实测 RISC-V **34/34**、执行边界 **15/15**、proving seams **51/51**、SP1 settlement **8/8**，`PATH` 与两个原生测试变量的恢复检查通过。该入口不替代真实证明、实时节点或 CI 发布门禁。
+- [x] **定位并复核本机的强制 NuGet 还原。** .NET SDK `10.0.115` 的异常堆栈位于 `NuGetEnvironment.GetFolderPath` → `XPlatMachineWideSetting`；当前宿主进程没有继承 `ProgramData`、`ProgramFiles` 等机器级目录变量，旧 MSBuild 工作节点又复用了该环境，不是项目包引用缺失。仅给新命令补变量仍会命中旧节点；本机可用以下 PowerShell 命令只修复当前进程环境、清理旧节点并执行默认并行强制还原：
+  ```powershell
+  $env:ProgramData = 'C:\ProgramData'
+  $env:ProgramFiles = 'C:\Program Files'
+  $env:ProgramW6432 = $env:ProgramFiles
+  dotnet build-server shutdown
+  dotnet restore Neo.L2.sln --force -p:NuGetAudit=false --nologo
+  ```
+  上述完整解决方案命令已实测通过，未使用 `-m:1`，也未修改 `external/neo`、`global.json`、CI 或 NuGet 配置。该结论只覆盖本机当前源码与现有缓存；固定发布修订仍需在干净机器或容器上独立完成依赖还原，不能把 Windows 原生验收入口的 `--no-restore` 当作干净安装验证。
+- [x] **保留机器可读的分阶段验收摘要。** [`release-readiness-evidence-2026-11-16.json`](../../audit/release-readiness-evidence-2026-11-16.json) 的原 `verification` 对象保留早期历史边界；新增 `b1ForcedQueueClosure20261117` 记录最终 .NET **2991 通过／0 失败／3 跳过（2994）**、Rust 五包 **136 通过／0 失败／3 ignored**、终端 **2/2** 与 Gateway **1/1** 真实证明、当前工件 pin 及日志 SHA-256。CI run URL、实时部署证据和独立审计证据仍为 `null`；该摘要不把本地工作区或提交提升为正式候选 CI 通过或发布批准。
+- [x] **固定早期工作区时点的内容基线。** 新增 [`release-candidate-content-manifest-2026-11-16.json`](../../audit/release-candidate-content-manifest-2026-11-16.json)，记录主仓库每个变更／新增文件的 SHA-256、所有子模块的精确 commit、dirty 子模块文件清单及聚合 `contentSetSha256`，用于发现验证后的内容漂移。这是早期 63 文件时点清单，不是当前最终候选清单，本轮未刷新；该基线未创建 commit 或 tag；`external/neo-vm-rs` 的既有 dirty 内容只盘点、未审阅，`cleanReleaseCandidate` 保持 `false`。
+
+## 6. 不能从当前结果推出的结论
+
+1. **0 失败不等于所有测试都执行。** 当前完整 .NET 回归仍有 3 项实时 SDK 条件跳过。
+2. **真实 RPC 不等于完整节点部署。** 本轮没有验证 Neo.CLI、钱包、共识、资金或公网环境。
+3. **原生执行不等于有效性证明，本地证明也不等于发布门禁。** 34/34 与 125/125 只证明原生边界；本地 SP1 终端 **2/2** 与 Gateway 递归 **1/1** 已实际执行并通过，但不能据此推出精确候选正式 CI、PolkaVM validity prover 或生产部署验收已通过。
+4. **历史测试网不等于当前修订部署。** 旧部署记录必须按精确 commit、合约哈希和治理配置重新核对。
+5. **本地通过不等于生产就绪。** 独立审计、实时 SDK、精确候选正式证明 CI、DA、密钥、迁移、运维和发布签核仍有独立关闭条件。
+
+## 7. 建议关闭顺序
+
+1. 冻结发布候选修订，审阅当前工作区及子模块差异，生成可复现工件清单。
+2. 在精确候选 commit 上运行真实 SP1/Gateway 证明、RISC-V guest freshness 和完整 CI 发布矩阵。
+3. 部署真实 N3/N4 候选环境，完成 Neo.CLI/dBFT/有资金演练与四语言实时 SDK 门禁。
+4. 完成 DA、密钥治理、迁移、备份恢复和应急演练，再提交独立审计与各负责人签核。
+
+## 8. 本轮关键复验命令
+
+在 Windows PowerShell 的仓库根目录，运行以下入口复验本机原生路径；默认使用 Release 配置。工具不在 `PATH` 时，可用 `-CargoPath`、`-DotnetPath` 显式指定。脚本自动复制 DLL 和设置测试环境变量，退出时恢复调用者的 `PATH` 及两个原生测试变量：
+
+```powershell
+.\scripts\ci\verify_riscv_zkvm_local.ps1
+```
+
+该入口运行聚焦原生门禁，不生成真实 SP1／Gateway 证明，也不替代完整解决方案回归或发布 CI。
+
+真实 RPC 聚焦验收不需要上述原生环境变量：
+
+```powershell
+dotnet test tests/Neo.L2.IntegrationTests/Neo.L2.IntegrationTests.csproj `
+  --filter 'FullyQualifiedName~UT_RpcMessageRouter_RealNode'
+```

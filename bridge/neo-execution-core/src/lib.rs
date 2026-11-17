@@ -4,7 +4,7 @@ extern crate alloc;
 
 mod batch;
 /// Canonical hashing primitives (transaction ids, state roots, Merkle roots, the
-/// 352-byte public-input preimage).
+/// 384-byte V2 public-input preimage).
 ///
 /// Public so the SP1 Gateway guest can use the AUTHORITATIVE implementation as
 /// the oracle in its cross-crate test: a guest that validated its own public-input
@@ -25,11 +25,13 @@ pub use batch::{
 };
 pub use hashing::{
     CONTRACT_BINDING_HASH_DOMAIN, CONTRACT_BINDING_KEY_PREFIX, EVENTS_HASH_DOMAIN,
-    STACK_STATE_MAGIC, STORAGE_DELTA_HASH_DOMAIN, contract_binding_hash, contract_binding_key,
-    encode_receipt, encode_stack_state, events_hash, hash_block_context, hash_l1_message,
-    hash_l1_messages, hash_public_inputs, hash_public_inputs_with_forced, hash160, hash256,
-    inventory_hash, keyed_state_root, keyed_state_root_from_map, merkle_root, normalize_signed_le,
-    receipt_hash, state_leaf_hash, storage_delta_hash,
+    FORCED_QUEUE_BINDING_DOMAIN, MAX_FORCED_INCLUSIONS_PER_BATCH, STACK_STATE_MAGIC,
+    STORAGE_DELTA_HASH_DOMAIN, contract_binding_hash, contract_binding_key, encode_receipt,
+    encode_stack_state, events_hash, forced_queue_binding, hash_block_context, hash_l1_message,
+    hash_l1_messages, hash_public_inputs, hash_public_inputs_v1, hash_public_inputs_v2,
+    hash_public_inputs_with_forced, hash160, hash256, inventory_hash, keyed_state_root,
+    keyed_state_root_from_map, merkle_root, normalize_signed_le, receipt_hash, state_leaf_hash,
+    storage_delta_hash,
 };
 pub use native::{
     NativeCallContextV1, NativeTransitionV1, apply_l1_inbox_v1, bridged_nep17_hash,

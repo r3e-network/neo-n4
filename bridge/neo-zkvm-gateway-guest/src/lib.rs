@@ -15,18 +15,14 @@ pub const MAX_CONSTITUENTS: usize = 4096;
 pub const MAX_REQUEST_BYTES: usize = 64 * 1024 * 1024;
 pub const MAX_BATCH_PROOF_BYTES: usize = 1024 * 1024;
 pub const MAX_CHILD_SIDECAR_BYTES: usize = 512 * 1024 * 1024;
-/// Size of the canonical public-input preimage: 4 + 8 + 8 + 8 + 10×32 + 4.
-///
-/// The trailing 4 bytes are `forced_inclusion_count`. This is the authoritative domain
-/// size — it must match `neo_execution_core::hashing::hash_public_inputs_with_forced`.
-pub const PUBLIC_INPUTS_BYTES: usize = 4 + 8 + 8 + 8 + 10 * 32 + 4;
+/// Size of the canonical V2 public-input preimage: V1 352 bytes + queue binding (32).
+pub const PUBLIC_INPUTS_BYTES: usize = 4 + 8 + 8 + 8 + 10 * 32 + 4 + 32;
 
 /// Per-batch public-input fields that the 321-byte commitment cannot carry.
-///
-/// Layout: `l1MessageHash(32) ‖ blockContextHash(32) ‖ forcedInclusionCount(4 LE)`.
-pub const PUBLIC_INPUT_SUPPLEMENT_BYTES: usize = 32 + 32 + 4;
-pub const CHILD_SIDECAR_HEADER_BYTES: usize = 8 + 4 + 8 + 32 + 32 + 32 + 4 + 4;
-pub const CHILD_SIDECAR_MAGIC: &[u8; 8] = b"NEO4GCS2";
+/// Layout: l1MessageHash ‖ blockContextHash ‖ count(u32 LE) ‖ forcedQueueBinding.
+pub const PUBLIC_INPUT_SUPPLEMENT_BYTES: usize = 32 + 32 + 4 + 32;
+pub const CHILD_SIDECAR_HEADER_BYTES: usize = 8 + 4 + 8 + 32 + 32 + 32 + 4 + 32 + 4;
+pub const CHILD_SIDECAR_MAGIC: &[u8; 8] = b"NEO4GCS3";
 pub const CHILD_SIDECAR_SUFFIX: &str = ".sp1-recursive-child.bin";
 pub const SP1_PROOF_SYSTEM: u8 = 1;
 pub const RECURSIVE_BACKEND_ID: u8 = 0xc2;
@@ -103,11 +99,10 @@ pub struct RecursiveChildSidecar {
     pub public_input_hash: [u8; 32],
     pub l1_message_hash: [u8; 32],
     pub block_context_hash: [u8; 32],
-    /// `forced_inclusion_count` (u32 LE) — the trailing field of the canonical 352-byte
-    /// public-input preimage. The Gateway guest rebuilds that preimage to re-derive the
-    /// public-input hash, so the count MUST travel with the sidecar: without it the
-    /// reconstruction is one field short and every real batch is rejected.
+    /// Number of contiguous forced-inclusion queue entries proven by the child.
     pub forced_inclusion_count: u32,
+    /// Exact queue identity in the V2 public inputs at offset 352.
+    pub forced_queue_binding: [u8; 32],
     pub proof_bytes: Vec<u8>,
 }
 
@@ -222,11 +217,8 @@ pub fn validate_public_input_supplements(
         if supplement.len() != PUBLIC_INPUT_SUPPLEMENT_BYTES {
             return Err(GatewayError::InvalidPublicInputSupplement);
         }
-        // The canonical public-input preimage is a FIXED 352-byte domain
-        // (4 + 8 + 8 + 8 + 10×32 + 4), whose trailing 4 bytes are
-        // `forced_inclusion_count`. Rebuilding it with a 348-byte buffer silently drops
-        // that field, so the re-derived hash could never equal the batch's
-        // public_input_hash and every real batch was rejected.
+        // The V2 preimage carries both forced count and exact queue identity. The proof's
+        // public value pins the reconstructed bytes to the commitment before aggregation.
         let mut public_inputs = [0u8; PUBLIC_INPUTS_BYTES];
         public_inputs[..4].copy_from_slice(&batch.chain_id.to_le_bytes());
         public_inputs[4..12].copy_from_slice(&batch.batch_number.to_le_bytes());
@@ -236,12 +228,8 @@ pub fn validate_public_input_supplements(
         public_inputs[252..284].copy_from_slice(&supplement[..32]);
         public_inputs[284..316].copy_from_slice(&batch.canonical_bytes[252..284]);
         public_inputs[316..348].copy_from_slice(&supplement[32..64]);
-        // `forced_inclusion_count` (348..352) travels in the supplement — the 321-byte
-        // commitment has no room for it, and the supplement is exactly the channel for
-        // public-input fields the commitment cannot carry. Its value is pinned
-        // cryptographically: the rebuilt preimage must hash to the commitment's
-        // `public_input_hash`, so a wrong count cannot be substituted silently.
         public_inputs[348..352].copy_from_slice(&supplement[64..68]);
+        public_inputs[352..384].copy_from_slice(&supplement[68..100]);
         if hash256(&public_inputs) != batch.public_input_hash {
             return Err(GatewayError::PublicInputHashMismatch);
         }
@@ -261,32 +249,25 @@ pub fn canonical_child_sidecar_filename(
     )
 }
 
-pub fn encode_child_sidecar(
-    chain_id: u32,
-    batch_number: u64,
-    public_input_hash: &[u8; 32],
-    l1_message_hash: &[u8; 32],
-    block_context_hash: &[u8; 32],
-    forced_inclusion_count: u32,
-    proof_bytes: &[u8],
-) -> Result<Vec<u8>, GatewayError> {
-    if proof_bytes.is_empty()
-        || proof_bytes.len() > MAX_CHILD_SIDECAR_BYTES - CHILD_SIDECAR_HEADER_BYTES
+pub fn encode_child_sidecar(child: &RecursiveChildSidecar) -> Result<Vec<u8>, GatewayError> {
+    if child.proof_bytes.is_empty()
+        || child.proof_bytes.len() > MAX_CHILD_SIDECAR_BYTES - CHILD_SIDECAR_HEADER_BYTES
     {
         return Err(GatewayError::InvalidChildSidecar);
     }
     let proof_len =
-        u32::try_from(proof_bytes.len()).map_err(|_| GatewayError::InvalidChildSidecar)?;
-    let mut encoded = Vec::with_capacity(CHILD_SIDECAR_HEADER_BYTES + proof_bytes.len());
+        u32::try_from(child.proof_bytes.len()).map_err(|_| GatewayError::InvalidChildSidecar)?;
+    let mut encoded = Vec::with_capacity(CHILD_SIDECAR_HEADER_BYTES + child.proof_bytes.len());
     encoded.extend_from_slice(CHILD_SIDECAR_MAGIC);
-    encoded.extend_from_slice(&chain_id.to_le_bytes());
-    encoded.extend_from_slice(&batch_number.to_le_bytes());
-    encoded.extend_from_slice(public_input_hash);
-    encoded.extend_from_slice(l1_message_hash);
-    encoded.extend_from_slice(block_context_hash);
-    encoded.extend_from_slice(&forced_inclusion_count.to_le_bytes());
+    encoded.extend_from_slice(&child.chain_id.to_le_bytes());
+    encoded.extend_from_slice(&child.batch_number.to_le_bytes());
+    encoded.extend_from_slice(&child.public_input_hash);
+    encoded.extend_from_slice(&child.l1_message_hash);
+    encoded.extend_from_slice(&child.block_context_hash);
+    encoded.extend_from_slice(&child.forced_inclusion_count.to_le_bytes());
+    encoded.extend_from_slice(&child.forced_queue_binding);
     encoded.extend_from_slice(&proof_len.to_le_bytes());
-    encoded.extend_from_slice(proof_bytes);
+    encoded.extend_from_slice(&child.proof_bytes);
     Ok(encoded)
 }
 
@@ -308,6 +289,7 @@ pub fn parse_child_sidecar(input: &[u8]) -> Result<RecursiveChildSidecar, Gatewa
         l1_message_hash: input[52..84].try_into().unwrap(),
         block_context_hash: input[84..116].try_into().unwrap(),
         forced_inclusion_count: read_u32(input, 116)?,
+        forced_queue_binding: input[120..152].try_into().unwrap(),
         proof_bytes: input[CHILD_SIDECAR_HEADER_BYTES..].to_vec(),
     })
 }
@@ -731,8 +713,8 @@ mod tests {
         let mut encoded = commitment(1, 7, 0x41, 0x00);
         let mut supplement = vec![0x91; PUBLIC_INPUT_SUPPLEMENT_BYTES];
         supplement[32..64].fill(0xa1);
-        // `forced_inclusion_count` — the trailing field of the 352-byte preimage.
         supplement[64..68].copy_from_slice(&7u32.to_le_bytes());
+        supplement[68..100].fill(0xb2);
         let mut public_inputs = [0u8; PUBLIC_INPUTS_BYTES];
         public_inputs[..4].copy_from_slice(&1u32.to_le_bytes());
         public_inputs[4..12].copy_from_slice(&7u64.to_le_bytes());
@@ -743,6 +725,7 @@ mod tests {
         public_inputs[284..316].copy_from_slice(&encoded[252..284]);
         public_inputs[316..348].copy_from_slice(&supplement[32..64]);
         public_inputs[348..352].copy_from_slice(&supplement[64..68]);
+        public_inputs[352..384].copy_from_slice(&supplement[68..100]);
         encoded[284..316].copy_from_slice(&hash256(&public_inputs));
 
         let parsed = parse_request(&request(&[encoded.clone()])).unwrap();
@@ -764,27 +747,29 @@ mod tests {
             Err(GatewayError::PublicInputHashMismatch)
         );
 
+        let mut wrong_binding = supplement.clone();
+        wrong_binding[68] ^= 1;
+        assert_eq!(
+            validate_public_input_supplements(&parsed, &[wrong_binding]),
+            Err(GatewayError::PublicInputHashMismatch)
+        );
+
         encoded[220] ^= 1;
         let tampered_commitment = parse_request(&request(&[encoded])).unwrap();
         let mut correct_supplement = vec![0x91; PUBLIC_INPUT_SUPPLEMENT_BYTES];
         correct_supplement[32..64].fill(0xa1);
         correct_supplement[64..68].copy_from_slice(&7u32.to_le_bytes());
+        correct_supplement[68..100].fill(0xb2);
         assert_eq!(
             validate_public_input_supplements(&tampered_commitment, &[correct_supplement]),
             Err(GatewayError::PublicInputHashMismatch)
         );
     }
 
-    /// Cross-crate regression test: the Gateway guest's public-input reconstruction MUST
-    /// agree with the authoritative `neo_execution_core::hashing::hash_public_inputs_with_forced`.
-    ///
-    /// The pre-fix defect was invisible to the guest's own unit tests because they rebuilt
-    /// the preimage with the SAME (wrong) 348-byte layout and compared against it — an
-    /// implementation validating itself. This test uses the authoritative implementation as
-    /// the oracle instead, so a layout divergence on either side is caught.
+    /// Cross-crate regression test against the authoritative execution-core V2 encoder.
     #[test]
     fn public_input_reconstruction_matches_authoritative_execution_core() {
-        use neo_execution_core::hashing::hash_public_inputs_with_forced;
+        use neo_execution_core::hashing::hash_public_inputs_v2;
 
         let chain_id = 4242u32;
         let batch_number = 99u64;
@@ -796,7 +781,8 @@ mod tests {
         supplement[64..68].copy_from_slice(&forced_inclusion_count.to_le_bytes());
 
         // Build the commitment's public-input hash with the AUTHORITATIVE implementation.
-        let authoritative = hash_public_inputs_with_forced(
+        supplement[68..100].fill(0xb2);
+        let authoritative = hash_public_inputs_v2(
             chain_id,
             batch_number,
             u64::from_le_bytes(encoded[12..20].try_into().unwrap()),
@@ -812,6 +798,7 @@ mod tests {
             &bytes32(&encoded[252..284]),
             &bytes32(&supplement[32..64]),
             forced_inclusion_count,
+            &bytes32(&supplement[68..100]),
         );
         encoded[284..316].copy_from_slice(&authoritative);
 
@@ -828,15 +815,16 @@ mod tests {
 
     #[test]
     fn child_sidecar_round_trip_is_strict_and_tuple_bound() {
-        let encoded = encode_child_sidecar(
-            7,
-            42,
-            &[0x51; 32],
-            &[0x61; 32],
-            &[0x71; 32],
-            5,
-            &[1, 2, 3, 4],
-        )
+        let encoded = encode_child_sidecar(&RecursiveChildSidecar {
+            chain_id: 7,
+            batch_number: 42,
+            public_input_hash: [0x51; 32],
+            l1_message_hash: [0x61; 32],
+            block_context_hash: [0x71; 32],
+            forced_inclusion_count: 5,
+            forced_queue_binding: [0x81; 32],
+            proof_bytes: vec![1, 2, 3, 4],
+        })
         .unwrap();
         let decoded = parse_child_sidecar(&encoded).unwrap();
         assert_eq!(decoded.chain_id, 7);
@@ -845,6 +833,7 @@ mod tests {
         assert_eq!(decoded.l1_message_hash, [0x61; 32]);
         assert_eq!(decoded.block_context_hash, [0x71; 32]);
         assert_eq!(decoded.forced_inclusion_count, 5);
+        assert_eq!(decoded.forced_queue_binding, [0x81; 32]);
         assert_eq!(decoded.proof_bytes, [1, 2, 3, 4]);
         assert_eq!(
             canonical_child_sidecar_filename(7, 42, &[0xab; 32]),

@@ -2403,6 +2403,7 @@ version = "0.1.0"
 dependencies = [
  "bincode",
  "hex",
+ "indexmap 1.9.3",
  "libc",
  "neo-execution-core",
  "neo-zkvm-gateway-guest",
@@ -2437,6 +2438,7 @@ version = "0.1.0"
 dependencies = [
  "bincode",
  "hex",
+ "indexmap 1.9.3",
  "libc",
  "neo-execution-core",
  "neo-zkvm-gateway-guest",

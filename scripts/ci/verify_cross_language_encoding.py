@@ -9,8 +9,8 @@ oracle:
     on-chain `NeoHub.SharedBridge.ComputeWithdrawalLeafHash` layout, so EVERY L2→L1
     withdrawal failed on-chain;
   * the Gateway guest's public-input preimage — the guest rebuilt a 348-byte buffer
-    while the authoritative domain is 352 bytes, so the recursive Gateway proof could
-    never be generated.
+    while the then-authoritative V1 domain was 352 bytes, so the recursive Gateway proof could
+    never be generated. The current V2 domain is 384 bytes and also binds exact queue identities.
 
 Both defects were invisible to the unit tests because the "expected" value was derived
 from the same code under test. This gate closes that class of defect: it asserts the
@@ -19,9 +19,9 @@ here — never re-derived from either implementation.
 
 Checks performed:
 
-  1. The canonical public-input preimage is exactly 352 bytes and its field offsets
+  1. The canonical V2 public-input preimage is exactly 384 bytes and its field offsets
      match the documented layout (C# `StateRootCalculator` / `BatchSerializer` and
-     Rust `hashing::hash_public_inputs_with_forced`).
+     Rust `hashing::hash_public_inputs_v2`). The historical V1 domain remains 352 bytes.
   2. The canonical commitment is exactly 321 bytes with the documented field offsets
      (C# `BatchSerializer` / Rust `wire::commitment`).
   3. The withdrawal leaf preimage matches the ON-CHAIN layout — 118 bytes for the
@@ -78,9 +78,10 @@ def u64(value: int) -> bytes:
     return value.to_bytes(8, "little")
 
 
-# ─────────────────────────── 1. public-input layout (352 bytes) ───────────────────────────
+# ─────────────────────────── 1. public-input layout (384-byte V2) ───────────────────────────
 
-PUBLIC_INPUTS_SIZE = 4 + 8 + 8 + 8 + 10 * 32 + 4
+LEGACY_PUBLIC_INPUTS_SIZE = 352
+PUBLIC_INPUTS_SIZE = LEGACY_PUBLIC_INPUTS_SIZE + 32
 PUBLIC_INPUTS_OFFSETS = {
     "chain_id": (0, 4),
     "batch_number": (4, 8),
@@ -97,15 +98,15 @@ PUBLIC_INPUTS_OFFSETS = {
     "da_commitment": (284, 32),
     "block_context_hash": (316, 32),
     "forced_inclusion_count": (348, 4),
+    "forced_queue_binding": (352, 32),
 }
 
 
 def gate_public_inputs_layout() -> None:
     check(
-        PUBLIC_INPUTS_SIZE == 352,
-        f"canonical public-input preimage must be 352 bytes, computed {PUBLIC_INPUTS_SIZE}",
+        PUBLIC_INPUTS_SIZE == 384,
+        f"canonical V2 public-input preimage must be 384 bytes, computed {PUBLIC_INPUTS_SIZE}",
     )
-    # The offsets must tile the buffer exactly, with no gap and no overlap.
     cursor = 0
     for name, (offset, size) in PUBLIC_INPUTS_OFFSETS.items():
         check(
@@ -118,16 +119,19 @@ def gate_public_inputs_layout() -> None:
         f"public-input layout must end at {PUBLIC_INPUTS_SIZE}, ends at {cursor}",
     )
 
-    # The C# and Rust sides must both declare the same size.
     cs = (ROOT / "src" / "Neo.L2.State" / "StateRootCalculator.cs").read_text(encoding="utf-8")
     check(
-        "352" in cs,
-        "StateRootCalculator.cs must reference the 352-byte public-input domain",
+        "384-byte V2" in cs,
+        "StateRootCalculator.cs must reference the 384-byte V2 public-input domain",
     )
     rust = (ROOT / "bridge" / "neo-execution-core" / "src" / "hashing.rs").read_text(encoding="utf-8")
     check(
-        "with_capacity(352)" in rust,
-        "neo-execution-core hashing.rs must allocate the 352-byte public-input domain",
+        "with_capacity(384)" in rust,
+        "neo-execution-core hashing.rs must allocate the 384-byte V2 public-input domain",
+    )
+    check(
+        "bytes.truncate(352)" in rust and "hash_public_inputs_v1" in rust,
+        "the historical 352-byte V1 hash must remain an explicitly separate legacy function",
     )
     guest = (ROOT / "bridge" / "neo-zkvm-gateway-guest" / "src" / "lib.rs").read_text(
         encoding="utf-8"
@@ -138,9 +142,52 @@ def gate_public_inputs_layout() -> None:
     )
     check(
         "[0u8; 348]" not in guest and "public_inputs = [0u8; 348]" not in guest,
-        "the Gateway guest still declares a 348-byte public-input buffer — that is the "
-        "pre-fix defect (the canonical domain is 352 bytes)",
+        "the Gateway guest still declares a 348-byte public-input buffer",
     )
+
+
+def gate_forced_queue_vectors() -> None:
+    """Independently rebuild the exact queue identities in the shared third-language vectors."""
+    fields = {}
+    for line in (ROOT / "tests" / "Shared" / "canonical_encoding_vectors.hex").read_text(
+        encoding="utf-8"
+    ).splitlines():
+        if line.strip() and not line.lstrip().startswith("#"):
+            key, value = line.split("=", 1)
+            fields[key.strip()] = value.strip()
+
+    domain = b"neo-n4/forced-queue/v1\0"
+    chain_id = int(fields["chain_id"])
+    tx_hashes = bytes.fromhex(fields["forced_queue_tx_hashes"])
+    start = int(fields["forced_queue_start_nonce"])
+    check(len(tx_hashes) == 96, "the shared forced-queue vector must carry three 32-byte txHashes")
+
+    empty_preimage = domain + u32(chain_id) + u64(0) + u32(0)
+    forced_preimage = domain + u32(chain_id) + u64(start) + u32(3)
+    for index in range(3):
+        forced_preimage += u64(start + index) + tx_hashes[index * 32:(index + 1) * 32]
+    check(
+        hash256(empty_preimage).hex() == fields["forced_queue_binding"],
+        "the empty forced-queue binding does not match its canonical preimage",
+    )
+    check(
+        hash256(forced_preimage).hex() == fields["forced_queue_binding_with_forced"],
+        "the non-empty forced-queue binding does not match nonces 7/8/9 and their txHashes",
+    )
+
+    public_inputs = bytes.fromhex(fields["public_inputs"])
+    forced_inputs = bytes.fromhex(fields["public_inputs_with_forced"])
+    check(len(public_inputs) == 384 and len(forced_inputs) == 384,
+          "both current public-input vectors must use the 384-byte V2 domain")
+    check(public_inputs[352:] == hash256(empty_preimage),
+          "the empty V2 public-input vector carries the wrong queue binding")
+    check(forced_inputs[352:] == hash256(forced_preimage),
+          "the non-empty V2 public-input vector carries the wrong queue binding")
+    check(hash256(public_inputs).hex() == fields["public_input_hash"],
+          "the shared commitment digest must cover all 384 V2 public-input bytes")
+    commitment = bytes.fromhex(fields["commitment"])
+    check(commitment[284:316] == hash256(public_inputs),
+          "commitment offset 284 must carry the V2 public-input digest")
 
 
 # ─────────────────────────── 2. commitment layout (321 bytes) ───────────────────────────
@@ -276,19 +323,16 @@ def gate_gateway_guest() -> None:
         encoding="utf-8"
     )
     check(
-        "neo_execution_core::hashing::hash_public_inputs_with_forced" in guest,
-        "the Gateway guest must have a cross-crate test that uses the authoritative "
-        "neo_execution_core public-input hash as its oracle (an implementation must "
-        "never validate against its own mirror)",
+        "neo_execution_core::hashing::hash_public_inputs_v2" in guest,
+        "the Gateway guest must use the authoritative V2 public-input hash as its oracle",
     )
     check(
-        "forced_inclusion_count" in guest,
-        "the Gateway guest must bind forced_inclusion_count into the public-input preimage",
+        "forced_inclusion_count" in guest and "forced_queue_binding" in guest,
+        "the Gateway guest must bind both the forced count and exact queue identity",
     )
     check(
-        "PUBLIC_INPUT_SUPPLEMENT_BYTES: usize = 32 + 32 + 4" in guest,
-        "the Gateway guest's public-input supplement must carry l1MessageHash, "
-        "blockContextHash AND forcedInclusionCount",
+        "PUBLIC_INPUT_SUPPLEMENT_BYTES: usize = 32 + 32 + 4 + 32" in guest,
+        "the Gateway supplement must carry l1MessageHash, blockContextHash, count and queueBinding",
     )
 
 
@@ -555,14 +599,15 @@ CROSS_LANGUAGE_SURFACES: dict[str, tuple[str, ...]] = {
     # Batch commitment header: SharedBridge/RollupHub parse it, the .NET batcher writes it,
     # and the Rust guest parses it. Offset 284 holds the public-input digest.
     "commitment": ("commitment",),
-    # Public-input preimage (352B): the signed domain. The non-zero forced-inclusion vector
-    # exists because a count that is always 0 cannot detect a count-encoding fork. The scalar
-    # fields below are the individual inputs the preimage binds, exported so the Rust lane can
-    # rebuild the preimage from named values instead of re-slicing the buffer.
+    # Current V2 public-input preimage (384B), including both empty and non-empty exact queue ranges.
     "public-inputs": (
         "public_inputs",
         "public_inputs_with_forced",
         "public_input_hash",
+        "forced_queue_binding",
+        "forced_queue_binding_with_forced",
+        "forced_queue_start_nonce",
+        "forced_queue_tx_hashes",
         "chain_id",
         "batch_number",
         "first_block",
@@ -663,6 +708,7 @@ def gate_cross_language_surface_coverage() -> None:
 def main() -> int:
     print("== cross-language canonical-encoding gate ==")
     gate_public_inputs_layout()
+    gate_forced_queue_vectors()
     gate_commitment_layout()
     gate_withdrawal_layout()
     gate_gateway_guest()

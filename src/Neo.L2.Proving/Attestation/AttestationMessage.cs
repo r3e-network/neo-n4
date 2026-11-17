@@ -19,7 +19,7 @@ namespace Neo.L2.Proving.Attestation;
 /// </para>
 /// <para>
 /// The <c>"N4ATTST1"</c> prefix domain-separates attestation signatures from the optimistic
-/// sequencer claim, which signs the 352-byte public-input preimage: no signature is valid in
+/// sequencer claim, which signs the 384-byte V2 public-input preimage: no signature is valid in
 /// both contexts even when one key serves both roles.
 /// </para>
 /// <para>

@@ -1,8 +1,9 @@
 use neo_execution_core::{
     CANONICAL_RECEIPT_V1_BYTES, CanonicalReceiptV1, ExecutionError, ForcedInclusionProof,
     StateEntry, encode_execution_payload, encode_proof_witness_artifact, encode_receipt,
-    events_hash, hash256, keyed_state_root, merkle_root, parse_execution_payload,
-    parse_proof_witness_artifact, parse_transaction, receipt_hash, storage_delta_hash,
+    events_hash, forced_queue_binding, hash256, keyed_state_root, merkle_root,
+    parse_execution_payload, parse_proof_witness_artifact, parse_transaction, receipt_hash,
+    storage_delta_hash,
 };
 
 const FIXTURE_HEX: &str = include_str!("../../neo-zkvm-guest/tests/fixtures/stateful_batch_v1.hex");
@@ -37,6 +38,81 @@ fn execution_payload_round_trips_forced_inclusion_proofs_in_csharp_order() {
     let encoded = encode_execution_payload(&payload).unwrap();
 
     assert_eq!(parse_execution_payload(&encoded).unwrap(), payload);
+}
+
+fn forced_proof(nonce: u64, tx_fill: u8) -> ForcedInclusionProof {
+    ForcedInclusionProof {
+        nonce,
+        leaf_index: 0,
+        tx_hash: [tx_fill; 32],
+        siblings: Vec::new(),
+    }
+}
+
+#[test]
+fn forced_queue_binding_binds_chain_start_nonce_and_transaction_hashes() {
+    let empty = forced_queue_binding(1001, &[]).unwrap();
+    let proofs = vec![
+        forced_proof(7, 0xa3),
+        forced_proof(8, 0xa4),
+        forced_proof(9, 0xa5),
+    ];
+    let binding = forced_queue_binding(1001, &proofs).unwrap();
+
+    assert_ne!(empty, binding);
+    assert_ne!(binding, forced_queue_binding(1002, &proofs).unwrap());
+    let mut earlier_start = proofs.clone();
+    for (index, proof) in earlier_start.iter_mut().enumerate() {
+        proof.nonce = 6 + index as u64;
+    }
+    assert_ne!(binding, forced_queue_binding(1001, &earlier_start).unwrap());
+    let mut changed_hash = proofs;
+    changed_hash[1].tx_hash = [0xff; 32];
+    assert_ne!(binding, forced_queue_binding(1001, &changed_hash).unwrap());
+}
+
+#[test]
+fn forced_queue_binding_rejects_gaps_overflow_and_excess_entries() {
+    let gap = vec![forced_proof(7, 0xa3), forced_proof(9, 0xa5)];
+    assert!(matches!(
+        forced_queue_binding(1001, &gap),
+        Err(ExecutionError::Invalid(
+            "forced-inclusion nonces must be contiguous"
+        ))
+    ));
+    let overflow = vec![forced_proof(u64::MAX, 0xa3), forced_proof(0, 0xa4)];
+    assert!(matches!(
+        forced_queue_binding(1001, &overflow),
+        Err(ExecutionError::Invalid("forced-inclusion nonce overflow"))
+    ));
+    let excess: Vec<_> = (0..257).map(|nonce| forced_proof(nonce, 0xa3)).collect();
+    assert!(matches!(
+        forced_queue_binding(1001, &excess),
+        Err(ExecutionError::Oversized("forced-inclusion count"))
+    ));
+}
+
+#[test]
+fn artifact_rejects_queue_binding_tampering_even_with_a_valid_envelope_hash() {
+    let mut artifact = parse_proof_witness_artifact(&fixture_bytes()).unwrap();
+    artifact.public_inputs.forced_queue_binding[0] ^= 1;
+    assert!(matches!(
+        encode_proof_witness_artifact(&artifact),
+        Err(ExecutionError::Invalid("public input claims"))
+    ));
+
+    let mut encoded = fixture_bytes();
+    let body_len = encoded.len() - 32;
+    let binding_offset = body_len - 32;
+    encoded[binding_offset] ^= 1;
+    let mut content = b"neo-n4/proof-witness/v1\0".to_vec();
+    content.extend_from_slice(&encoded[..body_len]);
+    let content_hash = hash256(&content);
+    encoded[body_len..].copy_from_slice(&content_hash);
+    assert!(matches!(
+        parse_proof_witness_artifact(&encoded),
+        Err(ExecutionError::Invalid("public input claims"))
+    ));
 }
 
 #[test]

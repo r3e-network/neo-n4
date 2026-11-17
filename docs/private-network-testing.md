@@ -30,6 +30,27 @@ endpoints. It covers deposits, withdrawals, batch execution, DA commitments,
 proof/public-input verification, audit checks, metrics, RPC snapshots, and
 persistent RocksDB-backed state rehydration.
 
+## Real RPC Message-Router ABI Checks
+
+Run the focused integration suite from the repository root on Windows:
+
+```powershell
+dotnet test tests/Neo.L2.IntegrationTests/Neo.L2.IntegrationTests.csproj `
+  --filter 'FullyQualifiedName~UT_RpcMessageRouter_RealNode'
+```
+
+The six tests start an in-process `NeoSystem` and the official Kestrel `RpcServer` on a
+random loopback port, with real NeoVM execution. The real SharedBridge NEF/manifest covers
+canonical message reads; minimal legacy-ABI contracts cover legacy reads, consumption, and
+Neo's exact missing-method response. Separate cases verify that lean-read VM faults do not
+fall back, legacy-read VM faults do not become missing messages, and consumed-status faults
+fail closed.
+
+The in-memory chain fixtures seed contract state directly and dispose the HTTP service,
+`NeoSystem`, and auto-loaded plugins after the tests. This checks HTTP/RPC serialization and
+NeoVM behavior; it does not cover wallets, consensus, Neo.CLI, funded transactions, or
+public-network deployment.
+
 ## Run It
 
 From the repository root on Windows:

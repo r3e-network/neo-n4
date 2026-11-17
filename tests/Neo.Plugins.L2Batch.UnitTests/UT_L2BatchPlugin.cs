@@ -564,14 +564,13 @@ public class UT_L2BatchPlugin
     }
 
     [TestMethod]
-    public void ForcedInclusion_FiltersTrackedAndNullEntriesWithoutEarlyConsumption()
+    public void ForcedInclusion_TrackedNonFinalEntryFailsClosedWithoutEarlyConsumption()
     {
         var source = new FakeForcedInclusionSource(1001)
         {
             Entries =
             [
                 ForcedEntry(1, 0xA1),
-                null!,
                 ForcedEntry(2, 0xA2),
                 ForcedEntry(3, 0xA3),
             ],
@@ -584,14 +583,31 @@ public class UT_L2BatchPlugin
         plugin.WithForcedInclusionSource(source);
         plugin.WithSealedBatchSink(sink, 1001);
 
-        plugin.ProcessCommittedBlock(1, 1000, 11, NoTxs());
+        var error = Assert.ThrowsExactly<InvalidOperationException>(
+            () => plugin.ProcessCommittedBlock(1, 1000, 11, NoTxs()));
 
-        var batch = sink.PersistedBatches.Single();
-        CollectionAssert.AreEqual(
-            new ulong[] { 2, 3 },
-            batch.ForcedInclusions.Select(entry => entry.Nonce).ToArray());
+        StringAssert.Contains(error.Message, "wait for finality");
+        Assert.AreEqual(0, sink.PersistedBatches.Count, "must not skip a durable, non-final queue head");
         Assert.AreEqual(int.MaxValue, source.LastDrainMaximum);
         Assert.AreEqual(1001U, sink.LastTrackedForcedInclusionChainId);
+        Assert.AreEqual(0, source.ConfirmConsumedCount);
+    }
+
+    [TestMethod]
+    public void ForcedInclusion_NullEntryFailsClosedWithoutEarlyConsumption()
+    {
+        var source = new FakeForcedInclusionSource(1001)
+        {
+            Entries = [null!, ForcedEntry(2, 0xA2)],
+        };
+        var sink = new DurableSink();
+        using var plugin = new L2BatchPlugin(OneBlockSettings());
+        plugin.WithForcedInclusionSource(source);
+        plugin.WithSealedBatchSink(sink, 1001);
+
+        Assert.ThrowsExactly<InvalidOperationException>(
+            () => plugin.ProcessCommittedBlock(1, 1000, 11, NoTxs()));
+        Assert.AreEqual(0, sink.PersistedBatches.Count);
         Assert.AreEqual(0, source.ConfirmConsumedCount);
     }
 

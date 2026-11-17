@@ -464,6 +464,7 @@ public sealed class UT_MultisigLocalHostComposition
                 PublicInputs = new PublicInputs
                 {
                     ChainId = 20260716u,
+                    ForcedQueueBinding = ForcedQueueBinding.Compute(20260716u, 0, []),
                     BatchNumber = 1,
                     FirstBlock = 1,
                     LastBlock = 2,

@@ -52,11 +52,12 @@ public sealed class BatchSealer
     /// <summary>
     /// Construct a sealer. <paramref name="nowUtcMillis"/> is injectable so tests can advance time.
     /// <paramref name="forcedDrain"/> (optional) is polled once at the start of each batch and its
-    /// entries are PREPENDED to the batch's transaction list (deadline-ordered, oldest first, capped
-    /// at <see cref="MaxForcedTransactionsPerBatch"/>) so the sequencer cannot censor L1 forced
+    /// entries are PREPENDED to the batch's transaction list in queue-nonce order, capped
+    /// at <see cref="MaxForcedTransactionsPerBatch"/>, so the sequencer cannot censor L1 forced
     /// transactions. Included nonces are retained in <see cref="SealedBatch"/> and are never
-    /// marked consumed by the batcher; settlement finality owns that transition. When
-    /// <paramref name="forcedDrain"/> is null the sealer behaves exactly as before.
+    /// marked consumed by the batcher; settlement finality owns that transition. The source must
+    /// return queue-nonce order, not deadline order. When <paramref name="forcedDrain"/> is null
+    /// only legacy/local execution is available; production V2 wiring supplies a queue source.
     /// </summary>
     public BatchSealer(
         L2BatchSettings settings,

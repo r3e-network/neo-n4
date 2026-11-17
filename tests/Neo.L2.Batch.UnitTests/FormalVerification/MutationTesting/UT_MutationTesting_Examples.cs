@@ -106,7 +106,7 @@ public class UT_MutationTesting_Examples
 
     /// <summary>
     /// A mutant that changes public-input hashing (e.g. skips Hash256, or +/− corruption
-    /// in the 352-byte layout) is killed by cross-checking the production hash against
+    /// in the 384-byte V2 layout) is killed by cross-checking the production hash against
     /// an independently computed double-SHA256 over the canonical encoding.
     /// </summary>
     [TestMethod]
@@ -116,14 +116,14 @@ public class UT_MutationTesting_Examples
 
         var produced = StateRootCalculator.HashPublicInputs(inputs);
 
-        // Independent recomputation from the pinned 352-byte wire layout — shares no
+        // Independent recomputation from the pinned 384-byte V2 wire layout — shares no
         // code with HashPublicInputs, so a layout/hash mutant diverges from this value.
         var encoded = BatchSerializer.EncodePublicInputs(inputs);
-        encoded.Length.Should().Be(352, "public-inputs wire domain is pinned at 352 bytes");
+        encoded.Length.Should().Be(384, "public-inputs V2 wire domain is pinned at 384 bytes");
         var expected = new UInt256(Crypto.Hash256(encoded));
 
         produced.Should().Be(expected,
-            "HashPublicInputs must equal double-SHA256 over the canonical 352-byte encoding");
+            "HashPublicInputs must equal double-SHA256 over the canonical 384-byte V2 encoding");
 
         // The hash-bypass mutant (return raw bytes as the "hash") fails this: a raw
         // encoding differs from its digest with overwhelming probability.
@@ -134,7 +134,7 @@ public class UT_MutationTesting_Examples
     /// <summary>
     /// A mutant that corrupts arithmetic in field offsets (e.g. swapping ForcedInclusionCount
     /// with a root field) is killed by field-boundary assertions on the canonical encoding:
-    /// the last 4 bytes are the forced-inclusion count, little-endian.
+    /// the count is at offset 348 and the queue binding occupies the final 32 bytes.
     /// </summary>
     [TestMethod]
     public void MutationE_OffsetArithmeticCorruption_KilledByFieldBoundaryAssertions()
@@ -143,10 +143,10 @@ public class UT_MutationTesting_Examples
 
         var encoded = BatchSerializer.EncodePublicInputs(inputs);
 
-        // The tail-4-byte check pins the layout end; an off-by-4 offset mutant writes
-        // the count somewhere else and fails here.
         BinaryPrimitives.ReadUInt32LittleEndian(encoded.AsSpan(348, 4)).Should().Be(0x01020304,
             "ForcedInclusionCount must sit at offset 348..351 little-endian");
+        encoded.AsSpan(352, 32).ToArray().Should().Equal(inputs.ForcedQueueBinding!.GetSpan().ToArray(),
+            "ForcedQueueBinding must sit at offset 352..383");
         // And a scalar-offset mutant that shifts ChainId/BatchNumber breaks the head too.
         BinaryPrimitives.ReadUInt32LittleEndian(encoded).Should().Be(inputs.ChainId);
         BinaryPrimitives.ReadUInt64LittleEndian(encoded.AsSpan(4, 8)).Should().Be(inputs.BatchNumber);
@@ -185,6 +185,7 @@ public class UT_MutationTesting_Examples
         return new PublicInputs
         {
             ChainId = (uint)seed + 1,
+            ForcedQueueBinding = ForcedQueueBinding.Compute((uint)seed + 1, 0, []),
             BatchNumber = 42UL + (uint)seed,
             FirstBlock = 1UL + (uint)seed,
             LastBlock = 50UL + (uint)seed,

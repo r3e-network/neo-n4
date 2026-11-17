@@ -132,6 +132,7 @@ public class UT_ChainAuditor
         var inputs = new PublicInputs
         {
             ChainId = 1001,
+            ForcedQueueBinding = ForcedQueueBinding.Compute(1001, 0, []),
             BatchNumber = 1,
             FirstBlock = 100,
             LastBlock = 200,
@@ -167,6 +168,7 @@ public class UT_ChainAuditor
         var inputs = new PublicInputs
         {
             ChainId = 1001,
+            ForcedQueueBinding = ForcedQueueBinding.Compute(1001, 0, []),
             BatchNumber = 1,
             FirstBlock = 100,
             LastBlock = 200,
@@ -247,6 +249,7 @@ public class UT_ChainAuditor
         var check = new ProofValidityCheck(registry, _ => new PublicInputs
         {
             ChainId = 1,
+            ForcedQueueBinding = ForcedQueueBinding.Compute(1, 0, []),
             BatchNumber = 1,
             FirstBlock = 100,
             LastBlock = 200,

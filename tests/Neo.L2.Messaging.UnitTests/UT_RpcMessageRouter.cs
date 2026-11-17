@@ -185,6 +185,92 @@ public class UT_RpcMessageRouter
     }
 
     [TestMethod]
+    public async Task DequeueL1Messages_LeanContractFault_DoesNotFallBackToLegacy()
+    {
+        var sender = UInt160.Parse("0x" + new string('1', 40));
+        var receiver = UInt160.Parse("0x" + new string('2', 40));
+        var (router, stub, rpc) = Build(genesisNonces: new ulong[] { 7 });
+        using var _ = rpc;
+        stub.Register((m, h, p) =>
+        {
+            if (m == "getL1ToL2Message") return StubRpcHandler.Fault("lean storage unavailable");
+            if (m == "getL1ToL2")
+                return StubRpcHandler.ByteArrayBase64(EncodeMessage(0, TestChainId, 7, sender, receiver,
+                    (byte)MessageType.Call, new byte[] { 0x01 }));
+            if (m == "isConsumed") return StubRpcHandler.Boolean(false);
+            return null;
+        });
+
+        var ex = await Assert.ThrowsExactlyAsync<RpcContractReadException>(
+            () => router.DequeueL1MessagesAsync(TestChainId, maxMessages: 10).AsTask());
+
+        Assert.AreEqual("lean storage unavailable", ex.FaultMessage);
+        Assert.IsFalse(ex.IsMissingMethod);
+        Assert.IsFalse(stub.Captured.Any(call => call.Method == "getL1ToL2"));
+    }
+
+    [TestMethod]
+    public async Task DequeueL1Messages_LegacyContractFault_DoesNotBecomeMissingMessage()
+    {
+        var (router, stub, rpc) = Build(genesisNonces: new ulong[] { 7 });
+        using var _ = rpc;
+        stub.Register((m, h, p) =>
+            m == "getL1ToL2" ? StubRpcHandler.Fault("legacy storage corrupted") : null);
+
+        var ex = await Assert.ThrowsExactlyAsync<RpcContractReadException>(
+            () => router.DequeueL1MessagesAsync(TestChainId, maxMessages: 10).AsTask());
+
+        Assert.AreEqual("legacy storage corrupted", ex.FaultMessage);
+        Assert.IsFalse(ex.IsMissingMethod);
+    }
+
+    [TestMethod]
+    public async Task DequeueL1Messages_ConsumedStatusFault_FailsClosed()
+    {
+        var sender = UInt160.Parse("0x" + new string('1', 40));
+        var receiver = UInt160.Parse("0x" + new string('2', 40));
+        var (router, stub, rpc) = Build(genesisNonces: new ulong[] { 7 });
+        using var _ = rpc;
+        stub.Register((m, h, p) =>
+        {
+            if (m == "getL1ToL2")
+                return StubRpcHandler.ByteArrayBase64(EncodeMessage(0, TestChainId, 7, sender, receiver,
+                    (byte)MessageType.Call, new byte[] { 0x01 }));
+            if (m == "isConsumed") return StubRpcHandler.Fault("consumed status unavailable");
+            return null;
+        });
+
+        var ex = await Assert.ThrowsExactlyAsync<RpcContractReadException>(
+            () => router.DequeueL1MessagesAsync(TestChainId, maxMessages: 10).AsTask());
+
+        Assert.AreEqual("consumed status unavailable", ex.FaultMessage);
+        Assert.IsFalse(ex.IsMissingMethod);
+    }
+
+    [TestMethod]
+    public async Task DequeueL1Messages_MalformedLeanResponse_DoesNotFallBackToLegacy()
+    {
+        var sender = UInt160.Parse("0x" + new string('1', 40));
+        var receiver = UInt160.Parse("0x" + new string('2', 40));
+        var (router, stub, rpc) = Build(genesisNonces: new ulong[] { 7 });
+        using var _ = rpc;
+        stub.Register((m, h, p) =>
+        {
+            if (m == "getL1ToL2Message") return new Neo.Json.JString("not-a-stack-item");
+            if (m == "getL1ToL2")
+                return StubRpcHandler.ByteArrayBase64(EncodeMessage(0, TestChainId, 7, sender, receiver,
+                    (byte)MessageType.Call, new byte[] { 0x01 }));
+            if (m == "isConsumed") return StubRpcHandler.Boolean(false);
+            return null;
+        });
+
+        await Assert.ThrowsExactlyAsync<InvalidOperationException>(
+            () => router.DequeueL1MessagesAsync(TestChainId, maxMessages: 10).AsTask());
+
+        Assert.IsFalse(stub.Captured.Any(call => call.Method == "getL1ToL2"));
+    }
+
+    [TestMethod]
     public async Task DequeueL1Messages_RejectsMismatchedChainId()
     {
         var (router, _, rpc) = Build();

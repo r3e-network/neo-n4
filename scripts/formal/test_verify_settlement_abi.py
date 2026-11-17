@@ -13,8 +13,8 @@ class SettlementAbiModelTests(unittest.TestCase):
         self.assertEqual("passed", report["status"])
         self.assertEqual(0, report["exitCode"])
         self.assertFalse(report["wholeSystemVerified"])
-        # 10 doc-declared methods + 3 revert/lock invariants + 4 registry surface = 17.
-        self.assertEqual(17, len(report["obligations"]))
+        # 12 doc-declared methods + 3 revert/lock invariants + 4 registry surface = 19.
+        self.assertEqual(19, len(report["obligations"]))
         self.assertTrue(all(o["actual"] is True for o in report["obligations"]))
 
     def test_missing_method_fails_closed(self):

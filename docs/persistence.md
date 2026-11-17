@@ -274,144 +274,89 @@ No changes needed to the consumers — the abstraction makes them agnostic.
 
 ## Backup and restore operations
 
-RocksDB provides point-in-time snapshot functionality via hard-link-based checkpoints.
-The `Neo.L2.Persistence` library extends this with compression, verification, and
-metadata tracking through operator-facing CLI commands.
+RocksDB native checkpoints provide a consistent point-in-time database image. The
+operator-facing CLI reopens that image before archiving it and validates an archive
+before replacing any live database files.
 
-### Configuration
-
-Backup settings are configured per-chain in `chain.config.json`:
-
-```jsonc
-{
-  "Persistence": {
-    "Enabled": true,
-    "Backend": "RocksDb",
-    "DataDirectory": "./rocksdb",
-    "BackupStrategy": "Manual", // Manual | Automated
-    "RetentionDays": 30,
-    "CompressionLevel": "Medium" // Low | Medium | High
-  }
-}
-```
-
-- **Manual**: Operators invoke `rocksdb-backup` on demand (recommended for production).
-- **Automated**: Background timer triggers daily at 02:00 UTC (use for devnets/testing).
+> **Stop the node before running either command.** The CLI does not stop or coordinate
+> node services. RocksDB allows only one writer to open a database directory.
 
 ### Creating backups
 
-Use the `rocksdb-backup` CLI command:
-
 ```bash
-# Basic usage
 neo-stack rocksdb-backup \
   --node-data-dir /var/lib/neo-l2 \
   --backup-dir /mnt/backups \
   --retention-days 30
-
-# Output:
-# Creating RocksDB backup...
-#   source: /var/lib/neo-l2/rocksdb
-#   destination: /mnt/backups/backup-20260906-143022.zip
-#   creating snapshot copy...
-#   triggering compaction...
-#   verifying integrity...
-# ✓ Backup completed successfully
-#   archive: /mnt/backups/backup-20260906-143022.zip (15.7 MB)
-#   retention: 30 days
 ```
 
-**What the backup process does:**
+The source database is `<node-data-dir>/rocksdb`. A directory without `CURRENT` and
+`MANIFEST-*` is rejected before opening the database, so backup cannot silently create and
+archive a new empty store. The command:
 
-1. **Snapshot creation**: Copy all RocksDB data files to a temporary directory.
-   - Excludes transient files (`CURRENT`, `LOCK`, `LOG`, `MANIFEST`).
-   - Preserves SST files, OPTIONS files, and WAL segments.
-   - O(1) operation — no database lock required.
+1. Creates a native RocksDB checkpoint, including `CURRENT`, `MANIFEST`, table files,
+   and the WAL data required to reopen it. RocksDB uses hard links for immutable files
+   when supported by the filesystem.
+2. Reopens the checkpoint and scans its entries before creating the archive.
+3. Writes a uniquely named ZIP through a temporary file, then moves it into the backup
+   directory. A failed compression does not leave a final-looking partial archive.
+4. Updates `manifest.json` in the backup directory with the latest archive's timestamp,
+   source path, and retention metadata.
 
-2. **Compaction**: Triggers minor compaction to reduce merge overhead.
-   - Rewrites overlapping key ranges.
-   - Removes tombstoned entries.
-   - Expected duration: ≤5 minutes for 1M height DB.
+Backup does not compact the live database. Compaction is a separate maintenance
+operation whose duration depends on database size and storage performance.
 
-3. **Integrity verification**: Opens the snapshot with `RocksDbKeyValueStore` and
-   performs a read test (`Count` property).
-
-4. **Compression**: Creates a ZIP archive with optimal compression.
-   - File size typically 10–30% of original depending on deduplication ratio.
-   - Includes a JSON manifest with metadata (timestamp, source path, retention policy).
+> This command backs up one RocksDB directory only. A recoverable L2 installation needs
+> a coordinated backup of every persistent component listed in the operator checklist.
 
 ### Restoring from backup
 
-Use the `rocksdb-restore` CLI command:
-
 ```bash
 neo-stack rocksdb-restore \
-  --snapshot-file /mnt/backups/backup-20260906-143022.zip \
+  --snapshot-file /mnt/backups/backup-<timestamp>-<id>.zip \
   --target-dir /var/lib/neo-l2
-
-# Output:
-# Restoring from ZIP archive...
-#   extracting archive...
-#   extracted 12 files
-#   stopping existing node service...
-#   Note: Please manually stop the node service before restoring
-#   backing up existing data...
-#   copying restored data...
-#   verifying database integrity...
-# ✓ Database verification passed
-#
-# ✓ Restore completed successfully
-#   source: /mnt/backups/backup-20260906-143022.zip (15.7 MB)
-#   target: /var/lib/neo-l2
-#   backup: /var/lib/../pre-restore-backup-20260906-150012
 ```
 
-**Restore procedure:**
+The command accepts a checkpoint at the archive root or under `rocksdb/` and then:
 
-1. **Archive extraction**: Unpacks ZIP to temporary directory.
-2. **Pre-restore backup**: Moves existing data to `../pre-restore-backup-<timestamp>`.
-   - Allows rollback if restoration fails.
-3. **Atomic replacement**: Copies recovered files into target directory.
-4. **Database verification**: Opens restored database and triggers read operation.
-   - Fails fast if corruption detected.
+1. Extracts into a staging directory on the target volume.
+2. Requires `CURRENT` and `MANIFEST` files, opens the staged database, and scans it.
+   An absent or invalid database cannot pass by creating a new empty store.
+3. Moves an existing `<target-dir>/rocksdb` to a uniquely named
+   `<target-dir>/rocksdb.pre-restore-backup-<timestamp>-<id>` directory.
+4. Moves the validated database to `<target-dir>/rocksdb` and verifies it again.
+   If installation or final verification fails, the command removes the partial restore
+   and moves the original database back.
+5. Leaves other files under `<target-dir>` untouched and prints the pre-restore backup
+   path when one was created.
+
+A pre-restore backup is a directory, not a ZIP archive. To roll back manually, stop the
+node, move the restored `rocksdb` directory aside, and move the pre-restore backup to
+`<target-dir>/rocksdb`.
 
 ### Error handling
 
-**Corrupted archive:**
+A malformed archive or failed integrity check returns a non-zero exit code:
 
 ```text
-Error: Restore failed unexpectedly: Archive contains no files
+Restore failed: Archive does not contain a RocksDB checkpoint with CURRENT and MANIFEST files ...
 ```
 
-**Failed integrity check:**
-
-```text
-Restore failed: Database integrity check failed: IO error: While lock file ...
-  inner: RocksDB data directory is already in use by another process
-```
-
-→ Check that the node is stopped before restore. → Retry.
+If a lock error is reported, stop every process using the source or target database and
+retry. Do not delete lock files or the pre-restore backup to bypass the error.
 
 ### Performance characteristics
 
-| Operation              | Duration (1M height DB) | Size Impact         |
-| ---------------------- | ----------------------- | ------------------- |
-| Snapshot creation      | ~2 minutes              | Disk space ×2 temporarily |
-| Compaction             | ≤5 minutes              | Reduces size by 10–30% |
-| Compression            | ~1 minute               | Final archive 10–30% of original |
-| Full backup cycle      | ≤5 minutes total        | N/A                 |
+Checkpoint creation normally avoids copying immutable table files, but WAL copying,
+archive compression, full verification scans, and extraction still require I/O and
+temporary disk space. Duration and compression ratio depend on database contents and
+storage hardware; no fixed duration or size-reduction guarantee is made.
 
-Restoration time scales linearly with archive size:
+### Retention policy
 
-- 1 GB archive: ~5 minutes
-- 10 GB archive: ~30 minutes
-- Uses single-threaded extraction (no parallelism)
-
-### Retention policy enforcement
-
-When configured with automated backups, older archives beyond `RetentionDays` are
-automatically deleted during each new backup operation. For manual backups,
-operators should run periodic cleanup:
+`--retention-days` is recorded as metadata; manual backup does not automatically delete
+old archives. Operators must enforce retention after verifying replacement backups, for
+example:
 
 ```bash
 find /mnt/backups -name "backup-*.zip" -mtime +30 -delete

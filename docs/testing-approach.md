@@ -128,6 +128,16 @@ test that bootstraps Neo genesis, crosses the real process boundary, validates t
 and commits state. Unit tests additionally prove that a replaced executable, forged request hash,
 malformed output, or process failure cannot mutate state.
 
+Run the equivalent non-funded local gates with `scripts/ci/verify_riscv_zkvm_local.sh` on Linux
+or macOS, or with `.\scripts\ci\verify_riscv_zkvm_local.ps1` on Windows PowerShell. The Windows
+entry locates Cargo and .NET on `PATH` or in standard install locations (with `-CargoPath` and
+`-DotnetPath` overrides), builds the native artifacts, copies the RISC-V DLL beside its test
+assembly, and supplies the native-test environment variables. It restores the caller's `PATH`,
+`NEO_RISCV_NATIVE_TESTS`, and `NEO_ZKVM_EXECUTOR` on exit and prints both binary SHA-256 hashes
+on success. The Windows .NET commands reuse existing restore assets via `--no-restore`; a new
+checkout still needs the repository's normal dependency restore first. Neither entry runs
+`cargo prove`, real SP1 or Gateway proving, live SDK tests, or funded deployments.
+
 ### 7. Cross-language wire-format parity
 
 ZKsync runs the same byte vectors through their Solidity verifier, their

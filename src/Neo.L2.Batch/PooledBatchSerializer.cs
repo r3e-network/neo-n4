@@ -74,7 +74,8 @@ public static class PooledBatchSerializer
     {
         ArgumentNullException.ThrowIfNull(inputs);
 
-        // PublicInputs has fixed size
+        // The shared canonical encoder owns validation and the complete V2 layout.
+        var encoded = PublicInputsSerializer.Encode(inputs);
         var bufferSize = poolSize ?? BatchSerializer.PublicInputsSize;
         bufferSize = Math.Min(bufferSize, MaxRentSize);
 
@@ -82,9 +83,7 @@ public static class PooledBatchSerializer
         try
         {
             Span<byte> span = rented;
-            WritePublicInputsToSpan(inputs, span);
-
-            // Return only the portion actually used
+            encoded.CopyTo(span);
             return span.Slice(0, BatchSerializer.PublicInputsSize).ToArray();
         }
         finally
@@ -152,56 +151,6 @@ public static class PooledBatchSerializer
         }
 
         return pos;
-    }
-
-    private static void WritePublicInputsToSpan(PublicInputs inputs, Span<byte> span)
-    {
-        var pos = 0;
-
-        // ChainId (4 bytes, little-endian)
-        BinaryPrimitives.WriteUInt32LittleEndian(span.Slice(pos, 4), inputs.ChainId); pos += 4;
-
-        // BatchNumber (8 bytes)
-        BinaryPrimitives.WriteUInt64LittleEndian(span.Slice(pos, 8), inputs.BatchNumber); pos += 8;
-
-        // FirstBlock (8 bytes)
-        BinaryPrimitives.WriteUInt64LittleEndian(span.Slice(pos, 8), inputs.FirstBlock); pos += 8;
-
-        // LastBlock (8 bytes)
-        BinaryPrimitives.WriteUInt64LittleEndian(span.Slice(pos, 8), inputs.LastBlock); pos += 8;
-
-        // PreStateRoot (32 bytes)
-        inputs.PreStateRoot.GetSpan().CopyTo(span.Slice(pos)); pos += 32;
-
-        // PostStateRoot (32 bytes)
-        inputs.PostStateRoot.GetSpan().CopyTo(span.Slice(pos)); pos += 32;
-
-        // TxRoot (32 bytes)
-        inputs.TxRoot.GetSpan().CopyTo(span.Slice(pos)); pos += 32;
-
-        // ReceiptRoot (32 bytes)
-        inputs.ReceiptRoot.GetSpan().CopyTo(span.Slice(pos)); pos += 32;
-
-        // WithdrawalRoot (32 bytes)
-        inputs.WithdrawalRoot.GetSpan().CopyTo(span.Slice(pos)); pos += 32;
-
-        // L2ToL1MessageRoot (32 bytes)
-        inputs.L2ToL1MessageRoot.GetSpan().CopyTo(span.Slice(pos)); pos += 32;
-
-        // L2ToL2MessageRoot (32 bytes)
-        inputs.L2ToL2MessageRoot.GetSpan().CopyTo(span.Slice(pos)); pos += 32;
-
-        // L1MessageHash (32 bytes)
-        inputs.L1MessageHash.GetSpan().CopyTo(span.Slice(pos)); pos += 32;
-
-        // DACommitment (32 bytes)
-        inputs.DACommitment.GetSpan().CopyTo(span.Slice(pos)); pos += 32;
-
-        // BlockContextHash (32 bytes)
-        inputs.BlockContextHash.GetSpan().CopyTo(span.Slice(pos)); pos += 32;
-
-        // ForcedInclusionCount (4 bytes)
-        BinaryPrimitives.WriteUInt32LittleEndian(span.Slice(pos, 4), inputs.ForcedInclusionCount); pos += 4;
     }
 
     #endregion

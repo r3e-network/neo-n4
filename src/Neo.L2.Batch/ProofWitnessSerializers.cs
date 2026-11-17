@@ -483,8 +483,12 @@ public static class ProofWitnessArtifactSerializer
             Pointer = reader.ReadLengthPrefixedBytes(MaxDaPointerBytes, "DA pointer"),
             Evidence = reader.ReadLengthPrefixedBytes(MaxDaEvidenceBytes, "DA evidence"),
         };
+        if (reader.Remaining is not (
+            BatchSerializer.LegacyPublicInputsSize + ContentHashSize
+            or BatchSerializer.PublicInputsSize + ContentHashSize))
+            throw new InvalidDataException("Proof witness public-input length is not V1 or V2");
         var publicInputsBytes = reader.ReadBytes(
-            BatchSerializer.PublicInputsSize,
+            reader.Remaining - ContentHashSize,
             "public inputs");
         var publicInputs = BatchSerializer.DecodePublicInputs(publicInputsBytes);
         var contentHash = reader.ReadUInt256("contentHash");
@@ -723,6 +727,15 @@ public static class ProofWitnessArtifactSerializer
         if (!inputs.BlockContextHash.Equals(expectedBlockContextHash))
             throw new ArgumentException(
                 "PublicInputs.BlockContextHash does not match the execution payload",
+                nameof(artifact));
+
+        var expectedForcedCount = checked((uint)artifact.ExecutionPayload.ForcedInclusions.Count);
+        var expectedForcedQueueBinding = ForcedQueueBinding.FromProofs(
+            artifact.ChainId, artifact.ExecutionPayload.ForcedInclusions);
+        if (inputs.ForcedInclusionCount != expectedForcedCount
+            || !expectedForcedQueueBinding.Equals(inputs.ForcedQueueBinding))
+            throw new ArgumentException(
+                "PublicInputs forced-queue identity does not match the execution payload",
                 nameof(artifact));
 
         _ = BatchSerializer.EncodePublicInputs(inputs);

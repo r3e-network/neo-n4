@@ -4,9 +4,10 @@ Proves that the field list doc.md §3.2 declares for L2BatchCommitment, walked i
 order with the standard C# wire widths (uint32=4, ulong=8, UInt256=32, byte=1, byte[] as a
 4-byte length prefix + payload), derives EXACTLY the implemented commitment layout: offsets
 chainId@0 .. proofType@316, a 4-byte proofLen@317, proof bytes @321, fixed header 321 bytes,
-and the 352-byte public-inputs domain (header[0..252) + l1MessageHash + daCommitment +
-blockContextHash + forcedInclusionCount). Also proves the fixed-header encoding is injective.
-Handwritten abstraction, NOT verification of C#/NeoVM. See batch-spec-model.md.
+and the 384-byte V2 public-inputs domain (header[0..252) + l1MessageHash + daCommitment +
+blockContextHash + forcedInclusionCount + forcedQueueBinding). Also proves the fixed-header
+encoding is injective. Handwritten abstraction, NOT verification of C#/NeoVM.
+See batch-spec-model.md.
 """
 import argparse
 from pathlib import Path
@@ -23,12 +24,13 @@ SPEC = ROOT / "doc.md"
 
 # Source anchors fail closed on layout drift; they are not a C# parser. The offset table
 # below must stay in lockstep with these declarations (contract HeaderMinLength/OffsetProofType
-# and the serializer's 321/352 layout docs).
+# and the serializer's 321-byte header, 352-byte V1, and 384-byte V2 layout docs).
 SOURCE_ANCHORS = {
     CONTRACT: ["Total = 4 + 8 + 8 + 8 + 9×32 + 1 + 4 = 321 bytes",
-               "PublicInputs layout (352 bytes, fixed)"],
+               "PublicInputs V2 layout (384 bytes, fixed)"],
     HUB: ["private const int OffsetProofType = 316;",
-          "private const int HeaderMinLength = 321;"],
+          "private const int HeaderMinLength = 321;",
+          "var buf = new byte[bindForcedQueue ? 384 : 352];"],
 }
 
 
@@ -67,13 +69,14 @@ IMPLEMENTED_OFFSETS = [0, 4, 12, 20, 28, 60, 92, 124, 156, 188, 220, 252, 284, 3
 HEADER_SIZE = 321          # ProofBytesOffset; HeaderMinLength = 321
 PROOFLEN_OFFSET = 317      # 4-byte little-endian proof length prefix
 PROOF_BYTES_OFFSET = 321
-# Public-inputs domain: header[0..252) + l1MessageHash(32) + daCommitment(32) + blockContextHash(32)
-# + forcedInclusionCount(4) = 352 (BatchSerializer.EncodePublicInputs / contract ComputePublicInputHash).
-PUBLIC_INPUTS_SIZE = 352
+# Public-inputs V2 domain: header[0..252) + l1MessageHash(32) + daCommitment(32) +
+# blockContextHash(32) + forcedInclusionCount(4) + forcedQueueBinding(32) = 384.
+PUBLIC_INPUTS_SIZE = 384
 PI_L1MSG = 252
 PI_DAC = 284
 PI_BLKCTX = 316
 PI_FIC = 348
+PI_FQB = 352
 
 
 def obligations():
@@ -107,13 +110,12 @@ def obligations():
     yield "header_fields_contiguous_no_gaps", z3.Not(z3.BoolVal(gaps)), z3.unsat
     yield "header_offsets_strictly_increase", z3.Not(z3.BoolVal(increasing)), z3.unsat
 
-    # 4) The public-inputs domain is exactly header[0..252) + l1MessageHash(32) + daCommitment(32)
-    #    + blockContextHash(32) + forcedInclusionCount(4) = 352, and the sub-offsets interleave
-    #    with the header's daCommitment (daCommitment occupies header[252..284) AND pi[284..316)).
-    yield "public_inputs_domain_352", z3.Not(z3.BoolVal(
+    # 4) V2 appends the queue binding to the 352-byte V1 domain. Its sub-offsets interleave
+    #    with the header's daCommitment (header[252..284) and public-inputs[284..316)).
+    yield "public_inputs_domain_384", z3.Not(z3.BoolVal(
         PI_L1MSG == derived[10] + 32 and PI_DAC == PI_L1MSG + 32
         and PI_BLKCTX == PI_DAC + 32 and PI_FIC == PI_BLKCTX + 32
-        and PI_FIC + 4 == PUBLIC_INPUTS_SIZE)), z3.unsat
+        and PI_FQB == PI_FIC + 4 and PI_FQB + 32 == PUBLIC_INPUTS_SIZE)), z3.unsat
     # header[0..252) prefix ends exactly where l2ToL2MessageRoot ends (252).
     yield "public_inputs_prefix_is_header_through_l2tol2", z3.Not(z3.BoolVal(
         PI_L1MSG == derived[10] + DOC_BATCH_FIELDS[10][1])), z3.unsat
@@ -157,15 +159,14 @@ def obligations():
         z3.Extract(8 * IMPLEMENTED_OFFSETS[13] - 1, 8 * IMPLEMENTED_OFFSETS[12], wire) !=
         z3.Extract(8 * IMPLEMENTED_OFFSETS[13] - 1, 8 * IMPLEMENTED_OFFSETS[12], wire2))
     yield "negative_control_dropped_publicInputHash_uncovered", pi_free, z3.sat
-    # (b) an uncovered trailing region in the 352-byte public-inputs domain (forcedInclusionCount
-    #     omitted) leaves fic@348..352 free — two batches with different forced counts would be
-    #     indistinguishable by the declared fields.
+    # (b) omitting the V2 forced metadata leaves count@348..352 and binding@352..384 free:
+    #     batches consuming different queue identities would be indistinguishable.
     fic_uncovered = z3.And(
         z3.Extract(8 * PI_FIC - 1, 0, z3.BitVec("pi", 8 * PUBLIC_INPUTS_SIZE)) ==
         z3.Extract(8 * PI_FIC - 1, 0, z3.BitVec("pi2", 8 * PUBLIC_INPUTS_SIZE)),
         z3.Extract(8 * PUBLIC_INPUTS_SIZE - 1, 8 * PI_FIC, z3.BitVec("pi", 8 * PUBLIC_INPUTS_SIZE)) !=
         z3.Extract(8 * PUBLIC_INPUTS_SIZE - 1, 8 * PI_FIC, z3.BitVec("pi2", 8 * PUBLIC_INPUTS_SIZE)))
-    yield "negative_control_fic_byte_uncovered", fic_uncovered, z3.sat
+    yield "negative_control_forced_metadata_uncovered", fic_uncovered, z3.sat
     # (c) if the proofLen prefix were omitted, the proof payload length would be under-determined:
     #     two headers with identical declared fields but different length-prefix bytes at
     #     [317,321) would claim different proof payloads for the same commitment fields.
@@ -197,7 +198,8 @@ def run(source=CONTRACT, spec=SPEC):
               "trustedAssumptions": [
                   "handwritten correspondence: doc.md §3.2 field list vs implemented offsets",
                   "standard C# wire widths: uint32=4, ulong=8, UInt256=32, byte=1, byte[] as 4-byte LE length prefix + payload",
-                  "the public-inputs domain is the 352-byte EncodePublicInputs/ComputePublicInputHash layout",
+                  "V2 public inputs use the 384-byte EncodePublicInputs/ComputePublicInputHash layout",
+                  "forcedQueueBinding occupies V2 bytes 352..384; historical V1 ends at byte 352",
                   "cryptographic collision resistance of Hash256 is a separate trusted assumption",
                   "this models the wire-format correspondence, not execution or storage semantics"],
               "source": str(source), "spec": str(spec),

@@ -251,17 +251,21 @@ public sealed class PersistentGatewayOutbox : IDisposable
         lock (_gate)
         {
             ThrowIfDisposed();
+            var constituents = checkpoint.Commitment.Constituents
+                .Select(commitment =>
+                {
+                    var key = BuildItemKey(commitment.ChainId, commitment.BatchNumber);
+                    var existingBytes = _store.Get(key)
+                        ?? throw new InvalidDataException(
+                            $"Gateway publication constituent ({commitment.ChainId}, {commitment.BatchNumber}) is not sealed");
+                    var existing = DecodeItem(existingBytes);
+                    AssertSameCommitment(existing.Commitment, commitment);
+                    return (Key: key, Canonical: BatchSerializer.Encode(commitment));
+                })
+                .ToArray();
             _store.Put(PublicationKey, EncodeCheckpoint(checkpoint));
-            foreach (var commitment in checkpoint.Commitment.Constituents)
-            {
-                var key = BuildItemKey(commitment.ChainId, commitment.BatchNumber);
-                var existingBytes = _store.Get(key)
-                    ?? throw new InvalidDataException(
-                        $"Gateway publication constituent ({commitment.ChainId}, {commitment.BatchNumber}) is not sealed");
-                var existing = DecodeItem(existingBytes);
-                AssertSameCommitment(existing.Commitment, commitment);
-                _store.Put(key, EncodeItem(checkpoint.State, BatchSerializer.Encode(commitment)));
-            }
+            foreach (var (key, canonical) in constituents)
+                _store.Put(key, EncodeItem(checkpoint.State, canonical));
         }
     }
 

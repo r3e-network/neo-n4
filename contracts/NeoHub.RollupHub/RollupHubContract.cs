@@ -115,7 +115,7 @@ public class RollupHubContract : SmartContract
     public const byte StatusReverted = 4;
 
     // Forced Inclusion Constants (doc.md §15.4)
-    public const int MaxEncodedTxBytes = 128 * 1024;   // 128 KiB
+    public const int MaxEncodedTxBytes = 102400;       // Neo core Transaction.MaxTransactionSize
     public const uint DefaultDeadlineSeconds = 7200;   // 2 hours
     public const uint MinDeadlineSeconds = 60;
     public const uint MaxDeadlineSeconds = 86400;      // 24 hours
@@ -330,10 +330,13 @@ public class RollupHubContract : SmartContract
         var computedHash = HashTransaction(txBytes);
         ExecutionEngine.Assert(computedHash.Equals(transactionHash), "txHash does not match encodedTx");
 
-        var submitter = Runtime.CallingScriptHash;
+        var submitter = Runtime.Transaction.Sender;
+        ExecutionEngine.Assert(submitter.IsValid && !submitter.IsZero && Runtime.CheckWitness(submitter),
+            "transaction sender must sign the forced-inclusion request");
         var nowSec = (uint)(Runtime.Time / 1000u);
         var deadline = GetDeadlineSeconds();
         var deadlineUnixSec = nowSec + deadline;
+        ExecutionEngine.Assert(deadlineUnixSec >= nowSec, "forced-inclusion deadline overflow");
 
         var tail = GetForcedTail(chainId);
         var key = ForcedTxKey(chainId, tail);
@@ -353,8 +356,9 @@ public class RollupHubContract : SmartContract
     }
 
     /// <summary>
-    /// Mark a forced transaction as consumed after Merkle proof verification.
-    /// Requires the transaction to have been included in a finalized batch's txRoot.
+    /// Mark the current forced-queue head as consumed after Merkle proof verification.
+    /// Requires the transaction to have been included in a finalized batch's txRoot. The
+    /// consumption is charged to that proof's batch so reverting it restores the queue head.
     /// </summary>
     public static void Consume(
         uint chainId,
@@ -364,9 +368,9 @@ public class RollupHubContract : SmartContract
         ulong leafIndex)
     {
         ExecutionEngine.Assert(chainId > 0, "chainId 0 is reserved for L1");
-        // nonce 0 is a VALID forced-transaction nonce: `EnqueueForcedTransaction` allocates
-        // the first entry at tail = 0. Rejecting nonce 0 here would leave the very first
-        // forced transaction permanently unmarkable by the Consume path.
+        // Manual proofs cannot leave consumed holes behind the head: a later count-based batch
+        // would otherwise advance past an unconsumed transaction and suppress censorship reports.
+        ExecutionEngine.Assert(nonce == GetForcedHead(chainId), "forced transaction queue order");
         ExecutionEngine.Assert(siblings != null, "siblings required");
         var proofSiblings = siblings!;
         ExecutionEngine.Assert(proofSiblings.Length <= MaxTransactionProofDepth, "proof too deep");
@@ -389,6 +393,12 @@ public class RollupHubContract : SmartContract
         ExecutionEngine.Assert(VerifyMerkleProof(txHash, txRoot, proofSiblings, leafIndex),
             "invalid forced-transaction proof");
 
+        Storage.Put(ForcedHeadKey(chainId), (BigInteger)(nonce + 1));
+        var countKey = BatchForcedCountKey(chainId, batchNumber);
+        var rawCount = Storage.Get(countKey);
+        ulong consumed = 0;
+        if (rawCount != null) consumed = (ulong)(BigInteger)rawCount;
+        Storage.Put(countKey, (BigInteger)(consumed + 1));
         OnForcedTxConsumed(chainId, nonce);
     }
 
@@ -433,6 +443,18 @@ public class RollupHubContract : SmartContract
         }
 
         return true;
+    }
+
+    /// <summary>
+    /// Return the canonical encoded forced-inclusion entry, or an empty array when absent.
+    /// Layout: 20-byte sender, 32-byte canonical transaction id, 4-byte LE transaction length,
+    /// full signed transaction, and 4-byte LE absolute deadline.
+    /// </summary>
+    [Safe]
+    public static byte[] GetForcedInclusion(uint chainId, ulong nonce)
+    {
+        var raw = Storage.Get(ForcedTxKey(chainId, nonce));
+        return raw == null ? new byte[0] : (byte[])raw;
     }
 
     /// <summary>True if (chainId, nonce) has been marked consumed.</summary>
@@ -503,10 +525,271 @@ public class RollupHubContract : SmartContract
         return buf;
     }
 
+    /// <summary>
+    /// Recompute the canonical Neo transaction id: one SHA-256 over the unsigned transaction
+    /// prefix, exactly as Neo core's Transaction.Hash and neo-execution-core do. Witnesses are
+    /// parsed and checked structurally but deliberately excluded from the identifier.
+    /// Nested parsers pass cursors explicitly, so their state is deterministic in the NeoVM artifact.
+    /// </summary>
     private static UInt256 HashTransaction(byte[] tx)
     {
-        var first = CryptoLib.Sha256((ByteString)tx);
-        return (UInt256)CryptoLib.Sha256(first);
+        ExecutionEngine.Assert(tx.Length <= 102400, "canonical transaction too large");
+        var offset = 0;
+        ExecutionEngine.Assert(ReadTransactionByte(tx, offset++) == 0, "unsupported transaction version");
+        EnsureTransactionBytes(tx, offset, 4);
+        offset += 4; // nonce
+        var systemFee = ReadTransactionInt64(tx, offset);
+        offset += 8;
+        var networkFee = ReadTransactionInt64(tx, offset);
+        offset += 8;
+        EnsureTransactionBytes(tx, offset, 4);
+        offset += 4; // validUntilBlock
+        ExecutionEngine.Assert(systemFee >= 0 && networkFee >= 0 && systemFee <= long.MaxValue - networkFee,
+            "invalid transaction fees");
+
+        var packedCount = ReadTransactionCount(tx, offset, 16);
+        var signerCount = (int)(packedCount & uint.MaxValue);
+        offset = (int)(packedCount >> 32);
+        ExecutionEngine.Assert(signerCount > 0, "transaction requires a signer");
+        var signerOffsets = new int[signerCount];
+        for (var index = 0; index < signerCount; index++)
+        {
+            for (var previous = 0; previous < index; previous++)
+                ExecutionEngine.Assert(!TransactionFieldsEqual(tx, signerOffsets[previous], offset, 20),
+                    "duplicate transaction signer");
+            signerOffsets[index] = offset;
+            offset = SkipTransactionSigner(tx, offset);
+        }
+
+        packedCount = ReadTransactionCount(tx, offset, 16 - signerCount);
+        var attributeCount = (int)(packedCount & uint.MaxValue);
+        offset = (int)(packedCount >> 32);
+        var uniqueAttributes = 0;
+        for (var index = 0; index < attributeCount; index++)
+        {
+            var packedAttribute = SkipTransactionAttribute(tx, offset, uniqueAttributes);
+            uniqueAttributes = (int)(packedAttribute & uint.MaxValue);
+            offset = (int)(packedAttribute >> 32);
+        }
+
+        packedCount = ReadTransactionCount(tx, offset, 65535);
+        var scriptLength = (int)(packedCount & uint.MaxValue);
+        offset = (int)(packedCount >> 32);
+        ExecutionEngine.Assert(scriptLength > 0, "transaction script is empty");
+        EnsureTransactionBytes(tx, offset, scriptLength);
+        offset += scriptLength;
+        var unsignedEnd = offset;
+
+        packedCount = ReadTransactionCount(tx, offset, 16);
+        var witnessCount = (int)(packedCount & uint.MaxValue);
+        offset = (int)(packedCount >> 32);
+        ExecutionEngine.Assert(witnessCount == signerCount, "transaction witness count mismatch");
+        for (var index = 0; index < witnessCount; index++)
+        {
+            packedCount = ReadTransactionCount(tx, offset, 1024);
+            var invocationLength = (int)(packedCount & uint.MaxValue);
+            offset = (int)(packedCount >> 32);
+            EnsureTransactionBytes(tx, offset, invocationLength);
+            offset += invocationLength;
+            packedCount = ReadTransactionCount(tx, offset, 1024);
+            var verificationLength = (int)(packedCount & uint.MaxValue);
+            offset = (int)(packedCount >> 32);
+            EnsureTransactionBytes(tx, offset, verificationLength);
+            offset += verificationLength;
+        }
+        ExecutionEngine.Assert(offset == tx.Length, "trailing transaction bytes");
+
+        var unsigned = new byte[unsignedEnd];
+        for (var index = 0; index < unsignedEnd; index++) unsigned[index] = tx[index];
+        return (UInt256)CryptoLib.Sha256((ByteString)unsigned);
+    }
+
+    private static bool TransactionFieldsEqual(byte[] tx, int leftOffset, int rightOffset, int length)
+    {
+        for (var index = 0; index < length; index++)
+        {
+            if (tx[leftOffset + index] != tx[rightOffset + index]) return false;
+        }
+        return true;
+    }
+
+    private static int SkipTransactionSigner(byte[] tx, int offset)
+    {
+        EnsureTransactionBytes(tx, offset, 20);
+        offset += 20;
+        var scopes = ReadTransactionByte(tx, offset++);
+        ExecutionEngine.Assert((scopes & 0x0E) == 0 && ((scopes & 0x80) == 0 || scopes == 0x80),
+            "invalid transaction witness scopes");
+        if ((scopes & 0x10) != 0)
+        {
+            var packedCount = ReadTransactionCount(tx, offset, 16);
+            var count = (int)(packedCount & uint.MaxValue);
+            offset = (int)(packedCount >> 32);
+            EnsureTransactionBytes(tx, offset, count * 20);
+            offset += count * 20;
+        }
+        if ((scopes & 0x20) != 0)
+        {
+            var packedCount = ReadTransactionCount(tx, offset, 16);
+            var count = (int)(packedCount & uint.MaxValue);
+            offset = (int)(packedCount >> 32);
+            EnsureTransactionBytes(tx, offset, count * 33);
+            for (var index = 0; index < count; index++)
+                ValidateTransactionPoint(tx, offset + index * 33);
+            offset += count * 33;
+        }
+        if ((scopes & 0x40) != 0)
+        {
+            var packedCount = ReadTransactionCount(tx, offset, 16);
+            var ruleCount = (int)(packedCount & uint.MaxValue);
+            offset = (int)(packedCount >> 32);
+            for (var index = 0; index < ruleCount; index++)
+            {
+                ExecutionEngine.Assert(ReadTransactionByte(tx, offset++) <= 1,
+                    "invalid witness rule action");
+                offset = SkipTransactionCondition(tx, offset, 3);
+            }
+        }
+        return offset;
+    }
+
+    private static int SkipTransactionCondition(byte[] tx, int offset, int remainingDepth)
+    {
+        ExecutionEngine.Assert(remainingDepth > 0, "witness condition nesting too deep");
+        var type = ReadTransactionByte(tx, offset++);
+        if (type == 0x00)
+        {
+            ExecutionEngine.Assert(ReadTransactionByte(tx, offset++) <= 1,
+                "invalid boolean witness condition");
+            return offset;
+        }
+        if (type == 0x01)
+            return SkipTransactionCondition(tx, offset, remainingDepth - 1);
+        if (type == 0x02 || type == 0x03)
+        {
+            var packedCount = ReadTransactionCount(tx, offset, 16);
+            var count = (int)(packedCount & uint.MaxValue);
+            offset = (int)(packedCount >> 32);
+            ExecutionEngine.Assert(count > 0, "empty witness condition children");
+            for (var index = 0; index < count; index++)
+                offset = SkipTransactionCondition(tx, offset, remainingDepth - 1);
+            return offset;
+        }
+        if (type == 0x18 || type == 0x28)
+        {
+            EnsureTransactionBytes(tx, offset, 20);
+            return offset + 20;
+        }
+        if (type == 0x19 || type == 0x29)
+        {
+            EnsureTransactionBytes(tx, offset, 33);
+            ValidateTransactionPoint(tx, offset);
+            return offset + 33;
+        }
+        ExecutionEngine.Assert(type == 0x20, "unknown witness condition type");
+        return offset;
+    }
+
+    private static void ValidateTransactionPoint(byte[] tx, int offset)
+    {
+        ExecutionEngine.Assert(tx[offset] == 0x02 || tx[offset] == 0x03, "invalid secp256r1 point");
+        // The native ECPoint converter performs the complete SEC1 decode: prefix, field range,
+        // curve equation and square-root existence. Account derivation itself is read-only;
+        // do not duplicate P-256 arithmetic in NeoVM, whose signed integers cannot hold its modulus.
+        Contract.CreateStandardAccount((ECPoint)ReadBytes(tx, offset, 33));
+    }
+
+    private static long SkipTransactionAttribute(byte[] tx, int offset, int uniqueAttributes)
+    {
+        var type = ReadTransactionByte(tx, offset++);
+        var uniqueBit = 0;
+        if (type == 0x01) uniqueBit = 1;
+        else if (type == 0x11)
+        {
+            uniqueBit = 2;
+            EnsureTransactionBytes(tx, offset, 8);
+            offset += 8;
+            var responseCode = ReadTransactionByte(tx, offset++);
+            ExecutionEngine.Assert(
+                responseCode == 0x00 || responseCode == 0x10 || responseCode == 0x12
+                || responseCode == 0x14 || responseCode == 0x16 || responseCode == 0x18
+                || responseCode == 0x1A || responseCode == 0x1C || responseCode == 0x1F
+                || responseCode == 0xFF,
+                "invalid oracle response code");
+            var resultStart = offset;
+            var packedCount = ReadTransactionCount(tx, offset, 65535);
+            var resultLength = (int)(packedCount & uint.MaxValue);
+            offset = (int)(packedCount >> 32);
+            EnsureTransactionBytes(tx, offset, resultLength);
+            offset += resultLength;
+            ExecutionEngine.Assert(responseCode == 0 || offset == resultStart + 1,
+                "non-success oracle response must have empty result");
+        }
+        else if (type == 0x20)
+        {
+            uniqueBit = 4;
+            EnsureTransactionBytes(tx, offset, 4);
+            offset += 4;
+        }
+        else if (type == 0x21)
+        {
+            EnsureTransactionBytes(tx, offset, 32);
+            offset += 32;
+        }
+        else if (type == 0x22)
+        {
+            uniqueBit = 8;
+            EnsureTransactionBytes(tx, offset, 1);
+            offset += 1;
+        }
+        else ExecutionEngine.Assert(false, "unknown transaction attribute");
+        ExecutionEngine.Assert(uniqueBit == 0 || (uniqueAttributes & uniqueBit) == 0,
+            "duplicate non-repeatable transaction attribute");
+        uniqueAttributes |= uniqueBit;
+        return ((long)offset << 32) | (uint)uniqueAttributes;
+    }
+
+    private static long ReadTransactionCount(byte[] tx, int offset, int maximum)
+    {
+        var marker = ReadTransactionByte(tx, offset++);
+        ulong value = marker;
+        if (marker > 0xFC)
+        {
+            var byteCount = marker == 0xFD ? 2 : marker == 0xFE ? 4 : 8;
+            EnsureTransactionBytes(tx, offset, byteCount);
+            value = 0;
+            for (var index = 0; index < byteCount; index++)
+                value |= (ulong)ReadTransactionByte(tx, offset + index) << (index * 8);
+            offset += byteCount;
+            if (marker == 0xFD) ExecutionEngine.Assert(value >= 0xFD, "non-canonical transaction varint");
+            else if (marker == 0xFE) ExecutionEngine.Assert(value > 65535, "non-canonical transaction varint");
+            else ExecutionEngine.Assert(value > uint.MaxValue, "non-canonical transaction varint");
+        }
+        ExecutionEngine.Assert(value <= (ulong)maximum, "transaction collection exceeds limit");
+        return ((long)offset << 32) | (uint)value;
+    }
+
+    private static long ReadTransactionInt64(byte[] tx, int offset)
+    {
+        EnsureTransactionBytes(tx, offset, 8);
+        long value = 0;
+        for (var index = 0; index < 8; index++)
+            value |= (long)ReadTransactionByte(tx, offset + index) << (index * 8);
+        return value;
+    }
+
+    private static byte ReadTransactionByte(byte[] tx, int offset)
+    {
+        ExecutionEngine.Assert(offset >= 0 && offset < tx.Length, "truncated transaction");
+        return tx[offset];
+    }
+
+    private static void EnsureTransactionBytes(byte[] tx, int offset, int count)
+    {
+        ExecutionEngine.Assert(count >= 0, "negative transaction field length");
+        ExecutionEngine.Assert(offset >= 0, "negative transaction offset");
+        ExecutionEngine.Assert(offset <= tx.Length, "transaction offset exceeds input");
+        ExecutionEngine.Assert(count <= tx.Length - offset, "transaction field exceeds remaining bytes");
     }
 
     private static bool VerifyMerkleProof(UInt256 leafHash, UInt256 root, byte[][] siblings, ulong leafIndex)
@@ -579,7 +862,8 @@ public class RollupHubContract : SmartContract
     /// </summary>
     /// <param name="forcedInclusionCount">
     /// Contiguous forced-inclusion queue entries consumed by this batch (from current head).
-    /// Bound into the public-input hash (352-byte domain); must match the sealed batch's forced count.
+    /// Legacy V1 permits zero only; V2 seals the count and storage-derived queue identity
+    /// into the 384-byte public-input domain.
     /// </param>
     public static void SubmitAndFinalizeBatch(
         byte[] commitmentBytes,
@@ -587,9 +871,31 @@ public class RollupHubContract : SmartContract
         byte[] blockContextHash,
         uint forcedInclusionCount)
     {
+        // V1 has no queue identity in its public-input hash. Keep zero-consumption batches
+        // readable for migration, but never let a legacy proof advance the forced queue.
+        ExecutionEngine.Assert(forcedInclusionCount == 0,
+            "V1 cannot consume forced transactions; use submitAndFinalizeBatchV2");
+        SubmitAndFinalizeBatchInternal(
+            commitmentBytes, l1MessageHash, blockContextHash, 0, false);
+    }
+
+    public static void SubmitAndFinalizeBatchV2(
+        byte[] commitmentBytes,
+        byte[] l1MessageHash,
+        byte[] blockContextHash,
+        uint forcedInclusionCount)
+        => SubmitAndFinalizeBatchInternal(
+            commitmentBytes, l1MessageHash, blockContextHash, forcedInclusionCount, true);
+
+    private static void SubmitAndFinalizeBatchInternal(
+        byte[] commitmentBytes,
+        byte[] l1MessageHash,
+        byte[] blockContextHash,
+        uint forcedInclusionCount,
+        bool bindForcedQueue)
+    {
         var chainId = ReadUInt32(commitmentBytes, OffsetChainId);
         var batchNumber = ReadUInt64(commitmentBytes, OffsetBatchNumber);
-
         SubmitBatchCore(
             commitmentBytes,
             l1MessageHash,
@@ -597,8 +903,10 @@ public class RollupHubContract : SmartContract
             chainId,
             batchNumber,
             commitmentBytes[OffsetProofType],
-            forcedInclusionCount);
-        FinalizeBatchInternal(chainId, batchNumber, (UInt256)ReadBytes(commitmentBytes, OffsetPostStateRoot, 32));
+            forcedInclusionCount,
+            bindForcedQueue);
+        FinalizeBatchInternal(
+            chainId, batchNumber, (UInt256)ReadBytes(commitmentBytes, OffsetPostStateRoot, 32));
     }
 
     public static void SubmitBatch(
@@ -607,10 +915,29 @@ public class RollupHubContract : SmartContract
         byte[] blockContextHash,
         uint forcedInclusionCount)
     {
+        ExecutionEngine.Assert(forcedInclusionCount == 0,
+            "V1 cannot consume forced transactions; use submitBatchV2");
+        SubmitBatchInternal(commitmentBytes, l1MessageHash, blockContextHash, 0, false);
+    }
+
+    public static void SubmitBatchV2(
+        byte[] commitmentBytes,
+        byte[] l1MessageHash,
+        byte[] blockContextHash,
+        uint forcedInclusionCount)
+        => SubmitBatchInternal(
+            commitmentBytes, l1MessageHash, blockContextHash, forcedInclusionCount, true);
+
+    private static void SubmitBatchInternal(
+        byte[] commitmentBytes,
+        byte[] l1MessageHash,
+        byte[] blockContextHash,
+        uint forcedInclusionCount,
+        bool bindForcedQueue)
+    {
         var chainId = ReadUInt32(commitmentBytes, OffsetChainId);
         var batchNumber = ReadUInt64(commitmentBytes, OffsetBatchNumber);
         var proofType = commitmentBytes[OffsetProofType];
-
         SubmitBatchCore(
             commitmentBytes,
             l1MessageHash,
@@ -618,11 +945,12 @@ public class RollupHubContract : SmartContract
             chainId,
             batchNumber,
             proofType,
-            forcedInclusionCount);
-
+            forcedInclusionCount,
+            bindForcedQueue);
         var statusKey = BatchStatusKey(chainId, batchNumber);
         Storage.Put(statusKey, new byte[] { StatusPending });
-        OnBatchSubmitted(chainId, batchNumber, (UInt256)ReadBytes(commitmentBytes, OffsetPostStateRoot, 32));
+        OnBatchSubmitted(
+            chainId, batchNumber, (UInt256)ReadBytes(commitmentBytes, OffsetPostStateRoot, 32));
     }
 
     private static void SubmitBatchCore(
@@ -632,7 +960,8 @@ public class RollupHubContract : SmartContract
         uint chainId,
         ulong batchNumber,
         byte proofType,
-        uint forcedInclusionCount)
+        uint forcedInclusionCount,
+        bool bindForcedQueue)
     {
         ExecutionEngine.Assert(commitmentBytes.Length >= HeaderMinLength, "commitment header too short");
         ExecutionEngine.Assert(l1MessageHash != null && l1MessageHash.Length == 32, "l1MessageHash must be 32 bytes");
@@ -668,9 +997,10 @@ public class RollupHubContract : SmartContract
         var daCommitment = (UInt256)ReadBytes(commitmentBytes, OffsetDACommitment, 32);
         RecordBatchDAInternal(chainId, batchNumber, daCommitment);
 
-        // Verify public input hash (352-byte domain binds forcedInclusionCount)
+        // V2 binds the exact queue range, not merely its count. The binding is rebuilt from
+        // contract storage; an external prover cannot choose the queue identity it proves.
         var expectedPubInputHash = ComputePublicInputHash(
-            commitmentBytes, l1MsgHash, ctxHash, forcedInclusionCount);
+            commitmentBytes, l1MsgHash, ctxHash, forcedInclusionCount, bindForcedQueue, chainId);
         var committedPubInputHash = (UInt256)ReadBytes(commitmentBytes, OffsetPublicInputHash, 32);
         ExecutionEngine.Assert(expectedPubInputHash.Equals(committedPubInputHash), "public input hash mismatch");
 
@@ -1038,6 +1368,8 @@ public class RollupHubContract : SmartContract
         if (batchNumber == latestFinalized)
         {
             ExecutionEngine.Assert(currentStatus![0] == StatusFinalized, "batch not finalized");
+            ExecutionEngine.Assert(Storage.Get(BatchCommitmentKey(chainId, batchNumber + 1)) == null,
+                "revert newer pending batch first");
             ExecutionEngine.Assert(batchNumber > GetGatewayFinalizedThrough(chainId),
                 "batch already published by gateway");
 
@@ -1081,7 +1413,10 @@ public class RollupHubContract : SmartContract
         if (consumed == 0) return;
         var head = GetForcedHead(chainId);
         ExecutionEngine.Assert(head >= consumed, "forced head rewind underflow");
-        Storage.Put(ForcedHeadKey(chainId), (BigInteger)(head - consumed));
+        var restoredHead = head - consumed;
+        for (var nonce = restoredHead; nonce < head; nonce++)
+            Storage.Delete(ForcedConsumedKey(chainId, nonce));
+        Storage.Put(ForcedHeadKey(chainId), (BigInteger)restoredHead);
     }
 
     /// <summary>
@@ -1582,28 +1917,69 @@ public class RollupHubContract : SmartContract
     }
 
     /// <summary>
-    /// Rebuild the canonical 352-byte public-inputs preimage from a commitment header plus the two
-    /// public inputs the header does not carry, and return its Hash256.
+    /// Rebuild the V1 or V2 public-input preimage from a commitment and its non-header fields.
+    /// V2 appends the queue binding derived exclusively from this contract's storage.
     /// </summary>
-    /// <remarks>
-    /// The tail order is fixed by <c>Neo.L2.Batch.BatchSerializer.EncodePublicInputs</c> and
-    /// <c>neo-execution-core::hashing::hash_public_inputs_with_forced</c>:
-    /// <c>header(252) ‖ l1MessageHash(32) ‖ daCommitment(32) ‖ blockContextHash(32) ‖ forcedInclusionCount(u32 LE)</c>.
-    /// The commitment's own bytes are contiguous only up to offset 252; its daCommitment lives at
-    /// [252..284) and must be re-inserted AFTER l1MessageHash, not copied straight through.
-    /// </remarks>
     private static UInt256 ComputePublicInputHash(
-        byte[] commitment, byte[] l1MsgHash, byte[] ctxHash, uint forcedInclusionCount)
+        byte[] commitment, byte[] l1MsgHash, byte[] ctxHash, uint forcedInclusionCount,
+        bool bindForcedQueue, uint chainId)
     {
-        var buf = new byte[352];
+        var buf = new byte[bindForcedQueue ? 384 : 352];
         for (var i = 0; i < 252; i++) buf[i] = commitment[i];
         for (var i = 0; i < 32; i++) buf[252 + i] = l1MsgHash[i];
         for (var i = 0; i < 32; i++) buf[284 + i] = commitment[252 + i];
         for (var i = 0; i < 32; i++) buf[316 + i] = ctxHash[i];
-        buf[348] = (byte)(forcedInclusionCount & 0xFF);
-        buf[349] = (byte)((forcedInclusionCount >> 8) & 0xFF);
-        buf[350] = (byte)((forcedInclusionCount >> 16) & 0xFF);
-        buf[351] = (byte)((forcedInclusionCount >> 24) & 0xFF);
+        WriteUInt32(buf, 348, forcedInclusionCount);
+        if (bindForcedQueue)
+        {
+            var binding = ComputeForcedQueueBinding(
+                chainId, forcedInclusionCount == 0 ? 0 : GetForcedHead(chainId), forcedInclusionCount);
+            var bindingBytes = (byte[])binding;
+            for (var i = 0; i < 32; i++) buf[352 + i] = bindingBytes[i];
+        }
+        var inner = CryptoLib.Sha256((ByteString)buf);
+        return (UInt256)CryptoLib.Sha256(inner);
+    }
+
+    /// <summary>
+    /// Bind a batch to exactly the stored queue range it claims to consume. Empty batches do not
+    /// consume a range, so their canonical preimage uses startNonce=0 and count=0.
+    /// </summary>
+    [Safe]
+    public static UInt256 ComputeForcedQueueBinding(uint chainId, ulong startNonce, uint count)
+    {
+        ExecutionEngine.Assert(count <= 256, "too many forced transactions");
+        ExecutionEngine.Assert(count != 0 || startNonce == 0, "empty queue binding must start at zero");
+        var tail = GetForcedTail(chainId);
+        ExecutionEngine.Assert(startNonce <= tail && count <= tail - startNonce,
+            "forced transaction queue underflow");
+        // 23B domain + chainId(4) + startNonce(8) + count(4) + count × (nonce(8) + txHash(32)).
+        var buf = new byte[39 + 40 * (int)count];
+        buf[0] = (byte)'n'; buf[1] = (byte)'e'; buf[2] = (byte)'o'; buf[3] = (byte)'-';
+        buf[4] = (byte)'n'; buf[5] = (byte)'4'; buf[6] = (byte)'/';
+        buf[7] = (byte)'f'; buf[8] = (byte)'o'; buf[9] = (byte)'r'; buf[10] = (byte)'c';
+        buf[11] = (byte)'e'; buf[12] = (byte)'d'; buf[13] = (byte)'-'; buf[14] = (byte)'q';
+        buf[15] = (byte)'u'; buf[16] = (byte)'e'; buf[17] = (byte)'u'; buf[18] = (byte)'e';
+        buf[19] = (byte)'/'; buf[20] = (byte)'v'; buf[21] = (byte)'1'; buf[22] = 0;
+        WriteUInt32(buf, 23, chainId);
+        WriteUInt64(buf, 27, startNonce);
+        WriteUInt32(buf, 35, count);
+        var pos = 39;
+        for (uint index = 0; index < count; index++)
+        {
+            var nonce = startNonce + index;
+            var raw = Storage.Get(ForcedTxKey(chainId, nonce));
+            ExecutionEngine.Assert(raw != null, "forced queue entry not found");
+            var entry = (byte[])raw!;
+            ExecutionEngine.Assert(entry.Length >= 60, "entry malformed");
+            var txLength = ReadUInt32(entry, 52);
+            ExecutionEngine.Assert(txLength <= MaxEncodedTxBytes && entry.Length == 60 + (int)txLength,
+                "entry length mismatch");
+            WriteUInt64(buf, pos, nonce);
+            var txHash = (byte[])ReadUInt256(entry, 20);
+            for (var i = 0; i < 32; i++) buf[pos + 8 + i] = txHash[i];
+            pos += 40;
+        }
         var inner = CryptoLib.Sha256((ByteString)buf);
         return (UInt256)CryptoLib.Sha256(inner);
     }

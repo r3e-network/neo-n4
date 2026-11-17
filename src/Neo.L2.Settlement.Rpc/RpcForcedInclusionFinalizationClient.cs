@@ -1,5 +1,6 @@
 using Neo.Cryptography;
 using Neo.Extensions.VM;
+using Neo.L2.Batch;
 using Neo.SmartContract;
 using Neo.VM;
 
@@ -142,13 +143,42 @@ public sealed class RpcForcedInclusionFinalizationClient
         ulong batchNumber,
         CancellationToken cancellationToken)
     {
-        var result = await RpcContractReader.InvokeReadAsync(
-            _rpc,
-            _settlementManagerHash,
-            "getFinalizedTxRoot",
-            [chainId, batchNumber],
-            cancellationToken).ConfigureAwait(false);
-        return RpcContractReader.ParseUInt256(result);
+        try
+        {
+            var legacyResult = await RpcContractReader.InvokeReadAsync(
+                _rpc,
+                _settlementManagerHash,
+                "getFinalizedTxRoot",
+                [chainId, batchNumber],
+                cancellationToken).ConfigureAwait(false);
+            return RpcContractReader.ParseUInt256(legacyResult);
+        }
+        catch (RpcContractReadException exception) when (exception.IsMissingMethod)
+        {
+            // Consolidated RollupHub exposes the finalized status and canonical commitment
+            // instead of a second hand-decoded root accessor. Decode with the authoritative
+            // serializer and bind the returned commitment to this exact chain and batch.
+            var statusResult = await RpcContractReader.InvokeReadAsync(
+                _rpc, _settlementManagerHash, "getBatchStatus", [chainId, batchNumber], cancellationToken)
+                .ConfigureAwait(false);
+            if (RpcContractReader.ParseInteger(statusResult) != (int)BatchStatus.Finalized)
+                throw new InvalidOperationException($"batch {chainId}/{batchNumber} is not finalized");
+
+            var commitmentResult = await RpcContractReader.InvokeReadAsync(
+                _rpc, _settlementManagerHash, "getBatchCommitment", [chainId, batchNumber], cancellationToken)
+                .ConfigureAwait(false);
+            var commitmentBytes = RpcContractReader.ParseByteArray(commitmentResult);
+            if (commitmentBytes.Length == 0)
+                throw new InvalidOperationException($"finalized batch {chainId}/{batchNumber} has no commitment");
+            var commitment = BatchSerializer.Decode(commitmentBytes);
+            if (commitment.ChainId != chainId || commitment.BatchNumber != batchNumber)
+            {
+                throw new InvalidDataException(
+                    $"commitment identity {commitment.ChainId}/{commitment.BatchNumber} does not match " +
+                    $"requested batch {chainId}/{batchNumber}");
+            }
+            return commitment.TxRoot;
+        }
     }
 
     private async ValueTask<bool> IsConsumedAsync(
@@ -230,8 +260,6 @@ public sealed class RpcForcedInclusionFinalizationClient
         {
             var proof = proofs[index]
                 ?? throw new ArgumentException($"proofs[{index}] is null", nameof(proofs));
-            if (proof.Nonce == 0)
-                throw new ArgumentException($"proofs[{index}].Nonce must be positive", nameof(proofs));
             if (!nonces.Add(proof.Nonce))
                 throw new ArgumentException($"duplicate forced-inclusion nonce {proof.Nonce}", nameof(proofs));
             if (proof.TxHash is null || proof.TxHash.Equals(UInt256.Zero))

@@ -35,28 +35,6 @@ public sealed class RocksDbKeyValueStore : IAtomicL2KeyValueStore, IDurableL2Key
     private readonly WriteOptions _durableWriteOptions = new WriteOptions().SetSync(true);
     private bool _disposed;
 
-    /// <summary>
-    /// Creates a temporary directory and cleans it up on Dispose.
-    /// </summary>
-    private sealed class TempDirectory : IDisposable
-    {
-        private readonly string _path = System.IO.Path.Combine(System.IO.Path.GetTempPath(), System.IO.Path.GetRandomFileName());
-
-        public string DirectoryPath => _path;
-
-        public TempDirectory()
-        {
-            System.IO.Directory.CreateDirectory(_path);
-        }
-
-        public void Dispose()
-        {
-            try { if (System.IO.Directory.Exists(_path)) System.IO.Directory.Delete(_path, true); }
-            catch { /* Ignore cleanup failures in tests */ }
-        }
-    }
-
-
     /// <summary>Path on disk where the RocksDB database lives.</summary>
     public string DataDirectory { get; }
 
@@ -347,30 +325,22 @@ public sealed class RocksDbKeyValueStore : IAtomicL2KeyValueStore, IDurableL2Key
     // Internal methods for backup operations (used by RocksDbBackupExtensions)
     internal string CreateCheckpoint(string checkpointPath)
     {
-        // Use system-level copying since RocksDbSharp doesn't expose checkpoint
-        System.IO.Directory.CreateDirectory(checkpointPath);
-        var sourceDir = this.DataDirectory;
-        foreach (var file in System.IO.Directory.GetFiles(sourceDir))
+        lock (_writeGate)
         {
-            var fileName = System.IO.Path.GetFileName(file);
-            if (!fileName.StartsWith("CURRENT") &&
-                !fileName.StartsWith("LOCK") &&
-                !fileName.StartsWith("LOG") &&
-                !fileName.StartsWith("MANIFEST"))
-            {
-                var destFile = System.IO.Path.Combine(checkpointPath, fileName);
-                System.IO.File.Copy(file, destFile, overwrite: true);
-            }
+            ThrowIfDisposed();
+            using var checkpoint = _db.Checkpoint();
+            checkpoint.Save(checkpointPath, 0);
+            return checkpointPath;
         }
-        return checkpointPath;
     }
 
     internal void CompactRange()
     {
-        // Trigger a minor compaction by writing an empty value
-        _db.Put(System.Text.Encoding.UTF8.GetBytes("__compact_trigger"), System.Array.Empty<byte>());
-        _db.Remove(System.Text.Encoding.UTF8.GetBytes("__compact_trigger"));
-        // Note: Full range compaction would require RocksDB's compactRange API which needs native interop
+        lock (_writeGate)
+        {
+            ThrowIfDisposed();
+            _db.CompactRange(null, null, null);
+        }
     }
 }
 
@@ -381,13 +351,12 @@ internal static class RocksDbBackupExtensions
 {
     /// <summary>
     /// Creates a RocksDB checkpoint (snapshot) at <paramref name="snapshotPath"/>.
-    /// This captures a consistent point-in-time view of the database without blocking writes.
+    /// This captures a consistent point-in-time view while briefly serializing wrapper writes.
     /// </summary>
     /// <remarks>
-    /// <para>Checkpoint creation is O(1) as it only creates hard links to existing data files.
-    /// The snapshot remains valid even if the original database continues to be modified.</para>
-    /// <para>The checkpoint includes all SST files up to the moment of creation, plus any
-    /// subsequently flushed WAL entries up to a consistent boundary.</para>
+    /// <para>RocksDB hard-links immutable table files when the filesystem supports it and
+    /// copies the metadata and WAL files needed to reopen the checkpoint independently.
+    /// The snapshot remains valid if the original database continues to be modified.</para>
     /// </remarks>
     /// <param name="store">The RocksDB key-value store to snapshot.</param>
     /// <param name="snapshotPath">Directory path where the checkpoint will be created.</param>
@@ -416,10 +385,10 @@ internal static class RocksDbBackupExtensions
     /// Runs a consistency check on the RocksDB database using checkpoint validation.
     /// </summary>
     /// <remarks>
-    /// <para>This method creates an in-memory checkpoint to verify that all data files
-    /// are accessible and structurally sound. No persistent files are created.</para>
+    /// <para>This method creates a temporary on-disk checkpoint, reopens it as a database,
+    /// and scans its entries. The temporary files are removed when the check completes.</para>
     /// <para>Frequent corruption indicators include: missing SST files, corrupted manifest,
-    /// or unreadable lock files.</para>
+    /// or unreadable table files.</para>
     /// </remarks>
     /// <param name="store">The RocksDB key-value store to verify.</param>
     /// <returns>A task representing the asynchronous operation.</returns>
@@ -431,9 +400,10 @@ internal static class RocksDbBackupExtensions
 
         try
         {
-            // Create a temporary checkpoint to validate consistency
             using var tempDir = new InternalTempDirectory();
             store.CreateCheckpoint(tempDir.DirectoryPath);
+            using var checkpointStore = new RocksDbKeyValueStore(tempDir.DirectoryPath);
+            _ = checkpointStore.Count;
         }
         catch (RocksDbException ex)
         {
@@ -445,10 +415,8 @@ internal static class RocksDbBackupExtensions
     /// Compacts the entire RocksDB database range to reduce storage size and merge overlapping SST files.
     /// </summary>
     /// <remarks>
-    /// <para>Compaction rewrites all data files, removing deleted/tombstoned entries and
-    /// merging overlapping key ranges. This reduces read amplification and disk usage.</para>
-    /// <para>Expected duration: 5-30 minutes depending on database size. For a 1M block height DB
-    /// with typical state (10-50GB), expect ≤5 minutes per spec requirements.</para>
+    /// <para>Compaction rewrites data files as needed, removing deleted/tombstoned entries and
+    /// merging overlapping key ranges. Duration depends on database size and storage performance.</para>
     /// </remarks>
     /// <param name="store">The RocksDB key-value store to compact.</param>
     /// <returns>A task representing the asynchronous operation.</returns>
@@ -476,11 +444,6 @@ internal sealed class InternalTempDirectory : IDisposable
     private readonly string _path = System.IO.Path.Combine(System.IO.Path.GetTempPath(), System.IO.Path.GetRandomFileName());
 
     public string DirectoryPath => _path;
-
-    public InternalTempDirectory()
-    {
-        System.IO.Directory.CreateDirectory(_path);
-    }
 
     public void Dispose()
     {

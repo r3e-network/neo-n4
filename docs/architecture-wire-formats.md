@@ -12,7 +12,7 @@
 
 1. [Why canonical wire formats?](#1-why-canonical-wire-formats)
 2. [`L2BatchCommitment` — sealed batch (321 + N bytes)](#2-l2batchcommitment--sealed-batch-321--n-bytes)
-3. [`PublicInputs` — proof public-input commitment (332 bytes)](#3-publicinputs--proof-public-input-commitment-332-bytes)
+3. [`PublicInputs` — proof public-input commitment (384 bytes)](#3-publicinputs--proof-public-input-commitment-384-bytes)
 4. [`L2ChainConfig` — registry-stored chain config (91 bytes)](#4-l2chainconfig--registry-stored-chain-config-91-bytes)
 5. [`ExternalCrossChainMessage` — external bridge (102 + N bytes)](#5-externalcrosschainmessage--external-bridge-102--n-bytes)
 6. [`DepositPayload` — L1→L2 bridge (44 + amountLen bytes)](#6-depositpayload--l1l2-bridge-44--amountlen-bytes)
@@ -66,31 +66,27 @@ Source: [`src/Neo.L2.Batch/BatchSerializer.cs`](../src/Neo.L2.Batch/BatchSeriali
 
 ---
 
-## 3. `PublicInputs` — proof public-input commitment (332 bytes)
+## 3. `PublicInputs` — proof public-input commitment (384 bytes)
 
-The bytes the prover commits to as the proof's public input.
-The L1 verifier recomputes this hash from the on-chain commitment
-fields and matches against the proof's claimed public-input.
+The current V2 bytes are the prover's public statement. The L1 verifier recomputes their
+Hash256 from the commitment, the supplied message/context hashes, and the forced queue in
+contract storage, then matches the digest against the proof's claimed public input.
 Mismatch → reject.
 
-Source: same file, `PublicInputs` section.
+Source: [`PublicInputsSerializer.cs`](../src/Neo.L2.Abstractions/Models/PublicInputsSerializer.cs).
 
 <p align="center">
-  <img src="figures/architecture/byte-layout-publicinputs.svg" alt="PublicInputs byte layout: 12 fields totaling 332 bytes (fixed; no variable suffix). Shares 9 fields with L2BatchCommitment (chainId, batchNumber, preStateRoot, postStateRoot, txRoot, receiptRoot, withdrawalRoot, l2ToL1MessageRoot, l2ToL2MessageRoot, daCommitment) but adds 2 PublicInputs-only fields (l1MessageHash at offset 236 and blockContextHash at offset 300, both marked with star) — these are what the prover commits to instead of the firstBlock+lastBlock that L2BatchCommitment carries" width="900">
+  <img src="figures/architecture/byte-layout-publicinputs.svg" alt="PublicInputs V2 byte layout: 16 fields totaling 384 bytes, fixed. It includes firstBlock and lastBlock at offsets 12 and 20, forcedInclusionCount at 348, and forcedQueueBinding at 352. L1 independently reconstructs the queue binding from contiguous head nonces and stored transaction hashes" width="900">
 </p>
 
-**Why two distinct layouts?**
-`L2BatchCommitment` carries `firstBlock` + `lastBlock` (block
-range) in its public-facing fields; `PublicInputs` carries
-`l1MessageHash` + `blockContextHash` instead. The block range is
-metadata for L1 consumers; the message+context hashes are what
-the prover actually commits to. Both share the same chainId +
-batchNumber + 7 of the same root hashes; the publicInputHash on
-L1 ties them together.
+**How the layouts relate.** V2 binds the same chain, batch number, block range, state roots,
+transaction/receipt roots, message roots, and DA commitment as the batch commitment. It adds
+`l1MessageHash`, `blockContextHash`, `forcedInclusionCount`, and `forcedQueueBinding`.
+The commitment stores only their 32-byte `publicInputHash` at offset 284.
 
-The 12 fields × 32-byte hashes (mostly) keep this format simple
-to verify byte-by-byte even from a non-Rust/non-C# implementation
-(useful for indexers, block explorers, alerting tools).
+All 16 fields have fixed integer widths; Hash256 (double-SHA256) covers exactly 384 bytes.
+The historical V1 domain remains 352 bytes without queue identity. Non-empty forced-queue
+consumption must use `submitBatchV2` or `submitAndFinalizeBatchV2`; V1 rejects it.
 
 ---
 

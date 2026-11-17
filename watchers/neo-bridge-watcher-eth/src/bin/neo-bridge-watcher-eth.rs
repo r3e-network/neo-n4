@@ -589,7 +589,7 @@ fn journal_info(config: &Config) -> Result<(), String> {
     // Group counts by chain id for the summary.
     use std::collections::BTreeMap;
     let mut per_chain: BTreeMap<u32, u64> = BTreeMap::new();
-    for chunk in consumed_bytes.chunks_exact(12) {
+    for chunk in consumed_bytes.as_chunks::<12>().0 {
         let chain_id = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
         *per_chain.entry(chain_id).or_insert(0) += 1;
     }
@@ -618,7 +618,7 @@ fn journal_info(config: &Config) -> Result<(), String> {
         let preview = total.min(5);
         let start = (total - preview) * 12;
         println!("recent (last {preview} records):");
-        for chunk in consumed_bytes[start..].chunks_exact(12) {
+        for chunk in consumed_bytes[start..].as_chunks::<12>().0 {
             let chain_id = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
             let nonce = u64::from_le_bytes([
                 chunk[4], chunk[5], chunk[6], chunk[7], chunk[8], chunk[9], chunk[10], chunk[11],

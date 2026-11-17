@@ -124,6 +124,7 @@ public class UT_Mvp_AllPhases_FullStack
             var publicInputs = new PublicInputs
             {
                 ChainId = ChainA,
+                ForcedQueueBinding = ForcedQueueBinding.Compute(ChainA, 0, []),
                 BatchNumber = (ulong)batchNum,
                 FirstBlock = (ulong)(100 * batchNum),
                 LastBlock = (ulong)(100 * batchNum + 50),

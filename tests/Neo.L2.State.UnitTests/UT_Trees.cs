@@ -83,6 +83,7 @@ public class UT_Trees
         var inputs = new PublicInputs
         {
             ChainId = 1001,
+            ForcedQueueBinding = ForcedQueueBinding.Compute(1001, 0, []),
             BatchNumber = 7,
             FirstBlock = 10,
             LastBlock = 12,
@@ -232,6 +233,7 @@ public class UT_Trees
         var bad = new PublicInputs
         {
             ChainId = 1001,
+            ForcedQueueBinding = ForcedQueueBinding.Compute(1001, 0, []),
             BatchNumber = 1,
             FirstBlock = 10,
             LastBlock = 12,

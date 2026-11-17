@@ -20,7 +20,7 @@ import z3
 
 ROOT = Path(__file__).resolve().parents[2]
 CONTRACT = ROOT / "src/Neo.Plugins.L2Gateway/GatewayOutbox.cs"
-REVIEWED_SOURCE_SHA256 = "4dff2d8561f18938e10e66c5bbd6c6a47e57b442b6239b6bb2500167a494d710"
+REVIEWED_SOURCE_SHA256 = "5e91640f0599499c6c1d8a49beae1dc7afba3e52c6284745c0414c3e89dd07c4"
 
 # GatewayOutboxState values
 SEALED, PROVING, PROVED, SUBMITTED, POISONED, CONFIRMED = 1, 2, 3, 4, 5, 6

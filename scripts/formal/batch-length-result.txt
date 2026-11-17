@@ -1,7 +1,7 @@
 BatchSerializer.Decode proof-length arithmetic verification
 scope=signed 32-bit length guards; whole_system_verified=false
 source=src/Neo.L2.Batch/BatchSerializer.cs
-source_sha256=06802a0d840f77f25bc387afc0ae7d067d8b1dbd73212f1f790d76f61b7d95c5
+source_sha256=a07a7950b25f223e05d9986939a1a4be6245309bdf8bbce8e65facfa2a7c29ff
 script_sha256=277d8fbf69c56db2478c05307df806d3fd7788c5759fd7e66fafb18460ccfcfb
 solver=4.15.3
 assumptions=buffer length is a nonnegative C# int; proofLen is a signed int32; pos is 321 after the fixed header; C# comparisons are signed

@@ -25,6 +25,9 @@
 
   <ItemGroup>
     <Using Include="Microsoft.VisualStudio.TestTools.UnitTesting" />
+    <Content Include="..\Shared\neo_transaction_parser_vectors.hex"
+             Link="TestingVectors\neo_transaction_parser_vectors.hex"
+             CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 
 </Project>

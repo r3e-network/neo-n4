@@ -198,11 +198,12 @@ neo-stack submit-batch \
     --expected-network 894710606 \
     --settlement-manager <settlement-manager-hash> \
     --l1-message-hash <l1-message-commitment> \
-    --block-context-hash <block-context-commitment>
+    --block-context-hash <block-context-commitment> \
+    --forced-inclusion-count 0
 
 # Success output:
 # ✓ Batch 42 submitted to L1 SettlementManager:
-#   Method           : submitAndFinalizeBatch
+#   Method           : submitAndFinalizeBatchV2
 #   Chain ID         : 1099
 #   Block range      : 100-150
 #   Pre-state root   : 0x...
@@ -210,6 +211,12 @@ neo-stack submit-batch \
 #   Proof type       : Zk
 #   Atomic finalize  : true
 ```
+
+`--forced-inclusion-count` defaults to `0` and accepts at most 256 entries. Production
+broadcasts use the four-argument `submitBatchV2` / `submitAndFinalizeBatchV2` ABI:
+`commitmentBytes`, `l1MessageHash`, `blockContextHash`, and `forcedInclusionCount`.
+RollupHub derives the forced-queue binding from its own validated storage entries; the signer
+never supplies that binding. Legacy V1 methods are migration-only and reject non-zero counts.
 
 ### Security Best Practices
 
@@ -576,7 +583,7 @@ security label set per `doc.md` §6 + §16.2):
 The `securityLevel` ⇄ `proofType` pairing each template emits is not a style
 choice: `SettlementManager.IsProofTypeCompatible` (NeoHub §3.2) rejects any pair
 outside the accepted set, so a mismatched config faults on the first
-`submitBatch`. `ProofRouting.AcceptsProofType` is the off-chain mirror of that
+`submitBatchV2`. `ProofRouting.AcceptsProofType` is the off-chain mirror of that
 rule and `neo-stack validate` warns when a config contradicts it. No level
 accepts `proofType: None` — the contract has no `None` row,
 `VerifierRegistry.WriteVerifier` rejects proof type `0`, and the batch prover
@@ -600,10 +607,10 @@ applies. To launch a genuinely optimistic chain, set `proofType: Optimistic`
 **and** register an Optimistic verifier route in `NeoHub.VerifierRegistry` before
 the deployer locks it. `neo-hub-deploy` registers only the Zk route and then
 locks the registry one-way, so an Optimistic commitment against that hub faults
-in `submitBatch` with `no verifier for proof type`.
+in `submitBatchV2` with `no verifier for proof type`.
 
 Once the route exists, `NeoHub.OptimisticChallenge` enforces a challenge window
-during which any party can submit a fraud proof: `submitBatch` opens the window,
+during which any party can submit a fraud proof: `submitBatchV2` opens the window,
 a `Challengeable` batch can only be finalized by `OptimisticChallenge` itself, and
 submission via `Challenge(chainId, batchNumber, challenger, fraudProofBytes,
 fraudVerifier)` delegates the actual cryptographic check to a contract identified
@@ -1017,7 +1024,7 @@ L2:      RpcSharedBridgeDepositSource scans DepositEnqueued + getDeposit
                                  ↓
          Prover produces proof (Multisig / Optimistic / ZK)
                                  ↓
-L1:      SettlementManager.SubmitBatch(commitmentBytes, l1MessageHash, blockContextHash)
+L1:      SettlementManager.SubmitBatchV2(commitmentBytes, l1MessageHash, blockContextHash, forcedInclusionCount)
                                  ↓
          Verifier dispatches → finalize → updates canonical state root
                                  ↓
@@ -1178,7 +1185,7 @@ unless its `preStateRoot` equals this on-chain trust anchor. It cannot be change
 Once `RegisterChain` returns, the L2 is alive — the sequencer +
 batcher + prover plugins start producing batches (`start-sequencer`
 / `start-batcher` / `start-prover` from the 5-command path above), and
-each batch's commitment flows through `SettlementManager.SubmitBatch`
+each batch's commitment flows through `SettlementManager.SubmitBatchV2`
 on L1.
 
 ---
@@ -1276,7 +1283,8 @@ the .NET settlement pipeline has durably observed L1 settlement and published th
 `*.proof.ack`; deletion is crash-idempotent across both watch and archive directories.
 
 The Gateway daemon accepts only the tuple-derived sidecar filename, reconstructs the full
-332-byte public inputs from the commitment plus the sidecar's two missing hashes, recursively
+384-byte V2 public inputs from the commitment plus the sidecar's two missing hashes, forced count,
+and forced queue binding, recursively
 verifies every compressed batch proof against the compiled batch VK, and emits a host-verified
 356-byte Gateway Groth16 proof with the result manifest published last. On restart, a complete
 result is skipped only after exact manifest/artifact checks and terminal Groth16 re-verification;
@@ -1309,7 +1317,7 @@ Tampering with any bound byte breaks native validation or proof verification.
 
 The on-chain settlement transaction submits `<name>.proof.bin`,
 `<name>.proof.vk`, and the public-input commitment via
-`NeoHub.SettlementManager.SubmitBatch`. `VerifierRegistry` dispatches to
+`NeoHub.SettlementManager.SubmitBatchV2`. `VerifierRegistry` dispatches to
 the registered verifier and the chain finalizes if the proof verifies.
 
 ### Verifying a proof off-chain before submission

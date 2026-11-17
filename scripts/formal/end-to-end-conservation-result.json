@@ -65,8 +65,8 @@
       "witness": {
         "locked_balance": "2",
         "l2_supply_0": "1",
-        "l2_supply_1": "1",
-        "l2_supply_2": "0"
+        "l2_supply_2": "0",
+        "l2_supply_1": "1"
       }
     },
     {
@@ -75,10 +75,10 @@
       "actual": "sat",
       "passed": true,
       "witness": {
-        "l2_supply_0": "1",
-        "l2_supply_1": "1",
         "locked_balance": "2",
-        "l2_supply_2": "0"
+        "l2_supply_0": "1",
+        "l2_supply_2": "0",
+        "l2_supply_1": "1"
       }
     },
     {
@@ -103,7 +103,7 @@
   },
   "reviewedDigests": {
     "SharedBridge": "d61fc74607a77d8c0536e6f66025c758d197b58df29aa0c251ddd125c9f57ac2",
-    "RollupHub": "aedd099439d7d715a11b326172e92b6c03f27c6ebef455db0a9183a1e67e650c"
+    "RollupHub": "f49e61686fc6b14e40b0fe4624771f6abad7f307eb8aef1faef80ad830d3833e"
   },
   "exitCode": 0
 }

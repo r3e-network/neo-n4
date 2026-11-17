@@ -30,7 +30,7 @@ ROLLUP_CONTRACT = ROOT / "contracts/NeoHub.RollupHub/RollupHubContract.cs"
 
 # Reviewed source digests (must match current contracts)
 REVIEWED_BRIDGE_SHA256 = "d61fc74607a77d8c0536e6f66025c758d197b58df29aa0c251ddd125c9f57ac2"
-REVIEWED_ROLLUP_SHA256 = "aedd099439d7d715a11b326172e92b6c03f27c6ebef455db0a9183a1e67e650c"
+REVIEWED_ROLLUP_SHA256 = "f49e61686fc6b14e40b0fe4624771f6abad7f307eb8aef1faef80ad830d3833e"
 
 
 def source_digest(path: Path) -> str:

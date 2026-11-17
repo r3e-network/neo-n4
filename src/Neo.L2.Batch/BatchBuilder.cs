@@ -70,9 +70,10 @@ public sealed class BatchBuilder
         if (_batch.TransactionCount != _forcedInclusions.Count)
             throw new InvalidOperationException(
                 "forced-inclusion transactions must precede ordinary transactions");
-        if (_forcedInclusions.Any(entry => entry.Nonce == nonce))
+        if (_forcedInclusions.Count > 0
+            && nonce != checked(_forcedInclusions[^1].Nonce + 1))
             throw new InvalidOperationException(
-                $"forced-inclusion nonce {nonce} is already in this batch");
+                $"forced-inclusion nonce {nonce} is not contiguous from the batch queue range");
         var encodedHash = TransactionHasher.Hash(serializedTx);
         if (!encodedHash.Equals(txHash))
             throw new InvalidOperationException(

@@ -2,7 +2,8 @@
 
 Inductive safety model of the RollupHub anti-censorship FIFO queue:
 `EnqueueForcedTransaction`, `ConsumeForcedTransactionsInternal`,
-`GetNextForcedNonce`, and `GetPendingForcedCount` (contract lines 284–320).
+`GetNextForcedNonce`, and `GetPendingForcedCount`. The reviewed
+`ComputeForcedQueueBinding` connection to V2 public inputs is a trusted assumption.
 This is a handwritten abstraction, **not** a C#/NeoVM verifier.
 
 ## Established properties
@@ -29,10 +30,11 @@ Storage writes use `BigInteger`; an enqueue at `ulong.MaxValue` would require a
 separate protocol-level decision because the subsequent `ulong` read can wrap.
 The model therefore treats the no-wrap guard as a load-bearing boundary and reports
 that witness explicitly rather than claiming protection beyond the current contract.
-It does not prove transaction uniqueness, signature validity, DA inclusion, batch
-public-input binding, or concurrent producer/consumer behavior; those are separate
-proof obligations. The batch's `forcedInclusionCount` binding is trusted here and
-covered by the public-input tests/settlement model.
+It does not prove transaction uniqueness, signature validity, DA inclusion, or concurrent
+producer/consumer behavior; those are separate proof obligations. The V2 batch's
+`forcedInclusionCount` and `forcedQueueBinding` are trusted here. Cross-language tests and
+the settlement model cover the 384-byte public-input domain and the binding reconstructed
+from contiguous L1 queue nonces and stored transaction hashes.
 
 ## Reproduce
 

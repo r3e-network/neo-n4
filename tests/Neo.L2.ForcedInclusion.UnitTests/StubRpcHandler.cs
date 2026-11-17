@@ -15,14 +15,17 @@ namespace Neo.L2.ForcedInclusion.UnitTests;
 internal sealed class StubRpcHandler : HttpMessageHandler
 {
     public delegate JToken? Handler(string method, string contractHash, JArray contractParams);
+    public delegate JObject? ResponseHandler(string method, string contractHash, JArray contractParams);
     public delegate JToken? RpcHandler(string method, JArray rpcParams);
 
     private readonly List<Handler> _handlers = new();
+    private readonly List<ResponseHandler> _responseHandlers = new();
     private readonly List<RpcHandler> _rpcHandlers = new();
     public readonly List<(string Method, string Hash, JArray Params)> Captured = new();
     public readonly List<(string Method, JArray Params)> RpcCaptured = new();
 
     public void Register(Handler handler) => _handlers.Add(handler);
+    public void RegisterResponse(ResponseHandler handler) => _responseHandlers.Add(handler);
     public void RegisterRpc(RpcHandler handler) => _rpcHandlers.Add(handler);
 
     protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
@@ -50,6 +53,12 @@ internal sealed class StubRpcHandler : HttpMessageHandler
         var contractMethod = rpcParams[1]!.AsString();
         var contractArgs = (JArray)rpcParams[2]!;
         Captured.Add((contractMethod, contractHash, contractArgs));
+
+        foreach (var handler in _responseHandlers)
+        {
+            var response = handler(contractMethod, contractHash, contractArgs);
+            if (response is not null) return Response(id, response);
+        }
 
         JToken? stackTop = null;
         foreach (var h in _handlers)

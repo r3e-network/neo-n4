@@ -163,7 +163,7 @@ public sealed record ProofWitnessArtifactV1
     /// <summary>Receipt returned by the DA writer for the encoded execution payload.</summary>
     public required DAReceipt DAReceipt { get; init; }
 
-    /// <summary>Canonical 332-byte settlement public-input bundle.</summary>
+    /// <summary>Canonical 384-byte V2 settlement public-input bundle.</summary>
     public required PublicInputs PublicInputs { get; init; }
 
     /// <summary>Hash256 of the versioned artifact domain and all preceding bytes.</summary>

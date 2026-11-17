@@ -5,6 +5,7 @@ using System.Net.Http;
 using System.Text;
 using System.Threading.Tasks;
 using Neo;
+using Neo.Extensions.VM;
 using Neo.L2;
 using Neo.L2.Batch;
 using Neo.Json;
@@ -220,12 +221,31 @@ public class UT_SubmitBatchCommand
     }
 
     [TestMethod]
+    public async Task SubmitBatch_BroadcastRejectsInvalidForcedInclusionCount()
+    {
+        var path = WriteBatch(SampleCommitment());
+        foreach (var value in new[] { "-1", "257", "not-a-number", "4294967296" })
+        {
+            var (rc, _, stderr) = await CaptureBoth(async () => await SubmitBatchCommand.RunAsync(new[]
+            {
+                "--file", path,
+                "--broadcast",
+                "--settlement-manager", "0x" + new string('a', 40),
+                "--l1-message-hash", "0x" + new string('b', 64),
+                "--block-context-hash", "0x" + new string('c', 64),
+                "--forced-inclusion-count", value,
+            }));
+            Assert.AreEqual(6, rc, $"invalid forced-inclusion count '{value}' must fail before broadcast");
+            StringAssert.Contains(stderr, "--forced-inclusion-count");
+        }
+    }
+
+    [TestMethod]
     public async Task SubmitBatch_ZkProofTriggersAtomicFinalizeMethod()
     {
         // ZK proofs always require atomic finalization in a single transaction. The
         // in-process RpcHandler answers every call RpcTransactionSender makes, so the
-        // whole sign-broadcast-confirm path runs offline and the emitted script can be
-        // inspected for the atomic method name.
+        // whole sign-broadcast-confirm path runs offline and the exact V2 script is checked.
         var zkCommitment = SampleCommitment(chainId: 1099, batchNum: 42) with
         {
             ProofType = ProofType.Zk,
@@ -256,9 +276,8 @@ public class UT_SubmitBatchCommand
             }, http);
 
             Assert.AreEqual(0, rc, "ZK proof with atomic finalize should succeed");
-
-            // Verify the method name used was submitAndFinalizeBatch
-            StringAssert.Contains(handler.LastScript, "submitAndFinalizeBatch");
+            AssertSettlementScript(
+                handler, path, "submitAndFinalizeBatchV2", forcedInclusionCount: 0);
         }
         finally
         {
@@ -270,9 +289,8 @@ public class UT_SubmitBatchCommand
     [TestMethod]
     public async Task SubmitBatch_MultisigProofUsesTwoStepSubmitMethod()
     {
-        // Non-ZK proofs keep the two-step submitBatch path unless --atomic-finalize is
-        // requested explicitly; pairs with SubmitBatch_ZkProofTriggersAtomicFinalizeMethod
-        // so the method-selection branch is pinned from both sides.
+        // Non-ZK proofs keep the two-step V2 path unless --atomic-finalize is requested.
+        // The supplied count must be the fourth contract argument, not silently replaced by zero.
         var path = WriteBatch(SampleCommitment(chainId: 1099, batchNum: 42));
 
         var handler = new RpcHandler();
@@ -291,13 +309,14 @@ public class UT_SubmitBatchCommand
                 "--settlement-manager", "0x" + new string('a', 40),
                 "--l1-message-hash", "0x" + new string('b', 64),
                 "--block-context-hash", "0x" + new string('c', 64),
+                "--forced-inclusion-count", "7",
                 "--rpc", "http://localhost:10332",
                 "--expected-network", "894710606",
                 "--wif-env", environmentVariable,
             }, http);
 
             Assert.AreEqual(0, rc, "multisig batch submission should succeed");
-            StringAssert.Contains(handler.LastScript, "submitBatch");
+            AssertSettlementScript(handler, path, "submitBatchV2", forcedInclusionCount: 7);
             Assert.IsFalse(
                 handler.LastScript!.Contains("submitAndFinalizeBatch", StringComparison.Ordinal),
                 "multisig proof must not select the atomic finalize method");
@@ -307,6 +326,24 @@ public class UT_SubmitBatchCommand
             Environment.SetEnvironmentVariable(environmentVariable, null);
             key.PrivateKey.AsSpan().Clear();
         }
+    }
+
+    private static void AssertSettlementScript(
+        RpcHandler handler,
+        string batchPath,
+        string method,
+        uint forcedInclusionCount)
+    {
+        using var expected = new Neo.VM.ScriptBuilder();
+        expected.EmitDynamicCall(
+            UInt160.Parse("0x" + new string('a', 40)),
+            method,
+            Neo.SmartContract.CallFlags.All,
+            File.ReadAllBytes(batchPath),
+            UInt256.Parse("0x" + new string('b', 64)).GetSpan().ToArray(),
+            UInt256.Parse("0x" + new string('c', 64)).GetSpan().ToArray(),
+            forcedInclusionCount);
+        CollectionAssert.AreEqual(expected.ToArray(), handler.LastScriptBytes);
     }
 
     [TestMethod]
@@ -381,6 +418,8 @@ internal sealed class RpcHandler : HttpMessageHandler
 
     public string? LastScript { get; private set; }
 
+    public byte[]? LastScriptBytes { get; private set; }
+
     protected override async Task<HttpResponseMessage> SendAsync(
         HttpRequestMessage request,
         CancellationToken cancellationToken)
@@ -396,8 +435,8 @@ internal sealed class RpcHandler : HttpMessageHandler
             && invokeParams.Count > 0)
         {
             var scriptBase64 = invokeParams[0]!.AsString();
-            var scriptBytes = Convert.FromBase64String(scriptBase64);
-            LastScript = System.Text.Encoding.UTF8.GetString(scriptBytes);
+            LastScriptBytes = Convert.FromBase64String(scriptBase64);
+            LastScript = Encoding.UTF8.GetString(LastScriptBytes);
         }
 
         var response = new JObject();

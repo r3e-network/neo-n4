@@ -65,7 +65,7 @@ Per-component detail lives in [`docs/tech-stack-coverage.md`](docs/tech-stack-co
 | Rust crates — watchers | 3 | `watchers/neo-bridge-watcher-{eth,tron,sol}/` |
 | App SDK source implementations (TS / Rust / Python / .NET) | 4 | `sdk/typescript/`, `sdk/rust/`, `sdk/python/`, `src/Neo.L2.Sdk/` — 10 RPC methods (11 convenience calls because state-root supports latest/at-batch) × 4 languages, parity-pinned; package release evidence is not claimed |
 | Web explorer (static-file dApp) | 1 | `sdk/web-explorer/index.html` |
-| Test projects | 39 | Current `tests/**/*.csproj` entries in `Neo.L2.sln` |
+| Test projects | 40 | Current `tests/**/*.csproj` projects, including the process-isolated N3 RPC test host referenced by the integration tests |
 | Top-level documentation pages | 55 EN + 57 zh | Current `docs/*.md`, `docs/zh/*.md`; nested guides are additional |
 
 The solution and test inventories are discovered from `Neo.L2.sln` and
@@ -79,7 +79,7 @@ top-level documentation counts to the source tree.
 
 | Check | Result |
 |-------|--------|
-| .NET test inventory | **38 solution test projects**; CI and release evidence record the exact case count for each source revision instead of hard-coding a drifting total here |
+| .NET test inventory | **39 solution test projects**, plus one process-isolated RPC host built by the integration project; CI and release evidence record the exact case count for each source revision instead of hard-coding a drifting total here |
 | Cross-language tests | Dedicated TypeScript, Rust SDK, execution-core, C#↔native SP1 execution, watcher, Foundry, and Solana-router gates; release evidence records each gate's exact revision and count |
 | Native SP1 execution boundary | Non-ignored C# gate invokes the SHA-256-pinned release `neo-zkvm-executor` over complete bootstrapped Neo state and validates/commits canonical `NEO4EXR1` |
 | Real-CPU SP1 proof generation | **3 ignored release-gate tests**: two terminal batch proof positive/negative cases plus one real recursive Gateway proof |

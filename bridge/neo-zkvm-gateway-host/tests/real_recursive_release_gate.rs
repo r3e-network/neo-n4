@@ -1,8 +1,8 @@
 #![cfg(unix)]
 
 use neo_zkvm_gateway_guest::{
-    BINDING_BYTES, BINDING_MAGIC, RECURSIVE_BACKEND_ID, REQUEST_MAGIC, SP1_PROOF_SYSTEM,
-    ZK_PROOF_TYPE, encode_child_sidecar, hash256, parse_request_with_gateway_vk,
+    BINDING_BYTES, BINDING_MAGIC, RECURSIVE_BACKEND_ID, REQUEST_MAGIC, RecursiveChildSidecar,
+    SP1_PROOF_SYSTEM, ZK_PROOF_TYPE, encode_child_sidecar, hash256, parse_request_with_gateway_vk,
 };
 use neo_zkvm_gateway_host::{
     TEST_ONLY_BUILD, canonical_sidecar_filename, gateway_verification_key, prove_request,
@@ -30,22 +30,23 @@ fn proves_and_host_verifies_real_recursive_gateway_groth16() {
         .expect("real compressed recursive child proof");
     assert_eq!(terminal.public_input_hash, child.public_input_hash);
 
+    let child = RecursiveChildSidecar {
+        chain_id: child.chain_id,
+        batch_number: child.batch_number,
+        public_input_hash: child.public_input_hash,
+        l1_message_hash: child.l1_message_hash,
+        block_context_hash: child.block_context_hash,
+        forced_inclusion_count: child.forced_inclusion_count,
+        forced_queue_binding: child.forced_queue_binding,
+        proof_bytes: child.proof_bytes,
+    };
     let child_directory = tempfile::tempdir().unwrap();
     let sidecar = child_directory.path().join(canonical_sidecar_filename(
         child.chain_id,
         child.batch_number,
         &child.public_input_hash,
     ));
-    let sidecar_bytes = encode_child_sidecar(
-        child.chain_id,
-        child.batch_number,
-        &child.public_input_hash,
-        &child.l1_message_hash,
-        &child.block_context_hash,
-        child.forced_inclusion_count,
-        &child.proof_bytes,
-    )
-    .unwrap();
+    let sidecar_bytes = encode_child_sidecar(&child).unwrap();
     std::fs::write(&sidecar, sidecar_bytes).expect("save canonical recursive child sidecar");
 
     let request_bytes = request(&artifact, &terminal.proof_bytes, &gateway_vk);
@@ -90,7 +91,7 @@ fn request(
 
 fn commitment(artifact: &neo_execution_core::ProofWitnessArtifact, proof: &[u8]) -> Vec<u8> {
     let inputs = &artifact.public_inputs;
-    let public_input_hash = neo_execution_core::hash_public_inputs_with_forced(
+    let public_input_hash = neo_execution_core::hash_public_inputs_v2(
         inputs.chain_id,
         inputs.batch_number,
         inputs.first_block,
@@ -106,6 +107,7 @@ fn commitment(artifact: &neo_execution_core::ProofWitnessArtifact, proof: &[u8])
         &inputs.da_commitment,
         &inputs.block_context_hash,
         inputs.forced_inclusion_count,
+        &inputs.forced_queue_binding,
     );
     let mut bytes = vec![0u8; 321 + proof.len()];
     bytes[..4].copy_from_slice(&artifact.chain_id.to_le_bytes());

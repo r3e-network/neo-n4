@@ -114,6 +114,14 @@ Homebrew LLVM 的 `lib` 目录。SP1 6.2.1 发布的 gnark 容器仅支持 amd64
 真实进程边界、native result 校验与状态提交。单元测试还证明 binary 被替换、请求 hash
 伪造、output 畸形或进程失败时状态不会变化。
 
+Linux 或 macOS 可运行 `scripts/ci/verify_riscv_zkvm_local.sh`，Windows PowerShell 可运行
+`.\scripts\ci\verify_riscv_zkvm_local.ps1`，复验等价的非资金本地门禁。Windows 入口会从
+`PATH` 或标准安装位置定位 Cargo 和 .NET（也可用 `-CargoPath`、`-DotnetPath` 指定），构建
+原生工件、把 RISC-V DLL 复制到测试程序集目录并提供原生测试环境变量。退出时恢复调用者的
+`PATH`、`NEO_RISCV_NATIVE_TESTS`、`NEO_ZKVM_EXECUTOR`，成功时输出两个二进制的 SHA-256。
+Windows 的 .NET 命令通过 `--no-restore` 使用仓库已有还原资产；新检出仍需先完成正常的依赖还原。
+两个入口都不执行 `cargo prove`、真实 SP1／Gateway 证明、实时 SDK 测试或有资金部署。
+
 ### 7. 跨语言线协议对等
 
 ZKsync 把同一组字节向量通过他们的 Solidity verifier、Rust prover、TS SDK

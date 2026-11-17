@@ -47,7 +47,7 @@
 | **postStateRoot**             | UInt256。批次最后一笔 tx 之后的状态根。携带于 `BatchCommitment`。                                  |
 | **preStateRoot**              | UInt256。批次第一笔 tx 之前的状态根。必须等于上一批次的 `postStateRoot`。                          |
 | **proofType**                 | byte。0=Multisig、1=RiscVZk、2=Optimistic、…—— 每条链经链 config 选择。                            |
-| **publicInputHash**           | UInt256。`PublicInputs`(332 字节)的 SHA256。验证器从链上承诺重算它。                             |
+| **publicInputHash**           | UInt256。384 字节 V2 `PublicInputs` 的 Hash256（双 SHA-256）；历史 V1 域为 352 字节。             |
 | **securityLevel**             | byte 0..3。0 = 侧链,3 = 完整 ZK rollup。运维者每条链自选。                                       |
 | **sequencerModel**            | byte。0=Solo、1=Committee、2=Permissionless。L2 区块怎么产出。                                    |
 | **RollupHub**                 | NeoHub L1 合约（支柱 1）。汇总链注册、批次结算与 DA 承诺记录。                                    |
@@ -144,7 +144,7 @@
 详情见 [`architecture-wire-formats.md`](./architecture-wire-formats.md)。
 
 - **`L2BatchCommitment`**(321 + N 字节)—— 批处理器 → SettlementManager。
-- **`PublicInputs`**(332 字节,定长)—— 证明者 → 验证器(在证明里被承诺)。
+- **`PublicInputs`**(384 字节,定长)—— 证明者 → 验证器(在证明里被承诺)。
 - **`L2ChainConfig`**(91 字节,定长)—— `register-chain` → `ChainRegistry`。
 - **`ExternalCrossChainMessage`**(102 + N 字节)—— 外链 → Watcher → ExternalBridgeEscrow。
 - **`DepositPayload`**(44 + amountLen 字节)—— NeoHub.SharedBridge → L2BridgeContract。

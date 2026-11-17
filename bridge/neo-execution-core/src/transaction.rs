@@ -105,11 +105,8 @@ fn parse_signer(reader: &mut TransactionReader<'_>) -> Result<Signer, ExecutionE
         let count = reader.read_var_count(MAX_WITNESS_SUBITEMS, "allowed contracts")?;
         let mut contracts = Vec::with_capacity(count);
         for _ in 0..count {
-            let contract = reader.read_fixed::<20>()?;
-            if contracts.contains(&contract) {
-                return Err(ExecutionError::Invalid("duplicate allowed contract"));
-            }
-            contracts.push(contract);
+            // Neo's Signer.Deserialize bounds this list but does not impose uniqueness.
+            contracts.push(reader.read_fixed::<20>()?);
         }
         contracts
     } else {
@@ -121,9 +118,6 @@ fn parse_signer(reader: &mut TransactionReader<'_>) -> Result<Signer, ExecutionE
         for _ in 0..count {
             let group = reader.read_fixed::<33>()?;
             validate_compressed_point(&group)?;
-            if groups.contains(&group) {
-                return Err(ExecutionError::Invalid("duplicate allowed group"));
-            }
             groups.push(group);
         }
         groups
@@ -163,7 +157,8 @@ fn parse_witness_condition(
     reader: &mut TransactionReader<'_>,
     depth: usize,
 ) -> Result<WitnessCondition, ExecutionError> {
-    if depth > MAX_WITNESS_NESTING {
+    // Neo's root has depth three; each composite child consumes one remaining level.
+    if depth >= MAX_WITNESS_NESTING {
         return Err(ExecutionError::Invalid("witness condition nesting"));
     }
     match reader.read_u8()? {

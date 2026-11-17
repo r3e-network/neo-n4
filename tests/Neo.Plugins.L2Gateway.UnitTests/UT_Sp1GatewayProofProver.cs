@@ -13,6 +13,7 @@ public sealed class UT_Sp1GatewayProofProver
         UInt160.Parse("0x" + new string('a', 40));
     private static readonly UInt256 ReplayDomain = H(0xD1);
     private static readonly UInt256 GatewayVerificationKey = H(0xA1);
+    private static readonly TimeSpan SimulatedDaemonTimeout = TimeSpan.FromSeconds(30);
 
     [TestMethod]
     public async Task ProveAsync_ValidManifest_ReturnsCanonicalGroth16Proof()
@@ -189,10 +190,10 @@ public sealed class UT_Sp1GatewayProofProver
         var daemon = RespondOnceAsync(
             queue.Path,
             binding,
-            holdProofFileOpenUntil: Task.Delay(250));
+            holdProofFileOpenFor: TimeSpan.FromMilliseconds(250));
         var prover = CreateProver(queue.Path);
 
-        var proof = await prover.ProveAsync(binding, aggregate);
+        var proof = await ProveWithDaemonObservationAsync(prover.ProveAsync(binding, aggregate), daemon);
 
         await daemon;
         Assert.AreEqual(Sp1GatewayProofProver.Groth16ProofSize, proof.Length);
@@ -235,10 +236,28 @@ public sealed class UT_Sp1GatewayProofProver
         await daemon;
     }
 
+    private static async Task<T> ProveWithDaemonObservationAsync<T>(ValueTask<T> prove, Task daemon)
+    {
+        var proofTask = prove.AsTask();
+        var completed = await Task.WhenAny(proofTask, daemon);
+        if (completed == daemon)
+            await daemon;
+
+        try
+        {
+            return await proofTask;
+        }
+        catch (Exception) when (daemon.IsFaulted || daemon.IsCanceled)
+        {
+            await daemon;
+            throw;
+        }
+    }
+
     private static Sp1GatewayProofProver CreateProver(string queuePath) => new(
         queuePath,
         GatewayVerificationKey,
-        resultTimeout: TimeSpan.FromSeconds(15),
+        resultTimeout: SimulatedDaemonTimeout,
         pollInterval: TimeSpan.FromMilliseconds(10));
 
     [TestMethod]
@@ -323,7 +342,8 @@ public sealed class UT_Sp1GatewayProofProver
         string queuePath,
         GatewayProofBinding binding,
         Func<(DaemonResponsePlan Plan, GatewaySp1ProofRequestManifest Request), DaemonResponsePlan>? mutate = null,
-        Task? holdProofFileOpenUntil = null)
+        Task? holdProofFileOpenUntil = null,
+        TimeSpan? holdProofFileOpenFor = null)
     {
         var requestManifestPath = await WaitForSingleFileAsync(
             queuePath,
@@ -354,7 +374,7 @@ public sealed class UT_Sp1GatewayProofProver
         await File.WriteAllBytesAsync(verificationKeyPath, plan.VerificationKey);
         await File.WriteAllBytesAsync(publicValuesPath, plan.PublicValues);
 
-        using var proofLock = holdProofFileOpenUntil is null
+        using var proofLock = holdProofFileOpenUntil is null && holdProofFileOpenFor is null
             ? null
             : new FileStream(proofPath, FileMode.Open, FileAccess.Read, FileShare.None);
 
@@ -379,8 +399,13 @@ public sealed class UT_Sp1GatewayProofProver
         var resultPath = Path.Combine(queuePath, request.RequestId + ".gateway-result.json");
         await WriteAtomicallyAsync(resultPath, JsonSerializer.SerializeToUtf8Bytes(result));
 
-        if (proofLock is not null && holdProofFileOpenUntil is not null)
-            await holdProofFileOpenUntil;
+        if (proofLock is not null)
+        {
+            if (holdProofFileOpenFor is not null)
+                await Task.Delay(holdProofFileOpenFor.Value);
+            else if (holdProofFileOpenUntil is not null)
+                await holdProofFileOpenUntil;
+        }
     }
 
     private static async Task WriteAtomicallyAsync(string path, byte[] bytes)
@@ -392,7 +417,7 @@ public sealed class UT_Sp1GatewayProofProver
 
     private static async Task<string> WaitForSingleFileAsync(string directory, string pattern)
     {
-        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        using var timeout = new CancellationTokenSource(SimulatedDaemonTimeout);
         while (true)
         {
             timeout.Token.ThrowIfCancellationRequested();

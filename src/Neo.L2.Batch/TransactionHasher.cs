@@ -4,8 +4,9 @@ using Neo.Network.P2P.Payloads;
 namespace Neo.L2.Batch;
 
 /// <summary>
-/// Canonical transaction identifier for Neo L2 batches: the double-SHA256 of the unsigned
-/// transaction preimage — version through script, everything before the witness section.
+/// Canonical transaction identifier for Neo L2 batches: SHA-256 of the unsigned transaction
+/// preimage — version through script, everything before the witness section. This is Neo's
+/// inventory hash, not the double-SHA256 Hash256 used for batch commitments and Merkle parents.
 /// </summary>
 /// <remarks>
 /// See doc.md §7.5 and §8. This is the value Neo N3's <c>Transaction.Hash</c> computes

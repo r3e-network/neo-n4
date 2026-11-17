@@ -27,6 +27,9 @@ repository = "https://github.com/r3e-network/neo-n4"
 rust-version = "1.85"
 
 [workspace.dependencies]
+# SP1 6.2.1 reaches tower 0.4's ready-cache through tonic 0.12. tower uses
+# IndexMap<K, V>, whose default hasher is available only with indexmap/std.
+indexmap = { version = "=1.9.3", features = ["std"] }
 hex = "0.4"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

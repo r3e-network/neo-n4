@@ -2,7 +2,7 @@
   "schema": "neo-n4/governance-model/v1",
   "wholeSystemVerified": false,
   "scope": "inductive safety of the GovernanceController authorization gate",
-  "solver": "5.3.1",
+  "solver": "4.15.3",
   "obligations": [
     {
       "name": "initial_invariant",
@@ -27,7 +27,7 @@
       "expected": "sat",
       "actual": "sat",
       "passed": true,
-      "witness": "[timelock = 0,\n count = 0,\n approved = False,\n threshold = 1,\n inc = 1]"
+      "witness": "[timelock = 0,\n approved = False,\n count = 0,\n threshold = 1,\n inc = 1]"
     },
     {
       "name": "approve_preserves_invariant",
@@ -101,7 +101,7 @@
       "expected": "sat",
       "actual": "sat",
       "passed": true,
-      "witness": "[timelock = 0,\n dt = 0,\n approved = False,\n count = 0,\n threshold = 1]"
+      "witness": "[dt = 0,\n approved = False,\n count = 0,\n timelock = 0,\n threshold = 1]"
     },
     {
       "name": "advance_time_preserves_invariant",
@@ -144,28 +144,28 @@
       "expected": "sat",
       "actual": "sat",
       "passed": true,
-      "witness": "[threshold = 1,\n count = 0,\n now = 0,\n timelock = 0,\n epoch_match = True,\n approved = False,\n vetoed = False]"
+      "witness": "[timelock = 0,\n threshold = 1,\n now = 0,\n count = 0,\n approved = False,\n vetoed = False,\n epoch_match = True]"
     },
     {
       "name": "negative_control_gate_while_vetoed",
       "expected": "sat",
       "actual": "sat",
       "passed": true,
-      "witness": "[count = 1,\n now = 0,\n timelock = 0,\n threshold = 1,\n epoch_match = True,\n approved = True,\n vetoed = True]"
+      "witness": "[timelock = 0,\n count = 1,\n now = 0,\n threshold = 1,\n approved = True,\n vetoed = True,\n epoch_match = True]"
     },
     {
       "name": "negative_control_gate_before_timelock",
       "expected": "sat",
       "actual": "sat",
       "passed": true,
-      "witness": "[count = 1,\n timelock = 0,\n threshold = 1,\n now = -1,\n epoch_match = True,\n approved = True,\n vetoed = False]"
+      "witness": "[timelock = 0,\n now = -1,\n count = 1,\n threshold = 1,\n approved = True,\n vetoed = False,\n epoch_match = True]"
     },
     {
       "name": "negative_control_gate_stale_epoch",
       "expected": "sat",
       "actual": "sat",
       "passed": true,
-      "witness": "[count = 1,\n timelock = 0,\n now = 0,\n threshold = 1,\n epoch_match = False,\n approved = True,\n vetoed = False]"
+      "witness": "[now = 0,\n timelock = 0,\n count = 1,\n threshold = 1,\n approved = True,\n vetoed = False,\n epoch_match = False]"
     }
   ],
   "status": "passed",
@@ -179,7 +179,7 @@
   ],
   "source": "D:\\Git\\neo-n4\\contracts\\NeoHub.GovernanceController\\GovernanceControllerContract.cs",
   "scriptSha256": "bcbeb3f8c938d31c4e2dcd56713fd5141a32f6303c512a46307d0ad88fc8dc22",
-  "specSha256": "e296ce61e8fe4a64a81adf1b72be0f0ccafaf826c4b81b415eb5edf409d02816",
+  "specSha256": "1419cc700489674bfed61c7333f17c482463ddc6ab695a10c2dbc27732afc03c",
   "sourceSha256": "9b7f23fd10f5b32454743d767bdadc5da30492d485f9b68766de8a4b49d417ed",
   "exitCode": 0
 }

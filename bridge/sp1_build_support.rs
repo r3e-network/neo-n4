@@ -236,7 +236,7 @@ pub fn publish_verified_artifact(
     let result = (|| {
         file.write_all(bytes)?;
         file.sync_all()?;
-        make_read_only(&file)?;
+        make_read_only(&file, &temporary_path)?;
         file.sync_all()?;
         fs::rename(&temporary_path, &destination)?;
         File::open(output_directory)?.sync_all()?;
@@ -278,14 +278,71 @@ fn create_private_temporary(
 }
 
 #[cfg(unix)]
-fn make_read_only(file: &File) -> io::Result<()> {
+fn make_read_only(file: &File, path: &Path) -> io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
 
-    file.set_permissions(fs::Permissions::from_mode(0o400))
+    match file.set_permissions(fs::Permissions::from_mode(0o400)) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::PermissionDenied && is_wsl() => {
+            make_wsl_path_read_only(path)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// WSL's drvfs/9p mount can reject chmod when metadata support is disabled.
+/// In that specific case, apply Windows' read-only attribute and verify it
+/// through the Unix metadata before accepting the immutable artifact.
+#[cfg(unix)]
+fn make_wsl_path_read_only(path: &Path) -> io::Result<()> {
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        env::current_dir()?.join(path)
+    };
+    let converted = Command::new("wslpath").arg("-w").arg(absolute).output()?;
+    if !converted.status.success() {
+        return Err(io::Error::other(format!(
+            "wslpath failed with {}: {}",
+            converted.status,
+            String::from_utf8_lossy(&converted.stderr)
+        )));
+    }
+    let windows_path = String::from_utf8(converted.stdout)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+    let windows_path = windows_path.trim();
+    if windows_path.is_empty() {
+        return Err(io::Error::other("wslpath returned an empty Windows path"));
+    }
+
+    let output = Command::new("attrib.exe")
+        .arg("+R")
+        .arg(windows_path)
+        .output()?;
+    if !output.status.success() {
+        return Err(io::Error::other(format!(
+            "attrib.exe +R failed with {}: {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        )));
+    }
+    if fs::metadata(path)?.permissions().readonly() {
+        Ok(())
+    } else {
+        Err(io::Error::other(
+            "Windows read-only fallback did not produce a read-only artifact",
+        ))
+    }
+}
+
+#[cfg(unix)]
+fn is_wsl() -> bool {
+    fs::read_to_string("/proc/sys/kernel/osrelease")
+        .is_ok_and(|release| release.to_ascii_lowercase().contains("microsoft"))
 }
 
 #[cfg(not(unix))]
-fn make_read_only(file: &File) -> io::Result<()> {
+fn make_read_only(file: &File, _path: &Path) -> io::Result<()> {
     let mut permissions = file.metadata()?.permissions();
     permissions.set_readonly(true);
     file.set_permissions(permissions)

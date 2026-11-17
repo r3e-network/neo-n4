@@ -100,11 +100,11 @@ internal static class ValidateChainConfigCommand
             if (!ProofRouting.AcceptsProofType(sec, proof))
             {
                 var accepted = string.Join(" / ", ProofRouting.AcceptedProofTypes(sec));
-                Console.WriteLine($"⚠ securityLevel={sec} accepts only proofType={accepted} (SettlementManager.IsProofTypeCompatible); got {proof} — every submitBatch faults before the verifier runs");
+                Console.WriteLine($"⚠ securityLevel={sec} accepts only proofType={accepted} (SettlementManager.IsProofTypeCompatible); got {proof} — every submitBatchV2 faults before the verifier runs");
             }
             else if (!ProofRouting.HasProductionVerifierRoute(proof))
             {
-                Console.WriteLine($"⚠ proofType={proof} is legal for securityLevel={sec} but has no verifier route in the shipped production bundle: Neo.Hub.Deploy registers only {string.Join(" / ", ProofRouting.ProductionVerifierRoutes)} and then locks VerifierRegistry, so submitBatch faults with \"no verifier for proof type\"");
+                Console.WriteLine($"⚠ proofType={proof} is legal for securityLevel={sec} but has no verifier route in the shipped production bundle: Neo.Hub.Deploy registers only {string.Join(" / ", ProofRouting.ProductionVerifierRoutes)} and then locks VerifierRegistry, so submitBatchV2 faults with \"no verifier for proof type\"");
             }
 
             // chainMode=L1Mode is reserved for the actual Neo L1 (per ChainMode's

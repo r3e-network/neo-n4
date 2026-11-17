@@ -105,7 +105,7 @@ public sealed record ProofResultManifest
     /// <summary>Content hash of the immutable witness artifact.</summary>
     public required UInt256 ArtifactContentHash { get; init; }
 
-    /// <summary>Hash256 of the artifact's canonical 332-byte public inputs.</summary>
+    /// <summary>Hash256 of the artifact's canonical 384-byte V2 public inputs.</summary>
     public required UInt256 PublicInputHash { get; init; }
 
     /// <summary>Verification-key identifier used to generate the proof.</summary>

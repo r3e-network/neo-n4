@@ -156,6 +156,7 @@ public class UT_E2E_CustomExecutor_FullStack
             var publicInputs = new PublicInputs
             {
                 ChainId = ChainId,
+                ForcedQueueBinding = ForcedQueueBinding.Compute(ChainId, 0, []),
                 BatchNumber = (ulong)batchNum,
                 FirstBlock = (ulong)(100 * batchNum),
                 LastBlock = (ulong)(100 * batchNum + 50),

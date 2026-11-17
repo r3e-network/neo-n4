@@ -322,7 +322,9 @@ public sealed class Sp1StatefulBatchExecutor :
             L1MessageHash = StateRootCalculator.HashL1Messages(payload.L1Messages),
             DACommitment = ExecutionPayloadSerializer.ComputeCommitment(payloadBytes),
             BlockContextHash = StateRootCalculator.HashBlockContext(payload.BlockContext),
-            ForcedInclusionCount = (uint)payload.ForcedInclusions.Count,
+            ForcedInclusionCount = checked((uint)payload.ForcedInclusions.Count),
+            ForcedQueueBinding = ForcedQueueBinding.FromProofs(
+                payload.ChainId, payload.ForcedInclusions),
         };
 
     private async ValueTask<Sp1NativeExecutionOutputV1> ExecuteNativeAsync(

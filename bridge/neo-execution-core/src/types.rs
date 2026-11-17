@@ -184,8 +184,10 @@ pub struct PublicInputs {
     pub l1_message_hash: UInt256,
     pub da_commitment: UInt256,
     pub block_context_hash: UInt256,
-    /// Bound into the 352-byte public-input domain (u32 LE at offset 348).
+    /// Number of leading queue entries consumed by this batch (u32 LE at offset 348).
     pub forced_inclusion_count: u32,
+    /// Hash256 of the exact contiguous queue nonces and transaction hashes (offset 352).
+    pub forced_queue_binding: UInt256,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

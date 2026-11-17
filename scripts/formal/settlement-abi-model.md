@@ -12,19 +12,19 @@ Running this check surfaced a real doc↔code discrepancy: doc.md §3.2 declared
 neither. Both are now implemented (see CHANGELOG), and the model pins the closed surface:
 
 - **Every doc-declared settlement method exists with the doc-declared parameter count**:
-  `submitBatch(4)`, `submitAndFinalizeBatch(4)`, `finalizeBatch(2)`, `revertBatch(2)`,
+  legacy `submitBatch(4)` and `submitAndFinalizeBatch(4)`, current `submitBatchV2(4)` and
+  `submitAndFinalizeBatchV2(4)`, `finalizeBatch(2)`, `revertBatch(2)`,
   `publishGatewayGlobalRoot` (long tail, existence-checked), `setGovernanceController(1)`,
-  `lockGovernance(0)`, `isGovernanceLocked(0)`, `getCanonicalStateRoot(1)`,
-  `isProofTypeCompatible(2)`. doc.md §3.2's signatures were updated to record the 4th
-  `forcedInclusionCount` parameter that the 352-byte public-inputs domain seals in
-  (batch-spec model).
+  `lockGovernance(0)`, `isGovernanceLocked(0)`, `getCanonicalStateRoot(1)`, and
+  `isProofTypeCompatible(2)`. V1 rejects non-zero forced counts. V2 seals the count and the
+  L1-storage-derived queue binding into the 384-byte public-inputs domain (batch-spec model).
 - Revert/lock invariants: `revertBatch` takes (chainId, batchNumber); `lockGovernance` is
   parameterless; `isGovernanceLocked` is queryable.
 - Registry surface presence (`registerChain`/`updateChain`/`pauseChain`/`resumeChain`): the
   post-lock authorization guards in this contract are the only authority path, so the owner
   cannot route around them through a missing entry point.
 
-`verify_settlement_abi.py` has 17 obligations, all pass. `settlement-abi-result.json` records
+`verify_settlement_abi.py` has 19 obligations, all pass. `settlement-abi-result.json` records
 spec/script hashes and trusted assumptions. Three self-tests: all-green, missing-method
 fail-closed, and missing-manifest fail-closed.
 

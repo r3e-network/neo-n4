@@ -49,7 +49,7 @@
 | **postStateRoot**             | UInt256. State root after a batch's last tx. Carried in `BatchCommitment`.                                     |
 | **preStateRoot**              | UInt256. State root before a batch's first tx. Must equal the previous batch's `postStateRoot`.                |
 | **proofType**                 | byte. 0=Multisig, 1=RiscVZk, 2=Optimistic, ... — picked per-chain via the chain config.                        |
-| **publicInputHash**           | UInt256. SHA256 of `PublicInputs` (332 bytes). The verifier recomputes this from the on-chain commitment.      |
+| **publicInputHash**           | UInt256. Hash256 of the 384-byte V2 `PublicInputs`; the historical V1 domain is 352 bytes.                  |
 | **securityLevel**             | byte 0..3. 0 = sidechain, 3 = full ZK rollup. Operators pick per chain.                                        |
 | **sequencerModel**            | byte. 0=Solo, 1=Committee, 2=Permissionless. How L2 blocks are produced.                                       |
 | **RollupHub**                 | NeoHub L1 contract (Pillar 1). Verifies submitted batches, tracks DA, and manages chain registry.               |
@@ -149,7 +149,7 @@ Plus the watcher daemon binary at `target/release/neo-bridge-watcher-eth`
 For details, see [`architecture-wire-formats.md`](./architecture-wire-formats.md).
 
 - **`L2BatchCommitment`** (321 + N bytes) — Batcher → SettlementManager.
-- **`PublicInputs`** (332 bytes, fixed) — Prover → Verifier (committed in proof).
+- **`PublicInputs`** (384 bytes, fixed) — Prover → Verifier (committed in proof).
 - **`L2ChainConfig`** (91 bytes, fixed) — `register-chain` → `ChainRegistry`.
 - **`ExternalCrossChainMessage`** (102 + N bytes) — External chain → Watcher → ExternalBridgeEscrow.
 - **`DepositPayload`** (44 + amountLen bytes) — NeoHub.SharedBridge → L2BridgeContract.

@@ -279,7 +279,7 @@ public class UT_ProofWitnessArtifact
     {
         var artifact = SampleArtifact();
         Assert.AreEqual(
-            "67261428e5ee962d171aa4cbd4465a050a6880958bac14fd88b260513295fb96",
+            "61c858152b3a3986a14055d79e37fc455cfb99e5b7eb13c172efa2a77989c531",
             Convert.ToHexString(artifact.ContentHash.GetSpan()).ToLowerInvariant());
     }
 
@@ -547,6 +547,7 @@ public class UT_ProofWitnessArtifact
         var publicInputs = new PublicInputs
         {
             ChainId = payload.ChainId,
+            ForcedQueueBinding = ForcedQueueBinding.Compute(payload.ChainId, 0, []),
             BatchNumber = payload.BatchNumber,
             FirstBlock = payload.FirstBlock,
             LastBlock = payload.LastBlock,

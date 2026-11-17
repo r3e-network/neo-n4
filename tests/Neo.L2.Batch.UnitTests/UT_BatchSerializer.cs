@@ -36,9 +36,9 @@ public class UT_BatchSerializer
     }
 
     [TestMethod]
-    public void PublicInputs_Decode_RejectsReversedBlockRange()
+    public void LegacyPublicInputs_Decode_RejectsReversedBlockRange()
     {
-        var bytes = new byte[352];
+        var bytes = new byte[BatchSerializer.LegacyPublicInputsSize];
         System.Buffers.Binary.BinaryPrimitives.WriteUInt64LittleEndian(bytes.AsSpan(12, 8), ulong.MaxValue);
         System.Buffers.Binary.BinaryPrimitives.WriteUInt64LittleEndian(bytes.AsSpan(20, 8), ulong.MaxValue - 1);
         var error = Assert.ThrowsExactly<InvalidDataException>(() => BatchSerializer.DecodePublicInputs(bytes));
@@ -66,9 +66,9 @@ public class UT_BatchSerializer
     }
 
     [TestMethod]
-    public void PublicInputs_Encode_RejectsEveryNullRoot()
+    public void LegacyPublicInputs_Encode_RejectsEveryNullRoot()
     {
-        var sample = BatchSerializer.DecodePublicInputs(new byte[352]);
+        var sample = BatchSerializer.DecodePublicInputs(new byte[BatchSerializer.LegacyPublicInputsSize]);
         var invalid = new[]
         {
             sample with { PreStateRoot = null! },
@@ -170,6 +170,7 @@ public class UT_BatchSerializer
         var original = new PublicInputs
         {
             ChainId = 1001,
+            ForcedQueueBinding = ForcedQueueBinding.Compute(1001, 0, []),
             BatchNumber = 42,
             FirstBlock = 100,
             LastBlock = 200,
@@ -212,6 +213,7 @@ public class UT_BatchSerializer
         var bad = new PublicInputs
         {
             ChainId = 1001,
+            ForcedQueueBinding = ForcedQueueBinding.Compute(1001, 0, []),
             BatchNumber = 1,
             FirstBlock = 100,
             LastBlock = 200,
@@ -341,6 +343,7 @@ public class UT_BatchSerializer
         var inputs = new PublicInputs
         {
             ChainId = 0xCAFEBABE,
+            ForcedQueueBinding = ForcedQueueBinding.Compute(0xCAFEBABE, 0, []),
             BatchNumber = 0xDEAD_BEEFUL,
             FirstBlock = 0x1111_1111_1111_1111UL,
             LastBlock = 0x2222_2222_2222_2222UL,
@@ -357,9 +360,11 @@ public class UT_BatchSerializer
         };
         var bytes = BatchSerializer.EncodePublicInputs(inputs);
 
-        Assert.AreEqual(352, bytes.Length);
+        Assert.AreEqual(BatchSerializer.PublicInputsSize, bytes.Length);
+        Assert.AreEqual(384, bytes.Length);
         CollectionAssert.AreEqual(inputs.BlockContextHash.GetSpan().ToArray(), bytes[316..348]);
         Assert.AreEqual(inputs.ForcedInclusionCount, System.Buffers.Binary.BinaryPrimitives.ReadUInt32LittleEndian(bytes.AsSpan(348, 4)));
+        CollectionAssert.AreEqual(inputs.ForcedQueueBinding!.GetSpan().ToArray(), bytes[352..384]);
         Assert.AreEqual(0xCAFEBABEu, System.Buffers.Binary.BinaryPrimitives.ReadUInt32LittleEndian(bytes.AsSpan(0, 4)));
         Assert.AreEqual(0xDEAD_BEEFUL, System.Buffers.Binary.BinaryPrimitives.ReadUInt64LittleEndian(bytes.AsSpan(4, 8)));
         Assert.AreEqual(0x1111_1111_1111_1111UL, System.Buffers.Binary.BinaryPrimitives.ReadUInt64LittleEndian(bytes.AsSpan(12, 8)));
@@ -566,6 +571,7 @@ public class UT_BatchSerializer
         var inputs = new PublicInputs
         {
             ChainId = 0,
+            ForcedQueueBinding = ForcedQueueBinding.Compute(0, 0, []),
             BatchNumber = 0,
             FirstBlock = 0,
             LastBlock = 0,
@@ -596,6 +602,7 @@ public class UT_BatchSerializer
         var inputs = new PublicInputs
         {
             ChainId = uint.MaxValue,
+            ForcedQueueBinding = ForcedQueueBinding.Compute(uint.MaxValue, 0, []),
             BatchNumber = ulong.MaxValue,
             FirstBlock = ulong.MaxValue,
             LastBlock = ulong.MaxValue,
@@ -671,6 +678,7 @@ public class UT_BatchSerializer
         return new PublicInputs
         {
             ChainId = (uint)rng.Next(),
+            ForcedQueueBinding = ForcedQueueBinding.Compute((uint)rng.Next(), 0, []),
             BatchNumber = (ulong)rng.Next(1, int.MaxValue),
             FirstBlock = (ulong)rng.Next(1, 100000),
             LastBlock = (ulong)rng.Next(100000, 200000),

@@ -18,6 +18,7 @@ public class UT_Attestation
     private static PublicInputs SamplePublicInputs() => new()
     {
         ChainId = 1001,
+        ForcedQueueBinding = ForcedQueueBinding.Compute(1001, 0, []),
         BatchNumber = 7,
         FirstBlock = 10,
         LastBlock = 12,

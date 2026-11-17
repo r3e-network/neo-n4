@@ -249,6 +249,49 @@ dotnet run --project tools/Neo.L2.Devnet -- 0 --data-dir /tmp/devnet1
 
 消费者侧无需改动 —— 抽象让它们与后备无关。
 
+## 备份与恢复
+
+备份和恢复命令使用 RocksDB 原生 checkpoint，并在替换现有数据库前后执行读取验证。
+**运行任一命令前都必须停止节点。** CLI 不会自动停止或协调节点服务；RocksDB 的同一
+数据目录只允许一个写入者打开。
+
+```bash
+neo-stack rocksdb-backup \
+  --node-data-dir /var/lib/neo-l2 \
+  --backup-dir /mnt/backups \
+  --retention-days 30
+```
+
+源数据库固定为 `<node-data-dir>/rocksdb`。源目录缺少 `CURRENT` 或 `MANIFEST-*` 时，
+命令会在打开数据库前直接拒绝，避免把空目录自动创建为新空库并报告备份成功。
+备份过程创建包含 `CURRENT`、`MANIFEST`、SST 和必要 WAL 的原生 checkpoint，重新打开并扫描后，
+才通过临时文件生成唯一名称的 ZIP。
+文件系统支持时，不可变表文件使用硬链接。命令不会压缩整理在线数据库，也不会自动删除
+过期归档；`--retention-days` 仅记录到最新的 `manifest.json` 元数据中。
+
+该命令只备份一个 RocksDB 目录。完整恢复 L2 仍需按运维 checklist 协调备份所有持久化
+组件，不能把单库备份当作整个节点的一致性快照。
+
+```bash
+neo-stack rocksdb-restore \
+  --snapshot-file /mnt/backups/backup-<timestamp>-<id>.zip \
+  --target-dir /var/lib/neo-l2
+```
+
+恢复过程：
+
+1. 在目标卷解压缩到暂存目录，只接受归档根目录或 `rocksdb/` 下带 `CURRENT` 和
+   `MANIFEST` 的 checkpoint；先打开并扫描，禁止通过新建空库伪装验证成功。
+2. 将现有 `<target-dir>/rocksdb` 移到同目录下唯一命名的
+   `rocksdb.pre-restore-backup-<timestamp>-<id>`，其他节点配置和文件保持不动。
+3. 安装已验证数据库到 `<target-dir>/rocksdb` 并再次验证；安装或最终验证失败时，
+   删除不完整恢复并移回原数据库。
+4. 成功后打印恢复前备份路径。该备份是目录，不是 ZIP，不能传给 `--snapshot-file`。
+   手动回滚时先停止节点，将当前 `rocksdb` 移开，再把恢复前备份移回该路径。
+
+耗时、压缩率和临时磁盘占用取决于数据内容与存储硬件，不承诺固定时长或缩减比例。
+运维者必须在验证替代归档可用后，再按保留策略清理旧备份。
+
 ## 另请参阅
 
 - `src/Neo.L2.Persistence/IL2KeyValueStore.cs` —— 接口,带完整 XML 文档。

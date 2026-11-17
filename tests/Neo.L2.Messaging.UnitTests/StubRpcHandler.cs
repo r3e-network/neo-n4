@@ -13,6 +13,8 @@ namespace Neo.L2.Messaging.UnitTests;
 /// </summary>
 internal sealed class StubRpcHandler : HttpMessageHandler
 {
+    private const string FaultMarker = "$stubFault";
+
     public delegate JToken? Handler(string method, string contractHash, JArray contractParams);
     public delegate JToken? RpcHandler(string method, JArray rpcParams);
 
@@ -56,8 +58,13 @@ internal sealed class StubRpcHandler : HttpMessageHandler
             stackTop = h(contractMethod, contractHash, contractArgs);
             if (stackTop is not null) break;
         }
+        if (stackTop is JObject fault && fault[FaultMarker] is not null)
+            return Response(id, FaultResult(fault[FaultMarker]!.AsString()));
         if (stackTop is null)
-            throw new InvalidOperationException($"no stub handler matched '{contractMethod}'");
+        {
+            return Response(id, FaultResult(
+                MissingMethod(contractMethod, contractHash, contractArgs.Count)));
+        }
 
         return Response(id, new JObject
         {
@@ -65,6 +72,13 @@ internal sealed class StubRpcHandler : HttpMessageHandler
             ["stack"] = new JArray(stackTop),
         });
     }
+
+    private static JObject FaultResult(string message) => new()
+    {
+        ["state"] = "FAULT",
+        ["exception"] = message,
+        ["stack"] = new JArray(),
+    };
 
     private static HttpResponseMessage Response(long id, JToken result)
     {
@@ -79,6 +93,11 @@ internal sealed class StubRpcHandler : HttpMessageHandler
             Content = new StringContent(response.ToString(), System.Text.Encoding.UTF8, "application/json"),
         };
     }
+
+    public static JObject Fault(string message) => new() { [FaultMarker] = message };
+
+    public static string MissingMethod(string method, string contractHash, int parameterCount)
+        => $"Method \"{method}\" with {parameterCount} parameter(s) doesn't exist in the contract {contractHash}.";
 
     public static JObject Boolean(bool value) => new() { ["type"] = "Boolean", ["value"] = value ? "true" : "false" };
     public static JObject ByteArrayBase64(byte[] bytes) => new() { ["type"] = "ByteString", ["value"] = Convert.ToBase64String(bytes) };

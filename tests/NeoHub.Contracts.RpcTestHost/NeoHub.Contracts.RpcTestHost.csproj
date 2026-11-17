@@ -1,0 +1,15 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <IsPackable>false</IsPackable>
+    <GenerateDocumentationFile>false</GenerateDocumentationFile>
+    <GenerateProgramFile>false</GenerateProgramFile>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+    <NoWarn>$(NoWarn);CS1591;CS0067;CS8618;CS8625</NoWarn>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="Neo.SmartContract.Testing" Version="3.10.1" />
+    <Compile Include="..\NeoHub.Contracts.VmTests\TestingArtifacts\NeoHubRollupHub.artifacts.cs"
+             Link="NeoHubRollupHub.artifacts.cs" />
+  </ItemGroup>
+</Project>

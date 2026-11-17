@@ -14,6 +14,7 @@ public class UT_OptimisticAndRiscV
     private static PublicInputs SamplePublicInputs() => new()
     {
         ChainId = 1001,
+        ForcedQueueBinding = ForcedQueueBinding.Compute(1001, 0, []),
         BatchNumber = 7,
         FirstBlock = 10,
         LastBlock = 12,
@@ -806,16 +807,19 @@ public class UT_OptimisticAndRiscV
         // same hash from the commitment header (chainId@0, batchNumber@4, firstBlock@12,
         // lastBlock@20 copied as the contiguous 28-byte head, then preState@28, postState@60,
         // tx@92, receipt@124, withdrawal@156, l2ToL1@188, l2ToL2@220, daCommitment@252) plus the
-        // supplied l1MessageHash/blockContextHash plus forcedInclusionCount (u32 LE at 348).
+        // supplied l1MessageHash/blockContextHash, forcedInclusionCount (u32 LE at 348), and
+        // forcedQueueBinding (at 352) independently reconstructed from the L1 queue.
         // If this golden constant ever breaks, the on-chain offsets/field-order MUST be
         // re-verified or settlement will silently mis-bind.
         // Canonical input: chainId=1, batchNumber=1, firstBlock=1, lastBlock=2, roots = uniform
         // bytes 0x11,0x22,...,0xAA in HashPublicInputs field order (pre,post,tx,receipt,
-        // withdrawal,l2ToL1,l2ToL2,l1MessageHash,daCommitment,blockContextHash), FI count 0.
+        // withdrawal,l2ToL1,l2ToL2,l1MessageHash,daCommitment,blockContextHash), FI count 0,
+        // and the canonical empty-queue binding 95e44061dc166140c76ec9682dd87aac5ac550cb06547c31f1f3946ef90c9f7f.
         static UInt256 Root(char hexDigit) => UInt256.Parse("0x" + new string(hexDigit, 64));
         var inputs = new PublicInputs
         {
             ChainId = 1,
+            ForcedQueueBinding = ForcedQueueBinding.Compute(1, 0, []),
             BatchNumber = 1,
             FirstBlock = 1,
             LastBlock = 2,
@@ -831,7 +835,7 @@ public class UT_OptimisticAndRiscV
             BlockContextHash = Root('a'),
             ForcedInclusionCount = 0,
         };
-        var golden = Convert.FromHexString("805b89e2453d1ed1bd82fa9ad1ca8bde478ad747df71587a6c412dead64dd22c");
+        var golden = Convert.FromHexString("4bba413276367d6d8ff3ea951f9e11d244f7b0afe1d72b8f624c670e3613b252");
         CollectionAssert.AreEqual(golden, StateRootCalculator.HashPublicInputs(inputs).GetSpan().ToArray(),
             "HashPublicInputs diverged from the pinned golden vector — re-verify on-chain ComputePublicInputHash parity");
     }

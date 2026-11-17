@@ -333,9 +333,49 @@ public class UT_E2E_L1RpcPollers_FullStack
             if (contractHash == SequencerRegistryHash.ToString())
                 stackTop = HandleSequencer(contractMethod, contractArgs);
             else if (contractHash == ForcedInclusionHash.ToString())
+            {
+                if (contractMethod == "getForcedInclusion")
+                {
+                    var missingMethodResponse = new JObject
+                    {
+                        ["jsonrpc"] = "2.0",
+                        ["id"] = id,
+                        ["result"] = new JObject
+                        {
+                            ["state"] = "FAULT",
+                            ["exception"] = $"Method \"{contractMethod}\" with {contractArgs.Count} parameter(s) doesn't exist in the contract {contractHash}.",
+                            ["stack"] = new JArray(),
+                        },
+                    };
+                    return new HttpResponseMessage(HttpStatusCode.OK)
+                    {
+                        Content = new StringContent(missingMethodResponse.ToString(), System.Text.Encoding.UTF8, "application/json"),
+                    };
+                }
                 stackTop = HandleForcedInclusion(contractMethod, contractArgs);
+            }
             else if (contractHash == MessageRouterHash.ToString())
+            {
+                if (contractMethod == "getL1ToL2Message")
+                {
+                    var missingMethodResponse = new JObject
+                    {
+                        ["jsonrpc"] = "2.0",
+                        ["id"] = id,
+                        ["result"] = new JObject
+                        {
+                            ["state"] = "FAULT",
+                            ["exception"] = $"Method \"{contractMethod}\" with {contractArgs.Count} parameter(s) doesn't exist in the contract {contractHash}.",
+                            ["stack"] = new JArray(),
+                        },
+                    };
+                    return new HttpResponseMessage(HttpStatusCode.OK)
+                    {
+                        Content = new StringContent(missingMethodResponse.ToString(), System.Text.Encoding.UTF8, "application/json"),
+                    };
+                }
                 stackTop = HandleMessageRouter(contractMethod, contractArgs);
+            }
             else
                 throw new InvalidOperationException($"unknown contract hash '{contractHash}'");
 

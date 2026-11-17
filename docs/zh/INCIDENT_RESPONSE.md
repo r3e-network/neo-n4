@@ -96,6 +96,11 @@
 3. 使用同一执行语义（`Sp1StatefulNeoVmV1` 或已注册配置档）重放批次，核对 `preStateRoot → postStateRoot` 与链上 `RollupHub` 记录一致。
 4. 仅在字节级一致后恢复写入路径；不一致时升级为 P0 并禁止自动恢复。
 
+使用 `rocksdb-restore` 后如需回滚，先停止节点并找到输出中的
+`rocksdb.pre-restore-backup-<timestamp>-<id>` 目录。该目录不是 ZIP，不能传给
+`--snapshot-file`。将当前 `rocksdb` 移开，再把恢复前备份移回 `<target-dir>/rocksdb`，
+最后核对恢复的状态根；所有归档均不可用时才回退到从创世状态重放。
+
 ---
 
 ## 5. DA 层损坏恢复

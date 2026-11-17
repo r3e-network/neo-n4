@@ -5,6 +5,7 @@ using System.Net.Http;
 using System.Threading.Tasks;
 using Neo;
 using Neo.Cryptography;
+using Neo.Json;
 using Neo.L2.Batch;
 using Neo.L2.ForcedInclusion;
 using Neo.L2.Settlement.Rpc;
@@ -79,13 +80,13 @@ public class UT_RpcForcedInclusionSource
     }
 
     [TestMethod]
-    public async Task Drain_RoundTripsTwoNonces_DeadlineOrdered()
+    public async Task Drain_RoundTripsTwoNonces_QueueOrdered()
     {
         var sender = UInt160.Parse("0x" + new string('1', 40));
         var transaction1 = RealTransaction(1);
         var transaction2 = RealTransaction(2);
         var entry1 = EncodeEntry(sender, TxHash(transaction1), transaction1, deadline: 200);
-        var entry2 = EncodeEntry(sender, TxHash(transaction2), transaction2, deadline: 100); // earlier deadline
+        var entry2 = EncodeEntry(sender, TxHash(transaction2), transaction2, deadline: 100);
 
         var (src, stub, rpc) = Build(genesisNonces: new ulong[] { 1, 2 });
         using var _ = rpc;
@@ -93,7 +94,7 @@ public class UT_RpcForcedInclusionSource
         stub.Register((m, h, p) =>
         {
             if (m == "isConsumed") return StubRpcHandler.Boolean(false);
-            if (m == "getEntry")
+            if (m == "getForcedInclusion")
             {
                 var nonce = ulong.Parse(p[1]!["value"]!.AsString());
                 return StubRpcHandler.ByteArrayBase64(nonce == 1 ? entry1 : entry2);
@@ -103,12 +104,80 @@ public class UT_RpcForcedInclusionSource
 
         var drained = await src.DrainAsync(max: 10);
         Assert.AreEqual(2, drained.Count);
-        // deadline 100 (nonce 2) sorts before deadline 200 (nonce 1)
-        Assert.AreEqual(2UL, drained[0].Nonce);
-        Assert.AreEqual(100u, drained[0].DeadlineUnixSeconds);
-        Assert.AreEqual(1UL, drained[1].Nonce);
-        Assert.AreEqual(200u, drained[1].DeadlineUnixSeconds);
+        // Queue identity takes precedence over deadline order; deadlines remain overdue signals.
+        Assert.AreEqual(1UL, drained[0].Nonce);
+        Assert.AreEqual(200u, drained[0].DeadlineUnixSeconds);
+        Assert.AreEqual(2UL, drained[1].Nonce);
+        Assert.AreEqual(100u, drained[1].DeadlineUnixSeconds);
     }
+
+    [TestMethod]
+    public async Task Drain_ConsolidatedAbi_AcceptsNonceZeroAndMissingEntry()
+    {
+        var transaction = RealTransaction(1);
+        var entry = EncodeEntry(UInt160.Parse("0x" + new string('1', 40)), TxHash(transaction), transaction, 100);
+        var (src, stub, rpc) = Build(genesisNonces: new ulong[] { 0, 1 });
+        using var _ = rpc;
+        stub.Register((method, _, parameters) => method switch
+        {
+            "isConsumed" => StubRpcHandler.Boolean(false),
+            "getForcedInclusion" => StubRpcHandler.ByteArrayBase64(
+                parameters[1]!["value"]!.AsString() == "0" ? entry : Array.Empty<byte>()),
+            _ => null,
+        });
+
+        var drained = await src.DrainAsync(10);
+        Assert.AreEqual(1, drained.Count);
+        Assert.AreEqual(0UL, drained[0].Nonce);
+        Assert.AreEqual(TxHash(transaction), drained[0].TxHash);
+    }
+
+    [TestMethod]
+    public async Task Drain_LegacyAbi_FallsBackOnlyForExactMissingMethod()
+    {
+        var transaction = RealTransaction(0);
+        var entry = EncodeEntry(UInt160.Parse("0x" + new string('1', 40)), TxHash(transaction), transaction, 100);
+        var (src, stub, rpc) = Build(genesisNonces: new ulong[] { 0 });
+        using var _ = rpc;
+        stub.RegisterResponse((method, hash, parameters) => method == "getForcedInclusion"
+            ? FaultResponse(hash, method, parameters.Count,
+                $"Method \"{method}\" with {parameters.Count} parameter(s) doesn't exist in the contract {hash}.")
+            : null);
+        stub.Register((method, _, _) => method switch
+        {
+            "isConsumed" => StubRpcHandler.Boolean(false),
+            "getEntry" => StubRpcHandler.ByteArrayBase64(entry),
+            _ => null,
+        });
+
+        var drained = await src.DrainAsync(10);
+        Assert.AreEqual(1, drained.Count);
+        Assert.AreEqual(0UL, drained[0].Nonce);
+        Assert.AreEqual(1, stub.Captured.Count(call => call.Method == "getEntry"));
+    }
+
+    [TestMethod]
+    public async Task Drain_OtherContractFault_DoesNotFallBack()
+    {
+        var (src, stub, rpc) = Build(genesisNonces: new ulong[] { 0 });
+        using var _ = rpc;
+        stub.RegisterResponse((method, hash, parameters) => method switch
+        {
+            "getForcedInclusion" => FaultResponse(hash, method, parameters.Count, "storage read failed"),
+            _ => null,
+        });
+        stub.Register((method, _, _) => method == "isConsumed" ? StubRpcHandler.Boolean(false) : null);
+
+        await Assert.ThrowsExactlyAsync<RpcContractReadException>(async () => await src.DrainAsync(10));
+        Assert.AreEqual(0, stub.Captured.Count(call => call.Method == "getEntry"));
+    }
+
+    private static JObject FaultResponse(string hash, string method, int arity, string message) => new()
+    {
+        ["state"] = "FAULT",
+        ["exception"] = message,
+        ["stack"] = new Neo.Json.JArray(),
+    };
 
     [TestMethod]
     public async Task Drain_DropsEntriesL1HasMarkedConsumed()
@@ -123,7 +192,7 @@ public class UT_RpcForcedInclusionSource
         stub.Register((m, h, p) =>
         {
             if (m == "isConsumed") return StubRpcHandler.Boolean(true);  // L1 already consumed
-            if (m == "getEntry") return StubRpcHandler.ByteArrayBase64(entry);
+            if (m == "getForcedInclusion") return StubRpcHandler.ByteArrayBase64(entry);
             return null;
         });
 
@@ -140,7 +209,7 @@ public class UT_RpcForcedInclusionSource
         stub.Register((m, h, p) =>
         {
             if (m == "isConsumed") return StubRpcHandler.Boolean(false);
-            if (m == "getEntry")
+            if (m == "getForcedInclusion")
             {
                 var nonce = ulong.Parse(p[1]!["value"]!.AsString());
                 var transaction = RealTransaction((uint)nonce);
@@ -166,7 +235,7 @@ public class UT_RpcForcedInclusionSource
                 var nonce = ulong.Parse(p[1]!["value"]!.AsString());
                 return StubRpcHandler.Boolean(consumed && nonce == 1);
             }
-            if (m == "getEntry")
+            if (m == "getForcedInclusion")
             {
                 var nonce = ulong.Parse(p[1]!["value"]!.AsString());
                 var transaction = RealTransaction((uint)nonce);
@@ -196,7 +265,7 @@ public class UT_RpcForcedInclusionSource
         stub.Register((m, h, p) =>
         {
             if (m == "isConsumed") return StubRpcHandler.Boolean(false);
-            if (m == "getEntry")
+            if (m == "getForcedInclusion")
             {
                 var nonce = ulong.Parse(p[1]!["value"]!.AsString());
                 var transaction = RealTransaction((uint)nonce);
@@ -225,7 +294,7 @@ public class UT_RpcForcedInclusionSource
         stub.Register((m, h, p) =>
         {
             if (m == "isConsumed") return StubRpcHandler.Boolean(false);
-            if (m == "getEntry")
+            if (m == "getForcedInclusion")
             {
                 var transaction = RealTransaction(1);
                 return StubRpcHandler.ByteArrayBase64(EncodeEntry(sender, TxHash(transaction), transaction, deadline: 100));

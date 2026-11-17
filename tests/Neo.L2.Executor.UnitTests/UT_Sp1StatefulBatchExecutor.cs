@@ -532,6 +532,7 @@ public sealed class UT_Sp1StatefulBatchExecutor
             var publicInputs = new PublicInputs
             {
                 ChainId = payload.ChainId,
+                ForcedQueueBinding = ForcedQueueBinding.Compute(payload.ChainId, 0, []),
                 BatchNumber = payload.BatchNumber,
                 FirstBlock = payload.FirstBlock,
                 LastBlock = payload.LastBlock,
@@ -657,6 +658,7 @@ public sealed class UT_Sp1StatefulBatchExecutor
             L1MessageHash = StateRootCalculator.HashL1Messages(payload.L1Messages),
             DACommitment = ExecutionPayloadSerializer.ComputeCommitment(payloadBytes),
             BlockContextHash = StateRootCalculator.HashBlockContext(payload.BlockContext),
+            ForcedQueueBinding = ForcedQueueBinding.FromProofs(payload.ChainId, payload.ForcedInclusions),
         };
 
     private static UInt256 Hash(byte value)

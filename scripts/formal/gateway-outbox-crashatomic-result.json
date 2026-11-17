@@ -74,8 +74,8 @@
     "this models the write-ordering crash-atomicity, not RocksDB's internal WAL/atomicity"
   ],
   "source": "D:\\Git\\neo-n4\\src\\Neo.Plugins.L2Gateway\\GatewayOutbox.cs",
-  "scriptSha256": "2d2c85376c8e298218debfbeb9c4900fa0121ef826c37197b39c9721743a35af",
-  "specSha256": "e296ce61e8fe4a64a81adf1b72be0f0ccafaf826c4b81b415eb5edf409d02816",
-  "sourceSha256": "4dff2d8561f18938e10e66c5bbd6c6a47e57b442b6239b6bb2500167a494d710",
+  "scriptSha256": "44a0b52d09868aa8b197298fe443bfb3d2e03adecbea94ae3ed4c2c6ce7cc363",
+  "specSha256": "1419cc700489674bfed61c7333f17c482463ddc6ab695a10c2dbc27732afc03c",
+  "sourceSha256": "5e91640f0599499c6c1d8a49beae1dc7afba3e52c6284745c0414c3e89dd07c4",
   "exitCode": 0
 }

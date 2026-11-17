@@ -71,7 +71,7 @@ impl FileJournal {
             // 12-byte records. A trailing partial record (e.g., from a
             // crash mid-append) gets discarded — replay-safe because
             // mark_submitted is idempotent.
-            for chunk in buf.chunks_exact(12) {
+            for chunk in buf.as_chunks::<12>().0 {
                 let chain_id = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
                 let nonce = u64::from_le_bytes([
                     chunk[4], chunk[5], chunk[6], chunk[7], chunk[8], chunk[9], chunk[10],

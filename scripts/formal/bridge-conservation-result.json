@@ -2,7 +2,7 @@
   "schema": "neo-n4/bridge-conservation-model/v1",
   "wholeSystemVerified": false,
   "scope": "inductive safety of SharedBridge per-(chain,asset) escrow accounting",
-  "solver": "5.3.1",
+  "solver": "4.15.3",
   "obligations": [
     {
       "name": "initial_invariant",
@@ -21,7 +21,7 @@
       "expected": "sat",
       "actual": "sat",
       "passed": true,
-      "witness": "[paid = 0, locked = 0, amount = 1, deposited = 0]"
+      "witness": "[amount = 1, locked = 0, paid = 0, deposited = 0]"
     },
     {
       "name": "deposit_preserves_invariant",
@@ -46,7 +46,7 @@
       "expected": "sat",
       "actual": "sat",
       "passed": true,
-      "witness": "[paid = 0, amount = 1, locked = 1, deposited = 1]"
+      "witness": "[amount = 1, locked = 1, paid = 0, deposited = 1]"
     },
     {
       "name": "withdraw_preserves_invariant",
@@ -71,28 +71,28 @@
       "expected": "sat",
       "actual": "sat",
       "passed": true,
-      "witness": "[paid = 0, amount = 1, deposited = 1, locked = 1]"
+      "witness": "[amount = 1, paid = 0, deposited = 1, locked = 1]"
     },
     {
       "name": "negative_control_over_payout",
       "expected": "sat",
       "actual": "sat",
       "passed": true,
-      "witness": "[paid = 0, amount = 1, locked = 0, deposited = 0]"
+      "witness": "[amount = 1, locked = 0, paid = 0, deposited = 0]"
     },
     {
       "name": "negative_control_double_payout",
       "expected": "sat",
       "actual": "sat",
       "passed": true,
-      "witness": "[amount = 1, deposited = 1, locked = 1, paid = 0]"
+      "witness": "[amount = 1, paid = 0, locked = 1, deposited = 1]"
     },
     {
       "name": "negative_control_credit_without_deposit",
       "expected": "sat",
       "actual": "sat",
       "passed": true,
-      "witness": "[paid = 0, amount = 1, locked = 0, deposited = 0]"
+      "witness": "[amount = 1, locked = 0, paid = 0, deposited = 0]"
     }
   ],
   "status": "passed",
@@ -106,7 +106,7 @@
   ],
   "source": "D:\\Git\\neo-n4\\contracts\\NeoHub.SharedBridge\\SharedBridgeContract.cs",
   "scriptSha256": "a2821760a4ebf096c72837bb7cca462b3d568346e66c09c1281810e9c93b46bd",
-  "specSha256": "e296ce61e8fe4a64a81adf1b72be0f0ccafaf826c4b81b415eb5edf409d02816",
+  "specSha256": "1419cc700489674bfed61c7333f17c482463ddc6ab695a10c2dbc27732afc03c",
   "sourceSha256": "d61fc74607a77d8c0536e6f66025c758d197b58df29aa0c251ddd125c9f57ac2",
   "exitCode": 0
 }

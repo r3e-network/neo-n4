@@ -60,8 +60,8 @@
     "this models the recovery protocol, not RocksDB's internal crash-consistency"
   ],
   "source": "D:\\Git\\neo-n4\\src\\Neo.Plugins.L2Gateway\\GatewayOutbox.cs",
-  "scriptSha256": "80ee1b24090792ee1e70eeba0664a7d80e223bd09361d6d54a2b509d76e63168",
-  "specSha256": "e296ce61e8fe4a64a81adf1b72be0f0ccafaf826c4b81b415eb5edf409d02816",
-  "sourceSha256": "4dff2d8561f18938e10e66c5bbd6c6a47e57b442b6239b6bb2500167a494d710",
+  "scriptSha256": "369e7192dcf0ef738e9e9c3960e2a5b4684f6b62d451bca9df5dd40e1f39bdec",
+  "specSha256": "1419cc700489674bfed61c7333f17c482463ddc6ab695a10c2dbc27732afc03c",
+  "sourceSha256": "5e91640f0599499c6c1d8a49beae1dc7afba3e52c6284745c0414c3e89dd07c4",
   "exitCode": 0
 }

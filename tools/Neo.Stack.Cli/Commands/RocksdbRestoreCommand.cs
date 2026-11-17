@@ -1,7 +1,6 @@
 using System;
 using System.IO;
 using System.IO.Compression;
-using System.Text.Json;
 using Neo.L2.Persistence;
 
 namespace Neo.Stack.Cli.Commands;
@@ -28,149 +27,145 @@ internal static class RocksdbRestoreCommand
             return 1;
         }
 
+        string? tempExtractDir = null;
+        string? stagedDatabaseDir = null;
         try
         {
-            // Read manifest for validation
-            var manifestBytes = File.ReadAllBytes(snapshotFile);
-            var hasManifest = manifestBytes.Length > 0 && Array.IndexOf(manifestBytes, (byte)'{') >= 0;
-
-            if (hasManifest)
-            {
-                Console.WriteLine("Restoring from ZIP archive with manifest...");
-            }
-            else
-            {
-                Console.WriteLine("Restoring from ZIP archive...");
-            }
-
-            var tempExtractDir = Path.Combine(Path.GetTempPath(), $"rocksdb-restore-{Guid.NewGuid()}");
+            var fullTargetDir = Path.GetFullPath(targetDir);
+            Directory.CreateDirectory(fullTargetDir);
+            tempExtractDir = Path.Combine(fullTargetDir, $".rocksdb-restore-{Guid.NewGuid():N}");
             Directory.CreateDirectory(tempExtractDir);
 
-            // Extract archive
+            Console.WriteLine("Restoring from ZIP archive...");
             Console.WriteLine("  extracting archive...");
-            ZipFile.ExtractToDirectory(snapshotFile, tempExtractDir, overwriteFiles: true);
+            ZipFile.ExtractToDirectory(snapshotFile, tempExtractDir, overwriteFiles: false);
 
-            // Validate extraction
-            var expectedFilesCount = Directory.GetFiles(tempExtractDir).Length;
-            if (expectedFilesCount == 0)
-            {
-                throw new InvalidOperationException("Archive contains no files");
-            }
+            var extractedDatabaseDir = LocateCheckpoint(tempExtractDir);
+            Console.WriteLine("  verifying extracted checkpoint...");
+            VerifyDatabase(extractedDatabaseDir);
 
-            Console.WriteLine($"  extracted {expectedFilesCount} files");
+            stagedDatabaseDir = Path.Combine(fullTargetDir, $".rocksdb-staged-{Guid.NewGuid():N}");
+            Directory.Move(extractedDatabaseDir, stagedDatabaseDir);
 
-            // Stop any running node process (placeholder - would integrate with service manager in production)
-            Console.WriteLine("  stopping existing node service...");
-            Console.WriteLine("  Note: Please manually stop the node service before restoring");
+            Console.WriteLine("  installing restored database...");
+            Console.WriteLine("  The node must remain stopped throughout the restore.");
+            var preRestoreBackup = InstallDatabase(stagedDatabaseDir, fullTargetDir);
+            stagedDatabaseDir = null;
 
-            // Prepare target directory
-            var backupName = "(none)";
-            if (Directory.Exists(targetDir))
-            {
-                Console.WriteLine("  backing up existing data...");
-                backupName = $"pre-restore-backup-{DateTime.UtcNow:yyyyMMdd-HHmmss}";
-                var backupDir = Path.Combine(targetDir, "..", backupName);
-                if (Directory.Exists(targetDir))
-                {
-                    Directory.Move(targetDir, backupDir);
-                }
-            }
-
-            Directory.CreateDirectory(targetDir);
-
-            // Move extracted data to target
-            Console.WriteLine("  copying restored data...");
-            foreach (var sourceFile in Directory.GetFiles(tempExtractDir))
-            {
-                var fileName = Path.GetFileName(sourceFile);
-                var destFile = Path.Combine(targetDir, fileName);
-
-                // Don't copy manifest back - it's metadata
-                if (fileName.Equals("manifest.json", StringComparison.OrdinalIgnoreCase))
-                {
-                    continue;
-                }
-
-                File.Copy(sourceFile, destFile, overwrite: true);
-            }
-
-            // Move all subdirectories too
-            foreach (var sourceDir in Directory.GetDirectories(tempExtractDir))
-            {
-                var dirName = Path.GetFileName(sourceDir);
-                var destDir = Path.Combine(targetDir, dirName);
-                CopyDirectory(sourceDir, destDir, overwrite: true);
-            }
-
-            // Verify restored database
-            var restoredRocksDbPath = Path.Combine(targetDir, "rocksdb");
-            if (!Directory.Exists(restoredRocksDbPath))
-            {
-                // If extracted directly to target dir, move rocksdb folder
-                var rocksDbDirs = Directory.GetDirectories(targetDir);
-                if (rocksDbDirs.Length > 0)
-                {
-                    restoredRocksDbPath = rocksDbDirs[0];
-                    // Already in place
-                }
-            }
-
-            // Attempt to open and verify
-            Console.WriteLine("  verifying database integrity...");
-            try
-            {
-                using var store = new RocksDbKeyValueStore(restoredRocksDbPath);
-                _ = store.Count; // Trigger a read operation
-                Console.WriteLine("  ✓ Database verification passed");
-            }
-            catch (Exception ex)
-            {
-                throw new IOException($"Database integrity check failed: {ex.Message}", ex);
-            }
-
-            // Cleanup temp dir
-            try { Directory.Delete(tempExtractDir, recursive: true); }
-            catch { /* Ignore */ }
-
-            var sizeMB = (new FileInfo(snapshotFile).Length / (1024.0 * 1024.0));
-
+            var sizeMB = new FileInfo(snapshotFile).Length / (1024.0 * 1024.0);
             Console.WriteLine();
-            Console.WriteLine($"✓ Restore completed successfully");
+            Console.WriteLine("✓ Restore completed successfully");
             Console.WriteLine($"  source: {snapshotFile} ({sizeMB:F2} MB)");
-            Console.WriteLine($"  target: {targetDir}");
-            Console.WriteLine($"  backup: {Path.GetFullPath("..")}\\{backupName}");
+            Console.WriteLine($"  target: {fullTargetDir}");
+            Console.WriteLine($"  backup: {preRestoreBackup ?? "(none)"}");
             Console.WriteLine();
-            Console.WriteLine($"Start the node to begin serving requests.");
-
+            Console.WriteLine("Start the node to begin serving requests.");
             return 0;
-        }
-        catch (IOException ex)
-        {
-            Console.Error.WriteLine($"Restore failed: {ex.Message}");
-            return 1;
         }
         catch (Exception ex)
         {
-            Console.Error.WriteLine($"Restore failed unexpectedly: {ex.Message}");
+            Console.Error.WriteLine($"Restore failed: {ex.Message}");
             if (ex.InnerException != null)
             {
                 Console.Error.WriteLine($"  inner: {ex.InnerException.Message}");
             }
             return 1;
         }
+        finally
+        {
+            TryDeleteDirectory(tempExtractDir);
+            TryDeleteDirectory(stagedDatabaseDir);
+        }
     }
 
-    private static void CopyDirectory(string sourceDir, string destDir, bool overwrite)
+    private static string LocateCheckpoint(string extractDir)
     {
-        Directory.CreateDirectory(destDir);
-        foreach (var file in Directory.GetFiles(sourceDir))
+        if (HasCheckpointMetadata(extractDir)) return extractDir;
+
+        var nestedPath = Path.Combine(extractDir, "rocksdb");
+        if (HasCheckpointMetadata(nestedPath)) return nestedPath;
+
+        throw new InvalidDataException(
+            "Archive does not contain a RocksDB checkpoint with CURRENT and MANIFEST files " +
+            "at its root or under 'rocksdb'.");
+    }
+
+    private static bool HasCheckpointMetadata(string path)
+        => File.Exists(Path.Combine(path, "CURRENT"))
+            && Directory.GetFiles(path, "MANIFEST-*", SearchOption.TopDirectoryOnly).Length > 0;
+
+    private static void VerifyDatabase(string databasePath)
+    {
+        if (!HasCheckpointMetadata(databasePath))
+            throw new InvalidDataException($"RocksDB checkpoint metadata is missing at '{databasePath}'.");
+
+        try
         {
-            var destFile = Path.Combine(destDir, Path.GetFileName(file));
-            File.Copy(file, destFile, overwrite);
+            using var store = new RocksDbKeyValueStore(databasePath);
+            _ = store.Count;
         }
-        foreach (var dir in Directory.GetDirectories(sourceDir))
+        catch (Exception ex)
         {
-            CopyDirectory(dir, Path.Combine(destDir, Path.GetFileName(dir)), overwrite);
+            throw new IOException($"Database integrity check failed: {ex.Message}", ex);
         }
+    }
+
+    internal static string? InstallDatabase(string stagedDatabaseDir, string targetDir)
+    {
+        var targetDatabaseDir = Path.Combine(targetDir, "rocksdb");
+        if (File.Exists(targetDatabaseDir))
+            throw new IOException($"Cannot restore over a file at '{targetDatabaseDir}'.");
+
+        string? preRestoreBackup = null;
+        var existingMoved = false;
+        var restoredInstalled = false;
+        try
+        {
+            if (Directory.Exists(targetDatabaseDir))
+            {
+                preRestoreBackup = Path.Combine(
+                    targetDir,
+                    $"rocksdb.pre-restore-backup-{DateTime.UtcNow:yyyyMMdd-HHmmss-fffffff}-{Guid.NewGuid():N}");
+                Console.WriteLine($"  backing up existing database to {preRestoreBackup}");
+                Directory.Move(targetDatabaseDir, preRestoreBackup);
+                existingMoved = true;
+            }
+
+            Directory.Move(stagedDatabaseDir, targetDatabaseDir);
+            restoredInstalled = true;
+            Console.WriteLine("  verifying installed database...");
+            VerifyDatabase(targetDatabaseDir);
+            return preRestoreBackup;
+        }
+        catch (Exception restoreError)
+        {
+            try
+            {
+                if (restoredInstalled && Directory.Exists(targetDatabaseDir))
+                    Directory.Delete(targetDatabaseDir, recursive: true);
+                if (existingMoved
+                    && preRestoreBackup is not null
+                    && Directory.Exists(preRestoreBackup)
+                    && !Directory.Exists(targetDatabaseDir))
+                {
+                    Directory.Move(preRestoreBackup, targetDatabaseDir);
+                }
+            }
+            catch (Exception rollbackError)
+            {
+                throw new IOException(
+                    $"Restore failed and rollback was incomplete. The original database remains at " +
+                    $"'{preRestoreBackup ?? "(unavailable)"}'.",
+                    new AggregateException(restoreError, rollbackError));
+            }
+            throw;
+        }
+    }
+
+    private static void TryDeleteDirectory(string? path)
+    {
+        if (path is null) return;
+        try { if (Directory.Exists(path)) Directory.Delete(path, recursive: true); }
+        catch { /* Ignore cleanup */ }
     }
 }

@@ -103,15 +103,30 @@ internal static class CanonicalEncodingVectors
         "0606060606060606060606060606060606060606060606060606060606060606" + // 188  l2ToL1MessageRoot
         "0707070707070707070707070707070707070707070707070707070707070707" + // 220  l2ToL2MessageRoot
         "0909090909090909090909090909090909090909090909090909090909090909" + // 252  daCommitment
-        "034f85e7b09682466547018fefe98ea82dd0582ba29ee7998807fe1ec023f0bc" + // 284  publicInputHash (352-byte PI)
+        "e39cc50e4aaae615ddfad843af68fdde16c9fb49aa0644f2d21410c85469c9b7" + // 284  publicInputHash (384-byte V2 PI)
         "01" + //                               316  proofType         = Multisig
         "00000000"); //                          317  proofLen          = 0
 
+    /// <summary>First L1 queue nonce in the non-empty forced-inclusion vector.</summary>
+    public const ulong ForcedQueueStartNonce = 7;
+
+    /// <summary>Three canonical transaction hashes for nonces 7, 8 and 9.</summary>
+    public static byte[] ForcedQueueTransactionHashes() => FromHex(
+        "a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3" +
+        "a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4" +
+        "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5");
+
+    /// <summary>Hash256 of the V1 queue-binding preimage for chain 1001 and an empty queue.</summary>
+    public static byte[] ForcedQueueBinding() => FromHex(
+        "aeb7c80732f783c9d314461156a3b737c5fd424452d583fc20ba66e2ac44a9b2");
+
+    /// <summary>Hash256 of the queue-binding preimage for nonces 7–9 and the shared txHashes.</summary>
+    public static byte[] ForcedQueueBindingWithForcedInclusions() => FromHex(
+        "e39678dde4653b32b1811673df2ad70a2fc72bdf8a44ccb43b2a9e3137997382");
+
     /// <summary>
-    /// The 352 bytes <c>BatchSerializer.EncodePublicInputs</c> emits for the same batch. Never
-    /// transmitted to L1 — the contract sees only its digest at commitment offset 284 — but it is the
-    /// preimage the attestation is signed over, the digest in every durable witness artifact, and the
-    /// buffer the Rust side rebuilds byte-for-byte. Trailing u32 LE is ForcedInclusionCount (0 here).
+    /// The 384-byte V2 public-input domain. The trailing u32 LE count and 32-byte queue binding
+    /// commit to the exact contiguous L1 queue identities, not just a count.
     /// </summary>
     public static byte[] PublicInputs() => FromHex(
         "e9030000" + //   0  chainId           = 1001
@@ -128,19 +143,10 @@ internal static class CanonicalEncodingVectors
         "b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1" + // 252  l1MessageHash
         "0909090909090909090909090909090909090909090909090909090909090909" + // 284  daCommitment
         "c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2" + // 316  blockContextHash
-        "00000000"); //                          348  forcedInclusionCount = 0
+        "00000000" + //                          348  forcedInclusionCount = 0
+        "aeb7c80732f783c9d314461156a3b737c5fd424452d583fc20ba66e2ac44a9b2"); // 352 forcedQueueBinding
 
-    /// <summary>
-    /// A SECOND public-input vector, identical to <see cref="PublicInputs"/> except that the
-    /// trailing <c>forcedInclusionCount</c> is NON-ZERO.
-    /// </summary>
-    /// <remarks>
-    /// The forced-inclusion count is the field the 2026-10-21 audit found diverging between
-    /// the Gateway guest (which rebuilt a 348-byte preimage) and the authoritative
-    /// implementation. A single vector whose count is zero cannot catch a divergence in the
-    /// count's encoding, because a buggy implementation that always writes zero reproduces
-    /// it exactly. This vector pins the non-zero case.
-    /// </remarks>
+    /// <summary>V2 public inputs for the contiguous queue nonces 7, 8 and 9.</summary>
     public static byte[] PublicInputsWithForcedInclusions() => FromHex(
         "e9030000" + //   0  chainId           = 1001
         "0100000000000000" + //   4  batchNumber       = 1
@@ -156,7 +162,8 @@ internal static class CanonicalEncodingVectors
         "b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1" + // 252  l1MessageHash
         "0909090909090909090909090909090909090909090909090909090909090909" + // 284  daCommitment
         "c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2" + // 316  blockContextHash
-        "03000000"); //                          348  forcedInclusionCount = 3
+        "03000000" + //                          348  forcedInclusionCount = 3
+        "e39678dde4653b32b1811673df2ad70a2fc72bdf8a44ccb43b2a9e3137997382"); // 352 forcedQueueBinding
 
     // ─────────────────────── withdrawal leaf preimage ───────────────────────
 

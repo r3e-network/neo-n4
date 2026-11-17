@@ -286,8 +286,12 @@ public class UT_RpcSettlementClient
             UInt160.Parse("0x" + new string('1', 40)),
             (sm, method, bytes, l1h, bch, forced, ct) => new ValueTask<UInt256>(UInt256.Zero));
 
-        await Assert.ThrowsExactlyAsync<InvalidOperationException>(async () =>
+        var ex = await Assert.ThrowsExactlyAsync<RpcContractReadException>(async () =>
             await settlement.GetBatchStatusAsync(1001, 7));
+        Assert.AreEqual("getBatchStatus", ex.ContractMethod);
+        Assert.AreEqual("FAULT", ex.VmState);
+        Assert.IsNull(ex.FaultMessage);
+        Assert.IsFalse(ex.IsMissingMethod);
     }
 
     [TestMethod]
@@ -337,6 +341,7 @@ public class UT_RpcSettlementClient
         var publicInputs = new PublicInputs
         {
             ChainId = 1001,
+            ForcedQueueBinding = ForcedQueueBinding.Compute(1001, 0, []),
             BatchNumber = 5,
             FirstBlock = 100,
             LastBlock = 200,
@@ -354,7 +359,7 @@ public class UT_RpcSettlementClient
 
         var txHash = await settlement.SubmitBatchAsync(commitment, publicInputs);
         Assert.AreEqual(fakeTxHash, txHash);
-        Assert.AreEqual("submitBatch", sentMethod);
+        Assert.AreEqual("submitBatchV2", sentMethod);
         Assert.AreEqual(UInt160.Parse("0x" + new string('1', 40)), sentTo);
         Assert.IsNotNull(sentBytes);
         Assert.IsTrue(sentBytes!.Length > 0);
@@ -364,7 +369,7 @@ public class UT_RpcSettlementClient
 
         var finalizeHash = await settlement.SubmitAndFinalizeBatchAsync(commitment, publicInputs);
         Assert.AreEqual(fakeTxHash, finalizeHash);
-        Assert.AreEqual("submitAndFinalizeBatch", sentMethod);
+        Assert.AreEqual("submitAndFinalizeBatchV2", sentMethod);
     }
 
     [TestMethod]
@@ -402,6 +407,7 @@ public class UT_RpcSettlementClient
             async () => await client.SubmitBatchAsync(null!, new PublicInputs
             {
                 ChainId = 1,
+                ForcedQueueBinding = ForcedQueueBinding.Compute(1, 0, []),
                 BatchNumber = 1,
                 FirstBlock = 100,
                 LastBlock = 200,
@@ -518,6 +524,7 @@ public class UT_RpcSettlementClient
         var publicInputs = new PublicInputs
         {
             ChainId = 1001,
+            ForcedQueueBinding = ForcedQueueBinding.Compute(1001, 0, []),
             BatchNumber = 5,
             FirstBlock = 100,
             LastBlock = 200,

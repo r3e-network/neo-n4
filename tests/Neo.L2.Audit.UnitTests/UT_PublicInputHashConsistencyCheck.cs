@@ -39,6 +39,7 @@ public class UT_PublicInputHashConsistencyCheck
         return new PublicInputs
         {
             ChainId = c.ChainId,
+            ForcedQueueBinding = ForcedQueueBinding.Compute(c.ChainId, 0, []),
             BatchNumber = c.BatchNumber,
             FirstBlock = c.FirstBlock,
             LastBlock = c.LastBlock,
@@ -122,6 +123,7 @@ public class UT_PublicInputHashConsistencyCheck
         var hashedInputs = new PublicInputs
         {
             ChainId = 1001,
+            ForcedQueueBinding = ForcedQueueBinding.Compute(1001, 0, []),
             BatchNumber = 1,
             FirstBlock = 10,
             LastBlock = 19,

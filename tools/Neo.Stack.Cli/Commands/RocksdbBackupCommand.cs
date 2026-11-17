@@ -52,61 +52,46 @@ internal static class RocksdbBackupCommand
             Console.Error.WriteLine($"Error: RocksDB directory not found at {rocksDbPath}");
             return 1;
         }
+        if (!File.Exists(Path.Combine(rocksDbPath, "CURRENT"))
+            || Directory.GetFiles(rocksDbPath, "MANIFEST-*", SearchOption.TopDirectoryOnly).Length == 0)
+        {
+            Console.Error.WriteLine(
+                $"Error: RocksDB metadata not found at {rocksDbPath}. " +
+                "Expected CURRENT and MANIFEST-*; refusing to create or back up a new empty database.");
+            return 1;
+        }
 
-        var tempSnapshotDir = Path.Combine(Path.GetTempPath(), $"rocksdb-snapshot-{Guid.NewGuid()}");
+        var tempSnapshotDir = Path.Combine(Path.GetTempPath(), $"rocksdb-snapshot-{Guid.NewGuid():N}");
+        string? tempArchivePath = null;
         try
         {
             Directory.CreateDirectory(backupDir);
-            Directory.CreateDirectory(tempSnapshotDir);
-
-            var timestamp = DateTime.UtcNow.ToString("yyyyMMdd-HHmmss");
-            var archiveName = $"backup-{timestamp}.zip";
+            var archiveName = $"backup-{DateTime.UtcNow:yyyyMMdd-HHmmss-fffffff}-{Guid.NewGuid():N}.zip";
             var archivePath = Path.Combine(backupDir, archiveName);
+            tempArchivePath = archivePath + ".tmp";
 
             Console.WriteLine("Creating RocksDB backup...");
             Console.WriteLine($"  source: {rocksDbPath}");
             Console.WriteLine($"  destination: {archivePath}");
+            Console.WriteLine("  The node must be stopped; RocksDB permits only one open writer.");
 
-            // Create snapshot using RocksDbKeyValueStore
-            using var store = new RocksDbKeyValueStore(rocksDbPath);
-
-            // Step 1: Copy files manually (since RocksDbSharp doesn't expose checkpoint)
-            Console.WriteLine("  creating snapshot copy...");
-            foreach (var file in Directory.GetFiles(rocksDbPath))
+            Console.WriteLine("  creating native checkpoint...");
+            using (var store = new RocksDbKeyValueStore(rocksDbPath))
             {
-                var fileName = Path.GetFileName(file);
-                if (!fileName.StartsWith("CURRENT") &&
-                    !fileName.StartsWith("LOCK") &&
-                    !fileName.StartsWith("LOG") &&
-                    !fileName.StartsWith("MANIFEST"))
-                {
-                    var destFile = Path.Combine(tempSnapshotDir, fileName);
-                    File.Copy(file, destFile, overwrite: true);
-                }
+                store.CreateSnapshotAsync(tempSnapshotDir).GetAwaiter().GetResult();
             }
 
-            // Also copy manifest files
-            var manifestFiles = Directory.GetFiles(rocksDbPath, "CURRENT*")
-                .Concat(Directory.GetFiles(rocksDbPath, "MANIFEST*"))
-                .Distinct();
-            foreach (var file in manifestFiles)
+            Console.WriteLine("  verifying checkpoint...");
+            using (var snapshot = new RocksDbKeyValueStore(tempSnapshotDir))
             {
-                File.Copy(file, Path.Combine(tempSnapshotDir, Path.GetFileName(file)), overwrite: true);
+                _ = snapshot.Count;
             }
 
-            // Step 2: Trigger minor compaction
-            Console.WriteLine("  triggering compaction...");
-            store.CompactRangeAsync().GetAwaiter().GetResult();
-
-            // Step 3: Verify consistency
-            Console.WriteLine("  verifying integrity...");
-            store.VerifyConsistencyAsync().GetAwaiter().GetResult();
-
-            // Step 4: Compress to zip
             Console.WriteLine("  compressing archive...");
-            ZipFile.CreateFromDirectory(tempSnapshotDir, archivePath, CompressionLevel.Optimal, false);
+            ZipFile.CreateFromDirectory(tempSnapshotDir, tempArchivePath, CompressionLevel.Optimal, false);
+            File.Move(tempArchivePath, archivePath);
+            tempArchivePath = null;
 
-            // Create manifest
             var manifest = new BackupManifest
             {
                 SourceDirectory = Path.GetFullPath(rocksDbPath),
@@ -118,7 +103,7 @@ internal static class RocksdbBackupCommand
 
             var size = new FileInfo(archivePath).Length / 1024.0;
 
-            Console.WriteLine($"✓ Backup completed successfully");
+            Console.WriteLine("✓ Backup completed successfully");
             Console.WriteLine($"  archive: {archivePath} ({size:F2} KB)");
             Console.WriteLine($"  retention: {retentionDaysInt} days");
             Console.WriteLine();
@@ -137,6 +122,8 @@ internal static class RocksdbBackupCommand
         }
         finally
         {
+            try { if (tempArchivePath is not null && File.Exists(tempArchivePath)) File.Delete(tempArchivePath); }
+            catch { /* Ignore cleanup */ }
             try { if (Directory.Exists(tempSnapshotDir)) Directory.Delete(tempSnapshotDir, recursive: true); }
             catch { /* Ignore cleanup */ }
         }

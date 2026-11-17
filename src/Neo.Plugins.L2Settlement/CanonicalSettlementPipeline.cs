@@ -1335,6 +1335,8 @@ public sealed partial class CanonicalSettlementPipeline : IDisposable
             L1MessageHash = StateRootCalculator.HashL1Messages(batch.L1Messages),
             DACommitment = daCommitment,
             BlockContextHash = StateRootCalculator.HashBlockContext(batch.BlockContext),
+            ForcedInclusionCount = checked((uint)batch.ForcedInclusions.Count),
+            ForcedQueueBinding = ForcedQueueBinding.FromProofs(batch.ChainId, batch.ForcedInclusions),
         };
 
     private static void ValidateManifest(

@@ -162,6 +162,7 @@ public class UT_Mvp_Phase0_Sidechain
         var publicInputs = new PublicInputs
         {
             ChainId = LocalChainId,
+            ForcedQueueBinding = ForcedQueueBinding.Compute(LocalChainId, 0, []),
             BatchNumber = 1,
             FirstBlock = 100,
             LastBlock = 100,

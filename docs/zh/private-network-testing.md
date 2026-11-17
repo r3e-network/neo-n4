@@ -1,4 +1,4 @@
-﻿# 中文版本：Private Network Testing
+# 中文版本：Private Network Testing
 
 > 对应英文文档：[docs/private-network-testing.md](../private-network-testing.md)
 > 维护规则：英文文档发生结构、命令、路径、接口、合约数量、测试证据或安全结论变更时，本中文版本必须同步更新。
@@ -43,6 +43,24 @@ dBFT/进程演练仍是独立发布证据。
 
 跳过真实 proof 或增加 batch 数量但仍保留完整 operator 预检时，必须继续提供上述五个
 参数；只有快速 smoke 才可显式使用 `-SkipOperatorPreflight`。
+
+## 真实 RPC message-router ABI 检查
+
+在 Windows 的仓库根目录运行以下聚焦集成测试：
+
+```powershell
+dotnet test tests/Neo.L2.IntegrationTests/Neo.L2.IntegrationTests.csproj `
+  --filter 'FullyQualifiedName~UT_RpcMessageRouter_RealNode'
+```
+
+这 6 项测试启动进程内 `NeoSystem` 和绑定随机 loopback 端口的官方 Kestrel `RpcServer`，
+通过真实 NeoVM 执行调用。真实 SharedBridge NEF/manifest 覆盖 canonical 消息读取；最小
+legacy-ABI 合约覆盖旧 ABI 读取、消费以及 Neo core 精确的缺方法响应。独立故障用例验证
+lean-read VM 故障不会触发回退，legacy-read VM 故障不会被当成消息不存在，consumed-status
+故障会 fail closed。
+
+测试使用内存链并直接预置合约状态，结束后释放 HTTP 服务、`NeoSystem` 和自动加载的插件。
+它验证 HTTP/RPC 序列化和 NeoVM 行为，不覆盖钱包、共识、Neo.CLI、有资金交易或公网部署。
 
 ## 维护检查清单
 

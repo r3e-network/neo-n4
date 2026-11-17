@@ -132,34 +132,56 @@ public class UT_CanonicalEncodingParity
             BatchSerializer.Encode(decoded));
     }
 
+    private static PublicInputs GoldenPublicInputs(uint forcedCount, UInt256 queueBinding) => new()
+    {
+        ChainId = CanonicalEncodingVectors.ChainId,
+        ForcedQueueBinding = queueBinding,
+        ForcedInclusionCount = forcedCount,
+        BatchNumber = CanonicalEncodingVectors.Batch,
+        FirstBlock = CanonicalEncodingVectors.FirstBlock,
+        LastBlock = CanonicalEncodingVectors.LastBlock,
+        PreStateRoot = Root(CanonicalEncodingVectors.FillPreStateRoot),
+        PostStateRoot = Root(CanonicalEncodingVectors.FillPostStateRoot),
+        TxRoot = Root(CanonicalEncodingVectors.FillTxRoot),
+        ReceiptRoot = Root(CanonicalEncodingVectors.FillReceiptRoot),
+        WithdrawalRoot = new UInt256(CanonicalEncodingVectors.WithdrawalRoot()),
+        L2ToL1MessageRoot = Root(CanonicalEncodingVectors.FillL2ToL1MessageRoot),
+        L2ToL2MessageRoot = Root(CanonicalEncodingVectors.FillL2ToL2MessageRoot),
+        L1MessageHash = Root(CanonicalEncodingVectors.FillL1MessageHash),
+        DACommitment = Root(CanonicalEncodingVectors.FillDaCommitment),
+        BlockContextHash = Root(CanonicalEncodingVectors.FillBlockContextHash),
+    };
+
     [TestMethod]
     public void BatchSerializer_PublicInputs_MatchesGoldenVector()
     {
-        var inputs = new PublicInputs
-        {
-            ChainId = CanonicalEncodingVectors.ChainId,
-            BatchNumber = CanonicalEncodingVectors.Batch,
-            FirstBlock = CanonicalEncodingVectors.FirstBlock,
-            LastBlock = CanonicalEncodingVectors.LastBlock,
-            PreStateRoot = Root(CanonicalEncodingVectors.FillPreStateRoot),
-            PostStateRoot = Root(CanonicalEncodingVectors.FillPostStateRoot),
-            TxRoot = Root(CanonicalEncodingVectors.FillTxRoot),
-            ReceiptRoot = Root(CanonicalEncodingVectors.FillReceiptRoot),
-            WithdrawalRoot = new UInt256(CanonicalEncodingVectors.WithdrawalRoot()),
-            L2ToL1MessageRoot = Root(CanonicalEncodingVectors.FillL2ToL1MessageRoot),
-            L2ToL2MessageRoot = Root(CanonicalEncodingVectors.FillL2ToL2MessageRoot),
-            L1MessageHash = Root(CanonicalEncodingVectors.FillL1MessageHash),
-            DACommitment = Root(CanonicalEncodingVectors.FillDaCommitment),
-            BlockContextHash = Root(CanonicalEncodingVectors.FillBlockContextHash),
-        };
+        var binding = ForcedQueueBinding.Compute(CanonicalEncodingVectors.ChainId, 0, []);
+        Assert.AreEqual(new UInt256(CanonicalEncodingVectors.ForcedQueueBinding()), binding);
+        var inputs = GoldenPublicInputs(0, binding);
 
-        AssertBytesEqual(
-            "BatchSerializer.EncodePublicInputs",
-            CanonicalEncodingVectors.PublicInputs(),
+        AssertBytesEqual("BatchSerializer.EncodePublicInputs", CanonicalEncodingVectors.PublicInputs(),
             BatchSerializer.EncodePublicInputs(inputs));
-
         var decoded = BatchSerializer.DecodePublicInputs(CanonicalEncodingVectors.PublicInputs());
         Assert.AreEqual(inputs, decoded);
+    }
+
+    [TestMethod]
+    public void BatchSerializer_PublicInputsWithForcedQueue_MatchesGoldenVector()
+    {
+        var hashes = CanonicalEncodingVectors.ForcedQueueTransactionHashes();
+        var entries = Enumerable.Range(0, 3).Select(index =>
+            (CanonicalEncodingVectors.ForcedQueueStartNonce + (ulong)index,
+             new UInt256(hashes.AsSpan(index * 32, 32).ToArray()))).ToArray();
+        var binding = ForcedQueueBinding.Compute(
+            CanonicalEncodingVectors.ChainId, CanonicalEncodingVectors.ForcedQueueStartNonce, entries);
+        Assert.AreEqual(new UInt256(CanonicalEncodingVectors.ForcedQueueBindingWithForcedInclusions()), binding);
+        var inputs = GoldenPublicInputs(3, binding);
+
+        AssertBytesEqual("BatchSerializer.EncodePublicInputs V2 with forced queue",
+            CanonicalEncodingVectors.PublicInputsWithForcedInclusions(),
+            BatchSerializer.EncodePublicInputs(inputs));
+        Assert.AreEqual(inputs, BatchSerializer.DecodePublicInputs(
+            CanonicalEncodingVectors.PublicInputsWithForcedInclusions()));
     }
 
     [TestMethod]
@@ -363,12 +385,18 @@ public class UT_CanonicalEncodingParity
             Bytes("gateway_root_promote_odd"));
         Assert.AreEqual((long)CanonicalEncodingVectors.GatewayLeafCount,
             Number("gateway_leaf_count"), "export.gateway_leaf_count");
-        // The non-zero forced-inclusion vector: the count is the field the 2026-10-21 audit
-        // found diverging, and a vector whose count is zero cannot catch a divergence in the
-        // count's encoding.
         AssertBytesEqual("export.public_inputs_with_forced",
             CanonicalEncodingVectors.PublicInputsWithForcedInclusions(),
             Bytes("public_inputs_with_forced"));
+        AssertBytesEqual("export.forced_queue_binding", CanonicalEncodingVectors.ForcedQueueBinding(),
+            Bytes("forced_queue_binding"));
+        AssertBytesEqual("export.forced_queue_binding_with_forced",
+            CanonicalEncodingVectors.ForcedQueueBindingWithForcedInclusions(),
+            Bytes("forced_queue_binding_with_forced"));
+        Assert.AreEqual((long)CanonicalEncodingVectors.ForcedQueueStartNonce,
+            Number("forced_queue_start_nonce"), "export.forced_queue_start_nonce");
+        AssertBytesEqual("export.forced_queue_tx_hashes", CanonicalEncodingVectors.ForcedQueueTransactionHashes(),
+            Bytes("forced_queue_tx_hashes"));
         AssertBytesEqual("export.withdrawal_root", CanonicalEncodingVectors.WithdrawalRoot(),
             Bytes("withdrawal_root"));
         AssertBytesEqual("export.withdrawal_proof", CanonicalEncodingVectors.WithdrawalProofFraming(),

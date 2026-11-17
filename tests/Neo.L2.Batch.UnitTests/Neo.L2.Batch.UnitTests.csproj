@@ -22,6 +22,9 @@
   </ItemGroup>
 
   <ItemGroup>
+    <None Include="..\Shared\neo_transaction_parser_vectors.hex"
+          Link="TestingVectors\neo_transaction_parser_vectors.hex"
+          CopyToOutputDirectory="PreserveNewest" />
     <None Include="..\..\bridge\neo-zkvm-guest\tests\fixtures\stateful_batch_v1.hex"
           Link="Fixtures\stateful_batch_v1.hex"
           CopyToOutputDirectory="PreserveNewest" />

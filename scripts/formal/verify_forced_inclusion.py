@@ -2,9 +2,10 @@
 
 Models the FIFO queue over (head, tail) counters against the RollupHub contract's
 EnqueueForcedTransaction / ConsumeForcedTransactionsInternal / GetNextForcedNonce /
-GetPendingForcedCount (contract lines ~284-320). Proves nonce uniqueness, FIFO order,
-monotonicity, no underflow, and pending-count non-negativity. Handwritten abstraction,
-NOT verification of C#/NeoVM. See forced-inclusion-model.md.
+GetPendingForcedCount. Proves nonce uniqueness, FIFO order, monotonicity, no underflow,
+and pending-count non-negativity. ComputeForcedQueueBinding and its 384-byte V2 public-input
+connection are reviewed trusted assumptions, not extracted proof obligations. Handwritten
+abstraction, NOT verification of C#/NeoVM. See forced-inclusion-model.md.
 """
 import argparse
 from dataclasses import dataclass, replace
@@ -17,7 +18,7 @@ import z3
 
 ROOT = Path(__file__).resolve().parents[2]
 CONTRACT = ROOT / "contracts/NeoHub.RollupHub/RollupHubContract.cs"
-REVIEWED_SOURCE_SHA256 = "aedd099439d7d715a11b326172e92b6c03f27c6ebef455db0a9183a1e67e650c"
+REVIEWED_SOURCE_SHA256 = "f49e61686fc6b14e40b0fe4624771f6abad7f307eb8aef1faef80ad830d3833e"
 # ConsumeForcedTransactionsInternal asserts head + count <= tail; the loop is a simple
 # index advance with no wrap within the uint64 domain (GetForcedTail casts BigInteger -> ulong).
 MAX = 2**64 - 1
@@ -138,9 +139,10 @@ def run(source=CONTRACT):
                   "handwritten C#/NeoVM correspondence, not an extracted transition relation",
                   "head/tail counters live in the uint64 domain (BigInteger storage, ulong reads)",
                   "enqueue and consume are the only writers of the queue pointers",
-                  "consume count is a non-negative integer; the 352-byte public-input domain bounds it",
+                  "V2 uses a 384-byte public-input domain; historical V1 uses 352 bytes",
                   "atomic fault rollback, no reentrancy, no concurrent enqueue/consume",
-                  "each batch seals forcedInclusionCount into the public-input hash (replay-bound)"],
+                  "V2 seals count plus the queue binding rebuilt from the current L1 head,",
+                  "contiguous nonces, and stored transaction hashes into publicInputHash"],
               "source": str(source), "scriptSha256": source_digest(__file__),
               "specSha256": source_digest(ROOT / "doc.md")}
     try:

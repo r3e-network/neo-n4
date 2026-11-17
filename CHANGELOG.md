@@ -5,6 +5,152 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Fixed — forced-queue identity binding in V2 proofs — 2026-11-17
+
+- Added the 384-byte V2 public-input domain. The 321-byte commitment header and `publicInputHash` at
+  offset 284 are unchanged; V2 appends `forcedQueueBinding` at offset 352. Historical 352-byte V1 remains
+  decodable but rejects non-zero forced consumption instead of being silently redefined.
+- The binding is `Hash256("neo-n4/forced-queue/v1\0" || chainId u32 LE || startNonce u64 LE ||
+  count u32 LE || repeated (nonce u64 LE || txHash 32 bytes))`. Non-empty batches consume a contiguous
+  prefix of the real L1 queue head, capped at 256 entries; empty consumption requires start nonce zero and
+  count zero. RollupHub independently recomputes the binding from verified storage entries, while Rust
+  verifies leading position, canonical Merkle paths, consecutive nonces, and transaction hashes.
+- Production submission uses the four-argument `submitBatchV2` / `submitAndFinalizeBatchV2` ABI. Real-VM
+  regressions cover malicious queue identities, wrong nonces/transaction hashes, V1 non-zero consumption,
+  and atomic rollback. Rebuilt batch ELF/VK pins are
+  `786c5c54f4cdc4973ffe758c396c172fd1e83164869b5fc38746b0414539875e` /
+  `008e89f1d4ee95f6d7b7a5b35fbc872e31a96a43d6cfa6b53e0ed1da868329a8`; Gateway ELF/VK pins are
+  `eccc1234940b9460cce07d81e8a0f14667ce589570c5c78852118ecc97ff1e90` /
+  `00e675b187495f38275f21c6849569f568e94acce8485a5d3083d275ed6dee20`.
+- Final local evidence: 38 runnable .NET assemblies passed 2,991 tests with zero failures and three live-SDK
+  skips; the five-package SP1 Rust run passed 136 non-ignored tests. Its three ignored tests were separately
+  executed as real release gates: terminal proof and mismatched-public-input rejection passed 2/2, and
+  recursive Gateway Groth16 proving/verification passed 1/1. The complete Rust run initially exposed a
+  stale V1 expectation in `native_executor_cli.rs`; that test now calls the authoritative V2 encoder and the
+  complete run was repeated successfully.
+- These are local working-tree results, not formal CI on a frozen candidate commit, deployment evidence,
+  an independent audit, or mainnet approval.
+
+### Fixed — forced-inclusion transaction identity and queue consistency — 2026-11-16
+
+- `RollupHub` now recomputes Neo's canonical single-SHA256 unsigned transaction identifier instead of double-hashing the signed bytes, parses the complete transaction, validates signers/attributes/witnesses and all P-256 group points, binds the enqueue sender to `Runtime.Transaction.Sender`, and exposes the canonical entry through `getForcedInclusion`.
+- Manual `Consume` now accepts only the current queue head, advances it after Merkle verification, and charges the consumption to the proof's finalized batch so rollback restores both the head and every consumed marker. A real-VM regression first reproduced consumption of nonce 1 while nonce 0 remained pending.
+- RPC discovery accepts both the legacy and consolidated event names with strict contract/chain/nonce decoding; reads use the new entry method and exact missing-method fallback, while finalization can decode the canonical commitment for the transaction root and accepts nonce zero.
+- Shared real-VM, N4-core, and Rust vectors pin nested-witness depth, duplicate scope entries, malformed points, truncation, and the deliberately stricter non-canonical-varint rejection. The public transaction-size limit now matches Neo core's 102400-byte limit.
+- `doc.md` §15.4 records the anti-DoS split between permissionless censorship evidence and authorized pause. The batch prover's forced nonces/transaction hashes are still not bound to the L1 queue head; this protocol-level release blocker requires coordinated specification and implementation work rather than an uncoordinated 352-byte encoding change.
+
+### Fixed — SP1 and Gateway pinned-artifact synchronization — 2026-11-17
+
+- Aligned the Rust transaction parser with Neo's non-unique `AllowedContracts` / `AllowedGroups`
+  semantics and corrected nested-witness validation so the root is depth 3 and compound descendants
+  decrement that depth. Rebuilt the affected batch and Gateway guests instead of retaining stale
+  ELF/VK pins: batch ELF SHA-256 `6012144d9908577289712cff9ad1488e2322f9eaf5b86b3c87180aa07ca20be6`,
+  batch VK `000e959c9df6444d89b31597fda8b8dd446b296d59714886a436308790511627`, Gateway ELF SHA-256
+  `db8545a55851890fbbad39efae6a5bff2fd1baa6df95603ca7fcfe7439432c13`, and Gateway VK
+  `00d7f506177149b7b7628f08653a309527a4a3da85b1b2a9c1c648a048c13101`.
+- Recompiled `NeoHub.Sp1Groth16Verifier` with pinned nccs
+  `3.9.1+82117c4799fde63e8c230e9e9696b66d794c6ed7`; the 2,940-byte NEF has SHA-256
+  `da36969fa7fb51fda44981ba0e239fdf9484d0ed0bf3ac8b3c0163adff76d833`. Regenerated the
+  C# testing artifact, both witnesses through the project's parser and canonical encoder, and the
+  356-byte positive Groth16 vector; the new proof SHA-256 is
+  `e605714eb8bf2e69dd7ff3495ff8322ab73fc647280ac8a1cef3a45fb804b12d`.
+- The parser/guest-focused Rust run passed 71 tests, the real SP1 host committed-vector gate passed
+  1/1, and the complete SP1 verifier contract unit suite passed 11/11. These checks do not replace
+  the separately packaged candidate's terminal batch and recursive Gateway proving gates.
+
+### Fixed — RISC-V guest freshness toolchain compatibility — 2026-11-16
+
+- `external/neo-riscv-vm/scripts/regenerate-guest-blob.sh` now normalizes polkatool 0.32.0's string-valued `target-pointer-width` to the integer required by the pinned `nightly-2026-08-28` Rust target-spec parser. The previous combination reproducibly failed before compiling the guest.
+- WSL2 regeneration now succeeds and produces the pinned `guest.polkavm` byte-for-byte: SHA-256 `c350ee017776ca87133eb91df455b0fe293e609d008aceca73f5121e42e42916`. A CRLF-to-LF conversion was needed only in the temporary Linux verification copy and is recorded in the evidence.
+- This local freshness result is not a GitHub Actions release-gate run or a PolkaVM validity proof. The pre-existing 61 dirty files in `external/neo-vm-rs` remain excluded and untouched.
+
+### Added — Windows native verification entry point — 2026-11-16
+
+- Added `scripts/ci/verify_riscv_zkvm_local.ps1` as the Windows PowerShell counterpart to the
+  existing non-funded RISC-V / neo-zkvm local verification script.
+- Locates Cargo and .NET on `PATH` or in standard install locations, builds the real native
+  artifacts, places the RISC-V DLL beside its tests, supplies the native-test environment, and
+  restores the caller's environment on exit. Successful runs print both binary SHA-256 hashes.
+  The .NET commands reuse existing restore assets via `--no-restore`.
+- Verified the complete Windows entry point with 34 RISC-V, 15 executor-boundary, 51 proving-seam,
+  and 8 SP1-settlement tests passing, plus explicit caller-environment restoration checks.
+- The entry point does not run `cargo prove`, real SP1 or Gateway proving, live SDK conformance,
+  or funded deployments; these remain separate release gates.
+
+### Fixed — Gateway outbox constituent validation — 2026-11-16
+
+- `PersistentGatewayOutbox.SavePublication` now validates every referenced constituent against
+  the durable sealed item before writing the active publication checkpoint or changing item state.
+- Missing constituents and canonical-byte conflicts are rejected without leaving an invalid active
+  checkpoint, so a rejected publication cannot make the outbox fail its next restart recovery.
+- Added two regression tests that reproduce the previous durable-corruption behavior and verify
+  that the original sealed item and empty publication checkpoint remain recoverable.
+
+### Fixed — Gateway SP1 test synchronization — 2026-11-16
+
+- Aligned the simulated Gateway daemon and client on one 30-second test budget, and surface
+  daemon faults directly instead of masking them behind a later client result timeout.
+- The transient proof-sharing regression now starts its 250 ms lock interval only after the
+  proof is locked and the result manifest is published, so setup latency cannot consume the
+  interval before the client attempts the read.
+- This is test-infrastructure hardening only; production proof validation, retry windows, and
+  the production result timeout are unchanged.
+
+### Fixed — RocksDB backup and restore safety — 2026-11-16
+
+- Replaced incomplete manual RocksDB file copies with native checkpoints that can be
+  reopened independently, and replaced the compaction marker write with the real full-range
+  RocksDB compaction API.
+- Backup now verifies the exact checkpoint before archiving and uses collision-resistant
+  archive names plus temporary archive files. A source directory without `CURRENT` and
+  `MANIFEST-*` is rejected before opening RocksDB, so an empty directory cannot be silently
+  created and archived as a successful new empty backup.
+- Restore now validates the extracted checkpoint before touching the target, installs only
+  `<target-dir>/rocksdb`, preserves unrelated node files, verifies the installed database,
+  and rolls back to the original database on installation or final-verification failure.
+  Invalid archives can no longer succeed by opening a newly created empty database.
+- Added snapshot, round-trip, consecutive-backup, empty-source rejection, replacement,
+  invalid-archive, and rollback regression tests; corrected English and Chinese operator
+  documentation.
+
+### Fixed — RPC contract-read fallback — 2026-11-16
+
+- `RpcContractReader` now preserves VM state and fault details in
+  `RpcContractReadException` instead of collapsing every failure into an undifferentiated
+  `InvalidOperationException`.
+- `RpcMessageRouter` falls back to the legacy inbound-message ABI only for Neo core's exact
+  missing-method response. Other contract faults and malformed responses propagate, and a
+  failed legacy `isConsumed` query no longer treats a message as unconsumed.
+- Added fault-injection coverage for lean and legacy contract failures, consumed-status
+  failures, malformed responses, and the supported legacy compatibility path.
+- Added six acceptance tests through an in-process `NeoSystem`, the official Kestrel
+  `RpcServer`, and real NeoVM execution. The real SharedBridge NEF/manifest covers the
+  canonical read path; minimal legacy-ABI contracts cover reads, consumption, Neo core's
+  exact missing-method response, and fail-closed lean-read, legacy-read, and consumed-status
+  faults. These tests use an in-memory chain with directly seeded state, not a Neo.CLI,
+  wallet, consensus, funded-transaction, or public-network rehearsal.
+
+### Added — Release-readiness gap checklist — 2026-11-16
+
+- Added `docs/audit/release-readiness-gaps-2026-11-16.md` and its synchronized Chinese
+  reader copy, recording the exact working-tree baseline, native test binary hashes,
+  local evidence, and per-gap release closure conditions.
+- Added `docs/audit/release-readiness-evidence-2026-11-16.json` with exact revisions,
+  per-project test counts, native artifact hashes, verification commands, skipped tests,
+  and explicitly absent CI, live-deployment, and independent-audit evidence. The parsed
+  full-suite totals after the forced-inclusion audit are 2,983 passed, zero failed, and three skipped across 38 runnable test assemblies; the superseded pre-audit baseline remains recorded separately.
+- Added `docs/audit/release-candidate-content-manifest-2026-11-16.json` to pin the reviewed
+  uncommitted worktree with per-file hashes and an aggregate content-set digest. Dirty
+  `external/neo-vm-rs` contents are inventoried but not audited; no commit or tag is created.
+- Documented the local NuGet force-restore investigation: machine-level directory variables
+  were absent from the host process and stale MSBuild nodes retained that environment.
+  Verified default parallel forced restore of the complete solution on SDK 10.0.115 after
+  restoring the process environment and shutting down build servers, without changing CI,
+  `global.json`, NuGet configuration, or `external/neo`.
+- Records the conditional full-solution result of zero failures and three live-SDK skips
+  after enabling the RISC-V and SP1 native execution paths, without treating native
+  execution, in-process RPC, or historical testnet evidence as production readiness.
+
 ### Changed — Repository cleanup — 2026-10-01
 
 - **Removed the rejected `demo/` visualization projects** (Three.js investor/whiteboard demos,

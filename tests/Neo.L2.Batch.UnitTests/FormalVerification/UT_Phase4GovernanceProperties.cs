@@ -26,9 +26,11 @@ public class UT_Phase4GovernanceProperties
         {
             var first = NextUInt64(rng);
             var last = NextUInt64(rng);
+            var chainId = (uint)NextUInt64(rng);
             var inputs = new PublicInputs
             {
-                ChainId = (uint)NextUInt64(rng),
+                ChainId = chainId,
+                ForcedQueueBinding = ForcedQueueBinding.Compute(chainId, 0, []),
                 BatchNumber = NextUInt64(rng),
                 FirstBlock = Math.Min(first, last),
                 LastBlock = Math.Max(first, last),
@@ -46,8 +48,10 @@ public class UT_Phase4GovernanceProperties
             };
 
             var encoded = BatchSerializer.EncodePublicInputs(inputs);
-            Assert.AreEqual(352, encoded.Length);
+            Assert.AreEqual(384, encoded.Length);
             Assert.AreEqual(inputs, BatchSerializer.DecodePublicInputs(encoded));
+            CollectionAssert.AreEqual(
+                inputs.ForcedQueueBinding!.GetSpan().ToArray(), encoded.AsSpan(352, 32).ToArray());
             Assert.AreEqual(new UInt256(Crypto.Hash256(encoded)),
                 StateRootCalculator.HashPublicInputs(inputs));
             for (var offset = 0; offset < 4; offset++)

@@ -2,7 +2,7 @@
   "schema": "neo-n4/registration-model/v1",
   "wholeSystemVerified": false,
   "scope": "inductive safety of the atomic RollupHub chain registration abstraction",
-  "solver": "5.3.1",
+  "solver": "4.15.3",
   "obligations": [
     {
       "name": "initial_invariant",
@@ -21,7 +21,7 @@
       "expected": "sat",
       "actual": "sat",
       "passed": true,
-      "witness": "[genesis_set = False,\n root = 108555083659983933209597798445644913612440610624038028786991485007418559038016,\n root_in = 7237005577332262213973186563042994240829374041602535252466099000494570601983,\n registered = False]"
+      "witness": "[genesis_set = False,\n root_in = 7237005577332262213973186563042994240829374041602535252466099000494570601983,\n root = 108555083659983933209597798445644913612440610624038028786991485007418559038016,\n registered = False]"
     },
     {
       "name": "register_preserves_invariant",
@@ -46,7 +46,7 @@
       "expected": "sat",
       "actual": "sat",
       "passed": true,
-      "witness": "[root = 115792089237316195423570985008687907853269984665640564039457584007913129639935,\n genesis_set = True,\n registered = True]"
+      "witness": "[root = 115792089237316195423570985008687907853269984665640564039457584007913129639935,\n registered = True,\n genesis_set = True]"
     },
     {
       "name": "update_preserves_invariant",
@@ -71,7 +71,7 @@
       "expected": "sat",
       "actual": "sat",
       "passed": true,
-      "witness": "[root = 115792089237316195423570985008687907853269984665640564039457584007913129639935,\n genesis_set = True,\n registered = True]"
+      "witness": "[root = 115792089237316195423570985008687907853269984665640564039457584007913129639935,\n registered = True,\n genesis_set = True]"
     },
     {
       "name": "resume_preserves_invariant",
@@ -96,7 +96,7 @@
       "expected": "sat",
       "actual": "sat",
       "passed": true,
-      "witness": "[root = 115792089237316195423570985008687907853269984665640564039457584007913129639935,\n genesis_set = True,\n registered = True]"
+      "witness": "[root = 115792089237316195423570985008687907853269984665640564039457584007913129639935,\n registered = True,\n genesis_set = True]"
     },
     {
       "name": "pause_preserves_invariant",
@@ -135,7 +135,7 @@
       "expected": "sat",
       "actual": "sat",
       "passed": true,
-      "witness": "[root = 115792089237316195423570985008687907853269984665640564039457584007913129639935,\n root_in = 0,\n genesis_set = True,\n registered = True]"
+      "witness": "[root = 115792089237316195423570985008687907853269984665640564039457584007913129639935,\n registered = True,\n genesis_set = True,\n root_in = 0]"
     }
   ],
   "status": "passed",
@@ -148,8 +148,8 @@
     "no governance rollback or concurrency transitions"
   ],
   "source": "D:\\Git\\neo-n4\\contracts\\NeoHub.RollupHub\\RollupHubContract.cs",
-  "scriptSha256": "4d7b7065050064d5d6ca33ef1468161a3265467e56ad57c0533837a0035529d6",
-  "specSha256": "e296ce61e8fe4a64a81adf1b72be0f0ccafaf826c4b81b415eb5edf409d02816",
-  "sourceSha256": "aedd099439d7d715a11b326172e92b6c03f27c6ebef455db0a9183a1e67e650c",
+  "scriptSha256": "3c3f0032e0443a3966381b59f65b769527460058ac906799c22ced667803f0da",
+  "specSha256": "1419cc700489674bfed61c7333f17c482463ddc6ab695a10c2dbc27732afc03c",
+  "sourceSha256": "f49e61686fc6b14e40b0fe4624771f6abad7f307eb8aef1faef80ad830d3833e",
   "exitCode": 0
 }

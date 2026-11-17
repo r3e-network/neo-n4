@@ -21,8 +21,9 @@ public interface IForcedInclusionSource
     uint ChainId { get; }
 
     /// <summary>
-    /// Fetch the entries that the sequencer must include in the next batch (deadline-ordered,
-    /// oldest first). Implementations should cap the returned count to avoid unbounded batches.
+    /// Fetch the entries that the sequencer must include in the next batch in queue-nonce order.
+    /// Deadlines signal overdue status but never reorder queue consumption. Implementations should
+    /// cap the returned count to avoid unbounded batches.
     /// </summary>
     ValueTask<IReadOnlyList<ForcedInclusionEntry>> DrainAsync(int max, CancellationToken cancellationToken = default);
 

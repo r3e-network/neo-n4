@@ -15,6 +15,12 @@
 
 ## 中文摘要
 
+- 2026-11-17 B-1 强制队列身份绑定：新增 384-byte V2 public inputs，保持 321-byte commitment header 与偏移 284 的 `publicInputHash` 不变，在偏移 352 追加 `forcedQueueBinding`；历史 352-byte V1 不再允许非零强制队列消费。绑定覆盖 chain ID、起始 nonce、count 及每项 nonce／txHash，非空批次从真实 L1 queue head 连续消费且最多 256 项，空集合仅允许 `startNonce=0、count=0`。RollupHub 从已验证 storage entry 独立重算，Rust 校验前导位置、canonical Merkle path、连续 nonce 与 txHash，生产 RPC 使用四参数 `submitBatchV2`／`submitAndFinalizeBatchV2`。批次 ELF／VK 更新为 `786c5c54f4cdc4973ffe758c396c172fd1e83164869b5fc38746b0414539875e`／`008e89f1d4ee95f6d7b7a5b35fbc872e31a96a43d6cfa6b53e0ed1da868329a8`，Gateway ELF／VK 更新为 `eccc1234940b9460cce07d81e8a0f14667ce589570c5c78852118ecc97ff1e90`／`00e675b187495f38275f21c6849569f568e94acce8485a5d3083d275ed6dee20`。最终本地证据为 .NET **2991 通过／0 失败／3 跳过（2994）**、五包 Rust **136 项非 ignored 通过／0 失败**；ignored 的终端证明与错误 public-input 拒绝 **2/2**、Gateway 递归证明 **1/1** 已分别实际执行通过。完整 Rust 首次运行发现并修复了 CLI 测试仍用 V1 求期望摘要的问题，随后全量复跑通过。以上只是本地工作区证据，不替代冻结候选 commit 的正式 CI、部署验收或独立审计，仍非主网就绪。
+
+- 2026-11-17 SP1／Gateway 固定工件同步：Rust 交易解析已对齐 Neo 的重复 signer scope 项语义，并修正根深度为 3 的嵌套 witness 校验。由于 guest 语义改变，实际重建并刷新批次 ELF SHA-256 `6012144d9908577289712cff9ad1488e2322f9eaf5b86b3c87180aa07ca20be6`、批次 VK `000e959c9df6444d89b31597fda8b8dd446b296d59714886a436308790511627`、Gateway ELF SHA-256 `db8545a55851890fbbad39efae6a5bff2fd1baa6df95603ca7fcfe7439432c13` 和 Gateway VK `00d7f506177149b7b7628f08653a309527a4a3da85b1b2a9c1c648a048c13101`；同步重编译验证器、重新编码两个 witness 并生成 356-byte 正例 Groth16 向量。真实 host committed-vector 验证 1/1、完整 SP1 合约单元测试 11/11 通过，但不替代独立打包候选的终端与递归证明发布门禁。
+
+- 2026-11-16 RISC-V freshness 工具链兼容修复：`polkatool 0.32.0` 生成的 `target-pointer-width` 是字符串，固定的 `nightly-2026-08-28` Rust 目标规格解析器要求整数，原组合会在编译 guest 前失败。`external/neo-riscv-vm/scripts/regenerate-guest-blob.sh` 现规范化该字段。WSL2 实际重建通过，`guest.polkavm` 与固定 blob 逐字节一致，SHA-256 为 `c350ee017776ca87133eb91df455b0fe293e609d008aceca73f5121e42e42916`。临时 Linux 验证副本的 CRLF→LF 转换已记录；该结果不是正式 CI 发布门禁或 PolkaVM 有效性证明，`external/neo-vm-rs` 的 61 个既有修改仍排除且未触碰。
+
 - 2026-09-01 执行看到的是逐区块头，而非 batch 级冻结值（H15）：一个 batch 跨多个 L2 区块，但
   两个执行器此前给批内每笔交易同一个 batch 级头 —— `PersistingBlock` 映射自
   `blockContext.L1FinalizedHeight`/`FirstBlockTimestamp`，`Runtime.Time` 与区块索引按 batch 冻结，

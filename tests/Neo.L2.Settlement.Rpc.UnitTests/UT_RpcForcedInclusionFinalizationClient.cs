@@ -225,6 +225,139 @@ public class UT_RpcForcedInclusionFinalizationClient
         Assert.AreEqual(0, handler.RequestBodies.Count);
     }
 
+    [TestMethod]
+    public async Task ConsumeAndConfirm_ConsolidatedRollupHubCommitment_AcceptsNonceZero()
+    {
+        var proof = CreateProof(0, Hash(0xA1));
+        using var handler = new QueueHandler(
+            MissingMethodResponse(SettlementManager, "getFinalizedTxRoot", 2),
+            StackResponse("Integer", "3"),
+            RootResponse(proof.TxHash, ConsolidatedCommitment(1001, 7, proof.TxHash)),
+            BooleanResponse(false),
+            BooleanResponse(true));
+        using var http = new HttpClient(handler);
+        using var rpc = new JsonRpcClient(FakeEndpoint, http);
+        var broadcasts = 0;
+        var client = CreateClient(rpc, (_, _) =>
+        {
+            broadcasts++;
+            return ValueTask.FromResult(HaltReceipt());
+        });
+
+        await client.ConsumeAndConfirmAsync(1001, 7, [proof]);
+
+        Assert.AreEqual(1, broadcasts);
+        Assert.AreEqual(5, handler.RequestBodies.Count);
+        StringAssert.Contains(handler.RequestBodies[1], "getBatchStatus");
+        StringAssert.Contains(handler.RequestBodies[2], "getBatchCommitment");
+    }
+
+    [TestMethod]
+    public async Task ConsumeAndConfirm_ConsolidatedRollupHub_RejectsNonFinalizedBatch()
+    {
+        var proof = CreateProof(0, Hash(0xA2));
+        using var handler = new QueueHandler(
+            MissingMethodResponse(SettlementManager, "getFinalizedTxRoot", 2),
+            StackResponse("Integer", "1"));
+        using var http = new HttpClient(handler);
+        using var rpc = new JsonRpcClient(FakeEndpoint, http);
+        var broadcasts = 0;
+        var client = CreateClient(rpc, (_, _) =>
+        {
+            broadcasts++;
+            return ValueTask.FromResult(HaltReceipt());
+        });
+
+        await Assert.ThrowsExactlyAsync<InvalidOperationException>(async () =>
+            await client.ConsumeAndConfirmAsync(1001, 7, [proof]));
+        Assert.AreEqual(0, broadcasts);
+        Assert.AreEqual(2, handler.RequestBodies.Count);
+    }
+
+    [TestMethod]
+    public async Task ConsumeAndConfirm_ConsolidatedRollupHub_RejectsWrongRootAndMismatchedIdentity()
+    {
+        var proof = CreateProof(0, Hash(0xA3));
+        using var wrongRootHandler = new QueueHandler(
+            MissingMethodResponse(SettlementManager, "getFinalizedTxRoot", 2),
+            StackResponse("Integer", "3"),
+            RootResponse(Hash(0xA4), ConsolidatedCommitment(1001, 7, Hash(0xA4))));
+        using var wrongRootHttp = new HttpClient(wrongRootHandler);
+        using var wrongRootRpc = new JsonRpcClient(FakeEndpoint, wrongRootHttp);
+        var broadcasts = 0;
+        var wrongRootClient = CreateClient(wrongRootRpc, (_, _) =>
+        {
+            broadcasts++;
+            return ValueTask.FromResult(HaltReceipt());
+        });
+        await Assert.ThrowsExactlyAsync<InvalidOperationException>(async () =>
+            await wrongRootClient.ConsumeAndConfirmAsync(1001, 7, [proof]));
+
+        using var identityHandler = new QueueHandler(
+            MissingMethodResponse(SettlementManager, "getFinalizedTxRoot", 2),
+            StackResponse("Integer", "3"),
+            RootResponse(proof.TxHash, ConsolidatedCommitment(1001, 8, proof.TxHash)));
+        using var identityHttp = new HttpClient(identityHandler);
+        using var identityRpc = new JsonRpcClient(FakeEndpoint, identityHttp);
+        var identityClient = CreateClient(identityRpc, (_, _) =>
+        {
+            broadcasts++;
+            return ValueTask.FromResult(HaltReceipt());
+        });
+        await Assert.ThrowsExactlyAsync<InvalidDataException>(async () =>
+            await identityClient.ConsumeAndConfirmAsync(1001, 7, [proof]));
+        Assert.AreEqual(0, broadcasts);
+    }
+
+    [TestMethod]
+    public async Task ConsumeAndConfirm_LegacyOtherFault_DoesNotFallBack()
+    {
+        var proof = CreateProof(0, Hash(0xA5));
+        using var handler = new QueueHandler(
+            FaultResponse("storage read failed"));
+        using var http = new HttpClient(handler);
+        using var rpc = new JsonRpcClient(FakeEndpoint, http);
+        var broadcasts = 0;
+        var client = CreateClient(rpc, (_, _) =>
+        {
+            broadcasts++;
+            return ValueTask.FromResult(HaltReceipt());
+        });
+
+        await Assert.ThrowsExactlyAsync<RpcContractReadException>(async () =>
+            await client.ConsumeAndConfirmAsync(1001, 7, [proof]));
+        Assert.AreEqual(0, broadcasts);
+        Assert.AreEqual(1, handler.RequestBodies.Count);
+    }
+
+    private static byte[] ConsolidatedCommitment(uint chainId, ulong batchNumber, UInt256 txRoot)
+        => Neo.L2.Batch.BatchSerializer.Encode(new L2BatchCommitment
+        {
+            ChainId = chainId,
+            BatchNumber = batchNumber,
+            FirstBlock = 1,
+            LastBlock = 1,
+            PreStateRoot = Hash(0x01),
+            PostStateRoot = Hash(0x02),
+            TxRoot = txRoot,
+            ReceiptRoot = Hash(0x03),
+            WithdrawalRoot = Hash(0x04),
+            L2ToL1MessageRoot = Hash(0x05),
+            L2ToL2MessageRoot = Hash(0x06),
+            DACommitment = Hash(0x07),
+            PublicInputHash = Hash(0x08),
+            ProofType = ProofType.Multisig,
+            Proof = Array.Empty<byte>(),
+        });
+
+    private static string MissingMethodResponse(UInt160 contractHash, string method, int parameterCount)
+        => FaultResponse(
+            $"Method \"{method}\" with {parameterCount} parameter(s) doesn't exist in the contract {contractHash}.");
+
+    private static string FaultResponse(string message)
+        => "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"state\":\"FAULT\",\"exception\":" +
+            System.Text.Json.JsonSerializer.Serialize(message) + ",\"stack\":[]}}";
+
     private static RpcForcedInclusionFinalizationClient CreateClient(
         JsonRpcClient rpc,
         RpcForcedInclusionFinalizationClient.SendInvocationAsync sendInvocation)
@@ -261,8 +394,8 @@ public class UT_RpcForcedInclusionFinalizationClient
     private static RpcTransactionReceipt HaltReceipt()
         => new(Hash(0xF1), "HALT", null, 1, 1);
 
-    private static string RootResponse(UInt256 root)
-        => StackResponse("ByteString", Convert.ToBase64String(root.GetSpan()));
+    private static string RootResponse(UInt256 root, byte[]? commitment = null)
+        => StackResponse("ByteString", Convert.ToBase64String(commitment ?? root.GetSpan().ToArray()));
 
     private static string BooleanResponse(bool value)
         => StackResponse("Boolean", value ? "true" : "false");

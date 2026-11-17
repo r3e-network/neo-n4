@@ -822,7 +822,20 @@ l2ToL2MessageRoot
 l1MessageHash
 daCommitment
 blockContextHash
+forcedInclusionCount
+forcedQueueBinding
 ```
+
+当前 canonical public inputs V2 固定为 384 bytes：在历史 352-byte V1 尾部追加
+`forcedQueueBinding`。V1 仅用于显式版本化的历史工件；生产提交必须使用
+`submitBatchV2` / `submitAndFinalizeBatchV2`，V1 携带非零 forced count 必须拒绝。
+commitment header 仍为 321 bytes，`publicInputHash` 仍位于 offset 284。
+
+`forcedQueueBinding = Hash256("neo-n4/forced-queue/v1\0" ‖ chainId u32 LE ‖
+startNonce u64 LE ‖ count u32 LE ‖ 每项 nonce u64 LE + txHash 32B)`。非空队列必须从
+L1 当前 queue head 开始连续消费，L1 从 storage entry 的 txHash 独立重算该值；空集合只允许
+`startNonce=0、count=0`，每批最多 256 项。这样证明不仅绑定交易数量，也绑定实际消费的
+L1 队列身份与顺序。
 
 ## 8.4 Witness
 
@@ -1420,8 +1433,8 @@ Canonical confirmation:
 1. User submits tx directly to NeoHub forced inclusion queue
 2. L2 sequencer must include it before deadline
 3. If not included, anyone may submit an unattributed (zero-address) overdue report
-4. NeoHub pauses L2 batch finalization; a fallback sequencer can include the tx
-5. Governance independently verifies finalized dBFT block/view evidence
+4. NeoHub records the report; only owner/governance may escalate it to pause finalization
+5. While paused, a fallback sequencer can include the tx; governance independently verifies finalized dBFT block/view evidence
 6. Only governance may name and slash the responsible sequencer in a separate action
 ```
 
@@ -1434,8 +1447,18 @@ dBFT 证据的候选归因，governance 必须独立复核后调用 owner-gated
 `SetFee`、`IsProductionReady` 与实际 enqueue 都必须拒绝任意替代 NEP-17，避免治理误配或
 恶意 fee token 回调扩大重入面。enqueue 以 `Runtime.Transaction.Sender` 作为经过
 `CheckWitness` 的 submitter 与 GAS 付款账户，不能把入口 invocation script 的
-`Runtime.CallingScriptHash` 误当作 EOA。`Consume` 在只读查询 finalized transaction root 前先写入
+`Runtime.CallingScriptHash` 误当作 EOA。任何人都能记录逾期报告，但只有 owner/governance 的
+`CheckWitness` 能把报告升级为暂停；无权限调用不会暂停链。这是防止任意报告者造成链停摆的明确
+安全取舍，不能再写成“任何人报告后自动暂停”。强制交易编码上限为 Neo core 的 102400 字节。
+
+`Consume` 只能消费当前 queue head，在只读查询 finalized transaction root 前先写入
 at-most-once 标记；任何未终局 batch、错误 proof 或外调 fault 都依赖 NeoVM 原子回滚清除该标记。
+Merkle proof 成功后递增 head，并把这次消费累加到该证明所属 batch 的 forced count，使回滚
+同时恢复 head 与所有 consumed 标记。证明结算还必须执行 §8.3 的 V2 队列身份绑定：对非空
+forced 集合，L1 从真实 queue head 开始逐项读取 storage entry 中的 canonical txHash，按连续
+nonce 重算 `forcedQueueBinding`，只有与 public inputs 完全一致才允许按 count 推进 head；V1
+非空 forced 集合直接拒绝。Merkle leafIndex/canonical siblings 继续证明交易属于 finalized
+txRoot，queue binding 则另外证明它们就是待消费的 L1 队列项，两者不能相互替代。
 
 ---
 

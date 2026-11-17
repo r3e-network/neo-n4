@@ -2,15 +2,15 @@
 // proving key's hash_u32() over the pinned guest ELF (NEO_ZKVM_ALLOW_CACHED_ELF=1).
 // Must match neo-zkvm-guest/vk_manifest.rs PINNED_BATCH_VK_BYTES32 after every guest ELF pin.
 // Full gateway-host production rebuild still requires Unix + Docker `cargo prove`.
-// 2026-10-24 refresh: actuals reported by the gateway-host build.rs pin
-// mismatch after the batch guest ELF pin refresh (fork-VM witness dialect).
+// 2026-11-17 refresh: actuals derived from the fresh V2 batch guest that binds
+// the exact contiguous L1 forced-queue nonce and transaction-hash range.
 pub const PINNED_BATCH_VK_WORDS: [u32; 8] = [
-    14_845_058,
-    928_263_723,
-    1_024_118_748,
-    1_462_594_352,
-    230_572_336,
-    502_928_150,
-    966_443_468,
-    1_946_166_898,
+    1_195_702_506,
+    1_000_701_365,
+    1_995_748_971,
+    2_076_734_179,
+    223_040_030,
+    1_530_829_524,
+    2_082_317_237,
+    109_259_176,
 ];

@@ -16,6 +16,18 @@
       "passed": true
     },
     {
+      "name": "doc_method_implemented_submitBatchV2",
+      "expected": true,
+      "actual": true,
+      "passed": true
+    },
+    {
+      "name": "doc_method_implemented_submitAndFinalizeBatchV2",
+      "expected": true,
+      "actual": true,
+      "passed": true
+    },
+    {
       "name": "doc_method_implemented_finalizeBatch",
       "expected": true,
       "actual": true,
@@ -110,15 +122,16 @@
   "trustedAssumptions": [
     "handwritten correspondence: doc.md \u00a73.2 method list vs the generated contract manifest",
     "the manifest is the same NEF/manifest the VmTests execute against (TestingArtifacts)",
-    "submitBatch/submitAndFinalizeBatch deliberately supersede the doc signature with a",
-    "4th forcedInclusionCount parameter sealed into the 352-byte public-inputs domain",
+    "V1 submit methods are legacy zero-consumption entry points",
+    "V2 submit methods seal forcedInclusionCount and storage-derived forcedQueueBinding",
+    "the V2 public-inputs domain is 384 bytes; the historical V1 domain is 352 bytes",
     "publishGatewayGlobalRoot's long tail is existence-checked, not arity-checked",
     "post-lock authorization relies on Runtime.CheckWitness of the GovernanceController",
     "contract; relay-proposal execution semantics live in GovernanceController"
   ],
   "source": "D:\\Git\\neo-n4\\tests\\NeoHub.Contracts.VmTests\\TestingArtifacts\\NeoHubRollupHub.artifacts.cs",
   "spec": "D:\\Git\\neo-n4\\doc.md",
-  "scriptSha256": "01ff3d7c67e3fa23fd47a27c61a0c40c891fc16b974aebb79732586f04472c86",
-  "specSha256": "e296ce61e8fe4a64a81adf1b72be0f0ccafaf826c4b81b415eb5edf409d02816",
+  "scriptSha256": "6d53e056c8704ea599d3c3874eb937a9e82d3cb3842bbc38a163cff6099f0fcc",
+  "specSha256": "1419cc700489674bfed61c7333f17c482463ddc6ab695a10c2dbc27732afc03c",
   "exitCode": 0
 }

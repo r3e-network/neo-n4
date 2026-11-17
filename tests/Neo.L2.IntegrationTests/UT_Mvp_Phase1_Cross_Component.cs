@@ -123,6 +123,7 @@ public class UT_Mvp_Phase1_Cross_Component
         var publicInputs = new PublicInputs
         {
             ChainId = 1001,
+            ForcedQueueBinding = ForcedQueueBinding.Compute(1001, 0, []),
             BatchNumber = 1,
             FirstBlock = 100,
             LastBlock = 200,
@@ -231,6 +232,7 @@ public class UT_Mvp_Phase1_Cross_Component
         var publicInputs = new PublicInputs
         {
             ChainId = 1001,
+            ForcedQueueBinding = ForcedQueueBinding.Compute(1001, 0, []),
             BatchNumber = 1,
             FirstBlock = 100,
             LastBlock = 200,

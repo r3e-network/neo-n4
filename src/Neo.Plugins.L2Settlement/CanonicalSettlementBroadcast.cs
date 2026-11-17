@@ -24,13 +24,9 @@ public sealed partial class CanonicalSettlementPipeline
         var useAtomicFinalize = artifact.ProofType is ProofType.Zk or ProofType.Multisig;
         var transactionHash = useAtomicFinalize
             ? await _client.SubmitAndFinalizeBatchAsync(
-                commitment,
-                WithForcedCount(artifact.PublicInputs, artifact.ExecutionPayload.ForcedInclusions.Count),
-                cancellationToken).ConfigureAwait(false)
+                commitment, artifact.PublicInputs, cancellationToken).ConfigureAwait(false)
             : await _client.SubmitBatchAsync(
-                commitment,
-                WithForcedCount(artifact.PublicInputs, artifact.ExecutionPayload.ForcedInclusions.Count),
-                cancellationToken).ConfigureAwait(false);
+                commitment, artifact.PublicInputs, cancellationToken).ConfigureAwait(false);
         ArgumentNullException.ThrowIfNull(transactionHash);
         if (transactionHash.Equals(UInt256.Zero))
             throw new InvalidOperationException(
@@ -80,12 +76,4 @@ public sealed partial class CanonicalSettlementPipeline
             Proof = manifest.Proof.ToArray(),
         };
 
-    private static PublicInputs WithForcedCount(PublicInputs inputs, int forcedCount)
-    {
-        ArgumentNullException.ThrowIfNull(inputs);
-        var count = checked((uint)forcedCount);
-        return inputs.ForcedInclusionCount == count
-            ? inputs
-            : inputs with { ForcedInclusionCount = count };
-    }
 }

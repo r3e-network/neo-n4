@@ -14,9 +14,21 @@
 
   <ItemGroup>
     <PackageReference Include="MSTest" Version="$(MSTestVersion)" />
+    <!-- Supplies compile-time base types for generated contract artifacts. The RollupHub NEF
+         executes only in the isolated N3 RPC host; this process loads the N4 core fork. -->
+    <PackageReference Include="Neo.SmartContract.Testing" Version="3.10.1" />
   </ItemGroup>
 
   <ItemGroup>
+    <Compile Include="..\NeoHub.Contracts.VmTests\TestingArtifacts\NeoHubSharedBridge.artifacts.cs"
+             Link="TestingArtifacts\NeoHubSharedBridge.artifacts.cs" />
+    <Compile Include="..\NeoHub.Contracts.VmTests\TestingArtifacts\NeoHubRollupHub.artifacts.cs"
+             Link="TestingArtifacts\NeoHubRollupHub.artifacts.cs" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\NeoHub.Contracts.RpcTestHost\NeoHub.Contracts.RpcTestHost.csproj"
+                      ReferenceOutputAssembly="false" PrivateAssets="all" />
     <ProjectReference Include="..\..\src\Neo.L2.Abstractions\Neo.L2.Abstractions.csproj" />
     <ProjectReference Include="..\..\src\Neo.L2.Batch\Neo.L2.Batch.csproj" />
     <ProjectReference Include="..\..\src\Neo.L2.State\Neo.L2.State.csproj" />

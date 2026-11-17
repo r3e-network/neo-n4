@@ -5,7 +5,8 @@ use sha2::Sha256;
 
 use crate::types::{
     BatchBlockContext, CANONICAL_RECEIPT_V1_BYTES, CanonicalReceiptV1, CanonicalStackValue,
-    ExecutionError, ExecutionEvent, L1Message, StateEntry, StorageDelta, UInt160, UInt256,
+    ExecutionError, ExecutionEvent, ForcedInclusionProof, L1Message, StateEntry, StorageDelta,
+    UInt160, UInt256,
 };
 
 pub const CONTRACT_BINDING_KEY_PREFIX: &[u8] = b"\xffneo-n4/contract-binding/v1/";
@@ -327,8 +328,84 @@ pub fn hash_public_inputs(
     )
 }
 
-/// Same as [`hash_public_inputs`], always binding `forced_inclusion_count` (u32 LE)
-/// so the preimage is a fixed 352-byte domain (Wave 2).
+pub const FORCED_QUEUE_BINDING_DOMAIN: &[u8] = b"neo-n4/forced-queue/v1\0";
+pub const MAX_FORCED_INCLUSIONS_PER_BATCH: usize = 256;
+
+/// Hash the exact contiguous queue range carried by the payload's inclusion proofs.
+pub fn forced_queue_binding(
+    chain_id: u32,
+    proofs: &[ForcedInclusionProof],
+) -> Result<UInt256, ExecutionError> {
+    if proofs.len() > MAX_FORCED_INCLUSIONS_PER_BATCH {
+        return Err(ExecutionError::Oversized("forced-inclusion count"));
+    }
+    let start_nonce = proofs.first().map_or(0, |proof| proof.nonce);
+    let mut bytes = Vec::with_capacity(39 + 40 * proofs.len());
+    bytes.extend_from_slice(FORCED_QUEUE_BINDING_DOMAIN);
+    bytes.extend_from_slice(&chain_id.to_le_bytes());
+    bytes.extend_from_slice(&start_nonce.to_le_bytes());
+    bytes.extend_from_slice(
+        &u32::try_from(proofs.len())
+            .map_err(|_| ExecutionError::Oversized("forced-inclusion count"))?
+            .to_le_bytes(),
+    );
+    for (index, proof) in proofs.iter().enumerate() {
+        let expected_nonce = start_nonce
+            .checked_add(index as u64)
+            .ok_or(ExecutionError::Invalid("forced-inclusion nonce overflow"))?;
+        if proof.nonce != expected_nonce {
+            return Err(ExecutionError::Invalid(
+                "forced-inclusion nonces must be contiguous",
+            ));
+        }
+        bytes.extend_from_slice(&proof.nonce.to_le_bytes());
+        bytes.extend_from_slice(&proof.tx_hash);
+    }
+    Ok(hash256(&bytes))
+}
+
+/// Historical 352-byte V1 domain. It has no queue identity and may only settle with count zero.
+#[must_use]
+#[allow(clippy::too_many_arguments)]
+pub fn hash_public_inputs_v1(
+    chain_id: u32,
+    batch_number: u64,
+    first_block: u64,
+    last_block: u64,
+    pre_state_root: &UInt256,
+    post_state_root: &UInt256,
+    tx_root: &UInt256,
+    receipt_root: &UInt256,
+    withdrawal_root: &UInt256,
+    l2_to_l1_message_root: &UInt256,
+    l2_to_l2_message_root: &UInt256,
+    l1_message_hash: &UInt256,
+    da_commitment: &UInt256,
+    block_context_hash: &UInt256,
+    forced_inclusion_count: u32,
+) -> UInt256 {
+    let mut bytes = encode_public_inputs_prefix(
+        chain_id,
+        batch_number,
+        first_block,
+        last_block,
+        pre_state_root,
+        post_state_root,
+        tx_root,
+        receipt_root,
+        withdrawal_root,
+        l2_to_l1_message_root,
+        l2_to_l2_message_root,
+        l1_message_hash,
+        da_commitment,
+        block_context_hash,
+        forced_inclusion_count,
+    );
+    bytes.truncate(352);
+    hash256(&bytes)
+}
+
+/// Compatibility name for historical vectors. Production must use [`hash_public_inputs_v2`].
 #[must_use]
 #[allow(clippy::too_many_arguments)]
 pub fn hash_public_inputs_with_forced(
@@ -348,7 +425,86 @@ pub fn hash_public_inputs_with_forced(
     block_context_hash: &UInt256,
     forced_inclusion_count: u32,
 ) -> UInt256 {
-    let mut bytes = Vec::with_capacity(352);
+    hash_public_inputs_v1(
+        chain_id,
+        batch_number,
+        first_block,
+        last_block,
+        pre_state_root,
+        post_state_root,
+        tx_root,
+        receipt_root,
+        withdrawal_root,
+        l2_to_l1_message_root,
+        l2_to_l2_message_root,
+        l1_message_hash,
+        da_commitment,
+        block_context_hash,
+        forced_inclusion_count,
+    )
+}
+
+/// Current 384-byte V2 domain, including the exact L1 forced-queue identity.
+#[must_use]
+#[allow(clippy::too_many_arguments)]
+pub fn hash_public_inputs_v2(
+    chain_id: u32,
+    batch_number: u64,
+    first_block: u64,
+    last_block: u64,
+    pre_state_root: &UInt256,
+    post_state_root: &UInt256,
+    tx_root: &UInt256,
+    receipt_root: &UInt256,
+    withdrawal_root: &UInt256,
+    l2_to_l1_message_root: &UInt256,
+    l2_to_l2_message_root: &UInt256,
+    l1_message_hash: &UInt256,
+    da_commitment: &UInt256,
+    block_context_hash: &UInt256,
+    forced_inclusion_count: u32,
+    forced_queue_binding: &UInt256,
+) -> UInt256 {
+    let mut bytes = encode_public_inputs_prefix(
+        chain_id,
+        batch_number,
+        first_block,
+        last_block,
+        pre_state_root,
+        post_state_root,
+        tx_root,
+        receipt_root,
+        withdrawal_root,
+        l2_to_l1_message_root,
+        l2_to_l2_message_root,
+        l1_message_hash,
+        da_commitment,
+        block_context_hash,
+        forced_inclusion_count,
+    );
+    bytes.extend_from_slice(forced_queue_binding);
+    hash256(&bytes)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn encode_public_inputs_prefix(
+    chain_id: u32,
+    batch_number: u64,
+    first_block: u64,
+    last_block: u64,
+    pre_state_root: &UInt256,
+    post_state_root: &UInt256,
+    tx_root: &UInt256,
+    receipt_root: &UInt256,
+    withdrawal_root: &UInt256,
+    l2_to_l1_message_root: &UInt256,
+    l2_to_l2_message_root: &UInt256,
+    l1_message_hash: &UInt256,
+    da_commitment: &UInt256,
+    block_context_hash: &UInt256,
+    forced_inclusion_count: u32,
+) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(384);
     bytes.extend_from_slice(&chain_id.to_le_bytes());
     bytes.extend_from_slice(&batch_number.to_le_bytes());
     bytes.extend_from_slice(&first_block.to_le_bytes());
@@ -368,7 +524,7 @@ pub fn hash_public_inputs_with_forced(
         bytes.extend_from_slice(root);
     }
     bytes.extend_from_slice(&forced_inclusion_count.to_le_bytes());
-    hash256(&bytes)
+    bytes
 }
 
 fn push_optional_bytes(bytes: &mut Vec<u8>, value: Option<&[u8]>) {

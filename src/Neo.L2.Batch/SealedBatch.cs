@@ -181,6 +181,7 @@ public sealed class SealedBatch
             throw new ArgumentException(
                 "forced-inclusion nonces must be unique within a batch",
                 nameof(forcedInclusions));
+        _ = ForcedQueueBinding.FromProofs(chainId, forcedCopies);
         _forcedInclusions = Array.AsReadOnly(forcedCopies);
 
         _l1Messages = CopyMessages(l1Messages, nameof(l1Messages))!;

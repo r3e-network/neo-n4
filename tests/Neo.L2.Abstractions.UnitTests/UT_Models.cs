@@ -308,6 +308,7 @@ public class UT_Models
         var inputs = new PublicInputs
         {
             ChainId = 1001,
+            ForcedQueueBinding = ForcedQueueBinding.Compute(1001, 0, []),
             BatchNumber = 1,
             FirstBlock = 10,
             LastBlock = 12,
@@ -657,5 +658,64 @@ public class UT_Models
                 firstBlock: 100,
                 lastBlock: 102));
         StringAssert.Contains(ex.Message, "for the batch's block range");
+    }
+
+    [TestMethod]
+    public void PublicInputsSerializer_V1AndV2HaveDistinctCanonicalLengths()
+    {
+        var inputs = new PublicInputs
+        {
+            ChainId = 1001,
+            BatchNumber = 1,
+            FirstBlock = 2,
+            LastBlock = 3,
+            PreStateRoot = UInt256.Zero,
+            PostStateRoot = UInt256.Zero,
+            TxRoot = UInt256.Zero,
+            ReceiptRoot = UInt256.Zero,
+            WithdrawalRoot = UInt256.Zero,
+            L2ToL1MessageRoot = UInt256.Zero,
+            L2ToL2MessageRoot = UInt256.Zero,
+            L1MessageHash = UInt256.Zero,
+            DACommitment = UInt256.Zero,
+            BlockContextHash = UInt256.Zero,
+            ForcedQueueBinding = null,
+        };
+        var legacy = PublicInputsSerializer.EncodeV1(inputs);
+        Assert.AreEqual(352, legacy.Length);
+        Assert.ThrowsExactly<ArgumentException>(() => PublicInputsSerializer.Encode(inputs));
+
+        var bound = inputs with
+        {
+            ForcedQueueBinding = ForcedQueueBinding.Compute(1001, 0, []),
+        };
+        var current = PublicInputsSerializer.Encode(bound);
+        Assert.AreEqual(384, current.Length);
+        CollectionAssert.AreEqual(legacy, current.AsSpan(0, 352).ToArray());
+        CollectionAssert.AreEqual(bound.ForcedQueueBinding.GetSpan().ToArray(), current.AsSpan(352, 32).ToArray());
+        Assert.ThrowsExactly<ArgumentException>(() => PublicInputsSerializer.EncodeV1(bound));
+    }
+
+    [TestMethod]
+    public void ForcedQueueBinding_EnforcesEmptyDomainContiguityOverflowAndBatchLimit()
+    {
+        var empty = ForcedQueueBinding.Encode(1001, 0, []);
+        Assert.AreEqual(39, empty.Length);
+        Assert.AreEqual(0UL, BitConverter.ToUInt64(empty, 27));
+        Assert.AreEqual(0u, BitConverter.ToUInt32(empty, 35));
+        Assert.ThrowsExactly<ArgumentException>(() => ForcedQueueBinding.Compute(1001, 999, []));
+
+        var entries = new (ulong Nonce, UInt256 TxHash)[]
+        {
+            (7, UInt256.Zero),
+            (8, UInt256.Zero),
+        };
+        Assert.AreEqual(119, ForcedQueueBinding.Encode(1001, 7, entries).Length);
+        Assert.ThrowsExactly<ArgumentException>(() => ForcedQueueBinding.Compute(
+            1001, 7, [(7, UInt256.Zero), (9, UInt256.Zero)]));
+        Assert.ThrowsExactly<ArgumentException>(() => ForcedQueueBinding.Compute(
+            1001, ulong.MaxValue, [(ulong.MaxValue, UInt256.Zero), (0, UInt256.Zero)]));
+        Assert.ThrowsExactly<ArgumentException>(() => ForcedQueueBinding.Compute(
+            1001, 0, Enumerable.Repeat((0UL, UInt256.Zero), 257).ToArray()));
     }
 }

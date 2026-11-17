@@ -11,7 +11,7 @@ namespace Neo.L2.Batch;
 /// <para>
 /// The two layouts bind different boundaries, and only one of them is an L1 ABI. The commitment
 /// header is the byte format <c>RollupHub.submitBatch</c> parses, so any change to it is a
-/// breaking on-chain change. The 352-byte public-inputs form is <em>never</em> transmitted to L1 —
+/// breaking on-chain change. The 384-byte V2 public-inputs form is <em>never</em> transmitted to L1 —
 /// the contract sees only its 32-byte digest, at commitment offset 284 — but it is still the exact
 /// preimage the committee/sequencer signature is taken over
 /// (<c>src/Neo.L2.Proving/Attestation/AttestationProver.cs:36-40</c>,
@@ -20,7 +20,7 @@ namespace Neo.L2.Batch;
 /// equality check that gates execution
 /// (<c>src/Neo.L2.Executor/Witness/Sp1StatefulBatchExecutor.cs:271-272</c>), and the buffer the Rust
 /// side rebuilds byte-for-byte (<c>bridge/neo-execution-core/src/hashing.rs</c>) <em>and</em> the
-/// contract rebuilds from the header plus its two extra arguments — since the digest binds
+/// contract rebuilds from the header plus its three extra arguments — since the digest binds
 /// <c>firstBlock</c>/<c>lastBlock</c>, a change to it is a breaking on-chain change too.
 /// </para>
 /// <para>
@@ -46,7 +46,8 @@ namespace Neo.L2.Batch;
 /// </code>
 /// </para>
 /// <para>
-/// <b>PublicInputs layout (352 bytes, fixed):</b>
+/// <b>PublicInputs V2 layout (384 bytes, fixed):</b> V1 retains the historical 352-byte prefix;
+/// V2 appends the exact forced-queue binding. L1 rejects non-empty forced counts through V1.
 /// <code>
 /// offset  size  field
 /// 0       4     chainId (uint32)
@@ -64,6 +65,7 @@ namespace Neo.L2.Batch;
 /// 284     32    daCommitment
 /// 316     32    blockContextHash
 /// 348     4     forcedInclusionCount (uint32)
+/// 352     32    forcedQueueBinding
 /// </code>
 /// </para>
 /// </remarks>
@@ -81,12 +83,11 @@ public static class BatchSerializer
         1 +              // ProofType
         4;               // proof length prefix
 
-    /// <summary>Total size of <see cref="PublicInputs"/> encoding (no varbytes).</summary>
-    public const int PublicInputsSize =
-        4 +              // ChainId
-        8 + 8 + 8 +      // BatchNumber, FirstBlock, LastBlock
-        10 * 32 +        // 10× UInt256 roots/hashes
-        4;               // ForcedInclusionCount
+    /// <summary>Historical 352-byte public-input domain without queue identity.</summary>
+    public const int LegacyPublicInputsSize = PublicInputsSerializer.LegacySize;
+
+    /// <summary>Current 384-byte V2 public-input domain including queue identity.</summary>
+    public const int PublicInputsSize = PublicInputsSerializer.Size;
 
     /// <summary>
     /// Validate a commitment before encoding it.
@@ -235,53 +236,21 @@ public static class BatchSerializer
         };
     }
 
-    /// <summary>Encode <paramref name="inputs"/> to its canonical byte form.</summary>
-    public static byte[] EncodePublicInputs(PublicInputs inputs)
-    {
-        ArgumentNullException.ThrowIfNull(inputs);
-        // Defense-in-depth: 10 UInt256 fields, mirror StateRootCalculator.HashPublicInputs.
-        ArgumentNullException.ThrowIfNull(inputs.PreStateRoot);
-        ArgumentNullException.ThrowIfNull(inputs.PostStateRoot);
-        ArgumentNullException.ThrowIfNull(inputs.TxRoot);
-        ArgumentNullException.ThrowIfNull(inputs.ReceiptRoot);
-        ArgumentNullException.ThrowIfNull(inputs.WithdrawalRoot);
-        ArgumentNullException.ThrowIfNull(inputs.L2ToL1MessageRoot);
-        ArgumentNullException.ThrowIfNull(inputs.L2ToL2MessageRoot);
-        ArgumentNullException.ThrowIfNull(inputs.L1MessageHash);
-        ArgumentNullException.ThrowIfNull(inputs.DACommitment);
-        ArgumentNullException.ThrowIfNull(inputs.BlockContextHash);
-        var buffer = new byte[PublicInputsSize];
-        var span = buffer.AsSpan();
-        var pos = 0;
+    /// <summary>Encode the current 384-byte V2 public-input domain.</summary>
+    public static byte[] EncodePublicInputs(PublicInputs inputs) =>
+        PublicInputsSerializer.Encode(inputs);
 
-        BinaryPrimitives.WriteUInt32LittleEndian(span.Slice(pos, 4), inputs.ChainId); pos += 4;
-        BinaryPrimitives.WriteUInt64LittleEndian(span.Slice(pos, 8), inputs.BatchNumber); pos += 8;
-        BinaryPrimitives.WriteUInt64LittleEndian(span.Slice(pos, 8), inputs.FirstBlock); pos += 8;
-        BinaryPrimitives.WriteUInt64LittleEndian(span.Slice(pos, 8), inputs.LastBlock); pos += 8;
-
-        WriteUInt256(span, ref pos, inputs.PreStateRoot);
-        WriteUInt256(span, ref pos, inputs.PostStateRoot);
-        WriteUInt256(span, ref pos, inputs.TxRoot);
-        WriteUInt256(span, ref pos, inputs.ReceiptRoot);
-        WriteUInt256(span, ref pos, inputs.WithdrawalRoot);
-        WriteUInt256(span, ref pos, inputs.L2ToL1MessageRoot);
-        WriteUInt256(span, ref pos, inputs.L2ToL2MessageRoot);
-        WriteUInt256(span, ref pos, inputs.L1MessageHash);
-        WriteUInt256(span, ref pos, inputs.DACommitment);
-        WriteUInt256(span, ref pos, inputs.BlockContextHash);
-        BinaryPrimitives.WriteUInt32LittleEndian(span.Slice(pos, 4), inputs.ForcedInclusionCount); pos += 4;
-
-        if (pos != buffer.Length)
-            throw new InvalidOperationException($"EncodePublicInputs internal length mismatch: pos={pos}, buf={buffer.Length}");
-
-        return buffer;
-    }
+    /// <summary>Encode the historical 352-byte V1 domain explicitly.</summary>
+    public static byte[] EncodePublicInputsV1(PublicInputs inputs) =>
+        PublicInputsSerializer.EncodeV1(inputs);
 
     /// <summary>Decode a canonical <see cref="PublicInputs"/> byte form.</summary>
     public static PublicInputs DecodePublicInputs(ReadOnlySpan<byte> data)
     {
-        if (data.Length != PublicInputsSize)
-            throw new ArgumentException($"Buffer size {data.Length} != expected {PublicInputsSize}", nameof(data));
+        if (data.Length is not (LegacyPublicInputsSize or PublicInputsSize))
+            throw new ArgumentException(
+                $"Buffer size {data.Length} is neither V1 {LegacyPublicInputsSize} nor V2 {PublicInputsSize}",
+                nameof(data));
 
         var pos = 0;
         var chainId = BinaryPrimitives.ReadUInt32LittleEndian(data.Slice(pos, 4)); pos += 4;
@@ -302,6 +271,11 @@ public static class BatchSerializer
         var daCommitment = ReadUInt256(data, ref pos);
         var blockContextHash = ReadUInt256(data, ref pos);
         var forcedInclusionCount = BinaryPrimitives.ReadUInt32LittleEndian(data.Slice(pos, 4)); pos += 4;
+        var forcedQueueBinding = data.Length == PublicInputsSize
+            ? ReadUInt256(data, ref pos)
+            : null;
+        if (pos != data.Length)
+            throw new InvalidDataException("Public-input buffer has trailing bytes");
 
         return new PublicInputs
         {
@@ -320,6 +294,7 @@ public static class BatchSerializer
             DACommitment = daCommitment,
             BlockContextHash = blockContextHash,
             ForcedInclusionCount = forcedInclusionCount,
+            ForcedQueueBinding = forcedQueueBinding,
         };
     }
 

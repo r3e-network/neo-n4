@@ -243,24 +243,23 @@ public sealed class RpcForcedInclusionEventScanner : IDisposable
                     continue;
 
                 var eventName = notification["eventname"]?.AsString();
-                // The consolidated queue lacks the entry/deadline and consumption ABI required
-                // by this source. Skipping its event would permanently advance the scan cursor.
-                if (string.Equals(eventName, "ForcedTransactionEnqueued", StringComparison.Ordinal))
-                    throw new InvalidDataException(
-                        $"ForcedTransactionEnqueued in {transactionHash} uses the incompatible consolidated RollupHub ABI; " +
-                        "this scanner requires ForcedTxEnqueued with getEntry/isConsumed and proof-based consumption. " +
-                        "Verify the configured contract and complete the contract/client migration before resuming.");
-                if (!string.Equals(eventName, EventName, StringComparison.Ordinal))
+                var isLegacyEvent = string.Equals(eventName, EventName, StringComparison.Ordinal);
+                var isConsolidatedEvent = string.Equals(
+                    eventName, "ForcedTransactionEnqueued", StringComparison.Ordinal);
+                if (!isLegacyEvent && !isConsolidatedEvent)
                     continue;
 
+                // Both deployed ABIs carry chainId and nonce first. The consolidated RollupHub
+                // event then carries sender and txHash; only the contract hash and chain id are
+                // used for discovery, while the canonical entry read remains authoritative.
                 if (notification["state"] is not JObject state
                     || !string.Equals(state["type"]?.AsString(), "Array", StringComparison.Ordinal)
                     || state["value"] is not JArray values
                     || values.Count != 4)
                     throw new InvalidDataException(
-                        $"{EventName} in {transactionHash} has a non-canonical state payload");
-                var eventChainId = ParseStackUInt32(values[0], "ForcedTxEnqueued.chainId");
-                var nonce = ParseStackUInt64(values[1], "ForcedTxEnqueued.nonce");
+                        $"{eventName} in {transactionHash} has a non-canonical state payload");
+                var eventChainId = ParseStackUInt32(values[0], $"{eventName}.chainId");
+                var nonce = ParseStackUInt64(values[1], $"{eventName}.nonce");
                 if (eventChainId == _chainId)
                     nonces.Add(nonce);
             }

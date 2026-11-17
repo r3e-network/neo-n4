@@ -1,7 +1,7 @@
 use alloc::vec::Vec;
 
 use crate::{
-    hashing::{hash_block_context, hash_l1_messages, hash256},
+    hashing::{forced_queue_binding, hash_block_context, hash_l1_messages, hash256},
     types::{
         BatchExecutionResult, ExecutionError, ExecutionPayload, ProofType, ProofWitnessArtifact,
         PublicInputs, UInt256,
@@ -285,6 +285,7 @@ fn read_public_inputs(reader: &mut Reader<'_>) -> Result<PublicInputs, Execution
         da_commitment: reader.read_fixed::<32>()?,
         block_context_hash: reader.read_fixed::<32>()?,
         forced_inclusion_count: reader.read_u32()?,
+        forced_queue_binding: reader.read_fixed::<32>()?,
     })
 }
 
@@ -304,6 +305,7 @@ fn write_public_inputs(writer: &mut Writer, inputs: &PublicInputs) {
     writer.write_bytes(&inputs.da_commitment);
     writer.write_bytes(&inputs.block_context_hash);
     writer.write_u32(inputs.forced_inclusion_count);
+    writer.write_bytes(&inputs.forced_queue_binding);
 }
 
 fn validate_public_input_claims(
@@ -328,6 +330,9 @@ fn validate_public_input_claims(
         || inputs.block_context_hash != hash_block_context(&payload.block_context)
         || u32::try_from(payload.forced_inclusions.len())
             .map(|count| count != inputs.forced_inclusion_count)
+            .unwrap_or(true)
+        || forced_queue_binding(payload.chain_id, &payload.forced_inclusions)
+            .map(|binding| binding != inputs.forced_queue_binding)
             .unwrap_or(true)
     {
         return Err(ExecutionError::Invalid("public input claims"));

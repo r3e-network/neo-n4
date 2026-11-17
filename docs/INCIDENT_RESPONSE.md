@@ -307,14 +307,15 @@ neo-stack rocksdb-backup --node-data-dir /var/lib/neo-l2 --backup-dir /mnt/backu
 **Step 2: Restore from last known-good backup**
 
 ```powershell
-neo-stack rocksdb-restore --snapshot-file /mnt/backups/backup-<YYYYMMDD-HHMMSS>.zip --target-dir /var/lib/neo-l2
+neo-stack rocksdb-restore --snapshot-file /mnt/backups/backup-<timestamp>-<id>.zip --target-dir /var/lib/neo-l2
 ```
 
 The restore command:
-- Extracts the ZIP archive to a temporary directory
-- Moves existing data to `../pre-restore-backup-<timestamp>` (automatic rollback point)
-- Copies recovered files into the target directory
-- Opens the restored RocksDB and verifies integrity (read test via `Count` property)
+- Extracts the ZIP archive to a staging directory on the target volume
+- Validates the extracted database before changing the target
+- Moves only the existing `rocksdb` directory to
+  `<target-dir>/rocksdb.pre-restore-backup-<timestamp>-<id>`
+- Installs the recovered database and verifies it again, rolling back on failure
 
 **Step 3: Restart services**
 
@@ -362,9 +363,12 @@ When no backup is available, full state reconstruction from genesis:
 ### Rollback
 
 If restore produces worse state:
-1. The `rocksdb-restore` command automatically creates `../pre-restore-backup-<timestamp>`
-2. Re-run `neo-stack rocksdb-restore` with the pre-restore backup as `--snapshot-file`
-3. If all restores fail, fall back to Option B (genesis replay)
+1. Stop the node and locate the printed `rocksdb.pre-restore-backup-<timestamp>-<id>`
+   directory under the restore target. This is a RocksDB directory, not a ZIP archive.
+2. Move the current `rocksdb` directory aside, then move the pre-restore backup to
+   `<target-dir>/rocksdb`. Do not pass the directory to `--snapshot-file`.
+3. Verify the recovered state roots. If all restores fail, fall back to Option B
+   (genesis replay).
 
 ### Estimated Recovery Time
 

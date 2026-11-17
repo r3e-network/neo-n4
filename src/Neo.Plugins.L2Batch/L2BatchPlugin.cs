@@ -693,10 +693,17 @@ public sealed class L2BatchPlugin : Plugin
             .AsTask().GetAwaiter().GetResult()
             ?? throw new InvalidOperationException(
                 "forced-inclusion source returned null");
+        var awaitingFinality = entries.FirstOrDefault(
+            entry => entry is not null && trackedSet.Contains(entry.Nonce));
+        if (awaitingFinality is not null)
+            throw new InvalidOperationException(
+                $"forced-inclusion nonce {awaitingFinality.Nonce} is in a durable batch but not final on L1; "
+                + "wait for finality instead of skipping the queue head");
         return entries
-            .Where(entry => entry is not null && !trackedSet.Contains(entry.Nonce))
             .Take(maximum)
-            .Select(entry => (entry.Nonce, entry.TxHash, entry.SerializedTx))
+            .Select(entry => entry is null
+                ? throw new InvalidOperationException("forced-inclusion source returned a null entry")
+                : (entry.Nonce, entry.TxHash, entry.SerializedTx))
             .ToArray();
     }
 

@@ -913,8 +913,10 @@ watch/archive 中对应工件，最后删除 ack。禁止 TTL 或“证明完成
 生产 build script 必须从共享 Docker target ELF 只读取一次，以同一 byte snapshot 同时验证
 SHA-256 与 program VK，再把精确字节发布到 Cargo 独立 `OUT_DIR` 的只读 `0400` 文件；
 `include_bytes!` 只能包含该 verified snapshot，不能再次读取会被并行 `cargo prove` 覆盖的
-共享 target 路径。CI 的 terminal 与 recursive 真实 SP1 proof 步骤在 pull request、master、
-定时和手工触发中都必须执行，不允许用 step-level 条件跳过后仍让 required job 通过。
+共享 target 路径。CI 的 terminal 与 recursive 真实 SP1 proof 步骤仅在发布负责人明确批准后的
+手工 release dispatch 中执行；普通 pull request、master push 不得安排这些昂贵步骤，required
+汇总门禁必须要求其显式为 skipped。不得新增定时真实证明任务、自动重试或重复运行；手工 release
+dispatch 中任一步跳过或缺失都不能算作通过。
 
 N4 genesis V1 的部署合约 descriptor 集合在一次状态转换内不可增删替换；尚未覆盖的
 native method、dynamic contract update/deploy 和 consensus syscall 均 fail closed。扩大该

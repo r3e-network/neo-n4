@@ -146,6 +146,41 @@ public class UT_RpcSharedBridgeDepositSource
         Assert.AreEqual(0, scanner.LoadTrackedNonces().Count);
     }
 
+    [TestMethod]
+    public async Task Scan_DrainedButUnconfirmedDeposit_RematerializesAfterRestart()
+    {
+        using var store = new InMemoryKeyValueStore();
+        var (rpc, stub) = BuildRpc();
+        using var _ = rpc;
+        var record = new SharedBridgeDepositRecord
+        {
+            Asset = Asset,
+            Recipient = Recipient,
+            Sender = Sender,
+            Nonce = 7,
+            Amount = 1_000,
+        };
+        RegisterDeposit(stub, eventChainId: ChainId, record);
+        CrossChainMessage reserved;
+        using (var source = new RpcSharedBridgeDepositSource(
+            rpc, SharedBridge, ChainId, L2Bridge, store, startHeight: 10, finalityDepth: 1))
+        {
+            Assert.AreEqual(1, await source.ScanAsync());
+            reserved = source.Drain(1).Single();
+            Assert.AreEqual(1, source.ReservedCount);
+        }
+
+        using var restarted = new RpcSharedBridgeDepositSource(
+            rpc, SharedBridge, ChainId, L2Bridge, store, startHeight: 10, finalityDepth: 1);
+        Assert.AreEqual(0, await restarted.ScanAsync(), "the finalized cursor must not replay the block");
+        var recovered = restarted.Drain(1).Single();
+
+        Assert.AreEqual(reserved, recovered);
+        using var scanner = new RpcSharedBridgeDepositScanner(
+            rpc, SharedBridge, ChainId, store, startHeight: 10, finalityDepth: 1);
+        CollectionAssert.AreEqual(new ulong[] { 7 }, scanner.LoadTrackedNonces().ToArray());
+    }
+
     private static (JsonRpcClient Rpc, StubRpcHandler Stub) BuildRpc()
     {
         var stub = new StubRpcHandler();

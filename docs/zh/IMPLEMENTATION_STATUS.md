@@ -39,10 +39,15 @@
   从 committed canonical artifacts 重建消费状态。恢复当前扫描全部 durable artifacts，启动成本随历史线性
   增长，未做大规模性能验证。真实 RPC 测试实际执行 `sendMessage`，并覆盖无回退和 VM 故障；它仍是内存链，
   不证明目的链交付或 DA 独立恢复。
-- 当前 solution 含 38 个可执行 .NET 测试程序集。2026-11-17 入站持久化修复最终串行全量运行发现 **3011 项**：
-  **3007 通过、0 失败、4 条件跳过**；其中 1 项真实原生 executor 未提供路径，3 项为精确部署
+- 当前 solution 含 38 个可执行 .NET 测试程序集。2026-11-17 B-2 验收／恢复回归及证明 CI 资源边界调整后的最终串行全量运行发现 **3015 项**：
+  **3011 通过、0 失败、4 条件跳过**；其中 1 项真实原生 executor 未提供路径，3 项为精确部署
   live SDK 测试。本轮未提供原生执行器环境，不能与 B-1 另行提供该环境的历史结果混称。
-  英文矩阵数字以 `artifacts/b3-durable-inbox-2026-11-17/test-solution-serial.log` 为准。
+  聚焦 Messaging **74/74**、Bridge **106/106**、Neo.Hub.Deploy **108/108**；英文矩阵数字以
+  `artifacts/b2-live-readiness-2026-11-17/test-solution-serial.log` 为准。
+- [B-2 小规模真网验收清单](./audit/b2-live-acceptance-2026-11-17.md)规定隔离环境、精确候选
+  commit、并发 1、最多 8 笔成功付费入列及最长 10 分钟的初始上限，不表示真网验收已完成。
+  真实 SP1／Gateway 证明已取消周期排班，只在发布负责人批准后手动 release dispatch；普通
+  PR／master 保留轻量 encoding gate 并要求昂贵矩阵 skipped。既有只读 SDK 排班不变。
 - CI 会从硬编码的 `https://github.com/r3e-network/neo.git` fetch `r3e/neo-n4-core`，而不
   信任 PR 可修改的 submodule `origin`，并验证 `external/neo` gitlink 是其祖先；
   任何只存在于临时 feature branch、尚未发布到官方 R3E core 分支的引用都会 fail closed。

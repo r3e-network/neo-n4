@@ -17,7 +17,7 @@ The existing local evidence remains in [release-readiness gaps](./release-readin
 1. Do not dispatch `build`, `integration-tests`, `formal-model`, or `sdk-conformance` merely to manufacture a green handoff. No such dispatch is authorized by this document.
 2. Do not add cron entries, expand proof matrices, enable automatic retries, or duplicate an already successful run for the same commit and required event.
 3. Do not dispatch `build-watcher-image` as a verification shortcut: its dispatch path can publish an image and requires separate operational authorization.
-4. Preserve the existing workflow and branch-protection policy. In particular, `build.yml` already has its own nightly SP1 schedule; this handoff neither adds nor removes it. Changing that policy requires a separate owner review.
+4. Preserve fast compatibility gates and branch protection. The former nightly SP1 schedule was superseded on 2026-11-17 by the owner's explicit CI resource constraint: real-proof lanes now require manual dispatch, with no recurring proof schedule.
 5. A resource constraint is not evidence that a gate passed. Ordinary push/PR runs intentionally skip `sp1-release-gates`; that skip must not be recorded as terminal or recursive Gateway proof success.
 6. An existing manual run may be reused only when its `headSha`, event, workflow version, required jobs, and required steps all match the release checklist. A nightly or a run for another commit may be a useful technical signal but does not automatically close the candidate-specific release gate.
 7. If no suitable existing run is found, leave the item open. Do not automatically queue a replacement. Any future expensive proof run requires a separate, explicit release-owner decision outside this handoff.

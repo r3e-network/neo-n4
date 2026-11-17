@@ -5,6 +5,13 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Fixed — bounded B-2 acceptance and proof CI — 2026-11-17
+
+- Added restart regressions for the window after a finalized L1 event nonce is durably tracked but before its batch consumption is confirmed. Reconstructed message routers and deposit sources must rematerialize the same canonical message without replaying the finalized cursor or silently consuming the nonce. The audit found no additional production-code defect in this window; the existing durable scanners and source rehydration provide the recovery behavior.
+- Added a bilingual [B-2 small-scale live-network acceptance checklist](docs/audit/b2-live-acceptance-2026-11-17.md) ([中文](docs/zh/audit/b2-live-acceptance-2026-11-17.md)). It requires positive fee readback, funded payment and balance reconciliation, atomic rollback, outer-transaction size checks, bounded RPC/CLI load, restart recovery, and redacted evidence on an exact candidate commit. The initial smoke budget is concurrency 1, at most 8 successful paid enqueues, and at most 10 minutes; it is a runaway-prevention limit, not a throughput claim or completed live-network evidence.
+- Removed the recurring real-SP1/Gateway-proof schedule. Those expensive lanes now run only on an explicitly approved manual release dispatch; ordinary pull requests and `master` pushes retain the fast encoding gate and require the real-proof matrix to be skipped. No automatic retry or duplicate expensive run is authorized. The read-only SDK conformance schedule was not changed.
+- Focused local evidence passed 74 Messaging, 106 Bridge, and 108 deployment/documentation tests. The final serial solution run passed 3,011 tests with zero failures and four conditional skips (3,015 total): one opt-in native executor and three live-SDK tests. The private-network guide now matches the current three canonical-only real-RPC tests rather than the removed legacy-ABI suite. No CI, deployment, broadcast, or real proving was triggered; B-2 live acceptance, B-3 destination-chain delivery and production DA independent recovery, and all G gates remain open. This is not mainnet approval.
+
 ### Fixed — durable L1 inbox consumption — 2026-11-17
 
 - `RpcMessageRouter.DequeueL1MessagesAsync` previously marked messages consumed before a batch was durable. Persistence failure could therefore lose inbound calls; after restart the in-memory consumed set vanished while scanner nonces remained, allowing replay. `L2BatchPlugin` explicitly did not roll back router dequeues.

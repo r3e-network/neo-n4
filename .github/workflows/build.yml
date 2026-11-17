@@ -5,12 +5,8 @@ on:
     branches: [master]
   pull_request:
     branches: [master]
-  # Nightly owner of the SP1 release-gate dispatch (audit V1, §10 item 12):
-  # the real-proof lanes run on schedule so a regression in the SP1 stack
-  # reddens within a day instead of only when someone remembers to dispatch.
-  # Staggered from sdk-conformance's `37 3 * * *`.
-  schedule:
-    - cron: '47 3 * * *'
+  # Expensive SP1 release proofs run only after an explicit manual dispatch.
+  # Ordinary push/PR verification retains the fast proof-free encoding gate.
   workflow_dispatch:
 
 permissions:
@@ -40,7 +36,7 @@ jobs:
       # guest's public-input preimage) that survived because each side's own tests
       # used a mirror of its own implementation as the oracle. This gate asserts the
       # INVARIANTS with values written out literally, so it catches that class of
-      # defect on every PR — the real SP1 proof lanes are schedule/dispatch only and
+      # defect on every PR — the real SP1 proof lanes are manual-dispatch only and
       # never guard an ordinary pull request.
       - name: Cross-language canonical-encoding gate
         run: python3 scripts/ci/verify_cross_language_encoding.py
@@ -393,13 +389,13 @@ jobs:
   # ── SP1 pull-request gate ────────────────────────────────────────────────────
   #
   # The real-proof lanes below (`sp1-release-gates`) need the pinned SP1
-  # toolchain, Docker and 120 minutes, so they only run on schedule/dispatch.
+  # toolchain, Docker and 120 minutes, so they require explicit manual dispatch.
   # That left the SP1 stack's *encoding* contract — the part that decides what
   # bytes a proof commits to — with no pull-request coverage at all: a public-input
   # layout fork was found by the 2026-10-21 audit only because a human read the
-  # guest, and the regression guard for it (`cargo test --workspace`) lived in the
-  # schedule-only lane. A fork could therefore land on master and stay there
-  # until the next nightly.
+  # guest, and the regression guard for it (`cargo test --workspace`) lived only
+  # in the expensive lane. A fork could therefore land without a prompt
+  # proof-free compatibility failure.
   #
   # This job is the pull-request half of the SP1 stack. It runs the tests that
   # pin the CANONICAL ENCODING and the DETERMINISTIC EXECUTION contract on a
@@ -428,7 +424,7 @@ jobs:
   #     `gateway-recursive-proof`);
   #   * whether the RISC-V guest ELF is byte-identical to the pinned digest —
   #     that needs `cargo prove build --docker`, which needs Docker and the SP1
-  #     toolchain, so the guest is only built by the schedule-only lane. This
+  #     toolchain, so the guest is only built by the manual-dispatch-only lane. This
   #     job compiles the guests' SOURCES for the host target and runs their
   #     unit tests, which pins the same encoding logic the ELF would contain;
   #   * anything requiring the `sp1-jit`/prover stack, which is Linux-only and
@@ -473,8 +469,8 @@ jobs:
       # The batch guest's deterministic execution contract (parse, Merkle root,
       # hash256, stateful batch execution) compiled for the HOST target. This is
       # the guest's SOURCE, not the digest-pinned RISC-V ELF — the ELF build is
-      # the schedule-only lane's job. It runs here so a change to the guest's
-      # encoding logic cannot land unnoticed between two nightlies.
+      # the manual-dispatch-only lane's job. It runs here so a change to the guest's
+      # encoding logic cannot land unnoticed between release dispatches.
       - name: cargo build + test (neo-zkvm-guest, host mode)
         working-directory: bridge/neo-zkvm-guest
         run: |
@@ -485,11 +481,11 @@ jobs:
   # compilation, batch proving, and recursive proving have separate resource
   # envelopes. Every lane performs the same pinned guest build; the stable
   # aggregate job below preserves the branch-protection context. The lanes run
-  # on manual dispatch (release candidates) and on the nightly schedule —
-  # on ordinary pull requests and master pushes they stay skipped.
+  # only on explicit manual dispatch for release candidates; ordinary pull
+  # requests and master pushes keep them skipped.
   sp1-release-gates:
     name: ${{ matrix.name }}
-    if: ${{ github.event_name == 'workflow_dispatch' || github.event_name == 'schedule' }}
+    if: ${{ github.event_name == 'workflow_dispatch' }}
     runs-on: ubuntu-latest
     timeout-minutes: 120
     strategy:
@@ -669,11 +665,10 @@ jobs:
           test "$DOTNET_RESULT" = success
           test "$CONTRACTS_RESULT" = success
           test "$BRIDGE_RESULT" = success
-          # The proof-free SP1 encoding gate runs on every event, so it is
-          # required unconditionally — including on the nightly, where it
-          # backstops the schedule-only real-proof lanes.
+          # The proof-free SP1 encoding gate is required on every event;
+          # expensive real-proof lanes require explicit manual dispatch.
           test "$SP1_PR_GATE_RESULT" = success
-          if [[ "$EVENT_NAME" == workflow_dispatch || "$EVENT_NAME" == schedule ]]; then
+          if [[ "$EVENT_NAME" == workflow_dispatch ]]; then
             test "$SP1_RELEASE_GATES_RESULT" = success
           else
             test "$SP1_RELEASE_GATES_RESULT" = skipped

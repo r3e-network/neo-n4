@@ -6,6 +6,7 @@ using System.Threading.Tasks;
 using Neo;
 using Neo.L2;
 using Neo.L2.Messaging;
+using Neo.L2.Persistence;
 using Neo.L2.Settlement.Rpc;
 
 namespace Neo.L2.Messaging.UnitTests;
@@ -151,6 +152,47 @@ public class UT_RpcMessageRouter
         Assert.AreEqual(0, router.ConsumedInboundNonceCount);
         var second = await router.DequeueL1MessagesAsync(TestChainId, maxMessages: 10);
         Assert.AreEqual(0, second.Count, "reserved nonces must not be offered twice");
+    }
+
+    [TestMethod]
+    public async Task DequeueL1Messages_ReservedBeforeCrash_RemainsTrackedAfterRestart()
+    {
+        var sender = UInt160.Parse("0x" + new string('1', 40));
+        var receiver = UInt160.Parse("0x" + new string('2', 40));
+        var (_, stub, rpc) = Build();
+        using var _ = rpc;
+        stub.Register((m, h, p) => m == "getL1ToL2Message"
+            ? StubRpcHandler.ByteArrayBase64(EncodeMessage(
+                0, TestChainId, 7, sender, receiver, (byte)MessageType.Call, new byte[] { 0xAB }))
+            : null);
+        stub.RegisterRpc((method, _) => method == "getblockcount" ? new Neo.Json.JNumber(1) : null);
+        using var store = new InMemoryKeyValueStore();
+        using (var scanner = new RpcMessageRouterEventScanner(
+            rpc, RouterHash, TestChainId, store, startHeight: 10))
+        {
+            // The scanner commits this nonce before advancing its finalized-block cursor.
+            scanner.TrackNonce(7);
+            using var first = new RpcMessageRouter(
+                rpc, RouterHash, TestChainId, Array.Empty<ulong>(),
+                cacheTtl: TimeSpan.Zero, eventScanner: scanner);
+            var reserved = await first.DequeueL1MessagesAsync(TestChainId, 1);
+            Assert.AreEqual(1, first.ReservedInboundNonceCount);
+            Assert.AreEqual(0, first.ConsumedInboundNonceCount);
+            Assert.AreEqual(7UL, reserved.Single().Nonce);
+        }
+
+        using var restartedScanner = new RpcMessageRouterEventScanner(
+            rpc, RouterHash, TestChainId, store, startHeight: 10);
+        using var restarted = new RpcMessageRouter(
+            rpc, RouterHash, TestChainId, Array.Empty<ulong>(),
+            cacheTtl: TimeSpan.Zero, eventScanner: restartedScanner);
+        Assert.AreEqual(1, restarted.KnownInboundNonceCount);
+        Assert.AreEqual(0, restarted.ReservedInboundNonceCount);
+
+        var recovered = await restarted.DequeueL1MessagesAsync(TestChainId, 1);
+        Assert.AreEqual(7UL, recovered.Single().Nonce);
+        CollectionAssert.AreEqual(new byte[] { 0xAB }, recovered[0].Payload.ToArray());
+        Assert.AreEqual(0, restarted.ConsumedInboundNonceCount);
     }
 
     [TestMethod]

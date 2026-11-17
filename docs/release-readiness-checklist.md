@@ -78,18 +78,15 @@ Run this on a real Neo N4 devnet/testnet node set before production:
 - Push the branch and require the expanded GitHub Actions workflow to pass.
 - Confirm the required `SP1 compatibility and manual release proof gate` (`sp1-host`) is green.
   On ordinary pull requests and `master` pushes that job only aggregates the fast .NET, contract,
-  and Rust compatibility lanes and must report the real-proof matrix as **skipped**. The nightly
-  schedule owns the real-proof dispatch (audit §10 item 12): the three `sp1-release-gates` lanes
-  (workspace release, terminal batch proof, recursive Gateway proof) run every night and the
-  aggregate gate requires every lane to succeed there, so a regression in the SP1 stack surfaces
-  within a day without anyone remembering to dispatch. For a release candidate, manually dispatch
-  the `build` workflow on the release-candidate commit; the aggregate gate then requires every lane
-  to succeed. Mock/dummy proofs are forbidden, and a skipped or incomplete real-proof step on a
-  release dispatch is not acceptable evidence.
-- Release blocking rule for a red or stale nightly: if the most recent scheduled `build` run has
-  `sp1-release-gates` failed (or no scheduled run has ever completed), the release is blocked until
-  a manual dispatch of `build` on the exact release-candidate commit passes all three lanes. The
-  nightly makes the failure visible; the green dispatch on the release commit is what releases it.
+  and Rust compatibility lanes and must report the real-proof matrix as **skipped**. To preserve CI
+  resources, there is no recurring real-proof schedule. For a release candidate, manually dispatch the
+  `build` workflow on the exact release-candidate commit only after release-owner approval; the three
+  `sp1-release-gates` lanes (workspace release, terminal batch proof, recursive Gateway proof) then run,
+  and the aggregate gate requires every lane to succeed. Mock/dummy proofs are forbidden, and a skipped
+  or incomplete real-proof step on a release dispatch is not acceptable evidence.
+- A red or stale historical proof run cannot be reused as release evidence. If no qualifying run exists,
+  leave the gate open until a manual dispatch of `build` on the exact release-candidate commit passes
+  all three lanes. Do not automatically retry, schedule, or duplicate an expensive run.
 - Confirm the required `RISC-V guest blob freshness` (`riscv-guest-freshness`) is green. The job
   rebuilds `external/neo-riscv-vm`'s committed `guest.polkavm` from its guest source with the
   toolchain pinned to `nightly-2026-08-28` (via the `dtolnay/rust-toolchain` action, whose ref is

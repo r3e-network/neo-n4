@@ -512,6 +512,51 @@ public class UT_ProductionGapClosure
     }
 
     [TestMethod]
+    public void CiResourceBudget_RealProofsRequireManualDispatchWithoutRecurringSchedule()
+    {
+        var root = FindRepositoryRoot();
+        var workflow = File.ReadAllText(Path.Combine(root, ".github", "workflows", "build.yml"));
+        Assert.IsFalse(workflow.Contains("\n  schedule:", StringComparison.Ordinal),
+            "The build workflow must not spend CI quota on recurring full-matrix/proof runs.");
+
+        var proofStart = workflow.IndexOf("  sp1-release-gates:", StringComparison.Ordinal);
+        var aggregateStart = workflow.IndexOf("  sp1-host:", StringComparison.Ordinal);
+        Assert.IsTrue(proofStart >= 0 && aggregateStart > proofStart);
+        var proofLanes = workflow[proofStart..aggregateStart];
+        StringAssert.Contains(proofLanes, "if: ${{ github.event_name == 'workflow_dispatch' }}");
+        Assert.IsFalse(proofLanes.Contains("schedule", StringComparison.OrdinalIgnoreCase));
+        StringAssert.Contains(workflow, "if [[ \"$EVENT_NAME\" == workflow_dispatch ]]; then");
+        Assert.IsFalse(workflow.Contains("\"$EVENT_NAME\" == schedule", StringComparison.Ordinal));
+    }
+
+    [TestMethod]
+    public void B2LiveAcceptance_RemainsManualBilingualAndResourceBounded()
+    {
+        var root = FindRepositoryRoot();
+        var english = File.ReadAllText(Path.Combine(
+            root, "docs", "audit", "b2-live-acceptance-2026-11-17.md"));
+        var chinese = File.ReadAllText(Path.Combine(
+            root, "docs", "zh", "audit", "b2-live-acceptance-2026-11-17.md"));
+
+        StringAssert.Contains(english, "concurrency 1");
+        StringAssert.Contains(english, "at most 8 successful paid enqueues");
+        StringAssert.Contains(english, "10 minutes");
+        StringAssert.Contains(english, "do not mean these items are complete");
+        StringAssert.Contains(chinese, "并发 1");
+        StringAssert.Contains(chinese, "最多 8 笔成功付费入列");
+        StringAssert.Contains(chinese, "最长 10 分钟");
+        StringAssert.Contains(chinese, "本清单自身以及本地单元测试均不表示这些事项已完成");
+        foreach (var document in new[] { english, chinese })
+        {
+            StringAssert.Contains(document, "getForcedInclusion");
+            StringAssert.Contains(document, "--dry-run");
+            StringAssert.Contains(document, "102400");
+            StringAssert.Contains(document, "74/74");
+            StringAssert.Contains(document, "106/106");
+        }
+    }
+
+    [TestMethod]
     public void SampleContracts_UseRepositoryMaintainerAttribution()
     {
         var root = FindRepositoryRoot();

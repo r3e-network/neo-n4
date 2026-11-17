@@ -53,11 +53,10 @@ dotnet test tests/Neo.L2.IntegrationTests/Neo.L2.IntegrationTests.csproj `
   --filter 'FullyQualifiedName~UT_RpcMessageRouter_RealNode'
 ```
 
-这 6 项测试启动进程内 `NeoSystem` 和绑定随机 loopback 端口的官方 Kestrel `RpcServer`，
-通过真实 NeoVM 执行调用。真实 SharedBridge NEF/manifest 覆盖 canonical 消息读取；最小
-legacy-ABI 合约覆盖旧 ABI 读取、消费以及 Neo core 精确的缺方法响应。独立故障用例验证
-lean-read VM 故障不会触发回退，legacy-read VM 故障不会被当成消息不存在，consumed-status
-故障会 fail closed。
+这 3 项测试启动进程内 `NeoSystem` 和绑定随机 loopback 端口的官方 Kestrel `RpcServer`，
+通过真实 NeoVM 执行调用。真实 SharedBridge NEF/manifest 覆盖经 `sendMessage` 的 canonical
+消息读取；独立用例验证非 canonical ABI 会得到 Neo core 精确的缺方法响应且不回退，canonical
+读取发生 VM 故障时会 fail closed，而不是被当成消息不存在。
 
 测试使用内存链并直接预置合约状态，结束后释放 HTTP 服务、`NeoSystem` 和自动加载的插件。
 它验证 HTTP/RPC 序列化和 NeoVM 行为，不覆盖钱包、共识、Neo.CLI、有资金交易或公网部署。

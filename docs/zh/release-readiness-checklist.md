@@ -74,16 +74,13 @@ cargo test --release --locked -- --ignored --nocapture
 - 推送分支并要求扩展后的 GitHub Actions workflow 通过。
 - 确认 required `SP1 compatibility and manual release proof gate`（`sp1-host`）为绿。
   普通 PR 与 `master` push 上该 job 只汇总快速的 .NET、合约与 Rust 兼容性 lane，且必须把
-  真实证明矩阵报告为 **skipped**。真实证明的定时 dispatch 由 nightly 排班拥有（审计 §10 第 12 条）：
-  三条 `sp1-release-gates` lane（workspace release、terminal batch proof、recursive Gateway
-  proof）每晚运行，汇总门禁要求每条 lane 成功，因此 SP1 栈里的回归会在一天内显形，而不必等
-  有人记起去 dispatch。发布候选时，在发布候选 commit 上通过 `workflow_dispatch` 手动触发
-  `build` workflow；汇总门禁随后要求每条 lane 成功。禁止 mock/dummy 证明；
-  在 release dispatch 上跳过或不完整的真实证明步骤不能作为证据。
-- nightly 红灯或缺失时的发布阻塞规则：若最近一次排班 `build` run 的 `sp1-release-gates`
-  失败（或从未有过成功的排班 run），发布被阻塞，直到在确切的发布候选 commit 上手动 dispatch
-  `build` 并三条 lane 全部通过。nightly 负责让失败可见；发布候选 commit 上的绿色 dispatch
-  才是解除阻塞的东西。
+  真实证明矩阵报告为 **skipped**。为节约 CI 资源，不再排班运行真实证明。发布候选必须经发布
+  负责人明确批准后，才能在精确的发布候选 commit 上通过 `workflow_dispatch` 手动触发 `build`
+  workflow；三条 `sp1-release-gates` lane（workspace release、terminal batch proof、recursive
+  Gateway proof）随后执行，汇总门禁要求每条 lane 成功。禁止 mock/dummy 证明；在 release dispatch
+  上跳过或不完整的真实证明步骤不能作为证据。
+- 红灯或过期的历史证明 run 不能作为发布证据。没有合格 run 时保持门禁开放，直到在确切的发布
+  候选 commit 上手动 dispatch `build` 并三条 lane 全部通过。不得自动重试、排班或重复昂贵运行。
 - 确认 required `RISC-V guest blob freshness`（`riscv-guest-freshness`）为绿。该 job 用 guest
   源码重建 `external/neo-riscv-vm` 已提交的 `guest.polkavm`（工具链钉在 `nightly-2026-08-28`，
   经 `dtolnay/rust-toolchain` action 安装、其 ref 以 commit SHA 钉住 + polkatool 0.32.0），

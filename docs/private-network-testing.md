@@ -39,12 +39,11 @@ dotnet test tests/Neo.L2.IntegrationTests/Neo.L2.IntegrationTests.csproj `
   --filter 'FullyQualifiedName~UT_RpcMessageRouter_RealNode'
 ```
 
-The six tests start an in-process `NeoSystem` and the official Kestrel `RpcServer` on a
+The three tests start an in-process `NeoSystem` and the official Kestrel `RpcServer` on a
 random loopback port, with real NeoVM execution. The real SharedBridge NEF/manifest covers
-canonical message reads; minimal legacy-ABI contracts cover legacy reads, consumption, and
-Neo's exact missing-method response. Separate cases verify that lean-read VM faults do not
-fall back, legacy-read VM faults do not become missing messages, and consumed-status faults
-fail closed.
+canonical message reads through `sendMessage`. Separate cases verify that a noncanonical ABI
+receives Neo's exact missing-method response without fallback, and that canonical-read VM
+faults fail closed instead of becoming missing messages.
 
 The in-memory chain fixtures seed contract state directly and dispose the HTTP service,
 `NeoSystem`, and auto-loaded plugins after the tests. This checks HTTP/RPC serialization and

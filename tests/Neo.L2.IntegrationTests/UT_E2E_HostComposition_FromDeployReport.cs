@@ -1710,6 +1710,7 @@ public sealed class UT_E2E_HostComposition_FromDeployReport
                 sha,
                 vk,
                 new StubProductionDaWriter(),
+                new StubProductionDaReader(),
                 new StubSigner(Account(0x48)),
                 rpcHttpClient: http);
 
@@ -3649,6 +3650,17 @@ public sealed class UT_E2E_HostComposition_FromDeployReport
         public ValueTask<Witness> SignAsync(
             Transaction tx, uint network, CancellationToken cancellationToken = default)
             => throw new NotSupportedException("stub signer does not sign");
+    }
+
+    private sealed class StubProductionDaReader : IProductionDAReader
+    {
+        public DAMode Mode => DAMode.L1;
+        public DAReceiptKind ReceiptKind => DAReceiptKind.L1Transaction;
+
+        public ValueTask<ReadOnlyMemory<byte>?> ReadAsync(
+            DAReceipt receipt,
+            CancellationToken cancellationToken = default)
+            => ValueTask.FromResult<ReadOnlyMemory<byte>?>(null);
     }
 
     private sealed class StubProductionDaWriter : IProductionDAWriter

@@ -9,7 +9,7 @@ using Neo.L2.State;
 namespace Neo.Plugins.L2Settlement.UnitTests;
 
 [TestClass]
-public class UT_CanonicalSettlementPipeline
+public sealed partial class UT_CanonicalSettlementPipeline
 {
     private const uint ChainId = 1001;
     private static readonly UInt256 SafeSemantic =
@@ -1339,6 +1339,7 @@ public class UT_CanonicalSettlementPipeline
             settlementWindowFinalizer: finalizer);
 
         await pipeline.PersistAsync(BuildBatch());
+        client.SetCommitment(BuildCommitment((await store.GetAsync(ChainId, 1))!, H(3)));
         client.SetStatus(ChainId, 1, BatchStatus.Challengeable);
         await pipeline.ReconcileAsync();
 
@@ -1366,6 +1367,7 @@ public class UT_CanonicalSettlementPipeline
             ProofWitnessPipelineProfile.Legacy(ChainId, ProofType.Multisig, H(1)));
 
         await pipeline.PersistAsync(BuildBatch());
+        client.SetCommitment(BuildCommitment((await store.GetAsync(ChainId, 1))!, H(3)));
         client.SetStatus(ChainId, 1, BatchStatus.Challengeable);
         await pipeline.ReconcileAsync();
 
@@ -1863,9 +1865,10 @@ public class UT_CanonicalSettlementPipeline
     }
 
     private sealed class RecordingSettlementClient
-        : ISettlementClient, ISettlementTransactionStatusClient
+        : ISettlementClient, ISettlementBatchCommitmentClient, ISettlementTransactionStatusClient
     {
         private readonly Dictionary<(uint ChainId, ulong BatchNumber), BatchStatus> _statuses = new();
+        private readonly Dictionary<(uint ChainId, ulong BatchNumber), L2BatchCommitment> _commitments = new();
         private readonly Dictionary<UInt256, SettlementTransactionStatus> _transactionStatuses = new();
 
         public int SubmitCount { get; private set; }
@@ -1881,6 +1884,9 @@ public class UT_CanonicalSettlementPipeline
 
         public void SetStatus(uint chainId, ulong batchNumber, BatchStatus status)
             => _statuses[(chainId, batchNumber)] = status;
+
+        public void SetCommitment(L2BatchCommitment commitment)
+            => _commitments[(commitment.ChainId, commitment.BatchNumber)] = commitment;
 
         public void SetTransactionStatus(
             UInt256 transactionHash,
@@ -1902,6 +1908,7 @@ public class UT_CanonicalSettlementPipeline
                 throw new InvalidOperationException("submit failed before L1 acceptance");
             }
             var transactionHash = H(checked((byte)(0xA0 + SubmitCount)));
+            _commitments[(commitment.ChainId, commitment.BatchNumber)] = commitment;
             _statuses[(commitment.ChainId, commitment.BatchNumber)] = AutoFinalizeOnSubmit
                 ? BatchStatus.Finalized
                 : BatchStatus.Pending;
@@ -1933,6 +1940,14 @@ public class UT_CanonicalSettlementPipeline
             return ValueTask.FromResult(
                 _statuses.GetValueOrDefault((chainId, batchNumber), BatchStatus.Unknown));
         }
+
+        public ValueTask<L2BatchCommitment> GetBatchCommitmentAsync(
+            uint chainId,
+            ulong batchNumber,
+            CancellationToken cancellationToken = default)
+            => ValueTask.FromResult(_commitments.TryGetValue((chainId, batchNumber), out var commitment)
+                ? commitment
+                : throw new InvalidDataException($"batch {chainId}/{batchNumber} has no commitment"));
 
         public ValueTask<SettlementTransactionStatus> GetTransactionStatusAsync(
             UInt256 transactionHash,

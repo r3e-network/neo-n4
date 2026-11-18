@@ -45,6 +45,21 @@ public interface ISettlementClient
         CancellationToken cancellationToken = default);
 }
 
+/// <summary>
+/// Optional settlement capability that reads the exact canonical commitment recorded for a batch.
+/// DA recovery and observed-settlement reconciliation require this capability whenever L1 reports
+/// a batch as present; a status-only response is not evidence that the recorded content is ours.
+/// </summary>
+/// <remarks>See doc.md §3.2, §7.4, §7.5, §12, and §15.1.</remarks>
+public interface ISettlementBatchCommitmentClient
+{
+    /// <summary>Read and canonically decode the commitment recorded at this exact chain/batch key.</summary>
+    ValueTask<L2BatchCommitment> GetBatchCommitmentAsync(
+        uint chainId,
+        ulong batchNumber,
+        CancellationToken cancellationToken = default);
+}
+
 /// <summary>Optional client for the on-chain optimistic challenge lifecycle.</summary>
 /// <remarks>See doc.md §17. Implementations must preserve idempotent retry semantics and expose the
 /// on-chain deadline/status rather than treating local clock state as authoritative.</remarks>

@@ -17,7 +17,7 @@ namespace NeoHub.SharedBridge;
 [DisplayName("NeoHub.SharedBridge")]
 [ContractAuthor("R3E Network", "dev@r3e.network")]
 [ContractDescription("Canonical asset escrow + L1↔L2 transfer + message router for Neo Elastic Network.")]
-[ContractVersion("0.2.0")]
+[ContractVersion("0.3.0")]
 [ContractSourceCode("https://github.com/r3e-network/neo-n4/tree/master/contracts/NeoHub.SharedBridge")]
 [ContractPermission(Permission.Any, Method.Any)]
 public class SharedBridgeContract : SmartContract
@@ -52,8 +52,10 @@ public class SharedBridgeContract : SmartContract
 
     private const byte AssetTypeGas = 0;
     private const byte AssetTypeNeo = 1;
-    private const int L1ToL2MessageHeaderSize = 61;
-    private const int MaxL1ToL2MessagePayloadSize = ushort.MaxValue - L1ToL2MessageHeaderSize;
+    private const int MessageHeaderSize = 61;
+    private const int MaxL1ToL2MessagePayloadSize = ushort.MaxValue - MessageHeaderSize;
+    private const int MaxL2ToL1MessagePayloadSize = 1024 * 1024;
+    private const byte MessageTypeCall = 2;
     public const int MappingSize = 20 + 4 + 20 + 6; // 50 bytes
 
     #region Events
@@ -73,10 +75,8 @@ public class SharedBridgeContract : SmartContract
     [DisplayName("L1ToL2Enqueued")]
     public static event Action<uint, ulong, UInt160, UInt160> OnL1ToL2Enqueued = default!;
 
-#pragma warning disable CS0414
     [DisplayName("L2ToL1Consumed")]
     public static event Action<uint, UInt256> OnL2ToL1Consumed = default!;
-#pragma warning restore CS0414
 
     [DisplayName("MessageRootsPublished")]
     public static event Action<uint, ulong, UInt256, UInt256> OnMessageRootsPublished = default!;
@@ -730,6 +730,65 @@ public class SharedBridgeContract : SmartContract
         return raw == null ? null : (byte[])raw;
     }
 
+    /// <summary>
+    /// Finalize one canonical generic L2→L1 call against RollupHub's finalized commitment.
+    /// The separately published message-root cache is deliberately not an authorization source.
+    /// </summary>
+    /// <remarks>See doc.md §10.2 and Neo.L2.State.MessageHasher for the canonical wire format.</remarks>
+    public static void FinalizeL2ToL1Message(
+        uint chainId,
+        ulong batchNumber,
+        byte[] encodedMessage,
+        byte[][] siblings,
+        ulong leafIndex)
+    {
+        ExecutionEngine.Assert(!IsPaused(), "network paused");
+        ExecutionEngine.Assert(encodedMessage != null, "encoded message required");
+        var message = encodedMessage!;
+        ExecutionEngine.Assert(message.Length >= MessageHeaderSize, "message buffer is truncated");
+
+        var sourceChainId = ReadUInt32(message, 0);
+        var targetChainId = ReadUInt32(message, 4);
+        var nonce = ReadUInt64(message, 8);
+        var receiver = ReadUInt160(message, 36);
+        var messageType = message[56];
+        var payloadLength = ReadUInt32(message, 57);
+        ExecutionEngine.Assert(chainId > 0 && sourceChainId == chainId, "message source chain mismatch");
+        ExecutionEngine.Assert(targetChainId == 0, "message target must be L1");
+        ExecutionEngine.Assert(messageType == MessageTypeCall, "message type must be Call");
+        ExecutionEngine.Assert(receiver.IsValid && !receiver.IsZero, "invalid message receiver");
+        ExecutionEngine.Assert(payloadLength <= MaxL2ToL1MessagePayloadSize,
+            "message payload exceeds canonical limit");
+        ExecutionEngine.Assert(payloadLength == (uint)(message.Length - MessageHeaderSize),
+            "message payload length mismatch");
+        var payload = message[MessageHeaderSize..];
+
+        var firstHash = CryptoLib.Sha256((ByteString)message);
+        var messageHash = (UInt256)CryptoLib.Sha256(firstHash);
+        var consumedKey = ConsumedMsgKey(messageHash);
+        ExecutionEngine.Assert(Storage.Get(consumedKey) == null, "message already consumed");
+
+        var settlementManager = GetSettlementManager();
+        ExecutionEngine.Assert(settlementManager.IsValid && !settlementManager.IsZero,
+            "settlement manager not configured");
+        var verified = (bool)Contract.Call(
+            settlementManager,
+            "verifyL2ToL1MessageWithProof",
+            CallFlags.ReadOnly,
+            chainId, batchNumber, messageHash, siblings, leafIndex);
+        ExecutionEngine.Assert(verified, "message not in finalized batch's Merkle root");
+
+        // NeoVM rolls this write back if the receiver faults; writing before the callback also
+        // makes the replay guard explicit during any re-entrant receiver execution.
+        Storage.Put(consumedKey, new byte[] { 1 });
+        Contract.Call(
+            receiver,
+            "onCrossChainMessage",
+            CallFlags.All,
+            sourceChainId, nonce, messageType, payload);
+        OnL2ToL1Consumed(chainId, messageHash);
+    }
+
     public static void PublishMessageRoots(uint chainId, ulong batchNumber, UInt256 l2ToL1Root, UInt256 l2ToL2Root)
     {
         var sm = GetSettlementManager();
@@ -974,7 +1033,7 @@ public class SharedBridgeContract : SmartContract
     {
         // Neo.L2.State.MessageHasher.EncodeMessage (doc.md §10): source L1 = 0,
         // target chain, nonce, sender, receiver, Call = 2, payload length, payload.
-        var buffer = new byte[L1ToL2MessageHeaderSize + payload.Length];
+        var buffer = new byte[MessageHeaderSize + payload.Length];
         WriteUInt32(buffer, 0, 0);
         WriteUInt32(buffer, 4, targetChainId);
         WriteUInt64(buffer, 8, nonce);
@@ -982,7 +1041,7 @@ public class SharedBridgeContract : SmartContract
         WriteUInt160(buffer, 36, targetContract);
         buffer[56] = 2;
         WriteUInt32(buffer, 57, (uint)payload.Length);
-        var position = L1ToL2MessageHeaderSize;
+        var position = MessageHeaderSize;
         CopyBytes(payload, buffer, ref position, payload.Length);
         return buffer;
     }
@@ -1071,6 +1130,13 @@ public class SharedBridgeContract : SmartContract
 
     private static uint ReadUInt32(byte[] data, int offset) =>
         (uint)(data[offset] | (data[offset + 1] << 8) | (data[offset + 2] << 16) | (data[offset + 3] << 24));
+
+    private static ulong ReadUInt64(byte[] data, int offset)
+    {
+        ulong value = 0;
+        for (var i = 0; i < 8; i++) value |= (ulong)data[offset + i] << (8 * i);
+        return value;
+    }
 
     #endregion
 }

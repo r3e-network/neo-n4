@@ -857,11 +857,14 @@ public class RollupHubContract : SmartContract
 
     private static bool VerifyMerkleProof(UInt256 leafHash, UInt256 root, byte[][] siblings, ulong leafIndex)
     {
+        ExecutionEngine.Assert(siblings != null, "siblings required");
+        var proofSiblings = siblings!;
+        ExecutionEngine.Assert(proofSiblings.Length <= 64, "proof too deep");
         var current = (byte[])leafHash;
         var index = leafIndex;
-        for (var i = 0; i < siblings.Length; i++)
+        for (var i = 0; i < proofSiblings.Length; i++)
         {
-            var sibling = siblings[i];
+            var sibling = proofSiblings[i];
             ExecutionEngine.Assert(sibling.Length == 32, "sibling must be 32 bytes");
             var combined = new byte[64];
             if ((index & 1UL) == 0UL)
@@ -2115,6 +2118,30 @@ public class RollupHubContract : SmartContract
         res[3] = (byte)((val >> 16) & 0xFF);
         res[4] = (byte)((val >> 24) & 0xFF);
         return res;
+    }
+
+    private static UInt256 GetFinalizedL2ToL1MessageRoot(uint chainId, ulong batchNumber)
+    {
+        if (GetBatchStatus(chainId, batchNumber) != StatusFinalized) return UInt256.Zero;
+        var raw = Storage.Get(BatchCommitmentKey(chainId, batchNumber));
+        if (raw == null) return UInt256.Zero;
+        var commitment = (byte[])raw;
+        return (UInt256)ReadBytes(commitment, OffsetL2ToL1MessageRoot, 32);
+    }
+
+    /// <summary>Verify a canonical L2→L1 message hash against a finalized batch's message root.</summary>
+    /// <remarks>See doc.md §10.2. The proof is bound to the named batch and leaf position.</remarks>
+    [Safe]
+    public static bool VerifyL2ToL1MessageWithProof(
+        uint chainId,
+        ulong batchNumber,
+        UInt256 messageHash,
+        byte[][] siblings,
+        ulong leafIndex)
+    {
+        var storedRoot = GetFinalizedL2ToL1MessageRoot(chainId, batchNumber);
+        if (storedRoot == UInt256.Zero) return false;
+        return VerifyMerkleProof(messageHash, storedRoot, siblings, leafIndex);
     }
 
     private static UInt256 GetFinalizedWithdrawalRoot(uint chainId, ulong batchNumber)

@@ -666,6 +666,20 @@ public sealed class L2SettlementPlugin : Plugin, ISealedBatchSink
     public Task SubmitNextAsync(CancellationToken cancellationToken = default)
         => ReconcileSafelyAsync(maximumBatches: 1, cancellationToken);
 
+    /// <summary>
+    /// Rebuild one immutable witness artifact from independently retrieved production DA bytes.
+    /// Existing L1 commitments must match the replayed result; no artifact is overwritten.
+    /// </summary>
+    public ValueTask<UInt256> RecoverFromDaAsync(
+        DAReceipt receipt,
+        IProductionDAReader daReader,
+        CancellationToken cancellationToken = default)
+    {
+        var pipeline = _pipeline
+            ?? throw new InvalidOperationException("settlement pipeline is not wired");
+        return pipeline.RecoverFromDaAsync(receipt, daReader, cancellationToken);
+    }
+
     /// <summary>Recover and process every durable pending artifact, surfacing failures.</summary>
     public Task ReconcileAsync(CancellationToken cancellationToken = default)
     {

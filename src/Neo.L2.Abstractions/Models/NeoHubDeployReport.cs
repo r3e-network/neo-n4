@@ -429,7 +429,7 @@ public sealed record NeoHubDeployReport(
                         "OptimisticLocalHostComposition.Open(chainDir, executor, sequencerKey, bondContract, bondTxHash, signer, "
                         + "startMetricsHttp?) + InMemoryL2RpcStore (data/rpc/proofs)",
                     ["zkLocalHostComposition"] =
-                        "ZkLocalHostComposition.Open(chainDir, executorPath, executorSha256, vk, productionDaWriter, signer, "
+                        "ZkLocalHostComposition.Open(chainDir, executorPath, executorSha256, vk, productionDaWriter, productionDaReader, signer, "
                         + "startMetricsHttp?) + InMemoryL2RpcStore (data/rpc/proofs)",
                     ["batchInboxVisibility"] =
                         "L2BatchPlugin.HasSealedBatchSink / HasDepositSource / HasMessageRouter / "
@@ -672,7 +672,7 @@ public sealed record NeoHubDeployReport(
                     + "(production proof prover + proof-bound publisher). CreateFromChainDirectory "
                     + "alone loads settings only so UseAggregator is not blocked by an early outbox",
                     "Zk: ZkLocalHostComposition.Open(chainDir, executorPath, executorSha256, vk, "
-                    + "daWriter, signer) after bootstrap-genesis — or manually "
+                    + "daWriter, daReader, signer) after bootstrap-genesis — or manually "
                     + "state = Sp1SettlementExecutionStack.OpenStateFromChainDirectory(chainDir) "
                     + "then CreateFromChainDirectory(chainDir, state, executorPath, executorSha256, vk) "
                     + "(ensures prover/executor-scratch + prover/inbox; state path "

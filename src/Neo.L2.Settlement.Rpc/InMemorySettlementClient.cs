@@ -32,7 +32,7 @@ namespace Neo.L2.Settlement.Rpc;
 /// </para>
 /// </remarks>
 public sealed class InMemorySettlementClient
-    : ISettlementClient, ISettlementTransactionStatusClient, ISettlementWindowFinalizer
+    : ISettlementClient, ISettlementBatchCommitmentClient, ISettlementTransactionStatusClient, ISettlementWindowFinalizer
 {
     /// <summary>Matches <c>OptimisticChallengeContract.DefaultWindowSeconds</c>.</summary>
     public const uint DefaultChallengeWindowSeconds = 3600;
@@ -118,6 +118,18 @@ public sealed class InMemorySettlementClient
         cancellationToken.ThrowIfCancellationRequested();
         return new ValueTask<BatchStatus>(
             _batches.TryGetValue((chainId, batchNumber), out var e) ? e.Status : BatchStatus.Unknown);
+    }
+
+    /// <inheritdoc />
+    public ValueTask<L2BatchCommitment> GetBatchCommitmentAsync(
+        uint chainId,
+        ulong batchNumber,
+        CancellationToken cancellationToken = default)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        if (!_batches.TryGetValue((chainId, batchNumber), out var entry))
+            throw new InvalidDataException($"batch {chainId}/{batchNumber} has no recorded commitment");
+        return ValueTask.FromResult(entry.Commitment);
     }
 
     /// <inheritdoc />

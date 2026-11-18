@@ -17,6 +17,14 @@ public abstract class MockNep17(SmartContractInitialize initialize) : SmartContr
     public abstract bool? Transfer(UInt160? from, UInt160? to, BigInteger? amount, object? data);
 }
 
+/// <summary>Generic L1 receiver used to observe the real cross-contract callback.</summary>
+public abstract class MockL1MessageReceiver(SmartContractInitialize initialize) : SmartContract(initialize)
+{
+    [DisplayName("onCrossChainMessage")]
+    public abstract void OnCrossChainMessage(
+        BigInteger? sourceChainId, BigInteger? nonce, BigInteger? messageType, byte[]? payload);
+}
+
 /// <summary>
 /// VM-level tests for NeoHub.SharedBridge — the canonical asset escrow. The bridge is deployed
 /// against a <em>real</em> RollupHub (only the verifier stub and NEP-17 asset are mocked), so the
@@ -32,6 +40,8 @@ public class UT_SharedBridge_Vm
     private static readonly UInt160 AssetHash = UInt160.Parse("0x" + new string('a', 40));
     private static readonly UInt160 L2Asset = UInt160.Parse("0x" + new string('b', 40));
     private static readonly UInt160 VerifierHash = UInt160.Parse("0x" + new string('5', 40));
+    private static readonly UInt160 ReceiverHash = UInt160.Parse("0x" + new string('6', 40));
+    private static readonly UInt160 MessageSender = UInt160.Parse("0x" + new string('7', 40));
     private const uint ChainA = 1001;
     private const uint ChainB = 2002;
 
@@ -91,13 +101,14 @@ public class UT_SharedBridge_Vm
     private sealed record BridgeStack(
         TestEngine Engine,
         NeoHubSharedBridge Bridge,
-        NeoHubRollupHub Hub);
+        NeoHubRollupHub Hub,
+        MockL1MessageReceiver Receiver);
 
     /// <summary>
-    /// Real RollupHub + real SharedBridge in one engine; only the verifier stub and NEP-17 asset
-    /// are mocks. SettlementManager storage on SharedBridge is bound to the RollupHub hash.
+    /// Real RollupHub + real SharedBridge in one engine; only the verifier stub, NEP-17 asset,
+    /// and generic message receiver are mocks. SettlementManager storage is bound to RollupHub.
     /// </summary>
-    private static BridgeStack Deploy()
+    private static BridgeStack Deploy(bool receiverFaults = false)
     {
         var engine = new TestEngine(true);
         engine.Fee = 100_000_000_000L;
@@ -112,6 +123,13 @@ public class UT_SharedBridge_Vm
         engine.FromHash<MockNep17>(AssetHash, m =>
             m.Setup(c => c.Transfer(It.IsAny<UInt160?>(), It.IsAny<UInt160?>(), It.IsAny<BigInteger?>(), It.IsAny<object?>())).Returns(true),
             checkExistence: false);
+        var receiver = engine.FromHash<MockL1MessageReceiver>(ReceiverHash, mock =>
+        {
+            var callback = mock.Setup(r => r.OnCrossChainMessage(
+                It.IsAny<BigInteger?>(), It.IsAny<BigInteger?>(),
+                It.IsAny<BigInteger?>(), It.IsAny<byte[]?>()));
+            if (receiverFaults) callback.Throws(new InvalidOperationException("receiver rejected"));
+        }, checkExistence: false);
 
         var bridge = engine.Deploy<NeoHubSharedBridge>(
             NeoHubSharedBridge.Nef, NeoHubSharedBridge.Manifest,
@@ -122,7 +140,7 @@ public class UT_SharedBridge_Vm
         bridge.RegisterMapping(BuildMapping(AssetHash, ChainA, L2Asset));
         bridge.RegisterMapping(BuildMapping(AssetHash, ChainB, L2Asset));
 
-        return new BridgeStack(engine, bridge, hub);
+        return new BridgeStack(engine, bridge, hub, receiver);
     }
 
     private static byte[] ConfigForChain(uint chainId)
@@ -139,7 +157,8 @@ public class UT_SharedBridge_Vm
     /// seven roots the header carries, then the two SubmitBatch arguments and the header's
     /// daCommitment, then forcedInclusionCount (u32 LE, 0 for this fixture).
     /// </summary>
-    private static byte[] BuildCommitmentHeader(uint chainId, byte[] withdrawalRoot)
+    private static byte[] BuildCommitmentHeader(
+        uint chainId, byte[] withdrawalRoot, byte[]? l2ToL1Root = null)
     {
         var c = new byte[CommitmentSize];
         BinaryPrimitives.WriteUInt32LittleEndian(c.AsSpan(OffChainId, 4), chainId);
@@ -151,7 +170,7 @@ public class UT_SharedBridge_Vm
         CanonicalEncodingVectors.Fill(0x03).CopyTo(c.AsSpan(OffTxRoot, 32));
         CanonicalEncodingVectors.Fill(0x04).CopyTo(c.AsSpan(OffReceiptRoot, 32));
         withdrawalRoot.CopyTo(c.AsSpan(OffWithdrawal, 32));
-        CanonicalEncodingVectors.Fill(0x06).CopyTo(c.AsSpan(OffL2ToL1, 32));
+        (l2ToL1Root ?? CanonicalEncodingVectors.Fill(0x06)).CopyTo(c.AsSpan(OffL2ToL1, 32));
         CanonicalEncodingVectors.Fill(0x07).CopyTo(c.AsSpan(OffL2ToL2, 32));
         CanonicalEncodingVectors.Fill(0x09).CopyTo(c.AsSpan(OffDaCommitment, 32));
 
@@ -244,6 +263,203 @@ public class UT_SharedBridge_Vm
             CanonicalEncodingVectors.Fill(0xC2),
             0u);
         stack.Hub.FinalizeBatch(chainId, 1);
+    }
+
+    private static byte[] MessageBytes(
+        uint sourceChainId,
+        uint targetChainId,
+        ulong nonce,
+        UInt160 receiver,
+        byte[] payload,
+        byte messageType = 2)
+    {
+        var encoded = new byte[61 + payload.Length];
+        BinaryPrimitives.WriteUInt32LittleEndian(encoded.AsSpan(0, 4), sourceChainId);
+        BinaryPrimitives.WriteUInt32LittleEndian(encoded.AsSpan(4, 4), targetChainId);
+        BinaryPrimitives.WriteUInt64LittleEndian(encoded.AsSpan(8, 8), nonce);
+        MessageSender.GetSpan().CopyTo(encoded.AsSpan(16, 20));
+        receiver.GetSpan().CopyTo(encoded.AsSpan(36, 20));
+        encoded[56] = messageType;
+        BinaryPrimitives.WriteUInt32LittleEndian(encoded.AsSpan(57, 4), (uint)payload.Length);
+        payload.CopyTo(encoded.AsSpan(61));
+        return encoded;
+    }
+
+    private static byte[][] SettleMessageBatch(
+        BridgeStack stack, uint chainId, byte[][] messages, bool finalize = true)
+    {
+        var leaves = messages.Select(Hash256).ToArray();
+        stack.Hub.RegisterChain(chainId, ConfigForChain(chainId), new UInt256(CanonicalEncodingVectors.Fill(0x10)));
+        stack.Hub.SubmitBatch(
+            BuildCommitmentHeader(
+                chainId, CanonicalEncodingVectors.Fill(0x05), TreeRoot(leaves)),
+            CanonicalEncodingVectors.Fill(0xB1),
+            CanonicalEncodingVectors.Fill(0xC2),
+            0u);
+        if (finalize) stack.Hub.FinalizeBatch(chainId, 1);
+        return leaves;
+    }
+
+    [TestMethod]
+    public void FinalizeL2ToL1Message_MultiLeafProof_CallsReceiverAndPreventsReplay()
+    {
+        var stack = Deploy();
+        var payload = new byte[] { 0xCA, 0xFE, 0x42 };
+        var messages = new[]
+        {
+            MessageBytes(ChainA, 0, 40, ReceiverHash, [0xA0]),
+            MessageBytes(ChainA, 0, 41, ReceiverHash, payload),
+            MessageBytes(ChainA, 0, 42, ReceiverHash, [0xA2]),
+        };
+        var leaves = SettleMessageBatch(stack, ChainA, messages);
+        var messageHash = Hash256(messages[1]);
+        var index = IndexOf(SortLeaves(leaves), messageHash);
+
+        BigInteger? consumedChain = null;
+        UInt256? consumedHash = null;
+        stack.Bridge.OnL2ToL1Consumed += (chain, hash) =>
+        {
+            consumedChain = chain;
+            consumedHash = hash;
+        };
+        // A conflicting cache entry must have no influence on authorization.
+        stack.Bridge.PublishMessageRoots(
+            ChainA, 1, new UInt256(CanonicalEncodingVectors.Fill(0xEE)), UInt256.Zero);
+
+        Assert.IsTrue(stack.Hub.VerifyL2ToL1MessageWithProof(
+            ChainA, 1, new UInt256(messageHash), ProofSiblings(leaves, index), index));
+        stack.Bridge.FinalizeL2ToL1Message(
+            ChainA, 1, messages[1], ProofSiblings(leaves, index), index);
+
+        Assert.IsTrue(stack.Bridge.IsL2ToL1MessageConsumed(new UInt256(messageHash)));
+        Assert.AreEqual((BigInteger)ChainA, consumedChain);
+        Assert.AreEqual(new UInt256(messageHash), consumedHash);
+        Mock.Get(stack.Receiver).Verify(r => r.OnCrossChainMessage(
+            (BigInteger)ChainA,
+            (BigInteger)41,
+            (BigInteger)2,
+            It.Is<byte[]?>(actual => actual != null && actual.SequenceEqual(payload))), Times.Once);
+
+        Assert.ThrowsExactly<TestException>(() => stack.Bridge.FinalizeL2ToL1Message(
+            ChainA, 1, messages[1], ProofSiblings(leaves, index), index));
+        Mock.Get(stack.Receiver).Verify(r => r.OnCrossChainMessage(
+            It.IsAny<BigInteger?>(), It.IsAny<BigInteger?>(),
+            It.IsAny<BigInteger?>(), It.IsAny<byte[]?>()), Times.Once);
+    }
+
+    [TestMethod]
+    public void FinalizeL2ToL1Message_SingleLeafEmptyProof_Succeeds()
+    {
+        var stack = Deploy();
+        var message = MessageBytes(ChainA, 0, 7, ReceiverHash, [0x01, 0x02]);
+        var leaves = SettleMessageBatch(stack, ChainA, [message]);
+        Assert.AreEqual(0, ProofSiblings(leaves, 0).Count);
+
+        stack.Bridge.FinalizeL2ToL1Message(ChainA, 1, message, new List<object>(), 0);
+        Assert.IsTrue(stack.Bridge.IsL2ToL1MessageConsumed(new UInt256(Hash256(message))));
+        Mock.Get(stack.Receiver).Verify(r => r.OnCrossChainMessage(
+            (BigInteger)ChainA, (BigInteger)7, (BigInteger)2,
+            It.Is<byte[]?>(payload => payload != null && payload.SequenceEqual(new byte[] { 0x01, 0x02 }))),
+            Times.Once);
+    }
+
+    [TestMethod]
+    public void FinalizeL2ToL1Message_InvalidProofOrUnfinalizedBatch_FailsWithoutCallback()
+    {
+        var stack = Deploy();
+        var messages = new[]
+        {
+            MessageBytes(ChainA, 0, 1, ReceiverHash, [0x11]),
+            MessageBytes(ChainA, 0, 2, ReceiverHash, [0x22]),
+        };
+        var leaves = SettleMessageBatch(stack, ChainA, messages);
+        var hash = Hash256(messages[0]);
+        var index = IndexOf(SortLeaves(leaves), hash);
+        var wrongProof = ProofSiblings(leaves, index);
+        wrongProof[0] = CanonicalEncodingVectors.Fill(0xEE);
+
+        Assert.ThrowsExactly<TestException>(() => stack.Bridge.FinalizeL2ToL1Message(
+            ChainA, 1, messages[0], wrongProof, index));
+        Assert.ThrowsExactly<TestException>(() => stack.Bridge.FinalizeL2ToL1Message(
+            ChainA, 1, messages[0], ProofSiblings(leaves, index), (ulong)index + 2));
+        Assert.IsFalse(stack.Bridge.IsL2ToL1MessageConsumed(new UInt256(hash)));
+        Mock.Get(stack.Receiver).Verify(r => r.OnCrossChainMessage(
+            It.IsAny<BigInteger?>(), It.IsAny<BigInteger?>(),
+            It.IsAny<BigInteger?>(), It.IsAny<byte[]?>()), Times.Never);
+
+        var pending = Deploy();
+        var pendingMessage = MessageBytes(ChainA, 0, 3, ReceiverHash, [0x33]);
+        var pendingLeaves = SettleMessageBatch(pending, ChainA, [pendingMessage], finalize: false);
+        // Publishing a root without finalizing its RollupHub commitment must not authorize a call.
+        pending.Bridge.PublishMessageRoots(
+            ChainA, 1, new UInt256(TreeRoot(pendingLeaves)), UInt256.Zero);
+        Assert.ThrowsExactly<TestException>(() => pending.Bridge.FinalizeL2ToL1Message(
+            ChainA, 1, pendingMessage, new List<object>(), 0));
+        Assert.IsFalse(pending.Bridge.IsL2ToL1MessageConsumed(new UInt256(Hash256(pendingMessage))));
+        Mock.Get(pending.Receiver).Verify(r => r.OnCrossChainMessage(
+            It.IsAny<BigInteger?>(), It.IsAny<BigInteger?>(),
+            It.IsAny<BigInteger?>(), It.IsAny<byte[]?>()), Times.Never);
+    }
+
+    [TestMethod]
+    public void FinalizeL2ToL1Message_RejectsChainConfusionAndNonCallTypes()
+    {
+        var stack = Deploy();
+        var message = MessageBytes(ChainA, 0, 9, ReceiverHash, [0x44]);
+        SettleMessageBatch(stack, ChainA, [message]);
+        var wrongTarget = MessageBytes(ChainA, ChainA, 9, ReceiverHash, [0x44]);
+        var withdrawal = MessageBytes(ChainA, 0, 9, ReceiverHash, [0x44], messageType: 1);
+        var unknownType = MessageBytes(ChainA, 0, 9, ReceiverHash, [0x44], messageType: 0xFF);
+
+        Assert.ThrowsExactly<TestException>(() => stack.Bridge.FinalizeL2ToL1Message(
+            ChainB, 1, message, new List<object>(), 0));
+        Assert.ThrowsExactly<TestException>(() => stack.Bridge.FinalizeL2ToL1Message(
+            ChainA, 1, wrongTarget, new List<object>(), 0));
+        Assert.ThrowsExactly<TestException>(() => stack.Bridge.FinalizeL2ToL1Message(
+            ChainA, 1, withdrawal, new List<object>(), 0));
+        Assert.ThrowsExactly<TestException>(() => stack.Bridge.FinalizeL2ToL1Message(
+            ChainA, 1, unknownType, new List<object>(), 0));
+        Assert.IsFalse(stack.Bridge.IsL2ToL1MessageConsumed(new UInt256(Hash256(message))));
+        Mock.Get(stack.Receiver).Verify(r => r.OnCrossChainMessage(
+            It.IsAny<BigInteger?>(), It.IsAny<BigInteger?>(),
+            It.IsAny<BigInteger?>(), It.IsAny<byte[]?>()), Times.Never);
+    }
+
+    [TestMethod]
+    public void FinalizeL2ToL1Message_RejectsMalformedLengthsAndTrailingBytes()
+    {
+        var stack = Deploy();
+        var message = MessageBytes(ChainA, 0, 11, ReceiverHash, [0x51, 0x52]);
+        SettleMessageBatch(stack, ChainA, [message]);
+        var trailing = message.Concat(new byte[] { 0x00 }).ToArray();
+        var wrongLength = (byte[])message.Clone();
+        BinaryPrimitives.WriteUInt32LittleEndian(wrongLength.AsSpan(57, 4), 3);
+        var negativeLength = (byte[])message.Clone();
+        BinaryPrimitives.WriteUInt32LittleEndian(negativeLength.AsSpan(57, 4), uint.MaxValue);
+
+        foreach (var malformed in new[] { message[..60], trailing, wrongLength, negativeLength })
+        {
+            Assert.ThrowsExactly<TestException>(() => stack.Bridge.FinalizeL2ToL1Message(
+                ChainA, 1, malformed, new List<object>(), 0));
+        }
+        var hash = new UInt256(Hash256(message));
+        Assert.IsFalse(stack.Bridge.IsL2ToL1MessageConsumed(hash));
+        stack.Bridge.FinalizeL2ToL1Message(ChainA, 1, message, new List<object>(), 0);
+        Assert.IsTrue(stack.Bridge.IsL2ToL1MessageConsumed(hash));
+    }
+
+    [TestMethod]
+    public void FinalizeL2ToL1Message_ReceiverFault_RollsBackConsumedFlag()
+    {
+        var stack = Deploy(receiverFaults: true);
+        var message = MessageBytes(ChainA, 0, 12, ReceiverHash, [0x61]);
+        SettleMessageBatch(stack, ChainA, [message]);
+        var hash = new UInt256(Hash256(message));
+
+        Assert.ThrowsExactly<TestException>(() => stack.Bridge.FinalizeL2ToL1Message(
+            ChainA, 1, message, new List<object>(), 0));
+        Assert.IsFalse(stack.Bridge.IsL2ToL1MessageConsumed(hash),
+            "a receiver fault must atomically roll back replay protection");
     }
 
     [TestMethod]

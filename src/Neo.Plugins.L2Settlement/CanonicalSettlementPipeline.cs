@@ -323,23 +323,7 @@ public sealed partial class CanonicalSettlementPipeline : IDisposable
         await ValidateDaReceiptAsync(
             receipt, expectedDaCommitment, cancellationToken).ConfigureAwait(false);
 
-        var publicInputs = BuildPublicInputs(batch, execution.ExecutionResult, receipt.Commitment);
-        var artifact = ProofWitnessArtifactV1.Create(
-            _profile.ProofType,
-            _profile.ProofSystem,
-            _profile.VerificationKeyId,
-            execution.ExecutionSemanticId,
-            execution.WitnessAuthenticated,
-            batch.ChainId,
-            batch.BatchNumber,
-            batch.FirstBlock,
-            batch.LastBlock,
-            payload,
-            execution.StateWitness,
-            execution.ExecutionResult,
-            execution.Effects,
-            receipt,
-            publicInputs);
+        var artifact = CreateCanonicalArtifact(batch, execution, receipt);
         ValidateCommittedArtifact(artifact);
         var artifactBytes = ProofWitnessArtifactSerializer.Encode(artifact);
         if (artifactBytes.Length == 0)
@@ -438,6 +422,11 @@ public sealed partial class CanonicalSettlementPipeline : IDisposable
                             processed++;
                             break;
                         }
+                        if (status != BatchStatus.Unknown)
+                        {
+                            await ValidateRecordedBatchCommitmentAsync(
+                                artifact, status.Value, cancellationToken).ConfigureAwait(false);
+                        }
                         if (status == BatchStatus.Unknown)
                         {
                             if (manifest.SettlementObserved)
@@ -461,6 +450,8 @@ public sealed partial class CanonicalSettlementPipeline : IDisposable
                                 cancellationToken).ConfigureAwait(false);
                             if (status == BatchStatus.Finalized)
                             {
+                                await ValidateRecordedBatchCommitmentAsync(
+                                    artifact, status.Value, cancellationToken).ConfigureAwait(false);
                                 await _store.MarkSettlementFinalizedAsync(
                                     artifact.ContentHash, cancellationToken).ConfigureAwait(false);
                             }
@@ -855,6 +846,11 @@ public sealed partial class CanonicalSettlementPipeline : IDisposable
                     .ConfigureAwait(false);
                 return;
             }
+            if (status != BatchStatus.Unknown)
+            {
+                await ValidateRecordedBatchCommitmentAsync(
+                    artifact, status, cancellationToken).ConfigureAwait(false);
+            }
             if (manifest is null)
             {
                 if (status != BatchStatus.Unknown)
@@ -951,7 +947,8 @@ public sealed partial class CanonicalSettlementPipeline : IDisposable
 
     private async ValueTask ValidateBatchContinuityAsync(
         SealedBatch batch,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        bool validateL1GenesisAnchor = true)
     {
         if (batch.BatchNumber == 0)
             throw new InvalidDataException(
@@ -963,12 +960,15 @@ public sealed partial class CanonicalSettlementPipeline : IDisposable
             if (!batch.PreStateRoot.Equals(initialStateRoot))
                 throw new InvalidDataException(
                     "batch 1 pre-state root differs from the authenticated genesis state root");
-            var l1CanonicalRoot = await _client.GetCanonicalStateRootAsync(
-                batch.ChainId, cancellationToken).ConfigureAwait(false);
-            ArgumentNullException.ThrowIfNull(l1CanonicalRoot);
-            if (!l1CanonicalRoot.Equals(initialStateRoot))
-                throw new InvalidDataException(
-                    "L1 canonical state root differs from the settlement profile genesis root");
+            if (validateL1GenesisAnchor)
+            {
+                var l1CanonicalRoot = await _client.GetCanonicalStateRootAsync(
+                    batch.ChainId, cancellationToken).ConfigureAwait(false);
+                ArgumentNullException.ThrowIfNull(l1CanonicalRoot);
+                if (!l1CanonicalRoot.Equals(initialStateRoot))
+                    throw new InvalidDataException(
+                        "L1 canonical state root differs from the settlement profile genesis root");
+            }
             return;
         }
 

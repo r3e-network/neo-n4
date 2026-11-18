@@ -266,10 +266,13 @@ public class UT_L2SettlementPlugin_Metrics
             });
     }
 
-    private sealed class MetricsSettlementClient : ISettlementClient
+    private sealed class MetricsSettlementClient : ISettlementClient, ISettlementBatchCommitmentClient
     {
         private readonly ConcurrentDictionary<(uint ChainId, ulong BatchNumber), BatchStatus>
             _statuses = new();
+        private readonly ConcurrentDictionary<(uint ChainId, ulong BatchNumber), L2BatchCommitment>
+            _commitments = new();
+        private readonly ConcurrentDictionary<uint, UInt256> _canonicalStateRoots = new();
         private int _inFlight;
         private int _maxConcurrent;
         private int _submitCount;
@@ -293,7 +296,10 @@ public class UT_L2SettlementPlugin_Metrics
                     await Task.Delay(SubmitDelay, cancellationToken);
                 if (ThrowOnSubmit)
                     throw new InvalidOperationException("simulated settlement failure");
+                _commitments[(commitment.ChainId, commitment.BatchNumber)] = commitment;
                 _statuses[(commitment.ChainId, commitment.BatchNumber)] = BatchStatus.Finalized;
+                _canonicalStateRoots[commitment.ChainId] =
+                    new UInt256(commitment.PostStateRoot.GetSpan());
                 return H(checked((byte)(0x80 + commitment.BatchNumber)));
             }
             finally
@@ -305,7 +311,7 @@ public class UT_L2SettlementPlugin_Metrics
         public ValueTask<UInt256> GetCanonicalStateRootAsync(
             uint chainId,
             CancellationToken cancellationToken = default)
-            => ValueTask.FromResult(H(0x11));
+            => ValueTask.FromResult(_canonicalStateRoots.GetValueOrDefault(chainId, H(0x11)));
 
         public ValueTask<BatchStatus> GetBatchStatusAsync(
             uint chainId,
@@ -313,6 +319,14 @@ public class UT_L2SettlementPlugin_Metrics
             CancellationToken cancellationToken = default)
             => ValueTask.FromResult(
                 _statuses.GetValueOrDefault((chainId, batchNumber), BatchStatus.Unknown));
+
+        public ValueTask<L2BatchCommitment> GetBatchCommitmentAsync(
+            uint chainId,
+            ulong batchNumber,
+            CancellationToken cancellationToken = default)
+            => ValueTask.FromResult(_commitments.TryGetValue((chainId, batchNumber), out var commitment)
+                ? commitment
+                : throw new InvalidDataException($"batch {chainId}/{batchNumber} has no commitment"));
 
         private void UpdateMaximum(int value)
         {

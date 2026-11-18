@@ -173,7 +173,7 @@ public class UT_NeoHubDeployReport
                 + "startMetricsHttp?) + InMemoryL2RpcStore (data/rpc/proofs)",
                 stores.GetProperty("optimisticLocalHostComposition").GetString());
             Assert.AreEqual(
-                "ZkLocalHostComposition.Open(chainDir, executorPath, executorSha256, vk, productionDaWriter, signer, "
+                "ZkLocalHostComposition.Open(chainDir, executorPath, executorSha256, vk, productionDaWriter, productionDaReader, signer, "
                 + "startMetricsHttp?) + InMemoryL2RpcStore (data/rpc/proofs)",
                 stores.GetProperty("zkLocalHostComposition").GetString());
             Assert.AreEqual(

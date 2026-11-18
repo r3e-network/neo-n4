@@ -4,6 +4,7 @@ using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 using Neo.Json;
+using Neo.L2.Batch;
 using Neo.L2.Telemetry;
 
 namespace Neo.L2.Settlement.Rpc.UnitTests;
@@ -203,6 +204,87 @@ public class UT_RpcSettlementClient
 
         var status = await settlement.GetBatchStatusAsync(1001, 7);
         Assert.AreEqual(BatchStatus.Finalized, status);
+    }
+
+    private static L2BatchCommitment RpcCommitment(uint chainId, ulong batchNumber) => new()
+    {
+        ChainId = chainId,
+        BatchNumber = batchNumber,
+        FirstBlock = 10,
+        LastBlock = 12,
+        PreStateRoot = UInt256.Zero,
+        PostStateRoot = UInt256.Parse("0x" + new string('a', 64)),
+        TxRoot = UInt256.Zero,
+        ReceiptRoot = UInt256.Zero,
+        WithdrawalRoot = UInt256.Zero,
+        L2ToL1MessageRoot = UInt256.Zero,
+        L2ToL2MessageRoot = UInt256.Zero,
+        DACommitment = UInt256.Zero,
+        PublicInputHash = UInt256.Zero,
+        ProofType = ProofType.Multisig,
+        Proof = new byte[] { 0xAB, 0xCD },
+    };
+
+    private static string ByteStringInvocationResponse(byte[] bytes) =>
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"state\":\"HALT\",\"gasconsumed\":\"100\",\"stack\":[{\"type\":\"ByteString\",\"value\":\"" +
+        Convert.ToBase64String(bytes) + "\"}]}}";
+
+    [TestMethod]
+    public async Task SettlementClient_GetBatchCommitment_DecodesCanonicalBytesAndChecksRequest()
+    {
+        var expected = RpcCommitment(1001, 7);
+        var stub = new StubHandler
+        {
+            ResponseBody = ByteStringInvocationResponse(BatchSerializer.Encode(expected)),
+        };
+        using var http = new HttpClient(stub);
+        var rpc = new JsonRpcClient(FakeEndpoint, http);
+        using var settlement = new RpcSettlementClient(
+            rpc,
+            UInt160.Parse("0x" + new string('1', 40)),
+            (sm, method, bytes, l1h, bch, forced, ct) => new ValueTask<UInt256>(UInt256.Zero));
+
+        var actual = await settlement.GetBatchCommitmentAsync(1001, 7);
+        Assert.AreEqual(expected, actual);
+        StringAssert.Contains(stub.LastRequestBody, "\"method\":\"invokefunction\"");
+        StringAssert.Contains(stub.LastRequestBody, "getBatchCommitment");
+    }
+
+    [TestMethod]
+    public async Task SettlementClient_GetBatchCommitment_RejectsMissingCommitment()
+    {
+        var stub = new StubHandler { ResponseBody = ByteStringInvocationResponse([]) };
+        using var http = new HttpClient(stub);
+        var rpc = new JsonRpcClient(FakeEndpoint, http);
+        using var settlement = new RpcSettlementClient(
+            rpc,
+            UInt160.Parse("0x" + new string('1', 40)),
+            (sm, method, bytes, l1h, bch, forced, ct) => new ValueTask<UInt256>(UInt256.Zero));
+
+        var exception = await Assert.ThrowsExactlyAsync<InvalidDataException>(async () =>
+            await settlement.GetBatchCommitmentAsync(1001, 7));
+        StringAssert.Contains(exception.Message, "1001/7");
+    }
+
+    [TestMethod]
+    public async Task SettlementClient_GetBatchCommitment_RejectsMismatchedIdentity()
+    {
+        var stub = new StubHandler
+        {
+            ResponseBody = ByteStringInvocationResponse(
+                BatchSerializer.Encode(RpcCommitment(2002, 8))),
+        };
+        using var http = new HttpClient(stub);
+        var rpc = new JsonRpcClient(FakeEndpoint, http);
+        using var settlement = new RpcSettlementClient(
+            rpc,
+            UInt160.Parse("0x" + new string('1', 40)),
+            (sm, method, bytes, l1h, bch, forced, ct) => new ValueTask<UInt256>(UInt256.Zero));
+
+        var exception = await Assert.ThrowsExactlyAsync<InvalidDataException>(async () =>
+            await settlement.GetBatchCommitmentAsync(1001, 7));
+        StringAssert.Contains(exception.Message, "2002/8");
+        StringAssert.Contains(exception.Message, "1001/7");
     }
 
     [TestMethod]

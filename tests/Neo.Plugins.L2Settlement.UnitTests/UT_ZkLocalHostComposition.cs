@@ -55,6 +55,7 @@ public sealed class UT_ZkLocalHostComposition
                 sha,
                 vk,
                 da,
+                new StubProductionDaReader(),
                 new StubSigner(Account(0x44)),
                 rpcHttpClient: http);
 
@@ -543,6 +544,7 @@ public sealed class UT_ZkLocalHostComposition
                 sha,
                 Hash(0x7A),
                 da,
+                new RecordingProductionDaReader(da),
                 new StubSigner(Account(0x44)),
                 rpcHttpClient: http);
 
@@ -632,6 +634,7 @@ public sealed class UT_ZkLocalHostComposition
                 sha,
                 Hash(0x7B),
                 da,
+                new RecordingProductionDaReader(da),
                 new StubSigner(Account(0x44)),
                 rpcHttpClient: http);
 
@@ -694,6 +697,7 @@ public sealed class UT_ZkLocalHostComposition
                 sha,
                 Hash(0x7C),
                 da,
+                new RecordingProductionDaReader(da),
                 new StubSigner(Account(0x44)),
                 rpcHttpClient: http,
                 startMetricsHttp: true,
@@ -810,6 +814,7 @@ public sealed class UT_ZkLocalHostComposition
                     sha,
                     Hash(0x55),
                     da,
+                    new StubProductionDaReader(),
                     new StubSigner(Account(0x55))));
             StringAssert.Contains(ex.Message, "Zk");
             StringAssert.Contains(ex.Message, "Optimistic");
@@ -878,6 +883,7 @@ public sealed class UT_ZkLocalHostComposition
                     sha,
                     Hash(0x55),
                     da,
+                    new StubProductionDaReader(),
                     new StubSigner(Account(0x55))));
             StringAssert.Contains(ex.Message, "Zk");
             StringAssert.Contains(ex.Message, "Multisig");
@@ -940,6 +946,7 @@ public sealed class UT_ZkLocalHostComposition
                     sha,
                     Hash(0x66),
                     da,
+                    new StubProductionDaReader(),
                     new StubSigner(Account(0x66))));
             StringAssert.Contains(ex.Message, "bootstrap-genesis");
         }
@@ -1089,6 +1096,17 @@ public sealed class UT_ZkLocalHostComposition
         public ValueTask<Witness> SignAsync(
             Transaction tx, uint network, CancellationToken cancellationToken = default)
             => throw new NotSupportedException("stub signer does not sign");
+    }
+
+    private sealed class StubProductionDaReader : IProductionDAReader
+    {
+        public DAMode Mode => DAMode.L1;
+        public DAReceiptKind ReceiptKind => DAReceiptKind.L1Transaction;
+
+        public ValueTask<ReadOnlyMemory<byte>?> ReadAsync(
+            DAReceipt receipt,
+            CancellationToken cancellationToken = default)
+            => ValueTask.FromResult<ReadOnlyMemory<byte>?>(null);
     }
 
     /// <summary>Marker stub satisfying Zk profile RequireProductionDA without funded backends.</summary>

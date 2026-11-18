@@ -39,6 +39,7 @@ public sealed class ZkLocalHostComposition : LocalHostCompositionBase
         Sp1SettlementExecutionStack stack,
         L2ProverPlugin prover,
         IProductionDAWriter daWriter,
+        IProductionDAReader daReader,
         RpcForcedInclusionSource forcedInclusion,
         L2BridgePlugin bridge,
         L2MetricsPlugin metrics,
@@ -58,6 +59,7 @@ public sealed class ZkLocalHostComposition : LocalHostCompositionBase
         State = state;
         Stack = stack;
         DaWriter = daWriter;
+        DaReader = daReader;
     }
 
     /// <summary>
@@ -71,6 +73,18 @@ public sealed class ZkLocalHostComposition : LocalHostCompositionBase
 
     /// <summary>Host-supplied production DA writer (not disposed by this composition).</summary>
     public IProductionDAWriter DaWriter { get; }
+
+    /// <summary>Independently operated production DA reader (not disposed by this composition).</summary>
+    public IProductionDAReader DaReader { get; }
+
+    /// <summary>
+    /// Recover one batch from the bound production DA reader and replay it into the immutable
+    /// artifact/state pipeline. This does not enable the local-DA SoftSeal read surface.
+    /// </summary>
+    public ValueTask<UInt256> RecoverFromDaAsync(
+        DAReceipt receipt,
+        CancellationToken cancellationToken = default)
+        => Settlement.RecoverFromDaAsync(receipt, DaReader, cancellationToken);
 
     /// <inheritdoc />
     public override bool SupportsLocalDaReader => false;
@@ -89,6 +103,9 @@ public sealed class ZkLocalHostComposition : LocalHostCompositionBase
     /// <param name="daWriter">
     /// Production DA writer (<see cref="IProductionDAWriter"/> — L1 / NeoFS). Validity public DA
     /// credentials remain funded; tests inject stubs that implement the production marker.
+    /// </param>
+    /// <param name="daReader">
+    /// Independently operated <see cref="IProductionDAReader"/> for recovery and receipt verification.
     /// </param>
     /// <param name="signer">L1 settlement transaction signer.</param>
     /// <param name="rpcHttpClient">Optional HTTP client for L1 JSON-RPC (tests inject mocks).</param>
@@ -110,6 +127,7 @@ public sealed class ZkLocalHostComposition : LocalHostCompositionBase
         ReadOnlyMemory<byte> executorSha256,
         UInt256 verificationKeyId,
         IProductionDAWriter daWriter,
+        IProductionDAReader daReader,
         INeoTransactionSigner signer,
         HttpClient? rpcHttpClient = null,
         TimeSpan? executionTimeout = null,
@@ -123,7 +141,12 @@ public sealed class ZkLocalHostComposition : LocalHostCompositionBase
         ArgumentException.ThrowIfNullOrWhiteSpace(executorPath);
         ArgumentNullException.ThrowIfNull(verificationKeyId);
         ArgumentNullException.ThrowIfNull(daWriter);
+        ArgumentNullException.ThrowIfNull(daReader);
         ArgumentNullException.ThrowIfNull(signer);
+        if (ReferenceEquals(daWriter, daReader))
+            throw new ArgumentException("production DA reader must be independent of its writer", nameof(daReader));
+        if (daReader.Mode != daWriter.Mode || daReader.ReceiptKind != daWriter.ReceiptKind)
+            throw new ArgumentException("production DA reader and writer profiles differ", nameof(daReader));
 
         var root = Path.GetFullPath(chainDirectory);
         if (!Directory.Exists(root))
@@ -207,6 +230,7 @@ public sealed class ZkLocalHostComposition : LocalHostCompositionBase
                 stack,
                 prover,
                 daWriter,
+                daReader,
                 forced,
                 bridge,
                 metrics,

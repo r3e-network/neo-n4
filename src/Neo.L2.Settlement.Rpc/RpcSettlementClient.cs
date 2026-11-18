@@ -14,7 +14,7 @@ namespace Neo.L2.Settlement.Rpc;
 /// See doc.md §3.2 (RollupHub / former SettlementManager) and §15.1.
 /// </remarks>
 public sealed class RpcSettlementClient
-    : ISettlementClient, ISettlementTransactionStatusClient, IDisposable
+    : ISettlementClient, ISettlementBatchCommitmentClient, ISettlementTransactionStatusClient, IDisposable
 {
     /// <summary>Delegate for signing+sending a RollupHub settlement transaction.</summary>
     /// <remarks>
@@ -107,6 +107,32 @@ public sealed class RpcSettlementClient
         if (byteValue < 0 || byteValue > 4)
             throw new InvalidOperationException($"unexpected status byte {byteValue}");
         return (BatchStatus)byteValue;
+    }
+
+    /// <inheritdoc />
+    public async ValueTask<L2BatchCommitment> GetBatchCommitmentAsync(
+        uint chainId,
+        ulong batchNumber,
+        CancellationToken cancellationToken = default)
+    {
+        ThrowIfDisposed();
+        var result = await RpcContractReader.InvokeReadAsync(
+            _rpc,
+            _rollupHubHash,
+            "getBatchCommitment",
+            [chainId, batchNumber],
+            cancellationToken).ConfigureAwait(false);
+        var bytes = RpcContractReader.ParseByteArray(result);
+        if (bytes.Length == 0)
+            throw new InvalidDataException($"batch {chainId}/{batchNumber} has no L1 commitment");
+        var commitment = BatchSerializer.Decode(bytes);
+        if (commitment.ChainId != chainId || commitment.BatchNumber != batchNumber)
+        {
+            throw new InvalidDataException(
+                $"L1 commitment identity {commitment.ChainId}/{commitment.BatchNumber} does not match " +
+                $"requested batch {chainId}/{batchNumber}");
+        }
+        return commitment;
     }
 
     /// <inheritdoc />

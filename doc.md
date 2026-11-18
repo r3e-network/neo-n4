@@ -711,6 +711,11 @@ Mode 3: DAC / external DA
   - 必须在 RollupHub 链配置中显示风险等级（原 ChainRegistry 职责已吸收进 lean 表面）
 ```
 
+生产恢复必须显式接入独立运行的 `IProductionDAReader`，不能把 writer 自身或 LocalDA 读面当作独立恢复来源。
+`CanonicalSettlementPipeline.RecoverFromDaAsync(receipt, reader)` 必须核对 reader 与 writer 的 DA mode／receipt kind、receipt 元数据和内容 commitment，严格解码并 round-trip 验证 canonical `ExecutionPayloadV1` 及 chainId；batch 0、非连续前序和 L1 `Reverted` 批次一律 fail closed。L1 状态为 Pending／Challengeable／Finalized 时，还必须通过 `ISettlementBatchCommitmentClient.GetBatchCommitmentAsync` 读取指定批次，逐项核对全部承诺字段（proof bytes 本身除外，但 proof type 必须一致），不得只凭状态或 DA bytes 承认恢复结果。Unknown 批次恢复后进入正常 Reconcile 提交流程，已有本地 artifact 只允许精确匹配，不得覆盖。
+
+这里实现的是单批次 canonical artifact／state 恢复原语，不等于完整历史灾备；funded DA、独立检索和真实网络灾难恢复演练仍是生产验收条件。
+
 Neo N3 本身已有 NeoFS、native oracle、self-sovereign identity、NNS、one-block finality 等生态能力，这些可以作为 Neo L2 网络的差异化基础设施。([NEO Developer Resource][10])
 
 ---
@@ -888,6 +893,13 @@ native transition，逐字节校验 public inputs、execution result 与 effects
 若进程在 artifact 落盘后、状态提交前崩溃，重复 `PersistAsync` 或启动时
 `GetLatestCheckpointAsync` 必须重放最新 artifact；若状态已是其 post-state，则不得再次执行。
 因此任何已推进状态都必须存在可校验的持久恢复记录。
+
+独立 DA 恢复也走同一 artifact-first 边界：`RecoverFromDaAsync` 用已认证的 DA payload 调用真实
+`ApplyBatchWithWitnessAsync`，验证执行结果与 L1 commitment 后，原子提交完整不可变 artifact 并逐字节
+回读，再调用 `EnsureExecutionStateCommittedAsync` 重放同一状态提交。已有 artifact 仅允许与恢复的
+payload、DA receipt 及 L1 承诺精确匹配；任何冲突不得覆盖原记录。恢复已 Finalized 的 batch 1 时仍校验
+本地认证 genesis root，但不得错误要求 L1 当前 canonical root 仍停留在 genesis。Reconcile 和 checkpoint
+也必须先核对已存在批次的 L1 commitment，再标记 observed／finalized。
 
 `PersistAsync` 还必须在执行、DA 发布与 artifact 写入之前验证完整前序：batch 0 保留给
 genesis；batch 1 连接认证 genesis root；batch N 必须已有不可变 batch N-1 artifact，且
@@ -1082,6 +1094,20 @@ user/relayer submits message + Merkle proof
         ↓
 NeoHub executes target L1 call
 ```
+
+实际 L1 入口为 `SharedBridge.FinalizeL2ToL1Message(chainId, batchNumber, encodedMessage, siblings, leafIndex)`。
+`encodedMessage` 必须复用 §10.1 的 61-byte canonical header（source 为非零且等于 chainId、target 为 0、
+receiver 非零、type 为 `MessageType.Call = 2`），payload 不超过通用 1 MiB 上限，声明长度必须与实际长度
+完全一致且不得有 trailing bytes。对完整编码计算 Hash256 作为 message leaf；`siblings` 最多 64 层，
+leafIndex 超出证明深度的高位必须为 0，确保消息和叶位置都被绑定。
+
+SharedBridge 只能调用 `RollupHub.VerifyL2ToL1MessageWithProof`，从指定且已 Finalized 的 batch commitment
+偏移 188 读取 `L2ToL1MessageRoot` 并验证 canonical Merkle proof。`PublishMessageRoots` 写入的缓存、
+未 finalized 的 root 或另一个 batch 的 root 均不得授权投递。证明成功后先写入
+`0x24 + messageHash` consumed 标记，再调用 receiver 的
+`onCrossChainMessage(sourceChainId, nonce, messageType, payload)` 并发出 `L2ToL1Consumed`。
+receiver fault 必须依靠 NeoVM 事务原子性回滚 consumed 标记和 receiver 状态，防止重放或部分投递。
+本地真实 VM 回归不代替签名、出资的目标网络验收。
 
 ## 10.3 L2 -> L2 Message
 

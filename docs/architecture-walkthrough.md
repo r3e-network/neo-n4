@@ -307,7 +307,42 @@ onto one directory or omits a component breaks the suite, not devnet-on-restart.
 [`docs/persistence.md`](./persistence.md) for the operator wiring recipes + per-component
 "what breaks if X is lost" table.
 
-## Walk #6: invariant audit — `ChainAuditor` + 6 checks
+## Walk #6: independent DA artifact recovery
+
+The production ZK host takes a separate `IProductionDAReader` in
+`ZkLocalHostComposition.Open`; it rejects a reader that is the writer itself or has a different
+mode/receipt profile. `RecoverFromDaAsync` passes the operator-supplied receipt and that bound reader
+to `CanonicalSettlementPipeline`, rather than exposing the development LocalDA read surface.
+
+Recovery strictly validates receipt metadata, content commitment, canonical `ExecutionPayloadV1`
+round-trip encoding, chain identity and predecessor continuity before committing anything. It replays
+the configured executor, atomically persists and byte-verifies the complete immutable proof artifact,
+then calls `EnsureExecutionStateCommittedAsync` to repair the artifact/state handoff. Existing
+artifacts are compared, never overwritten. For every batch known to L1, the RPC client's
+`GetBatchCommitmentAsync` decodes RollupHub's stored canonical commitment; recovery, reconciliation
+and checkpointing compare all committed fields except proof bytes (while still binding proof type)
+before advancing local lifecycle markers. Unknown recovered batches become ordinary reconciliation
+candidates. This is a single-batch artifact/state recovery primitive, not a funded-DA or complete
+historical disaster-recovery claim.
+
+## Walk #7: generic L2→L1 message finalization
+
+`SharedBridge.FinalizeL2ToL1Message(chainId, batchNumber, encodedMessage, siblings, leafIndex)` parses
+the same 61-byte-header canonical message produced by `MessageHasher`, requires a non-zero matching
+source L2, target zero and `MessageType.Call`, and exactly binds the declared payload length. It hashes
+the complete message with Hash256 and asks
+`RollupHub.VerifyL2ToL1MessageWithProof` to verify that leaf position against the **named finalized
+batch's** `L2ToL1MessageRoot` (commitment offset 188). The separately published root cache is not an
+authorization source; proof depth is at most 64 and unused high leaf-index bits must be zero.
+
+After proof verification, SharedBridge writes the message-hash replay guard before calling the
+receiver's `onCrossChainMessage(sourceChainId, nonce, messageType, payload)` and emits
+`L2ToL1Consumed`. NeoVM transaction atomicity rolls back the guard and receiver effects if the
+callback faults. Local VM tests cover multi-leaf and empty proofs, wrong proofs/positions, unfinalized
+batches, cache-only authorization, chain/type confusion, malformed encodings, replay and rollback;
+they do not replace signed target-network acceptance.
+
+## Walk #8: invariant audit — `ChainAuditor` + 6 checks
 
 Settlement gives canonical batches; proofs cryptographically bind state transitions; DA
 keeps payloads recoverable. But none of those individually answer the operator's
@@ -349,13 +384,13 @@ specifically by `DAAvailabilityCheck` against a writer that never saw the payloa
 - **§7.1 Sequencer / dBFT** — Committee selection. `contracts/NeoHub.SequencerRegistry/` + `Neo.L2.Sequencer`.
 - **§7.2 Batcher** — Block ↦ batch. `Neo.L2.Batch.BatchBuilder` + `Neo.Plugins.L2Batch.L2BatchPlugin`.
 - **§7.3 StateRootGenerator** — Per-batch roots. `Neo.L2.State.*` + `Neo.L2.Executor.State.KeyedStateStore`; production SP1 capture/atomic transition is `Sp1StateWitnessSource`.
-- **§7.4 DAWriter** — DA layer abstraction. `Neo.L2.Abstractions.IDAWriter` + `Neo.Plugins.L2DA.*`.
+- **§7.4 DAWriter** — DA layer abstraction plus independent canonical artifact recovery. `Neo.L2.Abstractions.IProductionDAReader`, `Neo.Plugins.L2DA.*`, `CanonicalSettlementPipeline.RecoverFromDaAsync`, and `ZkLocalHostComposition`.
 - **§7.5 ProverAdapter** — 3-stage proving. `Neo.L2.Proving.Attestation / Optimistic / RiscVZk`, `Sp1SettlementExecutionStack`, host-native `neo-zkvm-executor`, and `bridge/neo-zkvm-host/` (out-of-process Stage-2).
-- **§8 Proof system** — Proving spec. `src/Neo.L2.Executor/SPEC.md`.
+- **§8 Proof system** — Proving spec and immutable artifact/state recovery. `src/Neo.L2.Executor/SPEC.md` + `CanonicalSettlementPipeline` + `RpcSettlementClient.GetBatchCommitmentAsync`.
 - **§9 Token / GAS model** — Bridged asset accounting. `Neo.L2.Bridge.AssetRegistry` + Neo Core native `L2BridgeContract`.
-- **§10 Neo Connect** — Cross-chain messaging. `Neo.L2.Messaging.*` + Neo Core native `L2MessageContract`.
-- **§11 Bridge** — SharedBridge design. `contracts/NeoHub.SharedBridge/` + `Neo.L2.Bridge.*`.
-- **§12 Data Availability** — DA tiers. `Neo.L2.DAMode` + `Neo.Plugins.L2DA.*` (incl. `NeoFsLikeDAWriter`).
+- **§10 Neo Connect** — Cross-chain messaging, including finalized L2→L1 inclusion verification. `Neo.L2.Messaging.*`, Neo Core native `L2MessageContract`, `RollupHub.VerifyL2ToL1MessageWithProof`, and `SharedBridge.FinalizeL2ToL1Message`.
+- **§11 Bridge** — SharedBridge design and replay-protected L1 receiver delivery. `contracts/NeoHub.SharedBridge/` + `Neo.L2.Bridge.*`.
+- **§12 Data Availability** — DA tiers and fail-closed production retrieval. `Neo.L2.DAMode`, `Neo.Plugins.L2DA.*`, and the independent-reader settlement recovery path.
 - **§13 L2 native contracts** — On-L2 system contracts. `external/neo/src/Neo/SmartContract/Native/L2NativeContracts.cs` (10 native contracts).
 - **§14.1 L2 RPC** — RPC method surface. `Neo.Plugins.L2Rpc.L2RpcMethods` (10 methods incl. `getsecuritylabel`).
 - **§14.2 neo-stack CLI** — Launch framework. `tools/Neo.Stack.Cli/`.

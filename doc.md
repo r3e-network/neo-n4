@@ -1101,6 +1101,15 @@ receiver 非零、type 为 `MessageType.Call = 2`），payload 不超过通用 1
 完全一致且不得有 trailing bytes。对完整编码计算 Hash256 作为 message leaf；`siblings` 最多 64 层，
 leafIndex 超出证明深度的高位必须为 0，确保消息和叶位置都被绑定。
 
+L2 宿主必须在 batch 于 L1 确认为 Finalized 后，从 durable canonical artifact 的 `NEO4EFX1`
+完整 effects 恢复消息叶：严格解码全部交易事件，重新绑定交易、receipt、gas、withdrawal 及两类
+outbound-message roots，再复用 `MessageHasher` 与 `MerkleProofSerializer` 生成规范 Merkle proof。
+证明经幂等 `IFinalizedMessageProofSink` 供应给 MessageRouter 与 `getl2messageproof` 的持久化存储；
+相同消息与证明字节可重复发布，冲突替换必须失败且不得覆盖原值。Pending／Challengeable 不得发布。
+供应发生在 proof-artifact acknowledgement 之前；失败、进程重启、checkpoint lifecycle refresh 以及
+DA recovery 均必须从同一 immutable artifact 重试补发。该流程只提供本地 relayer 材料，不执行签名、
+出资或目的链投递，也不改变 DA payload、public inputs、proof wire、guest 或 ELF／VK pin。
+
 SharedBridge 只能调用 `RollupHub.VerifyL2ToL1MessageWithProof`，从指定且已 Finalized 的 batch commitment
 偏移 188 读取 `L2ToL1MessageRoot` 并验证 canonical Merkle proof。`PublishMessageRoots` 写入的缓存、
 未 finalized 的 root 或另一个 batch 的 root 均不得授权投递。证明成功后先写入

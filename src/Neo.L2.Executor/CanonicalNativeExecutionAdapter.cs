@@ -266,14 +266,25 @@ public static class CanonicalNativeEffectsAdapter
         uint chainId,
         CanonicalExecutionEffects effects)
     {
-        if (chainId == 0) throw new ArgumentOutOfRangeException(nameof(chainId));
         ArgumentNullException.ThrowIfNull(effects);
+        return Derive(chainId, effects.Events);
+    }
+
+    /// <summary>Decode canonical events recovered from a durable <c>NEO4EFX1</c> artifact.</summary>
+    public static (
+        IReadOnlyList<WithdrawalRequest> Withdrawals,
+        IReadOnlyList<CrossChainMessage> Messages) Derive(
+        uint chainId,
+        IReadOnlyList<CanonicalExecutionEvent> events)
+    {
+        if (chainId == 0) throw new ArgumentOutOfRangeException(nameof(chainId));
+        ArgumentNullException.ThrowIfNull(events);
         var withdrawals = new List<WithdrawalRequest>();
         var messages = new List<CrossChainMessage>();
         var withdrawalNonces = new HashSet<(UInt160 Sender, ulong Nonce)>();
         var messageNonces = new HashSet<(UInt160 Sender, ulong Nonce)>();
 
-        foreach (var executionEvent in effects.Events)
+        foreach (var executionEvent in events)
         {
             if (executionEvent.ScriptHash == NativeContract.L2Bridge.Hash
                 && executionEvent.EventName == "WithdrawalEmitted")

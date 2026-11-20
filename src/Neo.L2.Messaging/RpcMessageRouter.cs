@@ -31,7 +31,7 @@ namespace Neo.L2.Messaging;
 /// from a caller-supplied <see cref="IL2KeyValueStore"/>.
 /// </para>
 /// </remarks>
-public sealed class RpcMessageRouter : IMessageRouter, IDisposable
+public sealed class RpcMessageRouter : IMessageRouter, IFinalizedMessageProofSink, IDisposable
 {
     private readonly JsonRpcClient _rpc;
     private readonly UInt160 _routerHash;
@@ -47,6 +47,7 @@ public sealed class RpcMessageRouter : IMessageRouter, IDisposable
     private readonly ConcurrentDictionary<ulong, UInt256> _consumedInbound = new();
     private readonly Lock _reservationGate = new();
     private readonly Lock _cacheGate = new();
+    private readonly Lock _proofGate = new();
     private List<CrossChainMessage>? _cachedInbound;
     private DateTime _cacheUntilUtc = DateTime.MinValue;
     private bool _disposed;
@@ -215,6 +216,32 @@ public sealed class RpcMessageRouter : IMessageRouter, IDisposable
             _cachedInbound = null;
             _cacheUntilUtc = DateTime.MinValue;
         }
+    }
+
+    /// <inheritdoc />
+    public ValueTask PublishAsync(
+        FinalizedMessageProof proof,
+        CancellationToken cancellationToken = default)
+    {
+        ThrowIfDisposed();
+        cancellationToken.ThrowIfCancellationRequested();
+        ArgumentNullException.ThrowIfNull(proof);
+        proof.Validate(_chainId);
+        lock (_proofGate)
+        {
+            var key = proof.Message.MessageHash.GetSpan();
+            var existing = _finalized.Get(key);
+            if (existing is null)
+            {
+                _finalized.Put(key, proof.Proof.Span);
+            }
+            else if (!existing.AsSpan().SequenceEqual(proof.Proof.Span))
+            {
+                throw new InvalidDataException(
+                    "Finalized message proof conflicts with the immutable stored proof");
+            }
+        }
+        return ValueTask.CompletedTask;
     }
 
     /// <summary>Record a finalized message proof for later RPC retrieval.</summary>

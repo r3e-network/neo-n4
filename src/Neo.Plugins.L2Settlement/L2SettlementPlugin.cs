@@ -217,7 +217,8 @@ public sealed class L2SettlementPlugin : Plugin, ISealedBatchSink
         Func<uint>? l1FinalizedHeight = null,
         Func<UInt256>? sequencerCommitteeHash = null,
         int? maxAutomaticRetries = null,
-        ISettlementWindowFinalizer? settlementWindowFinalizer = null)
+        ISettlementWindowFinalizer? settlementWindowFinalizer = null,
+        IFinalizedMessageProofSink? finalizedMessageProofSink = null)
     {
         ArgumentNullException.ThrowIfNull(batchPlugin);
         ArgumentNullException.ThrowIfNull(executor);
@@ -250,6 +251,19 @@ public sealed class L2SettlementPlugin : Plugin, ISealedBatchSink
             throw new InvalidOperationException(
                 "L1 message inbox wiring requires l1FinalizedHeight and sequencerCommitteeHash providers");
 
+        var finalizedMessageProofSinks = new List<IFinalizedMessageProofSink>();
+        if (profile.ProofType == ProofType.Zk)
+        {
+            if (messageRouter is IFinalizedMessageProofSink routerSink)
+                finalizedMessageProofSinks.Add(routerSink);
+            if (finalizedMessageProofSink is not null
+                && !finalizedMessageProofSinks.Any(
+                    sink => ReferenceEquals(sink, finalizedMessageProofSink)))
+            {
+                finalizedMessageProofSinks.Add(finalizedMessageProofSink);
+            }
+        }
+
         var pipeline = new CanonicalSettlementPipeline(
             executor,
             daWriter,
@@ -260,7 +274,8 @@ public sealed class L2SettlementPlugin : Plugin, ISealedBatchSink
             _metrics,
             forcedInclusionFinalizer,
             maxAutomaticRetries ?? 3,
-            settlementWindowFinalizer);
+            settlementWindowFinalizer,
+            finalizedMessageProofSinks);
         _pipeline = pipeline;
         try
         {
@@ -334,7 +349,8 @@ public sealed class L2SettlementPlugin : Plugin, ISealedBatchSink
         uint? messageRouterFinalityDepth = null,
         int messageRouterMaximumBlocksPerScan = 256,
         IEnumerable<ulong>? knownInboundMessageNonces = null,
-        IL2KeyValueStore? messageRouterFinalizedProofStore = null)
+        IL2KeyValueStore? messageRouterFinalizedProofStore = null,
+        IFinalizedMessageProofSink? finalizedMessageProofSink = null)
     {
         ArgumentNullException.ThrowIfNull(batchPlugin);
         ArgumentNullException.ThrowIfNull(executor);
@@ -435,7 +451,8 @@ public sealed class L2SettlementPlugin : Plugin, ISealedBatchSink
                 effectiveL1FinalizedHeight,
                 sequencerCommitteeHash,
                 maxAutomaticRetries,
-                composition.SettlementWindowFinalizer);
+                composition.SettlementWindowFinalizer,
+                finalizedMessageProofSink);
             _productionComposition = composition;
             return composition.ForcedInclusionSource;
         }
@@ -473,7 +490,8 @@ public sealed class L2SettlementPlugin : Plugin, ISealedBatchSink
         ISharedBridgeDepositSource? depositSource = null,
         IMessageRouter? messageRouter = null,
         Func<uint>? l1FinalizedHeight = null,
-        int? maxAutomaticRetries = null)
+        int? maxAutomaticRetries = null,
+        IFinalizedMessageProofSink? finalizedMessageProofSink = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(chainDirectory);
         ArgumentNullException.ThrowIfNull(layout);
@@ -503,7 +521,8 @@ public sealed class L2SettlementPlugin : Plugin, ISealedBatchSink
             sequencerCommitteeHash: sequencerCommitteeHash,
             sharedBridgeDepositEventStore: layout.SharedBridgeDeposits,
             messageRouterEventStore: layout.MessageRouterEvents,
-            maxAutomaticRetries: maxAutomaticRetries);
+            maxAutomaticRetries: maxAutomaticRetries,
+            finalizedMessageProofSink: finalizedMessageProofSink);
     }
 
     internal L2SettlementProductionComposition? ProductionComposition =>

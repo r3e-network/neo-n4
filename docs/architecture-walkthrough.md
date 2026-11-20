@@ -327,6 +327,17 @@ historical disaster-recovery claim.
 
 ## Walk #7: generic L2→L1 message finalization
 
+The host now closes the local proof-supply side as well as the on-chain verification side. Once L1
+reports a batch Finalized, `CanonicalSettlementPipeline` decodes the immutable artifact's complete
+`NEO4EFX1` effects through `CanonicalBatchEffectsSerializer`, rebinds transaction/receipt/gas,
+withdrawal and both outbound-message commitments, and uses `FinalizedMessageProofGenerator` to recover
+message leaves and canonical Merkle proofs. `IFinalizedMessageProofSink` supplies them idempotently to
+the MessageRouter and the durable RPC proof store; identical bytes are safe to retry and a conflicting
+proof cannot overwrite the stored value. Publication precedes prover-artifact acknowledgement and is
+replayed by ordinary reconciliation, restart, checkpoint lifecycle refresh, and new/existing-artifact
+DA recovery. Pending batches supply nothing. This is local relayer material only—not signing, funding,
+or destination-chain delivery—and it changes no DA, public-input, proof, guest, ELF, or VK format.
+
 `SharedBridge.FinalizeL2ToL1Message(chainId, batchNumber, encodedMessage, siblings, leafIndex)` parses
 the same 61-byte-header canonical message produced by `MessageHasher`, requires a non-zero matching
 source L2, target zero and `MessageType.Call`, and exactly binds the declared payload length. It hashes

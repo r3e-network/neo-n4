@@ -213,7 +213,8 @@ public sealed class ZkLocalHostComposition : LocalHostCompositionBase
                     ?? throw new InvalidOperationException("Zk prover Wire did not install IL2Prover"),
                 signer,
                 profile: stack.Profile,
-                rpcHttpClient: rpcHttpClient);
+                rpcHttpClient: rpcHttpClient,
+                finalizedMessageProofSink: rpcStore);
 
             bridge = L2BridgePlugin.CreateFromChainDirectory(root);
             bridge.WithMetrics(metrics.Metrics);

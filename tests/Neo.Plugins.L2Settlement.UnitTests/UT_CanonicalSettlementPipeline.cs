@@ -1411,14 +1411,16 @@ public sealed partial class UT_CanonicalSettlementPipeline
         IDAWriter writer,
         IL2Prover prover,
         ISettlementClient client,
-        IForcedInclusionFinalizationClient? forcedInclusionFinalizer = null) => new(
+        IForcedInclusionFinalizationClient? forcedInclusionFinalizer = null,
+        IEnumerable<Neo.L2.Messaging.IFinalizedMessageProofSink>? finalizedMessageProofSinks = null) => new(
             executor,
             writer,
             store,
             prover,
             client,
             ZkProfile(),
-            forcedInclusionFinalizer: forcedInclusionFinalizer);
+            forcedInclusionFinalizer: forcedInclusionFinalizer,
+            finalizedMessageProofSinks: finalizedMessageProofSinks);
 
     private static ProofWitnessPipelineProfile ZkProfile() =>
         ProofWitnessPipelineProfile.Zk(
@@ -1589,6 +1591,7 @@ public sealed partial class UT_CanonicalSettlementPipeline
         public int ApplyCount { get; private set; }
         public int RollbackCount { get; private set; }
         public bool FailNextRollback { get; set; }
+        public Func<SealedBatch, ProofWitnessExecutionResult>? ExecutionFactory { get; init; }
 
         public TestExecutor(
             UInt256 semantic,
@@ -1630,6 +1633,8 @@ public sealed partial class UT_CanonicalSettlementPipeline
         {
             cancellationToken.ThrowIfCancellationRequested();
             ApplyCount++;
+            if (ExecutionFactory is not null)
+                return ValueTask.FromResult(ExecutionFactory(batch));
             var txHashes = new UInt256[batch.Transactions.Count];
             var receiptHashes = new UInt256[batch.Transactions.Count];
             long gasConsumed = 0;

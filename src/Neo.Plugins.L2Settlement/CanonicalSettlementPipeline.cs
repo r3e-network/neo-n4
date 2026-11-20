@@ -2,6 +2,7 @@ using Neo.Cryptography;
 using Neo.L2;
 using Neo.L2.Batch;
 using Neo.L2.Executor.ProofWitness;
+using Neo.L2.Messaging;
 using Neo.L2.Persistence;
 using Neo.L2.Proving.RiscVZk;
 using Neo.L2.State;
@@ -194,6 +195,7 @@ public sealed partial class CanonicalSettlementPipeline : IDisposable
     private readonly ISettlementClient _client;
     private readonly IForcedInclusionFinalizationClient? _forcedInclusionFinalizer;
     private readonly ISettlementWindowFinalizer? _settlementWindowFinalizer;
+    private readonly IReadOnlyList<IFinalizedMessageProofSink> _finalizedMessageProofSinks;
     private readonly ProofWitnessPipelineProfile _profile;
     private readonly int _maxAutomaticRetries;
     private readonly SemaphoreSlim _reconcileGate = new(1, 1);
@@ -211,7 +213,8 @@ public sealed partial class CanonicalSettlementPipeline : IDisposable
         IL2Metrics? metrics = null,
         IForcedInclusionFinalizationClient? forcedInclusionFinalizer = null,
         int maxAutomaticRetries = DefaultMaxAutomaticRetries,
-        ISettlementWindowFinalizer? settlementWindowFinalizer = null)
+        ISettlementWindowFinalizer? settlementWindowFinalizer = null,
+        IEnumerable<IFinalizedMessageProofSink>? finalizedMessageProofSinks = null)
     {
         ArgumentNullException.ThrowIfNull(executor);
         ArgumentNullException.ThrowIfNull(daWriter);
@@ -241,6 +244,9 @@ public sealed partial class CanonicalSettlementPipeline : IDisposable
         _client = client;
         _forcedInclusionFinalizer = forcedInclusionFinalizer;
         _settlementWindowFinalizer = settlementWindowFinalizer;
+        _finalizedMessageProofSinks = finalizedMessageProofSinks?.ToArray() ?? [];
+        if (_finalizedMessageProofSinks.Any(static sink => sink is null))
+            throw new ArgumentException("finalized message proof sinks must not contain null", nameof(finalizedMessageProofSinks));
         _profile = profile;
         _maxAutomaticRetries = maxAutomaticRetries;
         _metrics = metrics ?? NoOpMetrics.Instance;
@@ -402,6 +408,8 @@ public sealed partial class CanonicalSettlementPipeline : IDisposable
                         hasForcedNonces && !manifest.ForcedInclusionFinalized;
                     if (!needsSettlement && !needsForcedFinalization)
                     {
+                        await PublishFinalizedMessageProofsAsync(
+                            artifact, cancellationToken).ConfigureAwait(false);
                         await AcknowledgeProofArtifactsAsync(
                             artifact, cancellationToken).ConfigureAwait(false);
                         await ClearRecoveryAsync(artifact, cancellationToken).ConfigureAwait(false);
@@ -506,8 +514,12 @@ public sealed partial class CanonicalSettlementPipeline : IDisposable
                     }
 
                     if (manifest.SettlementFinalized)
+                    {
+                        await PublishFinalizedMessageProofsAsync(
+                            artifact, cancellationToken).ConfigureAwait(false);
                         await AcknowledgeProofArtifactsAsync(
                             artifact, cancellationToken).ConfigureAwait(false);
+                    }
                     await ClearRecoveryAsync(artifact, cancellationToken).ConfigureAwait(false);
                     processed++;
                     if (processed >= maximumBatches) break;
@@ -868,6 +880,8 @@ public sealed partial class CanonicalSettlementPipeline : IDisposable
                             "L1 settlement finality is not a contiguous batch prefix");
                     await _store.MarkSettlementFinalizedAsync(
                         artifact.ContentHash, cancellationToken).ConfigureAwait(false);
+                    await PublishFinalizedMessageProofsAsync(
+                        artifact, cancellationToken).ConfigureAwait(false);
                     expectedCanonicalRoot = artifact.ExecutionResult.PostStateRoot;
                     break;
                 case BatchStatus.Pending:
@@ -990,6 +1004,21 @@ public sealed partial class CanonicalSettlementPipeline : IDisposable
         if (!batch.PreStateRoot.Equals(predecessor.ExecutionResult.PostStateRoot))
             throw new InvalidDataException(
                 "batch pre-state root does not match the predecessor post-state root");
+    }
+
+    private async ValueTask PublishFinalizedMessageProofsAsync(
+        ProofWitnessArtifactV1 artifact,
+        CancellationToken cancellationToken)
+    {
+        if (_finalizedMessageProofSinks.Count == 0) return;
+        var proofs = FinalizedMessageProofGenerator.Generate(artifact);
+        foreach (var proof in proofs)
+        {
+            foreach (var sink in _finalizedMessageProofSinks)
+            {
+                await sink.PublishAsync(proof, cancellationToken).ConfigureAwait(false);
+            }
+        }
     }
 
     private ValueTask AcknowledgeProofArtifactsAsync(

@@ -1,6 +1,7 @@
 using System.Collections.Concurrent;
 using System.Text.Json;
 using Neo.L2;
+using Neo.L2.Messaging;
 using Neo.L2.Persistence;
 
 namespace Neo.Plugins.L2Rpc;
@@ -12,7 +13,7 @@ namespace Neo.Plugins.L2Rpc;
 /// <see cref="RocksDbKeyValueStore"/> so finalized inclusion proofs survive node
 /// restarts and remain queryable indefinitely.
 /// </summary>
-public sealed class InMemoryL2RpcStore : IL2RpcStore, IDisposable
+public sealed class InMemoryL2RpcStore : IL2RpcStore, IFinalizedMessageProofSink, IDisposable
 {
     private readonly ConcurrentDictionary<ulong, L2BatchCommitment> _batches = new();
     private readonly ConcurrentDictionary<ulong, BatchStatus> _statuses = new();
@@ -26,6 +27,7 @@ public sealed class InMemoryL2RpcStore : IL2RpcStore, IDisposable
     private readonly ConcurrentDictionary<UInt160, UInt160> _l1ByL2 = new();
     private readonly ConcurrentDictionary<UInt160, UInt160> _l2ByL1 = new();
     private readonly Lock _latestGate = new();
+    private readonly Lock _proofGate = new();
     private UInt256 _latestStateRoot = UInt256.Zero;
     private long _latestFinalizedBatch = -1;
     private bool _disposed;
@@ -242,6 +244,32 @@ public sealed class InMemoryL2RpcStore : IL2RpcStore, IDisposable
         // IL2KeyValueStore.Put copies internally — the iter-167 defensive-copy
         // contract is now enforced uniformly across InMemory + RocksDB backends.
         _proofs.Put(BuildKey(WithdrawalProofPrefix, leafHash), proofBytes);
+    }
+
+    /// <inheritdoc />
+    public ValueTask PublishAsync(
+        FinalizedMessageProof proof,
+        CancellationToken cancellationToken = default)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        cancellationToken.ThrowIfCancellationRequested();
+        ArgumentNullException.ThrowIfNull(proof);
+        proof.Validate(ChainId);
+        lock (_proofGate)
+        {
+            var key = BuildKey(MessageProofPrefix, proof.Message.MessageHash);
+            var existing = _proofs.Get(key);
+            if (existing is null)
+            {
+                _proofs.Put(key, proof.Proof.Span);
+            }
+            else if (!existing.AsSpan().SequenceEqual(proof.Proof.Span))
+            {
+                throw new InvalidDataException(
+                    "Finalized message proof conflicts with the immutable stored proof");
+            }
+        }
+        return ValueTask.CompletedTask;
     }
 
     /// <summary>Record an inclusion proof for a message hash.</summary>

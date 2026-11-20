@@ -14,12 +14,13 @@ namespace Neo.L2.Messaging;
 /// finalized-proof map is durability-critical: once a batch's messages finalize, RPC
 /// callers expect to query their inclusion proofs indefinitely.
 /// </remarks>
-public sealed class InMemoryMessageRouter : IMessageRouter, IDisposable
+public sealed class InMemoryMessageRouter : IMessageRouter, IFinalizedMessageProofSink, IDisposable
 {
     private readonly L1MessageInbox _inbox;
     private readonly L2Outbox _outbox;
     private readonly IL2KeyValueStore _finalized;
     private readonly bool _ownsFinalized;
+    private readonly Lock _proofGate = new();
     private bool _disposed;
 
     /// <summary>The L1 inbox feeding inbound messages.</summary>
@@ -95,6 +96,32 @@ public sealed class InMemoryMessageRouter : IMessageRouter, IDisposable
         if (bytes is null)
             return new ValueTask<ReadOnlyMemory<byte>?>((ReadOnlyMemory<byte>?)null);
         return new ValueTask<ReadOnlyMemory<byte>?>(new ReadOnlyMemory<byte>(bytes));
+    }
+
+    /// <inheritdoc />
+    public ValueTask PublishAsync(
+        FinalizedMessageProof proof,
+        CancellationToken cancellationToken = default)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        cancellationToken.ThrowIfCancellationRequested();
+        ArgumentNullException.ThrowIfNull(proof);
+        proof.Validate();
+        lock (_proofGate)
+        {
+            var key = proof.Message.MessageHash.GetSpan();
+            var existing = _finalized.Get(key);
+            if (existing is null)
+            {
+                _finalized.Put(key, proof.Proof.Span);
+            }
+            else if (!existing.AsSpan().SequenceEqual(proof.Proof.Span))
+            {
+                throw new InvalidDataException(
+                    "Finalized message proof conflicts with the immutable stored proof");
+            }
+        }
+        return ValueTask.CompletedTask;
     }
 
     /// <summary>

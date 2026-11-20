@@ -111,6 +111,11 @@ public sealed partial class CanonicalSettlementPipeline
                 existing, status, cancellationToken).ConfigureAwait(false);
             await EnsureExecutionStateCommittedAsync(existing, cancellationToken)
                 .ConfigureAwait(false);
+            if (status == BatchStatus.Finalized)
+            {
+                await PublishFinalizedMessageProofsAsync(existing, cancellationToken)
+                    .ConfigureAwait(false);
+            }
             return existing.ExecutionResult.PostStateRoot;
         }
 
@@ -136,6 +141,11 @@ public sealed partial class CanonicalSettlementPipeline
                 "persisted artifact differs from the canonical recovered bytes");
         }
         await EnsureExecutionStateCommittedAsync(persisted, cancellationToken).ConfigureAwait(false);
+        if (status == BatchStatus.Finalized)
+        {
+            await PublishFinalizedMessageProofsAsync(persisted, cancellationToken)
+                .ConfigureAwait(false);
+        }
         await EmitRecoveryMetricsAsync(cancellationToken).ConfigureAwait(false);
         return persisted.ExecutionResult.PostStateRoot;
     }

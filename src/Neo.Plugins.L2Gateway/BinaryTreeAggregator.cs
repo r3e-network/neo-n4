@@ -28,7 +28,7 @@ namespace Neo.Plugins.L2Gateway;
 public sealed class BinaryTreeAggregator : IGatewayAggregator
 {
     private readonly Lock _gate = new();
-    private readonly List<L2BatchCommitment> _pending = new();
+    private readonly Dictionary<(uint ChainId, ulong BatchNumber), L2BatchCommitment> _pending = new();
     private readonly IRoundProver _roundProver;
     private IL2Metrics _metrics;
     private bool _aggregationInProgress;
@@ -63,29 +63,45 @@ public sealed class BinaryTreeAggregator : IGatewayAggregator
     public void Submit(L2BatchCommitment commitment)
     {
         ArgumentNullException.ThrowIfNull(commitment);
-        lock (_gate) _pending.Add(commitment);
+        var key = (commitment.ChainId, commitment.BatchNumber);
+        lock (_gate)
+        {
+            if (_pending.TryGetValue(key, out var existing))
+            {
+                if (existing.Equals(commitment)) return;
+                throw new InvalidOperationException(
+                    $"conflicting commitment submitted for chain {commitment.ChainId}, batch {commitment.BatchNumber}");
+            }
+            _pending.Add(key, commitment);
+        }
+    }
+
+    internal void RestorePending(IEnumerable<L2BatchCommitment> commitments)
+    {
+        ArgumentNullException.ThrowIfNull(commitments);
+        foreach (var c in commitments) Submit(c);
     }
 
     /// <inheritdoc />
     public AggregatedCommitment? Aggregate()
     {
-        L2BatchCommitment[] snapshot;
+        L2BatchCommitment[] ordered;
         lock (_gate)
         {
             if (_pending.Count == 0) return null;
             if (_aggregationInProgress)
                 throw new InvalidOperationException("an aggregation is already in progress");
-            snapshot = _pending.ToArray();
+            ordered = _pending.Values
+                .OrderBy(static commitment => commitment.ChainId)
+                .ThenBy(static commitment => commitment.BatchNumber)
+                .Take(GatewayFinalityReferenceSerializer.MaxConstituents)
+                .ToArray();
             _aggregationInProgress = true;
         }
 
         var sw = System.Diagnostics.Stopwatch.StartNew();
         try
         {
-            var ordered = snapshot
-                .OrderBy(static commitment => commitment.ChainId)
-                .ThenBy(static commitment => commitment.BatchNumber)
-                .ToArray();
             GatewayProofBindingSerializer.ValidateCanonicalConstituentOrder(ordered);
 
             // Seed the leaves: each batch contributes its L2->L2 message root + its own proof bytes.
@@ -129,7 +145,8 @@ public sealed class BinaryTreeAggregator : IGatewayAggregator
 
             lock (_gate)
             {
-                _pending.RemoveRange(0, snapshot.Length);
+                foreach (var c in ordered)
+                    _pending.Remove((c.ChainId, c.BatchNumber));
                 _aggregationInProgress = false;
             }
 

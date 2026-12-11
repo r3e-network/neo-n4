@@ -30,7 +30,7 @@ public sealed class CensorshipDetector
     private readonly ICensorshipAttributionProvider? _attributionProvider;
 
     /// <summary>Default slash amount — 1.0 GAS at 8 decimal places.</summary>
-    public static readonly BigInteger DefaultSlashAmount = new(1_000_000);
+    public static readonly BigInteger DefaultSlashAmount = new(100_000_000);
 
     /// <summary>Amount to slash (default policy: fixed per overdue entry).</summary>
     public BigInteger BaseSlashAmount => _baseSlashAmount;

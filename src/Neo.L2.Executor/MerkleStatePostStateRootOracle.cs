@@ -85,5 +85,5 @@ public sealed class MerkleStatePostStateRootOracle : IPostStateRootOracle
     }
 
     /// <summary>Total leaves in the current state Merkle tree.</summary>
-    public int LeafCount => (int)_state.Count;
+    public int LeafCount => checked((int)_state.Count);
 }

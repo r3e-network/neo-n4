@@ -69,6 +69,9 @@ public sealed class CounterChainExecutor : ITransactionExecutor
     /// <summary>Storage-key prefix for per-sender counter values.</summary>
     public static readonly byte[] CounterKeyPrefix = "counter:"u8.ToArray();
 
+    private static readonly byte[] WithdrawalNoncePrefix = "nonce:w:"u8.ToArray();
+    private static readonly byte[] MessageNoncePrefix = "nonce:m:"u8.ToArray();
+
     private readonly uint _chainId;
     private readonly ICounterChainState _state;
     private readonly UInt160 _emittingContract;
@@ -128,10 +131,16 @@ public sealed class CounterChainExecutor : ITransactionExecutor
         var sender = tx.Slice(1, 20).ToArray();
         var amount = BinaryPrimitives.ReadUInt64LittleEndian(tx.Slice(21, 8));
         var key = BuildCounterKey(sender);
-        var prev = _state.TryGet(key, out var existing)
-            ? BinaryPrimitives.ReadUInt64LittleEndian(existing.AsSpan(0, 8))
-            : 0UL;
-        var next = unchecked(prev + amount);  // overflow wraps — same as Neo Native NEP-17 mint semantics
+        ulong prev = 0;
+        if (_state.TryGet(key, out var existing))
+        {
+            if (existing.Length != 8)
+                return Failed(txHash, GasIncrementCounter);
+            prev = BinaryPrimitives.ReadUInt64LittleEndian(existing);
+        }
+        if (amount > ulong.MaxValue - prev)
+            return Failed(txHash, GasIncrementCounter);
+        var next = prev + amount;
         var nextBytes = new byte[8];
         BinaryPrimitives.WriteUInt64LittleEndian(nextBytes, next);
         _state.Put(key, nextBytes);
@@ -150,12 +159,15 @@ public sealed class CounterChainExecutor : ITransactionExecutor
         var recipient = new UInt160(tx.Slice(1, 20));
         var token = new UInt160(tx.Slice(21, 20));
         var amount = BinaryPrimitives.ReadUInt64LittleEndian(tx.Slice(41, 8));
-        if (amount == 0) return Failed(txHash, GasEmitWithdrawal);  // disallow zero-amount withdrawals
+        if (recipient == UInt160.Zero || token == UInt160.Zero || amount == 0)
+            return Failed(txHash, GasEmitWithdrawal);
 
-        // Nonce derivation: first 8 bytes of the tx hash. Deterministic + unique-per-tx.
-        // A real chain would track a per-sender monotonic counter in state; the sample
-        // uses txHash to keep the demo self-contained.
-        var nonce = BinaryPrimitives.ReadUInt64LittleEndian(txHash.GetSpan().Slice(0, 8));
+        // NOTE: This minimal sample omits tx authentication and L2 balance debit so the
+        // 3-opcode wire format remains compact; production executors MUST verify caller
+        // signatures and burn/debit L2 balances before emitting withdrawals.
+        var nonceKey = BuildPrefixedKey(WithdrawalNoncePrefix, recipient.GetSpan());
+        if (!TryIncrementNonce(nonceKey, out var nonce, out var nonceBytes))
+            return Failed(txHash, GasEmitWithdrawal);
 
         var withdrawal = new WithdrawalRequest
         {
@@ -170,7 +182,7 @@ public sealed class CounterChainExecutor : ITransactionExecutor
         };
 
         return Result(txHash, GasEmitWithdrawal,
-            storageDeltaHash: UInt256.Zero,
+            storageDeltaHash: HashStorageDelta(nonceKey, nonceBytes),
             eventsHash: HashEvent("withdrawal", txHash),
             withdrawals: new[] { withdrawal },
             messages: Array.Empty<CrossChainMessage>());
@@ -190,7 +202,12 @@ public sealed class CounterChainExecutor : ITransactionExecutor
         if (destChainId == _chainId) return Failed(txHash, GasEmitMessage);
         var body = tx.Slice(7, msgLen).ToArray();
 
-        var nonce = BinaryPrimitives.ReadUInt64LittleEndian(txHash.GetSpan().Slice(0, 8));
+        Span<byte> destBytes = stackalloc byte[4];
+        BinaryPrimitives.WriteUInt32LittleEndian(destBytes, destChainId);
+        var nonceKey = BuildPrefixedKey(MessageNoncePrefix, destBytes);
+        if (!TryIncrementNonce(nonceKey, out var nonce, out var nonceBytes))
+            return Failed(txHash, GasEmitMessage);
+
         var message = MessageBuilder.Build(
             sourceChainId: _chainId,
             targetChainId: destChainId,
@@ -201,7 +218,7 @@ public sealed class CounterChainExecutor : ITransactionExecutor
             payload: body);
 
         return Result(txHash, GasEmitMessage,
-            storageDeltaHash: UInt256.Zero,
+            storageDeltaHash: HashStorageDelta(nonceKey, nonceBytes),
             eventsHash: HashEvent("message", txHash),
             withdrawals: Array.Empty<WithdrawalRequest>(),
             messages: new[] { message });
@@ -241,13 +258,42 @@ public sealed class CounterChainExecutor : ITransactionExecutor
             Messages = messages,
         });
 
-    private static byte[] BuildCounterKey(ReadOnlySpan<byte> sender)
+    private bool TryIncrementNonce(byte[] nonceKey, out ulong nextNonce, out byte[] nonceBytes)
     {
-        var key = new byte[CounterKeyPrefix.Length + sender.Length];
-        CounterKeyPrefix.CopyTo(key, 0);
-        sender.CopyTo(key.AsSpan(CounterKeyPrefix.Length));
+        ulong prev = 0;
+        if (_state.TryGet(nonceKey, out var existing))
+        {
+            if (existing.Length != 8)
+            {
+                nextNonce = 0;
+                nonceBytes = Array.Empty<byte>();
+                return false;
+            }
+            prev = BinaryPrimitives.ReadUInt64LittleEndian(existing);
+        }
+        if (prev == ulong.MaxValue)
+        {
+            nextNonce = 0;
+            nonceBytes = Array.Empty<byte>();
+            return false;
+        }
+        nextNonce = prev + 1;
+        nonceBytes = new byte[8];
+        BinaryPrimitives.WriteUInt64LittleEndian(nonceBytes, nextNonce);
+        _state.Put(nonceKey, nonceBytes);
+        return true;
+    }
+
+    private static byte[] BuildPrefixedKey(byte[] prefix, ReadOnlySpan<byte> suffix)
+    {
+        var key = new byte[prefix.Length + suffix.Length];
+        prefix.CopyTo(key, 0);
+        suffix.CopyTo(key.AsSpan(prefix.Length));
         return key;
     }
+
+    private static byte[] BuildCounterKey(ReadOnlySpan<byte> sender) =>
+        BuildPrefixedKey(CounterKeyPrefix, sender);
 
     private static UInt256 HashStorageDelta(ReadOnlySpan<byte> key, ReadOnlySpan<byte> newValue)
     {

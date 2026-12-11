@@ -28,7 +28,7 @@ namespace Sample.CrossChainGreeter;
 [ContractDescription("Sample dApp: emits an L2→L1 cross-chain greeting message.")]
 [ContractVersion("0.1.0")]
 [ContractSourceCode("https://github.com/r3e-network/neo-n4/tree/master/samples/contracts/Sample.CrossChainGreeter")]
-[ContractPermission(Permission.Any, Method.Any)]
+[ContractPermission(Permission.Any, "emitMessage")]
 public class CrossChainGreeter : SmartContract
 {
     private const byte KeyL2MessageContract = 0x01;

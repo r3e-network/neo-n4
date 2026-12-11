@@ -320,4 +320,38 @@ public interface IProofWitnessStore : IDisposable
     ValueTask<IReadOnlyCollection<ulong>> GetTrackedForcedInclusionNoncesAsync(
         uint chainId,
         CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// Return the highest contiguous batch number already fully reconciled (finalized on L1,
+    /// forced-inclusions confirmed, proofs published), or <c>0</c> if none.
+    /// </summary>
+    ValueTask<ulong> GetFullyReconciledWatermarkAsync(
+        uint chainId,
+        CancellationToken cancellationToken = default)
+        => ValueTask.FromResult(0UL);
+
+    /// <summary>
+    /// Persist the highest contiguous fully-reconciled batch watermark for <paramref name="chainId"/>.
+    /// </summary>
+    ValueTask SetFullyReconciledWatermarkAsync(
+        uint chainId,
+        ulong batchNumber,
+        CancellationToken cancellationToken = default)
+        => ValueTask.CompletedTask;
+
+    /// <summary>
+    /// Enumerate committed artifacts for <paramref name="chainId"/> in ascending batch-number order
+    /// starting at <paramref name="startingBatchNumber"/>.
+    /// </summary>
+    async IAsyncEnumerable<ProofWitnessArtifactV1> EnumerateCommittedFromAsync(
+        uint chainId,
+        ulong startingBatchNumber,
+        [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken cancellationToken = default)
+    {
+        await foreach (var artifact in EnumerateCommittedAsync(chainId, cancellationToken))
+        {
+            if (artifact.BatchNumber >= startingBatchNumber)
+                yield return artifact;
+        }
+    }
 }

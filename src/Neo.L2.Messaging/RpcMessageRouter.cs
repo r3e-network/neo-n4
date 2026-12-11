@@ -107,7 +107,7 @@ public sealed class RpcMessageRouter : IMessageRouter, IFinalizedMessageProofSin
     /// <summary>
     /// Open a production router whose durable event store lives under
     /// <see cref="NeoHubDeployReport.RelativeMessageRouterEventStoreDir"/>. Optionally open a
-    /// durable finalized-proof store under <see cref="NeoHubDeployReport.RelativeRpcProofStoreDir"/>.
+    /// durable finalized-proof store under <see cref="NeoHubDeployReport.RelativeMessageRouterProofStoreDir"/>.
     /// </summary>
     public static RpcMessageRouter OpenFromChainDirectory(
         string chainDirectory,
@@ -136,36 +136,47 @@ public sealed class RpcMessageRouter : IMessageRouter, IFinalizedMessageProofSin
         var eventPath = System.IO.Path.Combine(
             root, NeoHubDeployReport.RelativeMessageRouterEventStoreDir);
         System.IO.Directory.CreateDirectory(eventPath);
-        var eventStore = new RocksDbKeyValueStore(eventPath);
-        var scanner = new RpcMessageRouterEventScanner(
-            rpc,
-            messageRouterHash,
-            chainId,
-            eventStore,
-            startHeight,
-            finalityDepth,
-            maximumBlocksPerScan,
-            ownsStore: true);
-
+        RpcMessageRouterEventScanner? scanner = null;
         IL2KeyValueStore? finalized = null;
         var ownsFinalized = false;
-        if (openFinalizedProofStore)
+        try
         {
-            var proofPath = System.IO.Path.Combine(root, NeoHubDeployReport.RelativeRpcProofStoreDir);
-            System.IO.Directory.CreateDirectory(proofPath);
-            finalized = new RocksDbKeyValueStore(proofPath);
-            ownsFinalized = true;
-        }
+            var eventStore = new RocksDbKeyValueStore(eventPath);
+            scanner = new RpcMessageRouterEventScanner(
+                rpc,
+                messageRouterHash,
+                chainId,
+                eventStore,
+                startHeight,
+                finalityDepth,
+                maximumBlocksPerScan,
+                ownsStore: true);
 
-        return new RpcMessageRouter(
-            rpc,
-            messageRouterHash,
-            chainId,
-            Array.Empty<ulong>(),
-            finalized: finalized,
-            ownsFinalized: ownsFinalized,
-            ownsRpc: ownsRpc,
-            eventScanner: scanner);
+            if (openFinalizedProofStore)
+            {
+                var proofPath = System.IO.Path.Combine(
+                    root, NeoHubDeployReport.RelativeMessageRouterProofStoreDir);
+                System.IO.Directory.CreateDirectory(proofPath);
+                finalized = new RocksDbKeyValueStore(proofPath);
+                ownsFinalized = true;
+            }
+
+            return new RpcMessageRouter(
+                rpc,
+                messageRouterHash,
+                chainId,
+                Array.Empty<ulong>(),
+                finalized: finalized,
+                ownsFinalized: ownsFinalized,
+                ownsRpc: ownsRpc,
+                eventScanner: scanner);
+        }
+        catch
+        {
+            finalized?.Dispose();
+            scanner?.Dispose();
+            throw;
+        }
     }
 
     /// <summary>Count of discovered inbound nonces that are not confirmed consumed.</summary>
@@ -202,9 +213,12 @@ public sealed class RpcMessageRouter : IMessageRouter, IFinalizedMessageProofSin
     public bool RegisterInboundNonce(ulong nonce)
     {
         ThrowIfDisposed();
-        if (_consumedInbound.ContainsKey(nonce)) return false;
-        _eventScanner?.TrackNonce(nonce);
-        return RegisterDiscoveredNonce(nonce);
+        lock (_reservationGate)
+        {
+            if (_consumedInbound.ContainsKey(nonce)) return false;
+            _eventScanner?.TrackNonce(nonce);
+            return RegisterDiscoveredNonceLocked(nonce);
+        }
     }
 
     /// <summary>Force a fresh L1 read on the next <see cref="DequeueL1MessagesAsync"/>.</summary>
@@ -249,7 +263,10 @@ public sealed class RpcMessageRouter : IMessageRouter, IFinalizedMessageProofSin
     {
         ThrowIfDisposed();
         ArgumentNullException.ThrowIfNull(messageHash);
-        _finalized.Put(messageHash.GetSpan(), proofBytes.ToArray());
+        lock (_proofGate)
+        {
+            _finalized.Put(messageHash.GetSpan(), proofBytes.ToArray());
+        }
     }
 
     /// <inheritdoc />
@@ -340,6 +357,7 @@ public sealed class RpcMessageRouter : IMessageRouter, IFinalizedMessageProofSin
         var snapshot = ValidateMessageIdentities(messages);
         lock (_reservationGate)
         {
+            var toRelease = new List<ulong>();
             foreach (var message in snapshot)
             {
                 if (_consumedInbound.TryGetValue(message.Nonce, out var consumedHash))
@@ -351,9 +369,14 @@ public sealed class RpcMessageRouter : IMessageRouter, IFinalizedMessageProofSin
                 if (!_reservedInbound.TryGetValue(message.Nonce, out var reserved)) continue;
                 if (!reserved.Equals(message))
                     throw new InvalidDataException($"L1→L2 nonce {message.Nonce} differs from its reservation");
-                if (!_reservedInbound.TryRemove(message.Nonce, out _))
-                    throw new InvalidOperationException($"L1→L2 nonce {message.Nonce} disappeared during release");
-                _knownNonces.TryAdd(message.Nonce, 1);
+                toRelease.Add(message.Nonce);
+            }
+
+            foreach (var nonce in toRelease)
+            {
+                if (!_reservedInbound.TryRemove(nonce, out _))
+                    throw new InvalidOperationException($"L1→L2 nonce {nonce} disappeared during release");
+                _knownNonces.TryAdd(nonce, 1);
             }
         }
         InvalidateInboundCache();
@@ -375,7 +398,11 @@ public sealed class RpcMessageRouter : IMessageRouter, IFinalizedMessageProofSin
         ThrowIfDisposed();
         cancellationToken.ThrowIfCancellationRequested();
         ArgumentNullException.ThrowIfNull(messageHash);
-        var bytes = _finalized.Get(messageHash.GetSpan());
+        byte[]? bytes;
+        lock (_proofGate)
+        {
+            bytes = _finalized.Get(messageHash.GetSpan());
+        }
         if (bytes is null)
             return new ValueTask<ReadOnlyMemory<byte>?>((ReadOnlyMemory<byte>?)null);
         return new ValueTask<ReadOnlyMemory<byte>?>(new ReadOnlyMemory<byte>(bytes));
@@ -392,6 +419,14 @@ public sealed class RpcMessageRouter : IMessageRouter, IFinalizedMessageProofSin
     }
 
     private bool RegisterDiscoveredNonce(ulong nonce)
+    {
+        lock (_reservationGate)
+        {
+            return RegisterDiscoveredNonceLocked(nonce);
+        }
+    }
+
+    private bool RegisterDiscoveredNonceLocked(ulong nonce)
     {
         if (_consumedInbound.ContainsKey(nonce)) return false;
         var added = _knownNonces.TryAdd(nonce, 1);

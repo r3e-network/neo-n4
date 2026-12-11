@@ -87,6 +87,11 @@ fn locked_event_topic_hash() -> [u8; 32] {
 /// sender, bytes20 neoRecipient, address asset, uint256 amount, bytes
 /// payload, uint64 deadline — ABI-encoded in `data`).
 fn decode_locked_event(log: &RawLog) -> Result<LockedEvent, EthRpcError> {
+    if log.removed {
+        return Err(EthRpcError::BadLog(
+            "log marked as removed by chain reorg".into(),
+        ));
+    }
     if log.topics.len() != 4 {
         return Err(EthRpcError::BadLog(format!(
             "expected 4 topics (sig + 3 indexed), got {}",
@@ -127,14 +132,34 @@ fn decode_locked_event(log: &RawLog) -> Result<LockedEvent, EthRpcError> {
         )));
     }
     let mut sender = [0u8; 20];
+    if data[0..12].iter().any(|&b| b != 0) {
+        return Err(EthRpcError::BadLog(
+            "sender upper 12 ABI padding bytes must be zero".into(),
+        ));
+    }
     sender.copy_from_slice(&data[12..32]); // discard ABI's 12-byte left padding
-    // bytes20 stored as 20 bytes left-padded with 12 zeros.
+    // bytes20 stored as 20 bytes left-aligned with 12 trailing zero bytes.
+    if data[52..64].iter().any(|&b| b != 0) {
+        return Err(EthRpcError::BadLog(
+            "neoRecipient trailing 12 ABI padding bytes must be zero".into(),
+        ));
+    }
     let mut neo_recipient = [0u8; 20];
     neo_recipient.copy_from_slice(&data[32..52]);
+    if data[64..76].iter().any(|&b| b != 0) {
+        return Err(EthRpcError::BadLog(
+            "asset upper 12 ABI padding bytes must be zero".into(),
+        ));
+    }
     let mut asset = [0u8; 20];
     asset.copy_from_slice(&data[64 + 12..96]); // opaque network-order address bytes
     let mut amount = [0u8; 32];
     amount.copy_from_slice(&data[96..128]);
+    if data[128..128 + 24].iter().any(|&b| b != 0) {
+        return Err(EthRpcError::BadLog(
+            "payload offset exceeds uint64 range".into(),
+        ));
+    }
     let payload_offset = u64::from_be_bytes([
         data[128 + 24],
         data[128 + 25],
@@ -145,14 +170,17 @@ fn decode_locked_event(log: &RawLog) -> Result<LockedEvent, EthRpcError> {
         data[128 + 30],
         data[128 + 31],
     ]);
-    if payload_offset > data.len() as u64 {
+    if payload_offset < 192 || payload_offset > data.len() as u64 {
         return Err(EthRpcError::BadLog(format!(
-            "payload offset {} > data len {}",
+            "payload offset {} outside valid range [192..={}]",
             payload_offset,
             data.len()
         )));
     }
     let payload_offset = payload_offset as usize;
+    if data[160..160 + 24].iter().any(|&b| b != 0) {
+        return Err(EthRpcError::BadLog("deadline exceeds uint64 range".into()));
+    }
     let deadline = u64::from_be_bytes([
         data[160 + 24],
         data[160 + 25],
@@ -164,14 +192,22 @@ fn decode_locked_event(log: &RawLog) -> Result<LockedEvent, EthRpcError> {
         data[160 + 31],
     ]);
 
-    if payload_offset + 32 > data.len() {
+    let payload_header_end = payload_offset
+        .checked_add(32)
+        .ok_or_else(|| EthRpcError::BadLog("payload offset + 32 overflowed".into()))?;
+    if payload_header_end > data.len() {
         return Err(EthRpcError::BadLog(format!(
             "payload offset {} + 32 > data len {}",
             payload_offset,
             data.len()
         )));
     }
-    let payload_len = u64::from_be_bytes([
+    if data[payload_offset..payload_offset + 24].iter().any(|&b| b != 0) {
+        return Err(EthRpcError::BadLog(
+            "payload length exceeds uint64 range".into(),
+        ));
+    }
+    let payload_len_u64 = u64::from_be_bytes([
         data[payload_offset + 24],
         data[payload_offset + 25],
         data[payload_offset + 26],
@@ -180,11 +216,14 @@ fn decode_locked_event(log: &RawLog) -> Result<LockedEvent, EthRpcError> {
         data[payload_offset + 29],
         data[payload_offset + 30],
         data[payload_offset + 31],
-        // NOTE: `as usize` is safe — EVM log offsets from 32-byte words are bounded
-        // by log data size. On 64-bit targets, no truncation occurs.
-    ]) as usize;
-    let payload_start = payload_offset + 32;
-    if payload_start + payload_len > data.len() {
+    ]);
+    let payload_len = usize::try_from(payload_len_u64)
+        .map_err(|_| EthRpcError::BadLog("payload length exceeds usize range".into()))?;
+    let payload_start = payload_header_end;
+    let payload_end = payload_start
+        .checked_add(payload_len)
+        .ok_or_else(|| EthRpcError::BadLog("payload length overflowed".into()))?;
+    if payload_end > data.len() {
         return Err(EthRpcError::BadLog(format!(
             "payload start {} + len {} > data len {}",
             payload_start,
@@ -192,7 +231,7 @@ fn decode_locked_event(log: &RawLog) -> Result<LockedEvent, EthRpcError> {
             data.len()
         )));
     }
-    let payload = data[payload_start..payload_start + payload_len].to_vec();
+    let payload = data[payload_start..payload_end].to_vec();
 
     let block_number = decode_hex_u64(&log.block_number)
         .map_err(|e| EthRpcError::BadLog(format!("blockNumber: {e}")))?;
@@ -229,6 +268,11 @@ fn decode_hex_bytes(s: &str) -> Result<Vec<u8>, String> {
 fn decode_topic_u32(s: &str) -> Result<u32, EthRpcError> {
     let bytes = crate::live::json_rpc_types::decode_hex32(s)
         .map_err(|e| EthRpcError::BadLog(format!("topic u32: {e}")))?;
+    if bytes[..28].iter().any(|&b| b != 0) {
+        return Err(EthRpcError::BadLog(
+            "topic u32 upper padding bytes must be zero".into(),
+        ));
+    }
     Ok(u32::from_be_bytes([
         bytes[28], bytes[29], bytes[30], bytes[31],
     ]))
@@ -236,6 +280,11 @@ fn decode_topic_u32(s: &str) -> Result<u32, EthRpcError> {
 
 fn decode_topic_u64(s: &str) -> Result<u64, EthRpcError> {
     let bytes = decode_hex32(s).map_err(|e| EthRpcError::BadLog(format!("topic u64: {e}")))?;
+    if bytes[..24].iter().any(|&b| b != 0) {
+        return Err(EthRpcError::BadLog(
+            "topic u64 upper padding bytes must be zero".into(),
+        ));
+    }
     Ok(u64::from_be_bytes([
         bytes[24], bytes[25], bytes[26], bytes[27], bytes[28], bytes[29], bytes[30], bytes[31],
     ]))
@@ -326,6 +375,7 @@ mod tests {
             data: format!("0x{}", hex::encode(&data)),
             block_number: "0x100".into(),
             transaction_hash: format!("0x{}", "ee".repeat(32)),
+            removed: false,
         };
 
         let decoded = decode_locked_event(&log).unwrap();
@@ -353,6 +403,7 @@ mod tests {
             data: "0x".into(),
             block_number: "0x0".into(),
             transaction_hash: "0x".into(),
+            removed: false,
         };
         let err = decode_locked_event(&log).unwrap_err();
         assert!(matches!(err, EthRpcError::BadLog(_)));
@@ -376,6 +427,7 @@ mod tests {
             data: "0x".into(),
             block_number: "0x0".into(),
             transaction_hash: format!("0x{}", "00".repeat(32)),
+            removed: false,
         };
         let err = decode_locked_event(&log).unwrap_err();
         assert!(matches!(err, EthRpcError::BadLog(_)));
@@ -818,5 +870,96 @@ mod tests {
             crate::event_source::EventSourceError::Rpc(_) => { /* expected */ }
             other => panic!("expected EventSourceError::Rpc, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn decode_topic_rejects_nonzero_upper_padding() {
+        let mut dirty_u32 = [0u8; 32];
+        dirty_u32[0] = 1;
+        dirty_u32[31] = 7;
+        let hex_u32 = format!("0x{}", hex::encode(dirty_u32));
+        assert!(matches!(
+            decode_topic_u32(&hex_u32),
+            Err(EthRpcError::BadLog(_))
+        ));
+
+        let mut dirty_u64 = [0u8; 32];
+        dirty_u64[23] = 1;
+        let hex_u64 = format!("0x{}", hex::encode(dirty_u64));
+        assert!(matches!(
+            decode_topic_u64(&hex_u64),
+            Err(EthRpcError::BadLog(_))
+        ));
+    }
+
+    #[test]
+    fn decode_locked_event_rejects_overflow_payload_len() {
+        let mut data = vec![0u8; 224];
+        // offset = 192
+        data[128 + 31] = 192;
+        // payload_len = u64::MAX so payload_start + payload_len overflows
+        data[192 + 24..224].fill(0xFF);
+        let log = RawLog {
+            address: format!("0x{}", hex::encode([0x11u8; 20])),
+            topics: vec![
+                format!("0x{}", hex::encode(locked_event_topic_hash())),
+                format!("0x{:064x}", 0xE000_0001u32),
+                format!("0x{:064x}", 42u32),
+                format!("0x{:064x}", 1u64),
+            ],
+            data: format!("0x{}", hex::encode(&data)),
+            block_number: "0x10".to_string(),
+            transaction_hash: format!("0x{}", hex::encode([0x22u8; 32])),
+            removed: false,
+        };
+        assert!(matches!(
+            decode_locked_event(&log),
+            Err(EthRpcError::BadLog(_))
+        ));
+    }
+
+    #[test]
+    fn decode_locked_event_rejects_removed_reorg_log_and_overlapping_offset() {
+        let mut data = vec![0u8; 224];
+        data[128 + 31] = 192;
+        let mut log = RawLog {
+            address: format!("0x{}", hex::encode([0x11u8; 20])),
+            topics: vec![
+                format!("0x{}", hex::encode(locked_event_topic_hash())),
+                format!("0x{:064x}", 0xE000_0001u32),
+                format!("0x{:064x}", 42u32),
+                format!("0x{:064x}", 1u64),
+            ],
+            data: format!("0x{}", hex::encode(&data)),
+            block_number: "0x10".to_string(),
+            transaction_hash: format!("0x{}", hex::encode([0x22u8; 32])),
+            removed: true,
+        };
+        assert!(matches!(decode_locked_event(&log), Err(EthRpcError::BadLog(_))));
+
+        log.removed = false;
+        data[128 + 31] = 32; // < 192 overlapping head
+        log.data = format!("0x{}", hex::encode(&data));
+        assert!(matches!(decode_locked_event(&log), Err(EthRpcError::BadLog(_))));
+    }
+
+    #[test]
+    fn builder_rejects_zero_chunk_size_and_checked_sub_waits_for_confirmations() {
+        let err = EthRpcEventSourceBuilder::new("http://127.0.0.1:8545", [0x11; 20])
+            .chunk_size(0)
+            .build()
+            .err()
+            .expect("chunk_size 0 must fail");
+        assert!(matches!(err, EthRpcError::Http(_)));
+
+        let server = FakeRpcServer::spawn(|body: &str| {
+            assert!(body.contains("eth_blockNumber"));
+            r#"{"jsonrpc":"2.0","id":1,"result":"0x5"}"#.to_string()
+        });
+        let mut src = EthRpcEventSourceBuilder::new(server.url.clone(), [0x11; 20])
+            .min_confirmations(10)
+            .build()
+            .unwrap();
+        assert_eq!(crate::event_source::EventSource::next_event(&mut src, 0).unwrap(), None);
     }
 }

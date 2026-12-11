@@ -88,27 +88,58 @@ public class UT_CounterChainExecutor
     }
 
     [TestMethod]
-    public async Task Execute_IncrementCounter_OverflowWraps()
+    public async Task Execute_IncrementCounter_OverflowFailsDeterministically()
     {
-        // Pin the wraparound semantics: a custom chain that wants checked arithmetic
-        // should override this. The default sample matches Neo's NEP-17 wraparound.
         var (exec, state) = NewExecutor();
         var sender = Addr(0xCC);
 
-        // First write: ulong.MaxValue - 5
         var key = BuildCounterKey(sender);
         var seed = new byte[8];
         BinaryPrimitives.WriteUInt64LittleEndian(seed, ulong.MaxValue - 5);
         state.Put(key, seed);
 
-        // Add 10 → wraparound to 4.
         var tx = CounterTxBuilder.IncrementCounter(sender, 10);
         var r = await exec.ExecuteAsync(tx, Context(), BlockCtx());
-        Assert.IsTrue(r.Receipt.Success);
+        Assert.IsFalse(r.Receipt.Success, "counter overflow must fail deterministically without wraparound");
 
         Assert.IsTrue(state.TryGet(key, out var v));
-        Assert.AreEqual(4UL, BinaryPrimitives.ReadUInt64LittleEndian(v),
-            "ulong overflow wraps mod 2^64 (sample uses unchecked arithmetic intentionally)");
+        Assert.AreEqual(ulong.MaxValue - 5, BinaryPrimitives.ReadUInt64LittleEndian(v));
+    }
+
+    [TestMethod]
+    public async Task Execute_ZeroAddressesAndDuplicateOutputs_HandledDeterministically()
+    {
+        var (exec, state) = NewExecutor();
+        var zeroRecipient = await exec.ExecuteAsync(
+            CounterTxBuilder.EmitWithdrawal(UInt160.Zero, Addr(0xFF), 100), Context(), BlockCtx());
+        Assert.IsFalse(zeroRecipient.Receipt.Success);
+
+        var zeroToken = await exec.ExecuteAsync(
+            CounterTxBuilder.EmitWithdrawal(Addr(0xEE), UInt160.Zero, 100), Context(), BlockCtx());
+        Assert.IsFalse(zeroToken.Receipt.Success);
+
+        var wTx = CounterTxBuilder.EmitWithdrawal(Addr(0xEE), Addr(0xFF), 100);
+        var r1 = await exec.ExecuteAsync(wTx, Context(), BlockCtx());
+        var r2 = await exec.ExecuteAsync(wTx, Context(), BlockCtx());
+        Assert.AreEqual(1UL, r1.Withdrawals[0].Nonce);
+        Assert.AreEqual(2UL, r2.Withdrawals[0].Nonce);
+
+        // Corrupt counter state (< 8 bytes) returns deterministic failed receipt
+        var badKey = BuildCounterKey(Addr(0xDD));
+        state.Put(badKey, new byte[] { 1, 2, 3 });
+        var badRes = await exec.ExecuteAsync(CounterTxBuilder.IncrementCounter(Addr(0xDD), 1), Context(), BlockCtx());
+        Assert.IsFalse(badRes.Receipt.Success);
+
+        // InMemoryCounterChainState clones defensively on Put and TryGet
+        var buf = new byte[] { 0x11, 0x22 };
+        var k = new byte[] { 0x01 };
+        state.Put(k, buf);
+        buf[0] = 0x99;
+        Assert.IsTrue(state.TryGet(k, out var copy1));
+        Assert.AreEqual(0x11, copy1[0]);
+        copy1[0] = 0x88;
+        Assert.IsTrue(state.TryGet(k, out var copy2));
+        Assert.AreEqual(0x11, copy2[0]);
     }
 
     [TestMethod]
@@ -139,7 +170,7 @@ public class UT_CounterChainExecutor
         Assert.AreEqual(recipient, w.L2Sender);
         Assert.AreEqual(token, w.L2Asset);
         Assert.AreEqual(new BigInteger(1234), w.Amount);
-        Assert.AreNotEqual(0UL, w.Nonce, "nonce must be derived from txHash, not zero");
+        Assert.AreEqual(1UL, w.Nonce, "first withdrawal must receive monotonic nonce 1");
     }
 
     [TestMethod]

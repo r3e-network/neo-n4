@@ -11,16 +11,53 @@ pub const SP1_DOCKER_IMAGE: &str = "ghcr.io/succinctlabs/sp1@sha256:14d3c46eff74
 const DOCKER_ELF_DIRECTORY: &str = "elf-compilation/docker/riscv64im-succinct-zkvm-elf/release";
 const DOCKER_BUILD_LOCK_FILE: &str = "neo-n4-sp1-docker-build-v1.lock";
 
-pub fn acquire_reproducible_build_lock() -> io::Result<File> {
-    let path = env::temp_dir().join(DOCKER_BUILD_LOCK_FILE);
-    let file = OpenOptions::new()
-        .create(true)
-        .read(true)
-        .write(true)
-        .truncate(false)
-        .open(&path)?;
-    lock_exclusive(&file)?;
-    Ok(file)
+pub fn acquire_reproducible_build_lock(lock_directory: &Path) -> io::Result<File> {
+    fs::create_dir_all(lock_directory)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let meta = fs::symlink_metadata(lock_directory)?;
+        if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "build lock directory must not be a symlink: {}",
+                    lock_directory.display()
+                ),
+            ));
+        }
+        fs::set_permissions(lock_directory, fs::Permissions::from_mode(0o700))?;
+    }
+    let path = lock_directory.join(DOCKER_BUILD_LOCK_FILE);
+    let mut options = OpenOptions::new();
+    options.create(true).read(true).write(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+        options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+        let file = options.open(&path)?;
+        let metadata = file.metadata()?;
+        // SAFETY: geteuid has no preconditions and does not dereference pointers.
+        let effective_uid = unsafe { libc::geteuid() };
+        if !metadata.file_type().is_file() || metadata.uid() != effective_uid {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "build lock must be a regular file owned by uid {effective_uid}: {}",
+                    path.display()
+                ),
+            ));
+        }
+        file.set_permissions(fs::Permissions::from_mode(0o600))?;
+        lock_exclusive(&file)?;
+        Ok(file)
+    }
+    #[cfg(not(unix))]
+    {
+        let file = options.open(&path)?;
+        lock_exclusive(&file)?;
+        Ok(file)
+    }
 }
 
 #[cfg(unix)]
@@ -104,13 +141,24 @@ pub fn isolate_loopback_docker_proxy(
         fs::remove_dir_all(scratch_directory)?;
     }
     fs::create_dir_all(scratch_directory)?;
-    fs::write(
-        scratch_directory.join("config.json"),
-        serde_json::to_vec_pretty(&config).map_err(io::Error::other)?,
-    )?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(scratch_directory, fs::Permissions::from_mode(0o700))?;
+    }
+    let config_path = scratch_directory.join("config.json");
+    let config_bytes = serde_json::to_vec_pretty(&config).map_err(io::Error::other)?;
+    let mut opts = OpenOptions::new();
+    opts.create_new(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    opts.open(&config_path)?.write_all(&config_bytes)?;
     for name in ["contexts", "tls"] {
         let source = source_directory.join(name);
-        if source.is_dir() {
+        if fs::symlink_metadata(&source).is_ok_and(|m| m.is_dir()) {
             copy_directory(&source, &scratch_directory.join(name))?;
         }
     }
@@ -163,14 +211,28 @@ fn remove_loopback_docker_proxies(config: &mut serde_json::Value) -> bool {
 
 fn copy_directory(source: &Path, destination: &Path) -> io::Result<()> {
     fs::create_dir_all(destination)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(destination, fs::Permissions::from_mode(0o700))?;
+    }
     for entry in fs::read_dir(source)? {
         let entry = entry?;
+        let file_type = entry.file_type()?;
+        if file_type.is_symlink() {
+            continue;
+        }
         let source_path = entry.path();
         let destination_path = destination.join(entry.file_name());
-        if entry.file_type()?.is_dir() {
+        if file_type.is_dir() {
             copy_directory(&source_path, &destination_path)?;
-        } else {
-            fs::copy(source_path, destination_path)?;
+        } else if file_type.is_file() {
+            fs::copy(&source_path, &destination_path)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(&destination_path, fs::Permissions::from_mode(0o600))?;
+            }
         }
     }
     Ok(())
@@ -421,6 +483,24 @@ mod tests {
 
         fs::remove_dir_all(directory).unwrap();
         fs::remove_file(outside).unwrap();
+    }
+
+    #[test]
+    fn build_lock_lives_in_target_dir_with_private_permissions() {
+        let directory = temporary_directory("build-lock");
+        let _lock = acquire_reproducible_build_lock(&directory).unwrap();
+        let lock_file = directory.join(DOCKER_BUILD_LOCK_FILE);
+        assert!(fs::symlink_metadata(&lock_file).unwrap().is_file());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                fs::metadata(&lock_file).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+        drop(_lock);
+        fs::remove_dir_all(directory).unwrap();
     }
 
     fn temporary_directory(label: &str) -> PathBuf {

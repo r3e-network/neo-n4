@@ -12,8 +12,14 @@ internal static class Args
 {
     public static string? Get(string[] args, string name)
     {
-        for (var i = 0; i < args.Length - 1; i++)
-            if (args[i] == name) return args[i + 1];
+        var prefix = name + "=";
+        for (var i = 0; i < args.Length; i++)
+        {
+            var arg = args[i];
+            if (arg == "--") break;
+            if (arg == name && i + 1 < args.Length) return args[i + 1];
+            if (arg.StartsWith(prefix, StringComparison.Ordinal)) return arg[prefix.Length..];
+        }
         return null;
     }
 

@@ -24,6 +24,12 @@ public sealed record RpcTransactionSenderOptions
     /// <summary>Minimum additional system-fee margin in datoshi.</summary>
     public long MinimumSystemFeeMargin { get; init; } = 100_000;
 
+    /// <summary>Maximum allowed preflight SystemFee in datoshi (default 50 GAS).</summary>
+    public long MaxSystemFee { get; init; } = 50L * 100_000_000L;
+
+    /// <summary>Maximum allowed calculated NetworkFee in datoshi (default 5 GAS).</summary>
+    public long MaxNetworkFee { get; init; } = 5L * 100_000_000L;
+
     /// <summary>Maximum time to wait for an application log.</summary>
     public TimeSpan ConfirmationTimeout { get; init; } = TimeSpan.FromMinutes(10);
 
@@ -72,6 +78,10 @@ public sealed class RpcTransactionSender
             throw new ArgumentOutOfRangeException(nameof(options), "ConfirmationTimeout must be positive.");
         if (options.ConfirmationPollInterval <= TimeSpan.Zero)
             throw new ArgumentOutOfRangeException(nameof(options), "ConfirmationPollInterval must be positive.");
+        if (options.MaxSystemFee <= 0)
+            throw new ArgumentOutOfRangeException(nameof(options), "MaxSystemFee must be positive.");
+        if (options.MaxNetworkFee <= 0)
+            throw new ArgumentOutOfRangeException(nameof(options), "MaxNetworkFee must be positive.");
         _rpc = rpc;
         _signer = signer;
         _options = options;
@@ -87,6 +97,9 @@ public sealed class RpcTransactionSender
         var network = await GetNetworkAsync(cancellationToken).ConfigureAwait(false);
         var invoke = await InvokeScriptAsync(script, cancellationToken).ConfigureAwait(false);
         var systemFee = AddSystemFeeMargin(NeoGas.ParseRpcValue(GetRequiredString(invoke, "gasconsumed")));
+        if (systemFee > _options.MaxSystemFee)
+            throw new InvalidOperationException(
+                $"Calculated system fee {systemFee} datoshi exceeds MaxSystemFee ceiling {_options.MaxSystemFee}");
         var blockCount = await GetBlockCountAsync(cancellationToken).ConfigureAwait(false);
 
         var transaction = new Transaction
@@ -111,6 +124,9 @@ public sealed class RpcTransactionSender
 
         ValidateWitness(transaction.Witnesses[0]);
         transaction.NetworkFee = await CalculateNetworkFeeAsync(transaction, cancellationToken).ConfigureAwait(false);
+        if (transaction.NetworkFee > _options.MaxNetworkFee)
+            throw new InvalidOperationException(
+                $"Calculated network fee {transaction.NetworkFee} datoshi exceeds MaxNetworkFee ceiling {_options.MaxNetworkFee}");
         transaction.Witnesses =
         [
             await _signer.SignAsync(transaction, network, cancellationToken).ConfigureAwait(false),

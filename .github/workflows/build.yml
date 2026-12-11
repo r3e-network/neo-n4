@@ -97,13 +97,28 @@ jobs:
         # also disables restore-time advisories; this step independently fails CI if
         # ANY direct or transitive package has a known advisory.
         run: |
-          dotnet list Neo.L2.sln package --vulnerable --include-transitive \
-            | tee /tmp/nuget-vuln.log
-          if grep -qi "is affected by" /tmp/nuget-vuln.log; then
-            echo "FAIL: one or more NuGet packages have known vulnerabilities (see log above)"
-            exit 1
-          fi
-          echo "OK: no vulnerable NuGet packages (direct or transitive)"
+          set -euo pipefail
+          dotnet list Neo.L2.sln package --vulnerable --include-transitive --format json > /tmp/nuget-vuln.json
+          python3 - <<'PY'
+          import json, sys
+          data = json.load(open("/tmp/nuget-vuln.json", encoding="utf-8"))
+          problems = [p for p in data.get("problems", []) if p.get("level") == "error"]
+          vulns = []
+          for proj in data.get("projects", []):
+              for fw in proj.get("frameworks", []):
+                  for key in ("topLevelPackages", "transitivePackages"):
+                      for pkg in fw.get(key, []):
+                          for v in pkg.get("vulnerabilities", []):
+                              vulns.append((proj.get("path"), pkg.get("id"), pkg.get("resolvedVersion"), v.get("severity"), v.get("advisoryurl")))
+          if problems or vulns:
+              print("FAIL: NuGet vulnerability audit failed:", file=sys.stderr)
+              for p in problems:
+                  print("  ERROR:", p, file=sys.stderr)
+              for v in vulns:
+                  print("  VULN:", v, file=sys.stderr)
+              sys.exit(1)
+          print("OK: no vulnerable NuGet packages (direct or transitive)")
+          PY
 
       - name: Test
         run: dotnet test Neo.L2.sln /p:NuGetAudit=false --nologo --no-build
@@ -871,18 +886,18 @@ jobs:
       - uses: actions/checkout@v7
 
       - name: Install Foundry
-        uses: foundry-rs/foundry-toolchain@v1
+        uses: foundry-rs/foundry-toolchain@c7450ba673e133f5ee30098b3b54f444d3a2ca2d # v1.8.0
         with:
           version: stable
 
       # lib/forge-std is gitignored in external/foreign-contracts/eth
       # (see its .gitignore: "forge-std is cloned at setup time; never
-      # tracked"). Fetch it explicitly so tests can compile.
+      # tracked"). Fetch the pinned commit explicitly so tests compile reproducibly.
       - name: forge install (forge-std)
         working-directory: external/foreign-contracts/eth
         # --no-git: plain clone into lib/forge-std rather than registering
         # as a submodule of the parent neo4 repo (lib/ is gitignored).
-        run: forge install --no-git foundry-rs/forge-std
+        run: forge install --no-git foundry-rs/forge-std@507fa1482ceb8c9a6c21cbe12f6cd5a13dab0eba
 
       # forge fmt pass — verifies Solidity formatting consistency. The router
       # contract + its Foundry tests must stay in the standard style so

@@ -258,4 +258,34 @@ public class UT_PrometheusExporter
         };
         Assert.ThrowsExactly<ArgumentNullException>(() => PrometheusExporter.Format(bad));
     }
+
+    [TestMethod]
+    public void Format_NegativeHistogramObservations_ReportsTrueNegativeMax()
+    {
+        var m = new InMemoryMetrics();
+        m.RecordHistogram(MetricNames.BatchSealLatencyMs, -25.0);
+        m.RecordHistogram(MetricNames.BatchSealLatencyMs, -10.0);
+
+        var output = PrometheusExporter.Format(m.Snapshot());
+
+        StringAssert.Contains(output, "l2_batch_seal_latency_ms_max -10\n");
+    }
+
+    [TestMethod]
+    public void Format_CommaAndMalformedLabels_HandledSafelyWithoutInjectionOrCrash()
+    {
+        var m = new InMemoryMetrics();
+        m.IncrementCounter(MetricNames.RpcCalls, 1, ("method", "a,injected=\"1\""));
+        var fromMetrics = PrometheusExporter.Format(m.Snapshot());
+        StringAssert.Contains(fromMetrics, "l2_rpc_calls_total{method=\"a,injected=\\\"1\\\"\"} 1");
+
+        var malformed = new MetricsSnapshot
+        {
+            Counters = new Dictionary<string, long> { ["m{"] = 1 },
+            Gauges = new Dictionary<string, double>(),
+            Histograms = new Dictionary<string, IReadOnlyList<double>>(),
+        };
+        var fromMalformed = PrometheusExporter.Format(malformed);
+        StringAssert.Contains(fromMalformed, "m_total 1");
+    }
 }

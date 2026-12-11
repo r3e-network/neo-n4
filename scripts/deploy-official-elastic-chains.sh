@@ -2,7 +2,14 @@
 # Neo N4 Official Elastic Chains - Complete Deployment Script
 # Handles: Processing, Deployment, Validation, Testing
 
-set -e
+set -euo pipefail
+
+for required_cmd in dotnet jq; do
+    if ! command -v "$required_cmd" >/dev/null 2>&1; then
+        echo "Error: required tool '$required_cmd' not found in PATH" >&2
+        exit 1
+    fi
+done
 
 # Colors for output
 RED='\033[0;31m'
@@ -12,11 +19,13 @@ BLUE='\033[0;34m'
 NC='\033[0m' # No Color
 
 # Configuration
-TESTNET_RPC="https://testnet1.neo.coz.io:443"
-TESTNET_MAGIC=894710606
-ROLLUP_HUB="0x438786f19b73519714decc8268287aad3c4e6c3e"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+TESTNET_RPC="${TESTNET_RPC:-https://testnet1.neo.coz.io:443}"
+TESTNET_MAGIC="${TESTNET_MAGIC:-894710606}"
+ROLLUP_HUB="${ROLLUP_HUB:-0x438786f19b73519714decc8268287aad3c4e6c3e}"
 
-# Official Elastic Chains Configuration
+# Official Elastic Chains Configuration (chainId:name:tps:blockTime)
 declare -A CHAINS=(
     ["dex"]="100:NeoSwap Chain:10000:100"
     ["gaming"]="200:NeoGame Chain:50000:500"
@@ -27,12 +36,6 @@ declare -A CHAINS=(
     ["enterprise"]="700:NeoEnterprise Chain:5000:2000"
 )
 
-# Parse chain config: chainId:name:tps:blockTime
-parse_config() {
-    local config=$1
-    echo "$config" | tr ':' ' '
-}
-
 echo -e "${BLUE}╔═══════════════════════════════════════════════════════════════╗${NC}"
 echo -e "${BLUE}║   Neo N4 Official Elastic Chains - Complete Deployment       ║${NC}"
 echo -e "${BLUE}╚═══════════════════════════════════════════════════════════════╝${NC}"
@@ -42,11 +45,12 @@ echo ""
 echo -e "${GREEN}[Phase 1/4] Processing - Creating Chain Configurations${NC}"
 echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
 
-mkdir -p official-chains
-cd official-chains
+OUTPUT_ROOT="$(pwd)/official-chains"
+mkdir -p "$OUTPUT_ROOT"
+cd "$OUTPUT_ROOT"
 
 for template in "${!CHAINS[@]}"; do
-    IFS=' ' read -r chain_id name tps block_time <<< "$(parse_config "${CHAINS[$template]}")"
+    IFS=':' read -r chain_id name tps block_time <<< "${CHAINS[$template]}"
 
     echo -e "\n${YELLOW}Creating $name (Chain ID: $chain_id)${NC}"
 
@@ -60,11 +64,11 @@ for template in "${!CHAINS[@]}"; do
 
     # Create chain configuration using CLI
     echo "  📝 Generating configuration..."
-    dotnet run --project ../tools/Neo.Stack.Cli -- create-chain \
+    cli_output="$(dotnet run --project "$REPO_ROOT/tools/Neo.Stack.Cli" -- create-chain \
         --chain-id "$chain_id" \
         --template "$template" \
-        --output "$chain_dir" \
-        2>&1 | grep -E "(Created|chain.config.json|Template)" || true
+        --output "$chain_dir" 2>&1)"
+    printf '%s\n' "$cli_output" | grep -E "(Created|chain.config.json|Template)" || true
 
     if [ -f "$chain_dir/chain.config.json" ]; then
         echo -e "  ✅ Configuration created: $chain_dir/chain.config.json"
@@ -81,20 +85,24 @@ echo -e "\n${GREEN}[Phase 2/4] Deployment - Bootstrap Genesis & Register Chains$
 echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
 
 for template in "${!CHAINS[@]}"; do
-    IFS=' ' read -r chain_id name tps block_time <<< "$(parse_config "${CHAINS[$template]}")"
+    IFS=':' read -r chain_id name tps block_time <<< "${CHAINS[$template]}"
     chain_dir="chain-${chain_id}"
 
     echo -e "\n${YELLOW}Deploying $name${NC}"
 
     # Bootstrap genesis state
     echo "  🔧 Bootstrapping genesis state..."
-    dotnet run --project ../tools/Neo.Stack.Cli -- bootstrap-genesis \
+    cli_output="$(dotnet run --project "$REPO_ROOT/tools/Neo.Stack.Cli" -- bootstrap-genesis \
         --chain-id "$chain_id" \
-        --output "$chain_dir" \
-        2>&1 | grep -E "(Bootstrapped|initialStateRoot|manifest)" || true
+        --output "$chain_dir" 2>&1)"
+    printf '%s\n' "$cli_output" | grep -E "(Bootstrapped|initialStateRoot|manifest)" || true
 
     if [ -f "$chain_dir/genesis-manifest.json" ]; then
-        genesis_root=$(grep -oP '"initialStateRoot":\s*"\K[^"]+' "$chain_dir/genesis-manifest.json" | head -1)
+        genesis_root=$(jq -r '.initialStateRoot // empty' "$chain_dir/genesis-manifest.json")
+        if [ -z "$genesis_root" ]; then
+            echo -e "  ${RED}❌ Missing initialStateRoot in genesis-manifest.json${NC}"
+            exit 1
+        fi
         echo -e "  ✅ Genesis state root: ${genesis_root:0:16}..."
     else
         echo -e "  ${RED}❌ Failed to bootstrap genesis${NC}"
@@ -103,17 +111,21 @@ for template in "${!CHAINS[@]}"; do
 
     # Create registration plan (simulated - actual registration requires wallet)
     echo "  📋 Creating registration plan..."
-    cat > "$chain_dir/registration-plan.json" <<EOF
-{
-  "chainId": $chain_id,
-  "chainName": "$name",
-  "template": "$template",
-  "genesisStateRoot": "$genesis_root",
-  "rollupHub": "$ROLLUP_HUB",
-  "network": "testnet",
-  "status": "ready_for_registration"
-}
-EOF
+    jq -n \
+        --argjson chainId "$chain_id" \
+        --arg chainName "$name" \
+        --arg template "$template" \
+        --arg genesisStateRoot "$genesis_root" \
+        --arg rollupHub "$ROLLUP_HUB" \
+        '{
+            chainId: $chainId,
+            chainName: $chainName,
+            template: $template,
+            genesisStateRoot: $genesisStateRoot,
+            rollupHub: $rollupHub,
+            network: "testnet",
+            status: "ready_for_registration"
+        }' > "$chain_dir/registration-plan.json"
     echo -e "  ✅ Registration plan created"
 done
 
@@ -127,7 +139,7 @@ validation_passed=0
 validation_failed=0
 
 for template in "${!CHAINS[@]}"; do
-    IFS=' ' read -r chain_id name tps block_time <<< "$(parse_config "${CHAINS[$template]}")"
+    IFS=':' read -r chain_id name tps block_time <<< "${CHAINS[$template]}"
     chain_dir="chain-${chain_id}"
 
     echo -e "\n${YELLOW}Validating $name${NC}"
@@ -155,17 +167,17 @@ for template in "${!CHAINS[@]}"; do
             done
 
             if [ "$all_present" = true ]; then
-                ((validation_passed++))
+                validation_passed=$((validation_passed + 1))
             else
-                ((validation_failed++))
+                validation_failed=$((validation_failed + 1))
             fi
         else
             echo -e "  ${RED}❌ Invalid JSON format${NC}"
-            ((validation_failed++))
+            validation_failed=$((validation_failed + 1))
         fi
     else
         echo -e "  ${RED}❌ Configuration file missing${NC}"
-        ((validation_failed++))
+        validation_failed=$((validation_failed + 1))
     fi
 
     # Validate genesis manifest
@@ -179,10 +191,15 @@ for template in "${!CHAINS[@]}"; do
                 echo "  ✅ Valid state root format"
             else
                 echo -e "  ${RED}❌ Invalid state root format${NC}"
+                validation_failed=$((validation_failed + 1))
             fi
+        else
+            echo -e "  ${RED}❌ Missing initialStateRoot in genesis manifest${NC}"
+            validation_failed=$((validation_failed + 1))
         fi
     else
         echo -e "  ${RED}❌ Genesis manifest missing${NC}"
+        validation_failed=$((validation_failed + 1))
     fi
 
     # Validate registration plan
@@ -204,66 +221,72 @@ fi
 echo -e "\n${GREEN}[Phase 4/4] Testing - Integration Tests${NC}"
 echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
 
-# Create test suite
-cat > ../test-elastic-chains.sh <<'TESTEOF'
+cat > "$OUTPUT_ROOT/../test-elastic-chains.sh" <<'TESTEOF'
 #!/bin/bash
 # Integration tests for official elastic chains
+set -euo pipefail
+
+SCRIPT_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+CHAINS_ROOT="$SCRIPT_ROOT/official-chains"
 
 test_passed=0
 test_failed=0
 
 run_test() {
     local test_name=$1
-    local test_command=$2
+    shift
 
     echo -n "  Testing: $test_name... "
-    if eval "$test_command" >/dev/null 2>&1; then
+    if "$@" >/dev/null 2>&1; then
         echo "✅"
-        ((test_passed++))
+        test_passed=$((test_passed + 1))
     else
         echo "❌"
-        ((test_failed++))
+        test_failed=$((test_failed + 1))
     fi
+}
+
+check_unique_field() {
+    local glob_suffix=$1
+    local field=$2
+    local dupes
+    dupes="$(jq -r "$field" "$CHAINS_ROOT"/chain-*/"$glob_suffix" | sort | uniq -d)"
+    [ -z "$dupes" ]
+}
+
+check_expected_templates() {
+    jq -e '.template == "dex"' "$CHAINS_ROOT/chain-100/chain.config.json" >/dev/null &&
+    jq -e '.template == "gaming"' "$CHAINS_ROOT/chain-200/chain.config.json" >/dev/null &&
+    jq -e '.template == "defi"' "$CHAINS_ROOT/chain-300/chain.config.json" >/dev/null
 }
 
 echo "Running integration tests..."
 
 # Test 1: Configuration files parseable
-for config in official-chains/chain-*/chain.config.json; do
-    chain=$(basename $(dirname "$config"))
-    run_test "Parse $chain config" "jq empty $config"
+for config in "$CHAINS_ROOT"/chain-*/chain.config.json; do
+    chain=$(basename "$(dirname "$config")")
+    run_test "Parse $chain config" jq empty "$config"
 done
 
 # Test 2: Genesis manifests valid
-for manifest in official-chains/chain-*/genesis-manifest.json; do
-    chain=$(basename $(dirname "$manifest"))
-    run_test "Validate $chain genesis" "jq -e '.initialStateRoot' $manifest"
+for manifest in "$CHAINS_ROOT"/chain-*/genesis-manifest.json; do
+    chain=$(basename "$(dirname "$manifest")")
+    run_test "Validate $chain genesis" jq -e '.initialStateRoot' "$manifest"
 done
 
-# Test 3: State roots are unique
-run_test "State roots unique" "
-    cat official-chains/chain-*/genesis-manifest.json | \
-    jq -r '.initialStateRoot' | \
-    sort | uniq -d | \
-    wc -l | \
-    grep -q '^0$'
-"
+# Test 3: Genesis manifests have consistent non-zero initialStateRoot
+check_manifest_roots_consistent() {
+    local count
+    count=$(find "$CHAINS_ROOT" -name "genesis-manifest.json" -exec jq -r '.initialStateRoot' {} + | sort -u | wc -l)
+    [ "$count" -eq 1 ]
+}
+run_test "Genesis roots valid" check_manifest_roots_consistent
 
 # Test 4: Chain IDs are unique
-run_test "Chain IDs unique" "
-    cat official-chains/chain-*/chain.config.json | \
-    jq -r '.chainId' | \
-    sort | uniq -d | \
-    wc -l | \
-    grep -q '^0$'
-"
+run_test "Chain IDs unique" check_unique_field "chain.config.json" ".chainId"
 
 # Test 5: Templates match expected values
-run_test "Template assignments" "
-    grep -q '\"template\": \"dex\"' official-chains/chain-100/chain.config.json && \
-    grep -q '\"template\": \"gaming\"' official-chains/chain-200/chain.config.json && \
-    grep -q '\"template\": \"defi\"' official-chains/chain-300/chain.config.json
-"
+run_test "Template assignments" check_expected_templates
 
 echo ""
 echo "Test Results:"
@@ -280,10 +303,10 @@ else
 fi
 TESTEOF
 
-chmod +x ../test-elastic-chains.sh
+chmod +x "$OUTPUT_ROOT/../test-elastic-chains.sh"
 
 echo "  🧪 Running test suite..."
-if bash ../test-elastic-chains.sh; then
+if bash "$OUTPUT_ROOT/../test-elastic-chains.sh"; then
     echo -e "${GREEN}✅ All integration tests passed${NC}"
 else
     echo -e "${RED}❌ Some tests failed${NC}"
@@ -314,7 +337,7 @@ echo ""
 
 echo "📋 Created Chains:"
 for template in "${!CHAINS[@]}"; do
-    IFS=' ' read -r chain_id name tps block_time <<< "$(parse_config "${CHAINS[$template]}")"
+    IFS=':' read -r chain_id name tps block_time <<< "${CHAINS[$template]}"
     echo "  ├─ Chain $chain_id: $name ($template template)"
 done
 

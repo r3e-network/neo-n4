@@ -141,4 +141,20 @@ public class UT_L2DataCacheAdapter
     {
         Assert.ThrowsExactly<ArgumentNullException>(() => new L2DataCacheAdapter(null!));
     }
+
+    [TestMethod]
+    public void Seek_SkipsShortNonNeoKeysWithoutThrowing()
+    {
+        var store = new InMemoryKeyValueStore();
+        store.Put(new byte[] { 0x01, 0x02 }, new byte[] { 0xAA });
+        var cache = new L2DataCacheAdapter(store);
+        cache.Add(K(1, 0x01), V(0x01));
+        cache.Commit();
+
+        var fresh = new L2DataCacheAdapter(store);
+        var forward = fresh.Seek(K(1, 0x01).ToArray(), SeekDirection.Forward).ToArray();
+        var backward = fresh.Seek(K(1, 0x01).ToArray(), SeekDirection.Backward).ToArray();
+        Assert.AreEqual(1, forward.Length);
+        Assert.AreEqual(1, backward.Length);
+    }
 }

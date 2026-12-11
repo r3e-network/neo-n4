@@ -288,9 +288,18 @@ public static class CanonicalBatchEffectsSerializer
             case 0x48:
             {
                 var count = reader.ReadCount(512, "canonical stack map");
+                HashSet<string>? seenKeys = count > 1 ? new HashSet<string>(count, StringComparer.Ordinal) : null;
                 for (var index = 0; index < count; index++)
                 {
+                    var keyStart = reader.Offset;
+                    var keyTag = reader.PeekByte("canonical stack map key type");
+                    if (keyTag is not (0x20 or 0x21 or 0x28))
+                        throw new InvalidDataException(
+                            $"Canonical stack map key must be primitive, got 0x{keyTag:X2}");
                     ReadStackValue(ref reader, depth + 1, ref nodes);
+                    if (seenKeys is not null
+                        && !seenKeys.Add(Convert.ToHexString(reader.Slice(keyStart, reader.Offset - keyStart))))
+                        throw new InvalidDataException("Duplicate key in canonical stack map");
                     ReadStackValue(ref reader, depth + 1, ref nodes);
                 }
                 return;
@@ -348,6 +357,17 @@ public static class CanonicalBatchEffectsSerializer
             _bytes = bytes;
             _offset = 0;
         }
+
+        public int Offset => _offset;
+
+        public byte PeekByte(string field)
+        {
+            if (_offset >= _bytes.Length)
+                throw new InvalidDataException($"Truncated {field}");
+            return _bytes[_offset];
+        }
+
+        public ReadOnlySpan<byte> Slice(int start, int length) => _bytes.Slice(start, length);
 
         public byte ReadByte(string field) => ReadBytes(1, field)[0];
 

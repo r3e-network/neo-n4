@@ -1359,10 +1359,14 @@ public abstract partial class LocalHostCompositionBase : IDisposable
     {
         Metrics.WithReadinessCheck(readinessCheck ?? (() => IsOfflinePassportComplete));
         Metrics.WithHealthProbe(() => FormatHealthProbeJson());
-        Metrics.WithOperatorStatus(() => FormatOperatorStatusJsonAsync()
-            .AsTask()
-            .GetAwaiter()
-            .GetResult());
+        Metrics.WithOperatorStatus(() =>
+        {
+            using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(2));
+            return FormatOperatorStatusJsonAsync(cancellationToken: cts.Token)
+                .AsTask()
+                .GetAwaiter()
+                .GetResult();
+        });
         Metrics.Start(portOverride);
     }
 
@@ -1560,10 +1564,11 @@ public abstract partial class LocalHostCompositionBase : IDisposable
     {
         if (_disposed) return;
         _disposed = true;
+        // Stop metrics HTTP first so /healthprobe and /operatorstatus never serve against disposed pipelines.
+        Metrics.Dispose();
         // Settlement owns production RPC scanners/clients that hold layout store refs.
         Settlement.Dispose();
         Bridge.Dispose();
-        Metrics.Dispose();
         Prover.Dispose();
         Batch.Dispose();
         Layout.Dispose();

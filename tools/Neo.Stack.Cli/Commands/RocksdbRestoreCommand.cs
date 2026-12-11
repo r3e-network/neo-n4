@@ -38,7 +38,7 @@ internal static class RocksdbRestoreCommand
 
             Console.WriteLine("Restoring from ZIP archive...");
             Console.WriteLine("  extracting archive...");
-            ZipFile.ExtractToDirectory(snapshotFile, tempExtractDir, overwriteFiles: false);
+            ExtractArchiveSafely(snapshotFile, tempExtractDir);
 
             var extractedDatabaseDir = LocateCheckpoint(tempExtractDir);
             Console.WriteLine("  verifying extracted checkpoint...");
@@ -75,6 +75,71 @@ internal static class RocksdbRestoreCommand
         {
             TryDeleteDirectory(tempExtractDir);
             TryDeleteDirectory(stagedDatabaseDir);
+        }
+    }
+
+    internal static void ExtractArchiveSafely(
+        string archivePath,
+        string destinationDir,
+        int maxEntries = 100_000,
+        long maxTotalBytes = 64L * 1024 * 1024 * 1024)
+    {
+        var destRoot = Path.GetFullPath(destinationDir);
+        var destRootWithSep = destRoot.EndsWith(Path.DirectorySeparatorChar)
+            ? destRoot
+            : destRoot + Path.DirectorySeparatorChar;
+        var pathComparison = OperatingSystem.IsWindows()
+            ? StringComparison.OrdinalIgnoreCase
+            : StringComparison.Ordinal;
+
+        using var archive = ZipFile.OpenRead(archivePath);
+        if (archive.Entries.Count > maxEntries)
+            throw new InvalidDataException(
+                $"Archive contains {archive.Entries.Count} entries, exceeding maximum allowed {maxEntries}.");
+
+        long totalBytes = 0;
+        var buffer = new byte[81_920];
+        foreach (var entry in archive.Entries)
+        {
+            if (entry.FullName.Contains('\0'))
+                throw new InvalidDataException("Archive entry contains null character.");
+
+            var unixMode = (entry.ExternalAttributes >> 16) & 0xF000;
+            if (unixMode == 0xA000)
+                throw new InvalidDataException($"Archive entry '{entry.FullName}' is a symbolic link, which is not permitted.");
+
+            var targetPath = Path.GetFullPath(Path.Combine(destRoot, entry.FullName));
+            var isDirectoryEntry = string.IsNullOrEmpty(entry.Name)
+                || entry.FullName.EndsWith('/')
+                || entry.FullName.EndsWith('\\');
+            if (isDirectoryEntry && targetPath.Equals(destRoot, pathComparison))
+                continue;
+
+            if (!targetPath.StartsWith(destRootWithSep, pathComparison))
+                throw new InvalidDataException($"Archive entry '{entry.FullName}' escapes target directory.");
+
+            if (isDirectoryEntry)
+            {
+                Directory.CreateDirectory(targetPath);
+                continue;
+            }
+
+            var parentDir = Path.GetDirectoryName(targetPath);
+            if (!string.IsNullOrEmpty(parentDir))
+                Directory.CreateDirectory(parentDir);
+
+            using var input = entry.Open();
+            using var output = new FileStream(targetPath, FileMode.CreateNew, FileAccess.Write, FileShare.None);
+            while (true)
+            {
+                var read = input.Read(buffer, 0, buffer.Length);
+                if (read == 0) break;
+                totalBytes = checked(totalBytes + read);
+                if (totalBytes > maxTotalBytes)
+                    throw new InvalidDataException(
+                        $"Archive decompressed size exceeds maximum allowed {maxTotalBytes} bytes.");
+                output.Write(buffer, 0, read);
+            }
         }
     }
 

@@ -625,17 +625,14 @@ public static class RestrictedExecutionFraudVerifierV4
         var expectedValue = new byte[8];
         BinaryPrimitives.WriteUInt64LittleEndian(expectedValue, unchecked(previous + amount));
 
-        derivedPreStateRoot = Fold(
+        (derivedPreStateRoot, var expectedPostStateRoot) = FoldPreAndExpectedPost(
             KeyedStateMerkleTree.HashLeaf(expectedKey, stateProof.PreValue.ToArray()),
+            KeyedStateMerkleTree.HashLeaf(expectedKey, expectedValue),
             stateProof.PreSiblings,
             stateProof.LeafIndex);
         derivedCommittedPostStateRoot = Fold(
             KeyedStateMerkleTree.HashLeaf(expectedKey, stateProof.PostValue.ToArray()),
             stateProof.PostSiblings,
-            stateProof.LeafIndex);
-        var expectedPostStateRoot = Fold(
-            KeyedStateMerkleTree.HashLeaf(expectedKey, expectedValue),
-            stateProof.PreSiblings,
             stateProof.LeafIndex);
         return expectedPostStateRoot;
     }
@@ -643,23 +640,65 @@ public static class RestrictedExecutionFraudVerifierV4
     private static bool IsCanonicalLeafIndex(ulong leafIndex, int siblingCount) =>
         siblingCount == 64 || (leafIndex >> siblingCount) == 0;
 
+    private static (UInt256 PreRoot, UInt256 ExpectedPostRoot) FoldPreAndExpectedPost(
+        UInt256 preLeaf,
+        UInt256 expectedPostLeaf,
+        IReadOnlyList<UInt256> preSiblings,
+        ulong leafIndex)
+    {
+        var preCurrent = preLeaf;
+        var expectedCurrent = expectedPostLeaf;
+        var index = leafIndex;
+        Span<byte> preBytes = stackalloc byte[64];
+        Span<byte> expectedBytes = stackalloc byte[64];
+        foreach (var sibling in preSiblings)
+        {
+            ArgumentNullException.ThrowIfNull(sibling);
+            // In Neo's classic MerkleTree, a trailing odd node at an even index is paired
+            // with itself (sibling == preCurrent). Under honest execution the updated post-node
+            // is also duplicated with itself rather than paired with the stale pre-hash.
+            var expectedSibling = (index & 1UL) == 0UL && sibling.Equals(preCurrent)
+                ? expectedCurrent
+                : sibling;
+
+            if ((index & 1UL) == 0UL)
+            {
+                preCurrent.GetSpan().CopyTo(preBytes);
+                sibling.GetSpan().CopyTo(preBytes[32..]);
+                expectedCurrent.GetSpan().CopyTo(expectedBytes);
+                expectedSibling.GetSpan().CopyTo(expectedBytes[32..]);
+            }
+            else
+            {
+                sibling.GetSpan().CopyTo(preBytes);
+                preCurrent.GetSpan().CopyTo(preBytes[32..]);
+                expectedSibling.GetSpan().CopyTo(expectedBytes);
+                expectedCurrent.GetSpan().CopyTo(expectedBytes[32..]);
+            }
+            preCurrent = new UInt256(Crypto.Hash256(preBytes));
+            expectedCurrent = new UInt256(Crypto.Hash256(expectedBytes));
+            index >>= 1;
+        }
+        return (preCurrent, expectedCurrent);
+    }
+
     private static UInt256 Fold(UInt256 leaf, IReadOnlyList<UInt256> siblings, ulong leafIndex)
     {
         var current = leaf;
         var index = leafIndex;
-        var bytes = new byte[64];
+        Span<byte> bytes = stackalloc byte[64];
         foreach (var sibling in siblings)
         {
             ArgumentNullException.ThrowIfNull(sibling);
             if ((index & 1UL) == 0UL)
             {
-                current.GetSpan().CopyTo(bytes.AsSpan());
-                sibling.GetSpan().CopyTo(bytes.AsSpan(32));
+                current.GetSpan().CopyTo(bytes);
+                sibling.GetSpan().CopyTo(bytes[32..]);
             }
             else
             {
-                sibling.GetSpan().CopyTo(bytes.AsSpan());
-                current.GetSpan().CopyTo(bytes.AsSpan(32));
+                sibling.GetSpan().CopyTo(bytes);
+                current.GetSpan().CopyTo(bytes[32..]);
             }
             current = new UInt256(Crypto.Hash256(bytes));
             index >>= 1;

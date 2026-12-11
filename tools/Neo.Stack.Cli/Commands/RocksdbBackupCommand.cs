@@ -61,11 +61,13 @@ internal static class RocksdbBackupCommand
             return 1;
         }
 
-        var tempSnapshotDir = Path.Combine(Path.GetTempPath(), $"rocksdb-snapshot-{Guid.NewGuid():N}");
+        string? tempSnapshotDir = null;
         string? tempArchivePath = null;
+        string? tempManifestPath = null;
         try
         {
             Directory.CreateDirectory(backupDir);
+            tempSnapshotDir = Path.Combine(backupDir, $".rocksdb-snapshot-{Guid.NewGuid():N}");
             var archiveName = $"backup-{DateTime.UtcNow:yyyyMMdd-HHmmss-fffffff}-{Guid.NewGuid():N}.zip";
             var archivePath = Path.Combine(backupDir, archiveName);
             tempArchivePath = archivePath + ".tmp";
@@ -80,6 +82,8 @@ internal static class RocksdbBackupCommand
             {
                 store.CreateSnapshotAsync(tempSnapshotDir).GetAwaiter().GetResult();
             }
+            if (!OperatingSystem.IsWindows())
+                File.SetUnixFileMode(tempSnapshotDir, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
 
             Console.WriteLine("  verifying checkpoint...");
             using (var snapshot = new RocksDbKeyValueStore(tempSnapshotDir))
@@ -89,6 +93,8 @@ internal static class RocksdbBackupCommand
 
             Console.WriteLine("  compressing archive...");
             ZipFile.CreateFromDirectory(tempSnapshotDir, tempArchivePath, CompressionLevel.Optimal, false);
+            if (!OperatingSystem.IsWindows())
+                File.SetUnixFileMode(tempArchivePath, UnixFileMode.UserRead | UnixFileMode.UserWrite);
             File.Move(tempArchivePath, archivePath);
             tempArchivePath = null;
 
@@ -99,7 +105,28 @@ internal static class RocksdbBackupCommand
                 RetentionDays = retentionDaysInt
             };
             var manifestJson = JsonSerializer.Serialize(manifest, new JsonSerializerOptions { WriteIndented = true });
-            File.WriteAllText(Path.Combine(backupDir, "manifest.json"), manifestJson);
+            var manifestPath = Path.Combine(backupDir, "manifest.json");
+            tempManifestPath = manifestPath + $".tmp-{Guid.NewGuid():N}";
+            File.WriteAllText(tempManifestPath, manifestJson);
+            if (!OperatingSystem.IsWindows())
+                File.SetUnixFileMode(tempManifestPath, UnixFileMode.UserRead | UnixFileMode.UserWrite);
+            File.Move(tempManifestPath, manifestPath, overwrite: true);
+            tempManifestPath = null;
+
+            if (retentionDaysInt > 0)
+            {
+                var cutoffUtc = DateTime.UtcNow.AddDays(-retentionDaysInt);
+                foreach (var oldBackup in Directory.GetFiles(backupDir, "backup-*.zip", SearchOption.TopDirectoryOnly))
+                {
+                    if (string.Equals(Path.GetFullPath(oldBackup), Path.GetFullPath(archivePath), StringComparison.OrdinalIgnoreCase))
+                        continue;
+                    if (File.GetCreationTimeUtc(oldBackup) < cutoffUtc && File.GetLastWriteTimeUtc(oldBackup) < cutoffUtc)
+                    {
+                        try { File.Delete(oldBackup); }
+                        catch { /* Ignore best-effort retention cleanup errors */ }
+                    }
+                }
+            }
 
             var size = new FileInfo(archivePath).Length / 1024.0;
 
@@ -122,9 +149,11 @@ internal static class RocksdbBackupCommand
         }
         finally
         {
+            try { if (tempManifestPath is not null && File.Exists(tempManifestPath)) File.Delete(tempManifestPath); }
+            catch { /* Ignore cleanup */ }
             try { if (tempArchivePath is not null && File.Exists(tempArchivePath)) File.Delete(tempArchivePath); }
             catch { /* Ignore cleanup */ }
-            try { if (Directory.Exists(tempSnapshotDir)) Directory.Delete(tempSnapshotDir, recursive: true); }
+            try { if (tempSnapshotDir is not null && Directory.Exists(tempSnapshotDir)) Directory.Delete(tempSnapshotDir, recursive: true); }
             catch { /* Ignore cleanup */ }
         }
     }

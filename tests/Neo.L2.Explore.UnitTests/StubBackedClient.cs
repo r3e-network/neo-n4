@@ -22,7 +22,7 @@ internal sealed class StubBackedClient
     private readonly L2RpcMethods _methods;
     private readonly HttpClient _http;
 
-    public StubBackedClient(uint chainId, SecurityLevel level = SecurityLevel.Optimistic)
+    public StubBackedClient(uint chainId, SecurityLevel level = SecurityLevel.Optimistic, bool supportLatestBatchNumber = true)
     {
         Store = new InMemoryL2RpcStore(chainId, level)
         {
@@ -32,7 +32,7 @@ internal sealed class StubBackedClient
             Exit = ExitModel.Delayed,
         };
         _methods = new L2RpcMethods(Store);
-        _http = new HttpClient(new BridgeHandler(_methods));
+        _http = new HttpClient(new BridgeHandler(_methods, supportLatestBatchNumber));
     }
 
     /// <summary>
@@ -46,7 +46,12 @@ internal sealed class StubBackedClient
     private sealed class BridgeHandler : HttpMessageHandler
     {
         private readonly L2RpcMethods _methods;
-        public BridgeHandler(L2RpcMethods methods) { _methods = methods; }
+        private readonly bool _supportLatestBatchNumber;
+        public BridgeHandler(L2RpcMethods methods, bool supportLatestBatchNumber)
+        {
+            _methods = methods;
+            _supportLatestBatchNumber = supportLatestBatchNumber;
+        }
         protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
         {
             var body = await request.Content!.ReadAsStringAsync(ct);
@@ -59,20 +64,28 @@ internal sealed class StubBackedClient
             JObject? error = null;
             try
             {
-                result = method switch
+                if (method == "getlatestbatchnumber" && !_supportLatestBatchNumber)
                 {
-                    "getl2batch" => _methods.GetL2Batch(@params),
-                    "getl2batchstatus" => _methods.GetL2BatchStatus(@params),
-                    "getl2stateroot" => _methods.GetL2StateRoot(@params),
-                    "getl2withdrawalproof" => _methods.GetL2WithdrawalProof(@params),
-                    "getl2messageproof" => _methods.GetL2MessageProof(@params),
-                    "getl1depositstatus" => _methods.GetL1DepositStatus(@params),
-                    "getcanonicalasset" => _methods.GetCanonicalAsset(@params),
-                    "getbridgedasset" => _methods.GetBridgedAsset(@params),
-                    "getsecuritylevel" => _methods.GetSecurityLevel(@params),
-                    "getsecuritylabel" => _methods.GetSecurityLabel(@params),
-                    _ => throw new ArgumentException($"unknown method '{method}'"),
-                };
+                    error = new JObject { ["code"] = -32601, ["message"] = "Method not found" };
+                }
+                else
+                {
+                    result = method switch
+                    {
+                        "getl2batch" => _methods.GetL2Batch(@params),
+                        "getl2batchstatus" => _methods.GetL2BatchStatus(@params),
+                        "getl2stateroot" => _methods.GetL2StateRoot(@params),
+                        "getl2withdrawalproof" => _methods.GetL2WithdrawalProof(@params),
+                        "getl2messageproof" => _methods.GetL2MessageProof(@params),
+                        "getl1depositstatus" => _methods.GetL1DepositStatus(@params),
+                        "getcanonicalasset" => _methods.GetCanonicalAsset(@params),
+                        "getbridgedasset" => _methods.GetBridgedAsset(@params),
+                        "getsecuritylevel" => _methods.GetSecurityLevel(@params),
+                        "getsecuritylabel" => _methods.GetSecurityLabel(@params),
+                        "getlatestbatchnumber" => _methods.GetLatestBatchNumber(@params),
+                        _ => throw new ArgumentException($"unknown method '{method}'"),
+                    };
+                }
             }
             catch (Exception ex)
             {

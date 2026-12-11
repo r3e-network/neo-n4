@@ -48,6 +48,17 @@ public class UT_DevnetLabelOverrides
     {
         var result = DevnetLabelOverrides.ReadFromConfig(null);
         Assert.AreEqual(DevnetLabelOverrides.Defaults, result);
+        Assert.AreEqual(1001U, result.ChainId);
+    }
+
+    [TestMethod]
+    public void CustomChainId_InConfig_IsLoaded()
+    {
+        var path = Path.Combine(_tempDir, "custom-chain.json");
+        File.WriteAllText(path, """{"chainId": 4242, "daMode": "Local", "securityLevel": "Optimistic"}""");
+        var result = DevnetLabelOverrides.ReadFromConfig(path);
+        Assert.AreEqual(4242U, result.ChainId);
+        Assert.AreEqual(DAMode.Local, result.DAMode);
     }
 
     [TestMethod]
@@ -253,5 +264,14 @@ public class UT_DevnetLabelOverrides
         var result2 = DevnetLabelOverrides.ReadFromConfig(path2);
         Assert.AreEqual(SecurityLevel.Optimistic, result2.SecurityLevel,
             "lowercase 'validium' does NOT match Validium — defaults to Optimistic");
+    }
+
+    [TestMethod]
+    public void UndefinedNumericEnumString_FallsBackToDefault()
+    {
+        var path = Path.Combine(_tempDir, "numeric-enum.json");
+        File.WriteAllText(path, @"{ ""securityLevel"": ""99"" }");
+        var result = DevnetLabelOverrides.ReadFromConfig(path);
+        Assert.AreEqual(SecurityLevel.Optimistic, result.SecurityLevel);
     }
 }

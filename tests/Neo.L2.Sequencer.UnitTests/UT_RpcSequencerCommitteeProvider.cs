@@ -28,7 +28,8 @@ public class UT_RpcSequencerCommitteeProvider
         var http = new HttpClient(stub);
         var rpc = new JsonRpcClient(new Uri(Endpoint), http);
         var provider = new RpcSequencerCommitteeProvider(
-            rpc, RegistryHash, TestChainId, genesisKeys, cacheTtl: TimeSpan.Zero);
+            rpc, RegistryHash, TestChainId, genesisKeys,
+            cacheTtl: TimeSpan.Zero, useGovernanceControllerAbi: false);
         return (provider, stub, rpc);
     }
 
@@ -107,7 +108,8 @@ public class UT_RpcSequencerCommitteeProvider
         // Use a positive cache TTL so we can detect cache invalidation.
         var provider = new RpcSequencerCommitteeProvider(
             rpc, RegistryHash, TestChainId, new[] { k1 },
-            cacheTtl: TimeSpan.FromMinutes(10));
+            cacheTtl: TimeSpan.FromMinutes(10),
+            useGovernanceControllerAbi: false);
         using var _ = rpc;
 
         stub.Register((m, h, p) => m switch
@@ -156,7 +158,8 @@ public class UT_RpcSequencerCommitteeProvider
         // Long cache so we can pin the call-count behavior.
         var provider = new RpcSequencerCommitteeProvider(
             rpc, RegistryHash, TestChainId, Array.Empty<ECPoint>(),
-            cacheTtl: TimeSpan.FromMinutes(10));
+            cacheTtl: TimeSpan.FromMinutes(10),
+            useGovernanceControllerAbi: false);
         using var _ = rpc;
 
         stub.Register((m, h, p) => m == "getMaxCommitteeSize" ? StubRpcHandler.Integer(21) : null);
@@ -178,7 +181,8 @@ public class UT_RpcSequencerCommitteeProvider
         var rpc = new JsonRpcClient(new Uri(Endpoint), http);
         var provider = new RpcSequencerCommitteeProvider(
             rpc, RegistryHash, TestChainId, new[] { k },
-            cacheTtl: TimeSpan.FromMinutes(10));
+            cacheTtl: TimeSpan.FromMinutes(10),
+            useGovernanceControllerAbi: false);
         using var _ = rpc;
         stub.Register((m, h, p) => m switch
         {
@@ -195,5 +199,41 @@ public class UT_RpcSequencerCommitteeProvider
         provider.InvalidateCache();
         await provider.GetActiveCommitteeAsync();
         Assert.IsTrue(stub.Captured.Count > firstFanoutCount, "InvalidateCache must trigger fresh fanout");
+    }
+
+    [TestMethod]
+    public async Task GovernanceControllerAbi_UsesConsolidatedMethodsAndCoalescesConcurrentMisses()
+    {
+        var k = GenKey(70).pub;
+        var addr = UInt160.Parse("0x" + new string('6', 40));
+        var stub = new StubRpcHandler();
+        var http = new HttpClient(stub);
+        var rpc = new JsonRpcClient(new Uri(Endpoint), http);
+        using var provider = new RpcSequencerCommitteeProvider(
+            rpc, RegistryHash, TestChainId, new[] { k },
+            cacheTtl: TimeSpan.FromMinutes(10),
+            ownsRpc: true);
+        stub.Register((m, h, p) => m switch
+        {
+            "isSequencerRegistered" => StubRpcHandler.Boolean(true),
+            "getSequencerAddress" => StubRpcHandler.ByteArrayBase64(addr.GetSpan().ToArray()),
+            _ => null,
+        });
+
+        Assert.IsTrue(await provider.IsRegisteredAsync(k));
+        Assert.AreEqual(21, await provider.GetMaxCommitteeSizeAsync());
+
+        var beforeFanout = stub.Captured.Count;
+        var results = await Task.WhenAll(
+            provider.GetActiveCommitteeAsync().AsTask(),
+            provider.GetActiveCommitteeAsync().AsTask(),
+            provider.GetActiveCommitteeAsync().AsTask());
+        Assert.AreEqual(beforeFanout + 2, stub.Captured.Count,
+            "concurrent misses must coalesce into a single L1 RPC fanout");
+        foreach (var r in results)
+        {
+            Assert.AreEqual(1, r.Count);
+            Assert.AreEqual(addr, r[0].L1Address);
+        }
     }
 }

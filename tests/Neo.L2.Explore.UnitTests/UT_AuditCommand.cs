@@ -36,6 +36,24 @@ public class UT_AuditCommand
     }
 
     [TestMethod]
+    public async Task Audit_OneBasedChainWithoutBatchZero_DoesNotReportGap()
+    {
+        var stub = new StubBackedClient(ChainId);
+        var b1 = BatchFactory.Continuous(ChainId, 1, null);
+        stub.Store.AddBatch(b1, BatchStatus.Finalized);
+        var b2 = BatchFactory.Continuous(ChainId, 2, b1);
+        stub.Store.AddBatch(b2, BatchStatus.Finalized);
+
+        var (rc, output) = await CaptureAsync(() => AuditCommand.RunAsync(
+            new[] { "10", "--endpoint", Endpoint, "--chain-id", ChainId.ToString() },
+            stub.Factory));
+
+        Assert.AreEqual(0, rc);
+        StringAssert.Contains(output, "batches 1..2");
+        StringAssert.Contains(output, "1 consecutive pairs continuous");
+    }
+
+    [TestMethod]
     public async Task Audit_DiscontinuousPreStateRoot_ExitsFour_NamesOffendingBatch()
     {
         // Build a chain where batch #3 has a preStateRoot that does NOT match
@@ -101,6 +119,40 @@ public class UT_AuditCommand
         // The default is 10 — head=11, so audit window 2..11 (10 batches, 9 pairs).
         StringAssert.Contains(output, "batches 2..11");
         StringAssert.Contains(output, "9 consecutive pairs continuous");
+    }
+
+    [TestMethod]
+    public async Task DiscoverHead_BinarySearchFindsLargeHeadCorrectly()
+    {
+        var stub = new StubBackedClient(ChainId);
+        L2BatchCommitment? prev = null;
+        for (ulong i = 0; i <= 75; i++)
+        {
+            var batch = BatchFactory.Continuous(ChainId, i, prev);
+            stub.Store.AddBatch(batch, BatchStatus.Finalized);
+            prev = batch;
+        }
+
+        using var client = stub.Factory(Endpoint, ChainId, null);
+        var head = await TailCommand_DiscoverHead.DiscoverAsync(client, 5);
+        Assert.AreEqual(75UL, head);
+    }
+
+    [TestMethod]
+    public async Task DiscoverHead_FallsBackToBinarySearchOnLegacyNodesWithoutGetLatestBatchNumber()
+    {
+        var stub = new StubBackedClient(ChainId, supportLatestBatchNumber: false);
+        L2BatchCommitment? prev = null;
+        for (ulong i = 1; i <= 19; i++)
+        {
+            var batch = BatchFactory.Continuous(ChainId, i, prev);
+            stub.Store.AddBatch(batch, BatchStatus.Finalized);
+            prev = batch;
+        }
+
+        using var client = stub.Factory(Endpoint, ChainId, null);
+        var head = await TailCommand_DiscoverHead.DiscoverAsync(client, 5);
+        Assert.AreEqual(19UL, head);
     }
 
     private static async Task<(int rc, string stdout)> CaptureAsync(Func<Task<int>> run)

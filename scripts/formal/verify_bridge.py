@@ -18,8 +18,8 @@ import sys
 import z3
 
 ROOT = Path(__file__).resolve().parents[2]
-CONTRACT = ROOT / "contracts/NeoHub.SharedBridge/SharedBridgeContract.cs"
-REVIEWED_SOURCE_SHA256 = "d61fc74607a77d8c0536e6f66025c758d197b58df29aa0c251ddd125c9f57ac2"
+CONTRACT = ROOT / "contracts/NeoHub.SharedBridge/SharedBridgeContract.EscrowAndMessaging.cs"
+REVIEWED_SOURCE_SHA256 = "6504683a788cef70896d365477f9cc53dbbcaf82cc957087bb6dd138550ace58"
 
 
 def source_digest(path):

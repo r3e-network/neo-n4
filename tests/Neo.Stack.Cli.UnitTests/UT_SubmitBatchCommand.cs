@@ -213,11 +213,42 @@ public class UT_SubmitBatchCommand
             "--file", path,
             "--broadcast",
             "--settlement-manager", "0x" + new string('a', 40),
-            "--l1-message-hash", UInt256.Zero.ToString(), // Zero hash is invalid
-            "--block-context-hash", "0x" + new string('b', 64),
+            "--l1-message-hash", "0x" + new string('b', 64),
+            "--block-context-hash", UInt256.Zero.ToString(), // Zero block context hash is invalid
         });
 
         Assert.AreEqual(6, rc, "Zero block context hash must be rejected");
+    }
+
+    [TestMethod]
+    public async Task SubmitBatch_BroadcastAcceptsZeroL1MessageHash_ForEmptyInboxBatches()
+    {
+        var path = WriteBatch(SampleCommitment());
+        var handler = new RpcHandler();
+        using var http = new HttpClient(handler);
+        var environmentVariable = $"NEO_N4_TEST_WIF_{Guid.NewGuid():N}";
+        var wif = new Neo.Wallets.KeyPair(Enumerable.Range(1, 32).Select(value => (byte)value).ToArray()).Export();
+        Environment.SetEnvironmentVariable(environmentVariable, wif);
+        try
+        {
+            var rc = await SubmitBatchCommand.RunAsync(new[]
+            {
+                "--file", path,
+                "--broadcast",
+                "--settlement-manager", "0x" + new string('a', 40),
+                "--l1-message-hash", UInt256.Zero.ToString(),
+                "--block-context-hash", "0x" + new string('b', 64),
+                "--rpc", "http://localhost:10332",
+                "--expected-network", "894710606",
+                "--wif-env", environmentVariable,
+            }, http);
+
+            Assert.AreEqual(0, rc, "Empty L1 message root (UInt256.Zero) is valid on RollupHub");
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable(environmentVariable, null);
+        }
     }
 
     [TestMethod]

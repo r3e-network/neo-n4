@@ -231,4 +231,42 @@ public sealed partial class UT_CanonicalSettlementPipeline
             return ValueTask.CompletedTask;
         }
     }
+
+    [TestMethod]
+    public async Task Watermark_AdvancesWithoutMessageSinks_AndNotifiesFinalizedBatchSink()
+    {
+        using var backend = new InMemoryKeyValueStore();
+        using var store = new KeyValueProofWitnessStore(backend);
+        var client = new RecordingSettlementClient();
+        var batchSink = new RecordingFinalizedBatchSink();
+        using var pipeline = CreateZkPipeline(
+            store,
+            new TestExecutor(SafeSemantic),
+            new ProductionDaWriter(),
+            new RecordingZkProver(SafeSemantic),
+            client,
+            finalizedBatchSinks: [batchSink]);
+
+        await pipeline.PersistAsync(BuildBatch());
+        await pipeline.ReconcileAsync();
+        await pipeline.ReconcileAsync();
+
+        Assert.AreEqual(1UL, await store.GetFullyReconciledWatermarkAsync(ChainId));
+        var committed = System.Linq.Enumerable.Single(batchSink.Commitments);
+        Assert.AreEqual(1UL, committed.BatchNumber);
+        Assert.AreEqual(ChainId, committed.ChainId);
+    }
+
+    private sealed class RecordingFinalizedBatchSink : IFinalizedBatchSink
+    {
+        public List<L2BatchCommitment> Commitments { get; } = [];
+
+        public ValueTask PublishFinalizedBatchAsync(
+            L2BatchCommitment commitment,
+            CancellationToken cancellationToken = default)
+        {
+            Commitments.Add(commitment);
+            return ValueTask.CompletedTask;
+        }
+    }
 }

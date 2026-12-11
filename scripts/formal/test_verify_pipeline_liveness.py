@@ -1,20 +1,32 @@
-"""Check the pipeline-liveness runner's obligations and negative controls."""
+"""Check the pipeline-liveness runner's fail-closed source check, CTL obligations, and negative controls."""
+import tempfile
 import unittest
+from pathlib import Path
+
+import verify_pipeline_liveness as v
 
 
 class PipelineLivenessModelTests(unittest.TestCase):
     def test_all_obligations_and_negative_controls(self):
-        import verify_pipeline_liveness as v
-        results = []
-        for name, kr, formula, expected in v.obligations():
-            actual = v.holds(kr, formula)
-            results.append((name, expected, actual, actual == expected))
-        self.assertTrue(all(passed for *_, passed in results), [r for r in results if not r[3]])
-        # 5 cross-component liveness + 2 negative controls.
-        self.assertEqual(7, len(results))
-        neg = [r for r in results if r[0].startswith("negative_control_")]
-        self.assertEqual(2, len(neg))
-        self.assertTrue(all(r[2] is True for r in neg))  # bad state reachable when guard dropped
+        report = v.run()
+        self.assertEqual("passed", report["status"], report.get("error"))
+        self.assertEqual(0, report["exitCode"])
+        self.assertFalse(report["wholeSystemVerified"])
+        results = report["obligations"]
+        # 5 cross-component liveness + 3 negative controls.
+        self.assertEqual(8, len(results))
+        neg = [r for r in results if r["name"].startswith("negative_control_")]
+        self.assertEqual(3, len(neg))
+        self.assertTrue(all(r["actual"] is True and r["passed"] for r in neg))
+
+    def test_changed_source_requires_review(self):
+        source = v.CONTRACT.read_text(encoding="utf-8-sig")
+        with tempfile.TemporaryDirectory() as directory:
+            modified = Path(directory) / "InMemoryForcedInclusionSource.cs"
+            modified.write_text(source + "\n// drift\n", encoding="utf-8")
+            report = v.run(modified)
+        self.assertEqual(1, report["exitCode"])
+        self.assertIn("re-review", report["error"])
 
     def test_tool_importable(self):
         import pyModelChecking

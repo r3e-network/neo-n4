@@ -106,6 +106,49 @@ public class UT_StateWitnessV1Serializer
         Assert.AreEqual(witness.GetHashCode(), clone.GetHashCode());
     }
 
+    [TestMethod]
+    public void Encode_RejectsOversizedKeyExtraBindingLeafAndMalformedBindingKey()
+    {
+        var witness = StateWitnessV1Serializer.Decode(GoldenArtifact().StateWitness.Span);
+
+        var oversizedKey = new byte[StateWitnessV1Serializer.MaxKeyBytes + 1];
+        oversizedKey[0] = 0x01;
+        var entriesWithOversizedKey = witness.Entries.Append(new StateWitnessEntryV1
+        {
+            Key = oversizedKey,
+            Value = new byte[] { 0x42 },
+        }).OrderBy(static e => e.Key.ToArray(), ByteSpanComparer.Instance).ToArray();
+        Assert.ThrowsExactly<ArgumentException>(() =>
+            StateWitnessV1Serializer.Encode(witness with { Entries = entriesWithOversizedKey }));
+
+        var extraContractHash = new UInt160(Enumerable.Repeat((byte)0x55, UInt160.Length).ToArray());
+        var extraBindingKey = StateWitnessV1Serializer.ContractBindingKey(extraContractHash);
+        var entriesWithExtraBinding = witness.Entries.Append(new StateWitnessEntryV1
+        {
+            Key = extraBindingKey,
+            Value = new byte[32],
+        }).OrderBy(static e => e.Key.ToArray(), ByteSpanComparer.Instance).ToArray();
+        Assert.ThrowsExactly<ArgumentException>(() =>
+            StateWitnessV1Serializer.Encode(witness with { Entries = entriesWithExtraBinding }));
+
+        var malformedBindingKey = extraBindingKey.AsSpan(0, extraBindingKey.Length - 1).ToArray();
+        var entriesWithMalformedBinding = witness.Entries.Append(new StateWitnessEntryV1
+        {
+            Key = malformedBindingKey,
+            Value = new byte[32],
+        }).OrderBy(static e => e.Key.ToArray(), ByteSpanComparer.Instance).ToArray();
+        Assert.ThrowsExactly<ArgumentException>(() =>
+            StateWitnessV1Serializer.Encode(witness with { Entries = entriesWithMalformedBinding }));
+    }
+
+    private sealed class ByteSpanComparer : IComparer<byte[]>
+    {
+        public static readonly ByteSpanComparer Instance = new();
+
+        public int Compare(byte[]? x, byte[]? y)
+            => x.AsSpan().SequenceCompareTo(y.AsSpan());
+    }
+
     private static ProofWitnessArtifactV1 GoldenArtifact()
     {
         var path = Path.Combine(

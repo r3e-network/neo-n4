@@ -136,7 +136,7 @@ public static class StateWitnessV1Serializer
     public const uint MaxEntries = 65_536;
 
     /// <summary>Maximum state-key size.</summary>
-    public const int MaxKeyBytes = 4_096;
+    public const int MaxKeyBytes = 1_024;
 
     /// <summary>Maximum state-value size.</summary>
     public const int MaxValueBytes = 1024 * 1024;
@@ -204,8 +204,11 @@ public static class StateWitnessV1Serializer
             AddressVersion = reader.ReadByte("address version"),
             PerTransactionGasLimit = ReadReservedAndGas(ref reader),
         };
-        var entries = new StateWitnessEntryV1[
-            reader.ReadBoundedCount(MaxEntries, "state entry count")];
+        var entryCount = reader.ReadBoundedCount(MaxEntries, "state entry count");
+        if (entryCount > reader.Remaining / 8)
+            throw new InvalidDataException(
+                $"State witness entry count {entryCount} exceeds remaining {reader.Remaining} bytes");
+        var entries = new StateWitnessEntryV1[entryCount];
         for (var index = 0; index < entries.Length; index++)
         {
             entries[index] = new StateWitnessEntryV1
@@ -215,8 +218,11 @@ public static class StateWitnessV1Serializer
                     MaxValueBytes, $"state entry {index} value"),
             };
         }
-        var contracts = new ContractWitnessV1[
-            reader.ReadBoundedCount(MaxContracts, "contract count")];
+        var contractCount = reader.ReadBoundedCount(MaxContracts, "contract count");
+        if (contractCount > reader.Remaining / 32)
+            throw new InvalidDataException(
+                $"State witness contract count {contractCount} exceeds remaining {reader.Remaining} bytes");
+        var contracts = new ContractWitnessV1[contractCount];
         for (var index = 0; index < contracts.Length; index++)
         {
             contracts[index] = new ContractWitnessV1
@@ -289,6 +295,9 @@ public static class StateWitnessV1Serializer
         foreach (var contract in witness.Contracts)
             size = checked(size + 4 + UInt160.Length
                 + 4 + contract.Script.Length + 4 + contract.Manifest.Length);
+        if (size > MaxEncodedBytes)
+            throw new ArgumentException(
+                $"State witness exceeds {MaxEncodedBytes} bytes", nameof(witness));
         return size;
     }
 
@@ -317,6 +326,9 @@ public static class StateWitnessV1Serializer
             throw new ArgumentException("State witness contract count is invalid", nameof(witness));
 
         ReadOnlySpan<byte> previousKey = default;
+        var bindingLeafCount = 0;
+        var bindingKeyPrefixLength = 1 + ContractBindingKeySuffix.Length;
+        var expectedBindingKeyLength = bindingKeyPrefixLength + UInt160.Length;
         foreach (var entry in witness.Entries)
         {
             ArgumentNullException.ThrowIfNull(entry);
@@ -327,6 +339,17 @@ public static class StateWitnessV1Serializer
                     "State witness entries must be bounded and strictly key-sorted",
                     nameof(witness));
             previousKey = entry.Key.Span;
+            if (previousKey.Length >= bindingKeyPrefixLength
+                && previousKey[0] == 0xff
+                && previousKey.Slice(1, ContractBindingKeySuffix.Length)
+                    .SequenceEqual(ContractBindingKeySuffix))
+            {
+                if (previousKey.Length != expectedBindingKeyLength)
+                    throw new ArgumentException(
+                        "Contract witness binding key has invalid length",
+                        nameof(witness));
+                bindingLeafCount++;
+            }
         }
 
         ReadOnlySpan<byte> previousHash = default;
@@ -355,6 +378,11 @@ public static class StateWitnessV1Serializer
                     "Contract witness is not authenticated by its state binding leaf",
                     nameof(witness));
         }
+
+        if (bindingLeafCount != witness.Contracts.Count)
+            throw new ArgumentException(
+                "State witness contract binding leaves must match the contract table 1:1",
+                nameof(witness));
     }
 
     private static int BinarySearch(IReadOnlyList<StateWitnessEntryV1> entries, byte[] key)

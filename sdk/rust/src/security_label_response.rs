@@ -14,6 +14,8 @@ pub struct SecurityLabelResponse {
     pub gateway_enabled: bool,
     pub sequencer: u8,
     pub exit: u8,
+    #[serde(default, rename = "executionProfile")]
+    pub execution_profile: Option<String>,
 }
 
 impl SecurityLabelResponse {

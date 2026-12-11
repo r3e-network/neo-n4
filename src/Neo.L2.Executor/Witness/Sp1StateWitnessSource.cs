@@ -122,6 +122,19 @@ public sealed class Sp1StateWitnessSource : IInitialStateRootProvider
     /// Validate and atomically commit the complete post-state emitted by the SP1 execution
     /// runtime, returning its authenticated state root.
     /// </summary>
+    /// <summary>
+    /// Compute only the current state root under the witness gate without serializing
+    /// contract manifests or scripts.
+    /// </summary>
+    internal UInt256 CaptureCurrentRoot()
+    {
+        lock (_gate)
+        {
+            return CaptureRootAndEntries(_state).Item1;
+        }
+    }
+
+    /// <summary>Atomically commit one native/SP1 transition when the durable pre-state matches.</summary>
     internal UInt256 CommitTransition(
         UInt256 expectedPreStateRoot,
         UInt256 expectedPostStateRoot,
@@ -135,8 +148,8 @@ public sealed class Sp1StateWitnessSource : IInitialStateRootProvider
         lock (_gate)
         {
             var currentContracts = ReadContracts(_state);
-            var current = Capture(_state, currentContracts);
-            if (!current.StateRoot.Equals(expectedPreStateRoot))
+            var (currentRoot, currentEntries) = CaptureRootAndEntries(_state);
+            if (!currentRoot.Equals(expectedPreStateRoot))
                 throw new InvalidDataException(
                     "SP1 state changed before the proven transition could be committed");
 
@@ -148,29 +161,26 @@ public sealed class Sp1StateWitnessSource : IInitialStateRootProvider
                 throw new InvalidDataException(
                     "SP1 V1 execution cannot add, remove, or replace deployed contracts");
 
+            var postPairs = postState.Entries
+                .Select(static entry => (entry.Key, entry.Value))
+                .ToArray();
             using var validationState = new InMemoryKeyValueStore();
-            validationState.ReplaceAll(postState.Entries.Select(static entry =>
-                (entry.Key, entry.Value)));
-            var projected = Capture(validationState, ReadContracts(validationState));
-            if (!projected.Witness.Span.SequenceEqual(canonicalPostState))
+            validationState.ReplaceAll(postPairs);
+            if (!ReadContracts(validationState).SequenceEqual(postState.Contracts))
                 throw new InvalidDataException(
                     "SP1 post-state contract metadata differs from ContractManagement state");
-            if (!projected.StateRoot.Equals(expectedPostStateRoot))
+            var projectedRoot = KeyedStateMerkleTree.ComputeRoot(
+                postState.Entries.Select(static entry => (entry.Key, entry.Value)));
+            if (!projectedRoot.Equals(expectedPostStateRoot))
                 throw new InvalidDataException(
                     "SP1 post-state witness differs from the expected transition root");
 
-            var currentState = StateWitnessV1Serializer.Decode(current.Witness.Span);
             if (!atomicState.CompareExchangeAll(
-                currentState.Entries.Select(static entry => (entry.Key, entry.Value)),
-                postState.Entries.Select(static entry => (entry.Key, entry.Value))))
+                currentEntries.Select(static entry => (entry.Key, entry.Value)),
+                postPairs))
                 throw new InvalidDataException(
                     "SP1 state changed during the atomic transition commit");
-            var committed = Capture(_state, ReadContracts(_state));
-            if (!committed.StateRoot.Equals(projected.StateRoot)
-                || !committed.Witness.Span.SequenceEqual(canonicalPostState))
-                throw new InvalidDataException(
-                    "atomically committed SP1 state does not match the proven post-state");
-            return committed.StateRoot;
+            return new UInt256(projectedRoot.GetSpan());
         }
     }
 
@@ -187,9 +197,9 @@ public sealed class Sp1StateWitnessSource : IInitialStateRootProvider
                 "SP1 state rollback requires an atomic L2 key/value store");
         lock (_gate)
         {
-            var current = Capture(_state, ReadContracts(_state));
-            if (current.StateRoot.Equals(targetStateRoot)) return current.StateRoot;
-            if (!current.StateRoot.Equals(expectedCurrentStateRoot))
+            var (currentRoot, currentEntries) = CaptureRootAndEntries(_state);
+            if (currentRoot.Equals(targetStateRoot)) return currentRoot;
+            if (!currentRoot.Equals(expectedCurrentStateRoot))
                 throw new InvalidDataException(
                     "SP1 state root differs from both rollback source and target");
 
@@ -197,29 +207,26 @@ public sealed class Sp1StateWitnessSource : IInitialStateRootProvider
             var canonicalTargetState = StateWitnessV1Serializer.Encode(targetState);
             if (!canonicalTargetState.AsSpan().SequenceEqual(targetStateWitness.Span))
                 throw new InvalidDataException("SP1 rollback state witness is not canonical");
+            var targetPairs = targetState.Entries
+                .Select(static entry => (entry.Key, entry.Value))
+                .ToArray();
             using var validationState = new InMemoryKeyValueStore();
-            validationState.ReplaceAll(targetState.Entries.Select(static entry =>
-                (entry.Key, entry.Value)));
-            var projected = Capture(validationState, ReadContracts(validationState));
-            if (!projected.Witness.Span.SequenceEqual(canonicalTargetState)
-                || !projected.StateRoot.Equals(targetStateRoot))
+            validationState.ReplaceAll(targetPairs);
+            var projectedRoot = KeyedStateMerkleTree.ComputeRoot(
+                targetState.Entries.Select(static entry => (entry.Key, entry.Value)));
+            if (!ReadContracts(validationState).SequenceEqual(targetState.Contracts)
+                || !projectedRoot.Equals(targetStateRoot))
                 throw new InvalidDataException(
                     "SP1 rollback witness differs from the authenticated target root");
 
-            var currentState = StateWitnessV1Serializer.Decode(current.Witness.Span);
             if (!atomicState.CompareExchangeAll(
-                currentState.Entries.Select(static entry => (entry.Key, entry.Value)),
-                targetState.Entries.Select(static entry => (entry.Key, entry.Value))))
+                currentEntries.Select(static entry => (entry.Key, entry.Value)),
+                targetPairs))
             {
                 throw new InvalidDataException(
                     "SP1 state changed during atomic rollback");
             }
-            var restored = Capture(_state, ReadContracts(_state));
-            if (!restored.StateRoot.Equals(targetStateRoot)
-                || !restored.Witness.Span.SequenceEqual(canonicalTargetState))
-                throw new InvalidDataException(
-                    "atomically restored SP1 state differs from the rollback target");
-            return restored.StateRoot;
+            return new UInt256(targetStateRoot.GetSpan());
         }
     }
 
@@ -231,9 +238,8 @@ public sealed class Sp1StateWitnessSource : IInitialStateRootProvider
         return ValueTask.FromResult(new UInt256(_initialStateRoot.GetSpan()));
     }
 
-    private static Sp1StateWitnessSnapshot Capture(
-        IL2KeyValueStore state,
-        IReadOnlyList<ContractWitnessV1> contracts)
+    private static (UInt256 StateRoot, StateWitnessEntryV1[] Entries) CaptureRootAndEntries(
+        IL2KeyValueStore state)
     {
         var entries = state.EnumeratePrefix(ReadOnlySpan<byte>.Empty)
             .Select(static pair => new StateWitnessEntryV1
@@ -242,6 +248,16 @@ public sealed class Sp1StateWitnessSource : IInitialStateRootProvider
                 Value = pair.Value,
             })
             .ToArray();
+        var root = KeyedStateMerkleTree.ComputeRoot(
+            entries.Select(static entry => (entry.Key, entry.Value)));
+        return (root, entries);
+    }
+
+    private static Sp1StateWitnessSnapshot Capture(
+        IL2KeyValueStore state,
+        IReadOnlyList<ContractWitnessV1> contracts)
+    {
+        var (root, entries) = CaptureRootAndEntries(state);
         var model = new StateWitnessV1
         {
             ProtocolConfig = new StateWitnessProtocolConfigV1(),
@@ -249,9 +265,6 @@ public sealed class Sp1StateWitnessSource : IInitialStateRootProvider
             Contracts = contracts,
         };
         var bytes = StateWitnessV1Serializer.Encode(model);
-        var root = KeyedStateMerkleTree.ComputeRoot(
-            entries.Select(static entry =>
-                (entry.Key.ToArray(), entry.Value.ToArray())));
         return new Sp1StateWitnessSnapshot
         {
             StateRoot = root,

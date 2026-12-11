@@ -21,8 +21,6 @@ namespace Neo.L2.Gateway.Rpc;
 /// </remarks>
 public sealed class GatewayHostComposition : IDisposable
 {
-    private bool _disposed;
-
     private GatewayHostComposition(
         string chainDirectory,
         L2GatewayPlugin gateway,
@@ -817,15 +815,18 @@ public sealed class GatewayHostComposition : IDisposable
         {
             gateway.Dispose();
             publisher?.Dispose();
+            if (ownsProofProver && proofProver is IDisposable disposableProver)
+                disposableProver.Dispose();
             throw;
         }
     }
 
+    private int _disposedInt;
+
     /// <inheritdoc />
     public void Dispose()
     {
-        if (_disposed) return;
-        _disposed = true;
+        if (Interlocked.Exchange(ref _disposedInt, 1) != 0) return;
         Gateway.Dispose();
         Publisher.Dispose();
         if (OwnsProofProver && ProofProver is IDisposable disposableProver)

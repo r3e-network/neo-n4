@@ -19,7 +19,14 @@
 /src/Neo.L2.State/                                @r3e-network/crypto-reviewers
 /src/Neo.L2.Proving/                              @r3e-network/crypto-reviewers
 /src/Neo.L2.Challenge/                            @r3e-network/crypto-reviewers
-/bridge/                                          @r3e-network/crypto-reviewers
+/bridge/neo-zkvm-host/                              @r3e-network/crypto-reviewers
+/bridge/neo-zkvm-gateway-host/                      @r3e-network/crypto-reviewers
+# SP1 VK-pinned guest/execution crates & formal suites require heightened review:
+/bridge/neo-execution-core/                         @r3e-network/crypto-reviewers @r3e-network/maintainers
+/bridge/neo-zkvm-guest/                             @r3e-network/crypto-reviewers @r3e-network/maintainers
+/bridge/neo-zkvm-gateway-guest/                     @r3e-network/crypto-reviewers @r3e-network/maintainers
+/external/neo-vm-rs/                                @r3e-network/crypto-reviewers @r3e-network/maintainers
+/scripts/formal/                                    @r3e-network/crypto-reviewers @r3e-network/maintainers
 /tests/Neo.L2.State.UnitTests/UT_OnChainMerkleVerifyParity.cs  @r3e-network/crypto-reviewers
 /tests/Neo.L2.Challenge.UnitTests/UT_RestrictedExecutionFraudVerifierParity.cs  @r3e-network/crypto-reviewers
 /tests/Neo.L2.Challenge.UnitTests/UT_GovernanceFraudVerifierParity.cs  @r3e-network/crypto-reviewers
@@ -34,9 +41,11 @@
 /watchers/                              @r3e-network/bridge-reviewers
 
 # ─── Governance + emergency surfaces ───────────────────────────────────
+/contracts/NeoHub.RollupHub/            @r3e-network/contracts-reviewers @r3e-network/maintainers
+/contracts/NeoHub.ZkVerifier/           @r3e-network/crypto-reviewers @r3e-network/contracts-reviewers
+/contracts/NeoHub.Sp1Groth16Verifier/   @r3e-network/crypto-reviewers @r3e-network/contracts-reviewers
+/contracts/NeoHub.MultisigVerifier/     @r3e-network/crypto-reviewers @r3e-network/contracts-reviewers
 /contracts/NeoHub.GovernanceController/ @r3e-network/governance-reviewers
-/contracts/NeoHub.EmergencyManager/     @r3e-network/governance-reviewers
-/contracts/NeoHub.VerifierRegistry/     @r3e-network/governance-reviewers
 
 # ─── Deploy planner + operator tools ───────────────────────────────────
 /tools/Neo.Hub.Deploy/             @r3e-network/ops-reviewers

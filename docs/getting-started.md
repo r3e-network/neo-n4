@@ -114,30 +114,33 @@ dotnet run --project tools/Neo.Hub.Deploy -- plan \
     --plan deploy-plan.json --output bundle.json
 ```
 
-`bundle.json` is a topologically-sorted, dependency-resolved sequence of 6 contract
-deploy invocations — every `$step:<name>` placeholder substituted with deterministic
-stub hashes. Production deployments feed the bundle to a wallet-equipped runner that
-signs + sends each invocation.
+`bundle.json` is a topologically-sorted, dependency-resolved sequence of deploy
+invocations for the Lean NeoHub pillars (`Sp1Groth16Verifier`, `ZkVerifier`,
+`GovernanceController`, `RollupHub`, `SharedBridge`, plus optional `MultisigVerifier`)
+with `$step:<name>` placeholders substituted by deterministic stub hashes.
+Production deployments feed the bundle to a wallet-equipped runner that signs + sends each invocation.
 
 The `plan` command also prints required post-deploy actions when the bundle does not
 fully wire the system on its own — e.g.:
 
 ```
 Required post-deploy actions:
-  - SequencerBond.RegisterSlasher(OptimisticChallenge)
-      # enable Phase-3 challenge slashing
-  - ChainRegistry.SetGovernanceController(GovernanceController)
-      # enable §16.1 admission policy
-  - VerifierRegistry.SetGovernanceController(GovernanceController)
-      # enable §16 council-veto path
+  - RollupHub.SetGovernanceController(GovernanceController)
+      # enable §16.1 admission & governance policy
+  - SharedBridge.SetSettlementManager(RollupHub)
+      # bind L1 escrow settlement hub
+  - RollupHub.SetSharedBridge(SharedBridge)
+      # enable atomic L1<->L2 bridge commitments
+  - ZkVerifier.RegisterVerificationKey(...)
+      # register pinned SP1 program vkey & verifier bindings
 ```
 
 ## Step 5 — Build a smart contract
 
 ```bash
-dotnet build contracts/NeoHub.ChainRegistry/NeoHub.ChainRegistry.csproj /p:NuGetAudit=false
-nccs contracts/NeoHub.ChainRegistry/NeoHub.ChainRegistry.csproj \
-    --output contracts/NeoHub.ChainRegistry/bin/sc
+dotnet build contracts/NeoHub.RollupHub/NeoHub.RollupHub.csproj /p:NuGetAudit=false
+nccs contracts/NeoHub.RollupHub/NeoHub.RollupHub.csproj \
+    --output contracts/NeoHub.RollupHub/bin/sc
 ```
 
 `dotnet build` type-checks the C# contract surface. `nccs` emits the deployable

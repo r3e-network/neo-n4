@@ -152,6 +152,7 @@ public class UT_L2RpcMethods
             GatewayEnabled = true,
             Sequencer = SequencerModel.Centralized,
             Exit = ExitModel.Delayed,
+            ExecutionProfile = "neovm2-riscv",
         };
         var methods = new L2RpcMethods(store);
         var obj = (JObject)methods.GetSecurityLabel(new JArray { 1001 })!;
@@ -161,6 +162,7 @@ public class UT_L2RpcMethods
         Assert.AreEqual((byte)SequencerModel.Centralized, (byte)obj["sequencer"]!.AsNumber());
         Assert.AreEqual("Centralized", obj["sequencerName"]!.AsString());
         Assert.AreEqual((byte)ExitModel.Delayed, (byte)obj["exit"]!.AsNumber());
+        Assert.AreEqual("neovm2-riscv", obj["executionProfile"]!.AsString());
     }
 
     [TestMethod]
@@ -462,5 +464,25 @@ public class UT_L2RpcMethods
         Assert.IsFalse(obj["gatewayEnabled"]!.AsBoolean());
         Assert.AreEqual("DbftCommittee", obj["sequencerName"]!.AsString());
         Assert.AreEqual("Permissionless", obj["exitName"]!.AsString());
+    }
+
+    [TestMethod]
+    public void GetLatestBatchNumber_TracksHighestBatchMonotonically()
+    {
+        using var store = new InMemoryL2RpcStore(1001, SecurityLevel.Optimistic);
+        var methods = new L2RpcMethods(store);
+
+        var emptyObj = (JObject)methods.GetLatestBatchNumber(new JArray { 1001 })!;
+        Assert.AreEqual(1001u, (uint)emptyObj["chainId"]!.AsNumber());
+        Assert.IsNull(emptyObj["latestBatchNumber"]);
+
+        store.AddBatch(SampleBatch(5), BatchStatus.Pending);
+        store.AddBatch(SampleBatch(3), BatchStatus.Finalized);
+
+        var latestObj = (JObject)methods.GetLatestBatchNumber(new JArray { 1001 })!;
+        Assert.AreEqual("5", latestObj["latestBatchNumber"]!.AsString());
+
+        var batchObj = (JObject)methods.GetL2Batch(new JArray { 1001, "5" })!;
+        Assert.AreEqual("Multisig", batchObj["proofTypeName"]!.AsString());
     }
 }

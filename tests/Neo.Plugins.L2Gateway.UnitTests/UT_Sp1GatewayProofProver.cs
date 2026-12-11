@@ -348,8 +348,8 @@ public sealed class UT_Sp1GatewayProofProver
         var requestManifestPath = await WaitForSingleFileAsync(
             queuePath,
             "*.gateway-request.json");
-        var request = JsonSerializer.Deserialize<GatewaySp1ProofRequestManifest>(
-            await File.ReadAllBytesAsync(requestManifestPath))
+        var manifestBytes = await ReadWithRetryAsync(requestManifestPath);
+        var request = JsonSerializer.Deserialize<GatewaySp1ProofRequestManifest>(manifestBytes)
             ?? throw new InvalidOperationException("request manifest deserialized to null");
         var publicValues = new byte[Sp1GatewayProofProver.CommittedPublicValuesSize];
         GatewayProofBindingSerializer.ComputeHash(binding).GetSpan().CopyTo(publicValues.AsSpan(1));
@@ -415,13 +415,34 @@ public sealed class UT_Sp1GatewayProofProver
         File.Move(temporaryPath, path);
     }
 
+    private static async Task<byte[]> ReadWithRetryAsync(string path)
+    {
+        for (var attempt = 0; ; attempt++)
+        {
+            try
+            {
+                return await File.ReadAllBytesAsync(path);
+            }
+            catch (IOException) when (attempt < 10)
+            {
+                await Task.Delay(10);
+            }
+        }
+    }
+
     private static async Task<string> WaitForSingleFileAsync(string directory, string pattern)
     {
         using var timeout = new CancellationTokenSource(SimulatedDaemonTimeout);
         while (true)
         {
             timeout.Token.ThrowIfCancellationRequested();
-            var files = Directory.GetFiles(directory, pattern, SearchOption.TopDirectoryOnly);
+            var files = Directory.GetFiles(directory, pattern, SearchOption.TopDirectoryOnly)
+                .Where(static file =>
+                {
+                    var name = System.IO.Path.GetFileName(file);
+                    return !name.StartsWith('.') && !name.Contains(".tmp-", StringComparison.Ordinal);
+                })
+                .ToArray();
             if (files.Length == 1) return files[0];
             if (files.Length > 1)
                 throw new InvalidOperationException($"expected one {pattern} file, found {files.Length}");

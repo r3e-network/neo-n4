@@ -55,11 +55,17 @@ pub(crate) const NEO_ZKVM_GUEST_ELF: &[u8] = include_bytes!(env!("NEO_ZKVM_GUEST
 #[cfg(not(unix))]
 pub(crate) const NEO_ZKVM_GUEST_ELF: &[u8] = &[];
 
+#[cfg(unix)]
+fn cached_execute_prover() -> &'static sp1_sdk::blocking::CpuProver {
+    static CACHED: std::sync::OnceLock<sp1_sdk::blocking::CpuProver> = std::sync::OnceLock::new();
+    CACHED.get_or_init(|| ProverClient::builder().cpu().build())
+}
+
 /// Execute the guest inside SP1's zkVM (no proving — just the deterministic
 /// run). Cheap; suitable for development + the "did the script HALT" check.
 #[cfg(unix)]
 pub fn execute(request_bytes: &[u8]) -> Result<ZkExecutionResult, String> {
-    let prover = ProverClient::builder().cpu().build();
+    let prover = cached_execute_prover();
     let mut stdin = SP1Stdin::new();
     let request_vec = request_bytes.to_vec();
     stdin.write::<Vec<u8>>(&request_vec);
@@ -88,19 +94,53 @@ pub fn execute(request_bytes: &[u8]) -> Result<ZkExecutionResult, String> {
 /// 30-300 seconds per batch on a beefy CPU; minutes on a small one). For
 /// development / debug, prefer `execute`.
 #[cfg(unix)]
+fn cached_cpu_prover(
+) -> Result<&'static (sp1_sdk::blocking::CpuProver, sp1_sdk::SP1ProvingKey), String> {
+    static CACHED: std::sync::OnceLock<
+        Result<(sp1_sdk::blocking::CpuProver, sp1_sdk::SP1ProvingKey), String>,
+    > = std::sync::OnceLock::new();
+    CACHED
+        .get_or_init(|| {
+            let prover = ProverClient::builder().cpu().build();
+            let pk = prover
+                .setup(Elf::Static(NEO_ZKVM_GUEST_ELF))
+                .map_err(|error| format!("prover setup failed: {error:?}"))?;
+            if pk.verifying_key().bytes32_raw() != NEO_ZKVM_GUEST_VK_BYTES32 {
+                return Err(
+                    "embedded batch ELF does not match pinned NEO_ZKVM_GUEST_VK_BYTES32".into(),
+                );
+            }
+            Ok((prover, pk))
+        })
+        .as_ref()
+        .map_err(Clone::clone)
+}
+
+#[cfg(unix)]
+fn preflight_execute_batch_prover(
+    prover: &sp1_sdk::blocking::CpuProver,
+    request_bytes: &[u8],
+) -> Result<[u8; 32], String> {
+    let mut preflight_stdin = SP1Stdin::new();
+    preflight_stdin.write::<Vec<u8>>(&request_bytes.to_vec());
+    let (public_values, _) = prover
+        .execute(Elf::Static(NEO_ZKVM_GUEST_ELF), preflight_stdin)
+        .run()
+        .map_err(|error| format!("zkVM execution preflight failed: {error:?}"))?;
+    decode_committed_public_values(public_values.as_slice())
+}
+
+#[cfg(unix)]
 pub fn prove(request_bytes: &[u8]) -> Result<ProofResult, String> {
     sp1_runtime_support::validate_gnark_backend()?;
-    let prover = ProverClient::builder().cpu().build();
+    let (prover, pk) = cached_cpu_prover()?;
+    let _preflight_hash = preflight_execute_batch_prover(prover, request_bytes)?;
     let mut stdin = SP1Stdin::new();
     let request_vec = request_bytes.to_vec();
     stdin.write::<Vec<u8>>(&request_vec);
 
-    let pk = prover
-        .setup(Elf::Static(NEO_ZKVM_GUEST_ELF))
-        .map_err(|error| format!("prover setup failed: {error:?}"))?;
-
     let proof = prover
-        .prove(&pk, stdin)
+        .prove(pk, stdin)
         .groth16()
         .run()
         .map_err(|error| format!("zkVM prove failed: {error:?}"))?;
@@ -162,14 +202,17 @@ pub fn prove_compressed(request_bytes: &[u8]) -> Result<RecursiveChildProofResul
         &artifact.public_inputs.forced_queue_binding,
     );
 
-    let prover = ProverClient::builder().cpu().build();
-    let pk = prover
-        .setup(Elf::Static(NEO_ZKVM_GUEST_ELF))
-        .map_err(|error| format!("prover setup failed: {error:?}"))?;
+    let (prover, pk) = cached_cpu_prover()?;
+    let preflight_hash = preflight_execute_batch_prover(prover, request_bytes)?;
+    if preflight_hash != expected_public_input_hash {
+        return Err(
+            "execution preflight public-input hash does not match canonical artifact claims".into(),
+        );
+    }
     let mut stdin = SP1Stdin::new();
     stdin.write::<Vec<u8>>(&request_bytes.to_vec());
     let proof = prover
-        .prove(&pk, stdin)
+        .prove(pk, stdin)
         .compressed()
         .run()
         .map_err(|error| format!("compressed proof generation failed: {error:?}"))?;
@@ -243,11 +286,48 @@ pub fn verify(
 }
 
 #[cfg(unix)]
+pub fn verify_compressed_proof(
+    proof_bytes: &[u8],
+    expected_public_input_hash: &[u8; 32],
+) -> Result<(), String> {
+    let proof: sp1_sdk::SP1ProofWithPublicValues = bincode::deserialize(proof_bytes)
+        .map_err(|error| format!("deserialize compressed child proof: {error}"))?;
+    if !matches!(proof.proof, SP1Proof::Compressed(_)) {
+        return Err("existing sidecar proof is not SP1 Compressed".into());
+    }
+    if proof.tee_proof.is_some() {
+        return Err("TEE-wrapped recursive child proofs are forbidden".into());
+    }
+    if proof.sp1_version != sp1_sdk::SP1_CIRCUIT_VERSION {
+        return Err(format!(
+            "existing sidecar SP1 circuit version must be {}, got {}",
+            sp1_sdk::SP1_CIRCUIT_VERSION,
+            proof.sp1_version
+        ));
+    }
+    let expected_pv = committed_public_values(expected_public_input_hash);
+    if proof.public_values.as_slice() != expected_pv {
+        return Err("existing sidecar public values do not bind the canonical artifact".into());
+    }
+    let (prover, pk) = cached_cpu_prover()?;
+    prover
+        .verify(&proof, pk.verifying_key(), None)
+        .map_err(|error| format!("compressed proof verification failed: {error:?}"))
+}
+
+#[cfg(unix)]
 fn verify_groth16_artifact(
     proof_bytes: &[u8],
     vk_bytes: &[u8; 32],
     public_values: &[u8; COMMITTED_PUBLIC_VALUES_LEN],
 ) -> Result<(), String> {
+    if vk_bytes != &NEO_ZKVM_GUEST_VK_BYTES32 {
+        return Err(format!(
+            "program vkey is not the pinned guest VK (expected 0x{}, got 0x{})",
+            hex::encode(NEO_ZKVM_GUEST_VK_BYTES32),
+            hex::encode(vk_bytes)
+        ));
+    }
     if proof_bytes.len() != SP1_GROTH16_PROOF_LEN {
         return Err(format!(
             "SP1 Groth16 proof must be {} bytes, got {}",
@@ -288,7 +368,7 @@ pub fn prove_compressed(_request_bytes: &[u8]) -> Result<RecursiveChildProofResu
 #[cfg(not(unix))]
 pub fn verify(
     _proof_bytes: &[u8],
-    _vk_bytes: &[u8],
+    _vk_bytes: &[u8; 32],
     _expected_public_input_hash: &[u8; 32],
 ) -> Result<(), String> {
     Err(unsupported_platform())

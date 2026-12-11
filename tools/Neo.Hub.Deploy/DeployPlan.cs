@@ -40,16 +40,55 @@ public sealed record DeployPlan
     /// <summary>Parse from JSON.</summary>
     public static DeployPlan FromJson(string json)
     {
-        var obj = (JObject)(JToken.Parse(json) ?? throw new ArgumentException("empty plan"));
-        var version = (int)obj["version"]!.AsNumber();
+        if (string.IsNullOrWhiteSpace(json))
+            throw new InvalidDataException("deploy plan JSON is empty");
+        var root = JToken.Parse(json);
+        if (root is not JObject obj)
+            throw new InvalidDataException("deploy plan root must be a JSON object");
+
+        if (obj["version"] is not JNumber versionNum)
+            throw new InvalidDataException("deploy plan 'version' must be an integer");
+        var rawVersion = versionNum.AsNumber();
+        if (!double.IsFinite(rawVersion) || rawVersion != Math.Truncate(rawVersion)
+            || rawVersion < int.MinValue || rawVersion > int.MaxValue)
+        {
+            throw new InvalidDataException($"deploy plan 'version' is not a valid integer: {rawVersion}");
+        }
+        var version = (int)rawVersion;
         if (version != CurrentVersion)
             throw new InvalidDataException($"unsupported deploy-plan version {version}; expected {CurrentVersion}");
-        var network = obj["network"]!.AsString();
-        var stepsArr = (JArray)obj["steps"]!;
+
+        if (obj["network"] is not JString networkStr || string.IsNullOrWhiteSpace(networkStr.AsString()))
+            throw new InvalidDataException("deploy plan 'network' must be a non-empty string");
+        if (obj["steps"] is not JArray stepsArr)
+            throw new InvalidDataException("deploy plan 'steps' must be a JSON array");
+
         var steps = new DeployStep[stepsArr.Count];
         for (var i = 0; i < stepsArr.Count; i++)
-            steps[i] = DeployStep.FromJson((JObject)stepsArr[i]!);
-        return new DeployPlan { Version = version, Network = network, Steps = steps };
+        {
+            if (stepsArr[i] is not JObject stepObj)
+                throw new InvalidDataException($"deploy plan step[{i}] must be a JSON object");
+            steps[i] = DeployStep.FromJson(stepObj);
+        }
+        return new DeployPlan { Version = version, Network = networkStr.AsString(), Steps = steps };
+    }
+
+    internal static void WriteAtomicText(string path, string content)
+    {
+        var fullPath = Path.GetFullPath(path);
+        var dir = Path.GetDirectoryName(fullPath);
+        if (!string.IsNullOrEmpty(dir))
+            Directory.CreateDirectory(dir);
+        var tmp = fullPath + ".tmp-" + Guid.NewGuid().ToString("N");
+        try
+        {
+            File.WriteAllText(tmp, content);
+            File.Move(tmp, fullPath, overwrite: true);
+        }
+        finally
+        {
+            try { if (File.Exists(tmp)) File.Delete(tmp); } catch { }
+        }
     }
 }
 
@@ -91,14 +130,43 @@ public sealed record DeployStep
     /// <summary>Parse from JSON.</summary>
     public static DeployStep FromJson(JObject obj)
     {
-        var deps = (JArray?)obj["dependsOn"];
-        var depList = deps is null ? Array.Empty<string>() : deps.Select(d => d!.AsString()).ToArray();
+        ArgumentNullException.ThrowIfNull(obj);
+        if (obj["name"] is not JString nameStr || string.IsNullOrWhiteSpace(nameStr.AsString()))
+            throw new InvalidDataException("deploy step 'name' must be a non-empty string");
+        if (obj["nefPath"] is not JString nefStr || string.IsNullOrWhiteSpace(nefStr.AsString()))
+            throw new InvalidDataException("deploy step 'nefPath' must be a non-empty string");
+        if (obj["manifestPath"] is not JString manifestStr || string.IsNullOrWhiteSpace(manifestStr.AsString()))
+            throw new InvalidDataException("deploy step 'manifestPath' must be a non-empty string");
+        if (obj["deployData"] is not JArray deployData)
+            throw new InvalidDataException("deploy step 'deployData' must be a JSON array");
+
+        string[] depList;
+        var depsToken = obj["dependsOn"];
+        if (depsToken is null)
+        {
+            depList = Array.Empty<string>();
+        }
+        else if (depsToken is JArray depsArr)
+        {
+            depList = new string[depsArr.Count];
+            for (var i = 0; i < depsArr.Count; i++)
+            {
+                if (depsArr[i] is not JString depStr || string.IsNullOrWhiteSpace(depStr.AsString()))
+                    throw new InvalidDataException($"deploy step '{nameStr.AsString()}' dependsOn[{i}] must be a non-empty string");
+                depList[i] = depStr.AsString();
+            }
+        }
+        else
+        {
+            throw new InvalidDataException($"deploy step '{nameStr.AsString()}' 'dependsOn' must be a JSON array");
+        }
+
         return new DeployStep
         {
-            Name = obj["name"]!.AsString(),
-            NefPath = obj["nefPath"]!.AsString(),
-            ManifestPath = obj["manifestPath"]!.AsString(),
-            DeployData = (JArray)obj["deployData"]!,
+            Name = nameStr.AsString(),
+            NefPath = nefStr.AsString(),
+            ManifestPath = manifestStr.AsString(),
+            DeployData = deployData,
             DependsOn = depList,
         };
     }

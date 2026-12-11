@@ -112,6 +112,7 @@ public sealed class PersistentGatewayOutbox : IDisposable
     private readonly Lock _gate = new();
     private readonly IL2KeyValueStore _store;
     private readonly bool _ownsStore;
+    private int? _activeItemCount;
     private bool _disposed;
 
     /// <summary>Construct over a caller-supplied store; production supplies RocksDB.</summary>
@@ -138,7 +139,16 @@ public sealed class PersistentGatewayOutbox : IDisposable
         NeoHubDeployReport.EnsureSettlementStoreDirectories(root);
         var absolute = System.IO.Path.Combine(root, NeoHubDeployReport.RelativeGatewayOutboxStoreDir);
         Directory.CreateDirectory(absolute);
-        return new PersistentGatewayOutbox(new RocksDbKeyValueStore(absolute), ownsStore: true);
+        var store = new RocksDbKeyValueStore(absolute);
+        try
+        {
+            return new PersistentGatewayOutbox(store, ownsStore: true);
+        }
+        catch
+        {
+            store.Dispose();
+            throw;
+        }
     }
 
     /// <summary>
@@ -157,17 +167,23 @@ public sealed class PersistentGatewayOutbox : IDisposable
             var existingBytes = _store.Get(key);
             if (existingBytes is not null)
             {
-                var existing = DecodeItem(existingBytes);
-                if (!BatchSerializer.Encode(existing.Commitment).AsSpan().SequenceEqual(canonical))
+                ParseItemStateHeader(existingBytes);
+                if (!existingBytes.AsSpan(2).SequenceEqual(canonical))
                 {
-                    throw new InvalidOperationException(
-                        $"Gateway batch ({commitment.ChainId}, {commitment.BatchNumber}) " +
-                        "already exists with different canonical bytes");
+                    var existing = DecodeItem(existingBytes);
+                    if (!BatchSerializer.Encode(existing.Commitment).AsSpan().SequenceEqual(canonical))
+                    {
+                        throw new InvalidOperationException(
+                            $"Gateway batch ({commitment.ChainId}, {commitment.BatchNumber}) " +
+                            "already exists with different canonical bytes");
+                    }
                 }
                 return false;
             }
 
             _store.Put(key, EncodeItem(GatewayOutboxState.Sealed, canonical));
+            if (_activeItemCount.HasValue)
+                _activeItemCount = _activeItemCount.Value + 1;
             return true;
         }
     }
@@ -187,6 +203,8 @@ public sealed class PersistentGatewayOutbox : IDisposable
             var seenActive = new HashSet<(uint ChainId, ulong BatchNumber)>();
             var sealedItems = new List<L2BatchCommitment>();
 
+            var activeCount = 0;
+
             foreach (var (key, value) in _store.EnumeratePrefix(ItemPrefix))
             {
                 var item = DecodeItem(value);
@@ -205,6 +223,8 @@ public sealed class PersistentGatewayOutbox : IDisposable
                             publication.State,
                             BatchSerializer.Encode(item.Commitment)));
                     }
+                    if (publication.State != GatewayOutboxState.Confirmed)
+                        activeCount++;
                     continue;
                 }
 
@@ -212,12 +232,14 @@ public sealed class PersistentGatewayOutbox : IDisposable
                 {
                     case GatewayOutboxState.Sealed:
                         sealedItems.Add(item.Commitment);
+                        activeCount++;
                         break;
                     case GatewayOutboxState.Proving:
                         _store.Put(key, EncodeItem(
                             GatewayOutboxState.Sealed,
                             BatchSerializer.Encode(item.Commitment)));
                         sealedItems.Add(item.Commitment);
+                        activeCount++;
                         break;
                     case GatewayOutboxState.Confirmed:
                         break;
@@ -230,6 +252,7 @@ public sealed class PersistentGatewayOutbox : IDisposable
             if (active is not null && seenActive.Count != active.Count)
                 throw new InvalidDataException("Gateway publication references a missing constituent item");
 
+            _activeItemCount = activeCount;
             return new GatewayOutboxRecovery
             {
                 Sealed = sealedItems
@@ -251,6 +274,7 @@ public sealed class PersistentGatewayOutbox : IDisposable
         lock (_gate)
         {
             ThrowIfDisposed();
+            var currentPublication = _store.Get(PublicationKey);
             var constituents = checkpoint.Commitment.Constituents
                 .Select(commitment =>
                 {
@@ -259,19 +283,64 @@ public sealed class PersistentGatewayOutbox : IDisposable
                         ?? throw new InvalidDataException(
                             $"Gateway publication constituent ({commitment.ChainId}, {commitment.BatchNumber}) is not sealed");
                     var existing = DecodeItem(existingBytes);
+                    if (existing.State == GatewayOutboxState.Confirmed)
+                        throw new InvalidOperationException(
+                            $"Gateway publication constituent ({commitment.ChainId}, {commitment.BatchNumber}) is already confirmed");
                     AssertSameCommitment(existing.Commitment, commitment);
-                    return (Key: key, Canonical: BatchSerializer.Encode(commitment));
+                    return (
+                        Key: key,
+                        ExistingBytes: existingBytes,
+                        WasConfirmed: false,
+                        Canonical: BatchSerializer.Encode(commitment));
                 })
                 .ToArray();
-            _store.Put(PublicationKey, EncodeCheckpoint(checkpoint));
-            foreach (var (key, canonical) in constituents)
-                _store.Put(key, EncodeItem(checkpoint.State, canonical));
+
+            var checkpointBytes = EncodeCheckpoint(checkpoint);
+            var activeDelta = constituents.Count(static c => c.WasConfirmed);
+            if (_store is IAtomicL2KeyValueStore atomicStore)
+            {
+                var expected = new List<(ReadOnlyMemory<byte> Key, ReadOnlyMemory<byte>? ExpectedValue)>(1 + constituents.Length)
+                {
+                    (PublicationKey, currentPublication is null ? (ReadOnlyMemory<byte>?)null : (ReadOnlyMemory<byte>)currentPublication),
+                };
+                var mutations = new List<(ReadOnlyMemory<byte> Key, ReadOnlyMemory<byte>? NewValue)>(1 + constituents.Length)
+                {
+                    (PublicationKey, (ReadOnlyMemory<byte>?)checkpointBytes),
+                };
+                foreach (var (key, existingBytes, _, canonical) in constituents)
+                {
+                    expected.Add((key, (ReadOnlyMemory<byte>?)existingBytes));
+                    mutations.Add((key, (ReadOnlyMemory<byte>?)EncodeItem(checkpoint.State, canonical)));
+                }
+                if (!atomicStore.CompareExchangeBatch(expected, mutations))
+                {
+                    throw new InvalidOperationException(
+                        "Gateway outbox state changed concurrently while saving publication");
+                }
+                if (_activeItemCount.HasValue)
+                    _activeItemCount = _activeItemCount.Value + activeDelta;
+                return;
+            }
+
+            try
+            {
+                _store.Put(PublicationKey, checkpointBytes);
+                foreach (var (key, _, _, canonical) in constituents)
+                    _store.Put(key, EncodeItem(checkpoint.State, canonical));
+                if (_activeItemCount.HasValue)
+                    _activeItemCount = _activeItemCount.Value + activeDelta;
+            }
+            catch
+            {
+                _activeItemCount = null;
+                throw;
+            }
         }
     }
 
     /// <summary>
-    /// Mark every constituent confirmed before deleting the publication checkpoint. A crash during
-    /// this sequence leaves the checkpoint available for idempotent L1 reconciliation.
+    /// Atomically mark every constituent confirmed and delete the publication checkpoint.
+    /// Non-atomic backends fall back to writing confirmations before deleting the checkpoint.
     /// </summary>
     public void MarkConfirmed(GatewayPublicationCheckpoint checkpoint)
     {
@@ -286,18 +355,61 @@ public sealed class PersistentGatewayOutbox : IDisposable
                 AssertSamePublication(stored, checkpoint);
             }
 
-            foreach (var commitment in checkpoint.Commitment.Constituents)
+            var constituents = checkpoint.Commitment.Constituents
+                .Select(commitment =>
+                {
+                    var key = BuildItemKey(commitment.ChainId, commitment.BatchNumber);
+                    var existingBytes = _store.Get(key)
+                        ?? throw new InvalidDataException("Gateway confirmed constituent is missing");
+                    var existing = DecodeItem(existingBytes);
+                    AssertSameCommitment(existing.Commitment, commitment);
+                    return (
+                        Key: key,
+                        ExistingBytes: existingBytes,
+                        WasConfirmed: existing.State == GatewayOutboxState.Confirmed,
+                        ConfirmedBytes: EncodeItem(GatewayOutboxState.Confirmed, BatchSerializer.Encode(commitment)));
+                })
+                .ToArray();
+
+            var newlyConfirmed = constituents.Count(static c => !c.WasConfirmed);
+            if (_store is IAtomicL2KeyValueStore atomicStore)
             {
-                var key = BuildItemKey(commitment.ChainId, commitment.BatchNumber);
-                var existingBytes = _store.Get(key)
-                    ?? throw new InvalidDataException("Gateway confirmed constituent is missing");
-                var existing = DecodeItem(existingBytes);
-                AssertSameCommitment(existing.Commitment, commitment);
-                _store.Put(key, EncodeItem(
-                    GatewayOutboxState.Confirmed,
-                    BatchSerializer.Encode(commitment)));
+                var expected = new List<(ReadOnlyMemory<byte> Key, ReadOnlyMemory<byte>? ExpectedValue)>(1 + constituents.Length)
+                {
+                    (PublicationKey, storedBytes is null ? (ReadOnlyMemory<byte>?)null : (ReadOnlyMemory<byte>)storedBytes),
+                };
+                var mutations = new List<(ReadOnlyMemory<byte> Key, ReadOnlyMemory<byte>? NewValue)>(1 + constituents.Length);
+                foreach (var (key, existingBytes, _, confirmedBytes) in constituents)
+                {
+                    expected.Add((key, (ReadOnlyMemory<byte>?)existingBytes));
+                    mutations.Add((key, (ReadOnlyMemory<byte>?)confirmedBytes));
+                }
+                if (storedBytes is not null)
+                    mutations.Add((PublicationKey, (ReadOnlyMemory<byte>?)null));
+
+                if (!atomicStore.CompareExchangeBatch(expected, mutations))
+                {
+                    throw new InvalidOperationException(
+                        "Gateway outbox state changed concurrently while confirming publication");
+                }
+                if (_activeItemCount.HasValue)
+                    _activeItemCount = Math.Max(0, _activeItemCount.Value - newlyConfirmed);
+                return;
             }
-            _store.Delete(PublicationKey);
+
+            try
+            {
+                foreach (var (key, _, _, confirmedBytes) in constituents)
+                    _store.Put(key, confirmedBytes);
+                _store.Delete(PublicationKey);
+                if (_activeItemCount.HasValue)
+                    _activeItemCount = Math.Max(0, _activeItemCount.Value - newlyConfirmed);
+            }
+            catch
+            {
+                _activeItemCount = null;
+                throw;
+            }
         }
     }
 
@@ -307,11 +419,16 @@ public sealed class PersistentGatewayOutbox : IDisposable
         lock (_gate)
         {
             ThrowIfDisposed();
-            var queueDepth = 0;
-            foreach (var (_, value) in _store.EnumeratePrefix(ItemPrefix))
+            if (!_activeItemCount.HasValue)
             {
-                if (DecodeItem(value).State != GatewayOutboxState.Confirmed) queueDepth++;
+                var computed = 0;
+                foreach (var (_, value) in _store.EnumeratePrefix(ItemPrefix))
+                {
+                    if (ParseItemStateHeader(value) != GatewayOutboxState.Confirmed) computed++;
+                }
+                _activeItemCount = computed;
             }
+            var queueDepth = _activeItemCount.Value;
             var bytes = _store.Get(PublicationKey);
             var checkpoint = bytes is null ? null : DecodeCheckpoint(bytes);
             var now = nowUnixMilliseconds ?? DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
@@ -326,6 +443,15 @@ public sealed class PersistentGatewayOutbox : IDisposable
                     : Math.Max(0, now - checkpoint.StartedAtUnixMilliseconds),
             };
         }
+    }
+
+    private static GatewayOutboxState ParseItemStateHeader(byte[] bytes)
+    {
+        if (bytes.Length < 2 + BatchSerializer.CommitmentFixedSize)
+            throw new InvalidDataException("Gateway outbox item is truncated");
+        if (bytes[0] != FormatVersion)
+            throw new InvalidDataException($"unsupported Gateway outbox item version {bytes[0]}");
+        return ParseState(bytes[1]);
     }
 
     private static byte[] BuildItemKey(uint chainId, ulong batchNumber)
@@ -574,8 +700,11 @@ public sealed class PersistentGatewayOutbox : IDisposable
     /// <inheritdoc />
     public void Dispose()
     {
-        if (_disposed) return;
-        _disposed = true;
-        if (_ownsStore) _store.Dispose();
+        lock (_gate)
+        {
+            if (_disposed) return;
+            _disposed = true;
+            if (_ownsStore) _store.Dispose();
+        }
     }
 }

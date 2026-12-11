@@ -78,6 +78,10 @@ public sealed record OptimisticProofPayload
         ArgumentNullException.ThrowIfNull(BondContract);
         ArgumentNullException.ThrowIfNull(BondTxHash);
         ArgumentNullException.ThrowIfNull(Sequencer);
+        if (BondContract.Equals(UInt160.Zero))
+            throw new InvalidOperationException("BondContract must be non-zero");
+        if (BondTxHash.Equals(UInt256.Zero))
+            throw new InvalidOperationException("BondTxHash must be non-zero");
         if (Sequencer.Equals(UInt160.Zero))
             throw new InvalidOperationException("Sequencer must be non-zero");
         // Symmetry with Decode: Decode rejects > MaxSignatureBytes, so refuse to Encode
@@ -106,7 +110,11 @@ public sealed record OptimisticProofPayload
         if (bytes[0] != Version) throw new InvalidDataException($"Unsupported optimistic proof version {bytes[0]}");
 
         var bondContract = new UInt160(bytes.Slice(1, 20));
+        if (bondContract.Equals(UInt160.Zero))
+            throw new InvalidDataException("BondContract must be non-zero");
         var bondTxHash = new UInt256(bytes.Slice(21, 32));
+        if (bondTxHash.Equals(UInt256.Zero))
+            throw new InvalidDataException("BondTxHash must be non-zero");
         var submittedAt = BinaryPrimitives.ReadUInt64LittleEndian(bytes.Slice(53, 8));
         var sequencer = new UInt160(bytes.Slice(61, 20));
         if (sequencer.Equals(UInt160.Zero)) throw new InvalidDataException("Sequencer must be non-zero");
@@ -123,5 +131,42 @@ public sealed record OptimisticProofPayload
             Sequencer = sequencer,
             SequencerSignature = sig,
         };
+    }
+
+    /// <summary>Domain-separated ASCII tag for optimistic claim signatures (<c>"N4OPTCLM1"</c>).</summary>
+    public static ReadOnlySpan<byte> SigningDomain => "N4OPTCLM1"u8;
+
+    /// <summary>
+    /// Compute the canonical signing preimage binding the public inputs and all optimistic claim
+    /// metadata (<c>"N4OPTCLM1" || EncodePublicInputs || bondContract || bondTxHash || submittedAt || sequencer</c>).
+    /// </summary>
+    public static byte[] ComputeSigningPayload(
+        PublicInputs publicInputs,
+        UInt160 bondContract,
+        UInt256 bondTxHash,
+        ulong submittedAt,
+        UInt160 sequencer)
+    {
+        ArgumentNullException.ThrowIfNull(publicInputs);
+        ArgumentNullException.ThrowIfNull(bondContract);
+        ArgumentNullException.ThrowIfNull(bondTxHash);
+        ArgumentNullException.ThrowIfNull(sequencer);
+
+        var canonicalInputs = Neo.L2.Batch.BatchSerializer.EncodePublicInputs(publicInputs);
+        var buffer = new byte[SigningDomain.Length + canonicalInputs.Length + 20 + 32 + 8 + 20];
+        var span = buffer.AsSpan();
+        var pos = 0;
+        SigningDomain.CopyTo(span.Slice(pos, SigningDomain.Length));
+        pos += SigningDomain.Length;
+        canonicalInputs.CopyTo(span.Slice(pos, canonicalInputs.Length));
+        pos += canonicalInputs.Length;
+        bondContract.GetSpan().CopyTo(span.Slice(pos, 20));
+        pos += 20;
+        bondTxHash.GetSpan().CopyTo(span.Slice(pos, 32));
+        pos += 32;
+        BinaryPrimitives.WriteUInt64LittleEndian(span.Slice(pos, 8), submittedAt);
+        pos += 8;
+        sequencer.GetSpan().CopyTo(span.Slice(pos, 20));
+        return buffer;
     }
 }

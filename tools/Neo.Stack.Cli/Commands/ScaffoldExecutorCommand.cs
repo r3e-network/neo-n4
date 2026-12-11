@@ -80,18 +80,18 @@ internal static class ScaffoldExecutorCommand
         Directory.CreateDirectory(output);
 
         WriteCsproj(output, projectName, rootNs);
-        WriteExecutor(output, projectName, rootNs);
-        WriteStateSeam(output, projectName, rootNs);
-        WriteTxBuilder(output, projectName, rootNs);
-        WriteAdapter(output, projectName, rootNs);
-        WriteReadme(output, projectName, rootNs, chainId, withTests);
+        WriteExecutor(output, projectName, rootNs, name);
+        WriteStateSeam(output, rootNs, name);
+        WriteTxBuilder(output, projectName, rootNs, name);
+        WriteAdapter(output, rootNs, name);
+        WriteReadme(output, projectName, name, chainId, withTests);
 
         if (testsOutput is not null)
         {
             Directory.CreateDirectory(testsOutput);
             WriteTestsCsproj(testsOutput, projectName, rootNs, output);
             WriteTestsUsings(testsOutput, rootNs);
-            WriteTestsSrc(testsOutput, projectName, rootNs, chainId);
+            WriteTestsSrc(testsOutput, projectName, rootNs, name, chainId);
         }
 
         Console.WriteLine($"Scaffolded {projectName} at {output}/");
@@ -120,7 +120,7 @@ internal static class ScaffoldExecutorCommand
 
     /// <summary>True if <paramref name="s"/> is a syntactically-valid C# identifier
     /// (used as namespace + class names, so it must compile).</summary>
-    private static bool IsValidIdentifier(string s)
+    internal static bool IsValidIdentifier(string s)
     {
         if (string.IsNullOrEmpty(s)) return false;
         if (!(char.IsLetter(s[0]) || s[0] == '_')) return false;
@@ -132,8 +132,36 @@ internal static class ScaffoldExecutorCommand
         return true;
     }
 
+    private static string ResolveProjectReference(string outputDir, string relativeFromRepoRoot)
+    {
+        var fullOut = Path.GetFullPath(outputDir);
+        var repoRoot = FindRepoRoot(fullOut)
+            ?? FindRepoRoot(Directory.GetCurrentDirectory())
+            ?? FindRepoRoot(AppContext.BaseDirectory);
+        if (repoRoot is not null)
+        {
+            var target = Path.Combine(repoRoot, relativeFromRepoRoot.Replace('/', Path.DirectorySeparatorChar));
+            return Path.GetRelativePath(fullOut, target);
+        }
+        return Path.Combine("..", "..", "..", relativeFromRepoRoot.Replace('/', Path.DirectorySeparatorChar));
+    }
+
+    private static string? FindRepoRoot(string startDirectory)
+    {
+        var dir = Directory.Exists(startDirectory) ? new DirectoryInfo(startDirectory) : new DirectoryInfo(Path.GetDirectoryName(startDirectory) ?? startDirectory);
+        while (dir is not null)
+        {
+            if (File.Exists(Path.Combine(dir.FullName, "Neo.L2.sln")))
+                return dir.FullName;
+            dir = dir.Parent;
+        }
+        return null;
+    }
+
     private static void WriteCsproj(string output, string projectName, string rootNs)
     {
+        var abstractionsRef = ResolveProjectReference(output, "src/Neo.L2.Abstractions/Neo.L2.Abstractions.csproj");
+        var executorRef = ResolveProjectReference(output, "src/Neo.L2.Executor/Neo.L2.Executor.csproj");
         File.WriteAllText(Path.Combine(output, $"{projectName}.csproj"), $$"""
             <Project Sdk="Microsoft.NET.Sdk">
 
@@ -150,17 +178,16 @@ internal static class ScaffoldExecutorCommand
               </PropertyGroup>
 
               <ItemGroup>
-                <ProjectReference Include="..\..\..\src\Neo.L2.Abstractions\Neo.L2.Abstractions.csproj" />
-                <ProjectReference Include="..\..\..\src\Neo.L2.Executor\Neo.L2.Executor.csproj" />
+                <ProjectReference Include="{{abstractionsRef}}" />
+                <ProjectReference Include="{{executorRef}}" />
               </ItemGroup>
 
             </Project>
             """);
     }
 
-    private static void WriteExecutor(string output, string projectName, string rootNs)
+    private static void WriteExecutor(string output, string projectName, string rootNs, string name)
     {
-        var name = rootNs.Replace("Executor", "");
         File.WriteAllText(Path.Combine(output, $"{projectName}.cs"), $$"""
             using System.Buffers.Binary;
             using Neo;
@@ -272,9 +299,8 @@ internal static class ScaffoldExecutorCommand
             """);
     }
 
-    private static void WriteStateSeam(string output, string projectName, string rootNs)
+    private static void WriteStateSeam(string output, string rootNs, string name)
     {
-        var name = rootNs.Replace("Executor", "");
         File.WriteAllText(Path.Combine(output, $"I{name}State.cs"), $$"""
             namespace {{rootNs}};
 
@@ -301,7 +327,7 @@ internal static class ScaffoldExecutorCommand
                 public bool TryGet(byte[] key, out byte[] value)
                 {
                     ArgumentNullException.ThrowIfNull(key);
-                    if (_store.TryGetValue(Convert.ToHexString(key), out var v)) { value = v; return true; }
+                    if (_store.TryGetValue(Convert.ToHexString(key), out var v)) { value = v.ToArray(); return true; }
                     value = Array.Empty<byte>();
                     return false;
                 }
@@ -311,15 +337,14 @@ internal static class ScaffoldExecutorCommand
                 {
                     ArgumentNullException.ThrowIfNull(key);
                     ArgumentNullException.ThrowIfNull(value);
-                    _store[Convert.ToHexString(key)] = value;
+                    _store[Convert.ToHexString(key)] = value.ToArray();
                 }
             }
             """);
     }
 
-    private static void WriteTxBuilder(string output, string projectName, string rootNs)
+    private static void WriteTxBuilder(string output, string projectName, string rootNs, string name)
     {
-        var name = rootNs.Replace("Executor", "");
         File.WriteAllText(Path.Combine(output, $"{name}TxBuilder.cs"), $$"""
             using System.Buffers.Binary;
             using Neo;
@@ -341,9 +366,8 @@ internal static class ScaffoldExecutorCommand
             """);
     }
 
-    private static void WriteAdapter(string output, string projectName, string rootNs)
+    private static void WriteAdapter(string output, string rootNs, string name)
     {
-        var name = rootNs.Replace("Executor", "");
         File.WriteAllText(Path.Combine(output, $"{name}KeyedStateStoreAdapter.cs"), $$"""
             using Neo.L2.Executor.State;
 
@@ -388,9 +412,8 @@ internal static class ScaffoldExecutorCommand
             """);
     }
 
-    private static void WriteReadme(string output, string projectName, string rootNs, uint chainId, bool withTests)
+    private static void WriteReadme(string output, string projectName, string name, uint chainId, bool withTests)
     {
-        var name = rootNs.Replace("Executor", "");
         var testsBlurb = withTests
             ? $"\n\nA companion test project lives at `../{projectName}.UnitTests/`. " +
               $"Run `dotnet test ../{projectName}.UnitTests/{projectName}.UnitTests.csproj /p:NuGetAudit=false` " +
@@ -456,7 +479,8 @@ internal static class ScaffoldExecutorCommand
     {
         // The tests project is a peer under samples/executors/, so the relative path
         // back to the main project is one level up + the main project's directory name.
-        var mainDirName = Path.GetFileName(mainProjectOutput.TrimEnd('/', '\\'));
+        var mainDirName = System.Security.SecurityElement.Escape(
+            Path.GetFileName(mainProjectOutput.TrimEnd('/', '\\'))) ?? "";
         File.WriteAllText(Path.Combine(testsOutput, $"{projectName}.UnitTests.csproj"), $$"""
             <Project Sdk="Microsoft.NET.Sdk">
 
@@ -502,9 +526,8 @@ internal static class ScaffoldExecutorCommand
             """);
     }
 
-    private static void WriteTestsSrc(string testsOutput, string projectName, string rootNs, uint chainId)
+    private static void WriteTestsSrc(string testsOutput, string projectName, string rootNs, string name, uint chainId)
     {
-        var name = rootNs.Replace("Executor", "");
         File.WriteAllText(Path.Combine(testsOutput, $"UT_{projectName}.cs"), $$"""
             using System;
             using System.Threading.Tasks;
@@ -537,6 +560,12 @@ internal static class ScaffoldExecutorCommand
                     Network = 0x4E454F00,  // "NEO\0"
                 };
 
+                private static L2BlockContext BlockCtx() => new()
+                {
+                    BlockIndex = 1,
+                    BlockTimestamp = 1_700_000_000_000UL,
+                };
+
                 private static {{projectName}} NewExecutor() =>
                     new(SampleChainId, new InMemory{{name}}State(), EmittingContract);
 
@@ -545,7 +574,7 @@ internal static class ScaffoldExecutorCommand
                 {
                     var exec = NewExecutor();
                     var tx = {{name}}TxBuilder.NoOp();
-                    var r = await exec.ExecuteAsync(tx, Context());
+                    var r = await exec.ExecuteAsync(tx, Context(), BlockCtx());
                     Assert.IsTrue(r.Receipt.Success);
                     Assert.AreEqual({{projectName}}.GasNoOp, r.Receipt.GasConsumed);
                     Assert.AreEqual(0, r.Withdrawals.Count);
@@ -558,7 +587,7 @@ internal static class ScaffoldExecutorCommand
                     // SPEC.md: malformed txs produce Receipt.Success=false instead of
                     // crashing the batch (so one bad tx can't take down proving).
                     var exec = NewExecutor();
-                    var r = await exec.ExecuteAsync(Array.Empty<byte>(), Context());
+                    var r = await exec.ExecuteAsync(Array.Empty<byte>(), Context(), BlockCtx());
                     Assert.IsFalse(r.Receipt.Success);
                 }
 
@@ -566,7 +595,7 @@ internal static class ScaffoldExecutorCommand
                 public async Task Execute_UnknownOpcode_ReturnsFailedReceipt()
                 {
                     var exec = NewExecutor();
-                    var r = await exec.ExecuteAsync(new byte[] { 0xFF }, Context());
+                    var r = await exec.ExecuteAsync(new byte[] { 0xFF }, Context(), BlockCtx());
                     Assert.IsFalse(r.Receipt.Success);
                 }
             }

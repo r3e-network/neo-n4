@@ -48,6 +48,12 @@ fn proves_and_host_verifies_real_recursive_gateway_groth16() {
     ));
     let sidecar_bytes = encode_child_sidecar(&child).unwrap();
     std::fs::write(&sidecar, sidecar_bytes).expect("save canonical recursive child sidecar");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&sidecar, std::fs::Permissions::from_mode(0o600))
+            .expect("chmod sidecar 0600");
+    }
 
     let request_bytes = request(&artifact, &terminal.proof_bytes, &gateway_vk);
     let parsed = parse_request_with_gateway_vk(&request_bytes, Some(&gateway_vk)).unwrap();

@@ -38,7 +38,7 @@ public sealed class InMemoryCounterChainState : ICounterChainState
         ArgumentNullException.ThrowIfNull(key);
         if (_store.TryGetValue(Convert.ToHexString(key), out var v))
         {
-            value = v;
+            value = v.ToArray();
             return true;
         }
         value = Array.Empty<byte>();
@@ -50,6 +50,6 @@ public sealed class InMemoryCounterChainState : ICounterChainState
     {
         ArgumentNullException.ThrowIfNull(key);
         ArgumentNullException.ThrowIfNull(value);
-        _store[Convert.ToHexString(key)] = value;
+        _store[Convert.ToHexString(key)] = value.ToArray();
     }
 }

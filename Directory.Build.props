@@ -33,7 +33,7 @@
     <Copyright>Copyright © 2026 R3E Network</Copyright>
     <RepositoryUrl>https://github.com/r3e-network/neo-n4</RepositoryUrl>
     <PackageLicenseExpression>MIT</PackageLicenseExpression>
-    <VersionPrefix>0.1.0</VersionPrefix>
+    <VersionPrefix>1.1.0</VersionPrefix>
     <MSTestVersion>4.3.3</MSTestVersion>
   </PropertyGroup>
 

@@ -42,6 +42,8 @@ public static class ExternalMessageBuilder
             throw new ArgumentException(
                 $"direction must be NeoToForeign(1) or ForeignToNeo(2), got {(byte)direction}",
                 nameof(direction));
+        if (!Enum.IsDefined(messageType))
+            throw new ArgumentException($"Unsupported external bridge message type: {messageType}", nameof(messageType));
 
         var unhashed = new ExternalCrossChainMessage
         {

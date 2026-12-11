@@ -6,10 +6,13 @@ internal static class ArgUtil
 {
     public static string Get(string[] args, string name, string defaultValue)
     {
-        for (var i = 0; i < args.Length - 1; i++)
+        var prefix = name + "=";
+        for (var i = 0; i < args.Length; i++)
         {
-            if (args[i] == "--") break;
-            if (args[i] == name) return args[i + 1];
+            var arg = args[i];
+            if (arg == "--") break;
+            if (arg == name && i + 1 < args.Length) return args[i + 1];
+            if (arg.StartsWith(prefix, StringComparison.Ordinal)) return arg[prefix.Length..];
         }
         return defaultValue;
     }

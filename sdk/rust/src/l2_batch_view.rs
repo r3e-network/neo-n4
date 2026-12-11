@@ -41,7 +41,9 @@ pub struct L2BatchView {
     pub public_input_hash: String,
     #[serde(rename = "proofType")]
     pub proof_type: u8,
+    #[serde(deserialize_with = "crate::wire::deserialize_hex")]
     pub proof: String,
+    #[serde(deserialize_with = "crate::wire::deserialize_hex")]
     pub encoded: String,
 }
 

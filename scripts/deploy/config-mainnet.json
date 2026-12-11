@@ -1,15 +1,15 @@
 {
   "environment": "mainnet",
   "network": {
-    "l1_rpc": "http://seed1.neo.org:10332",
-    "l1_chain_id": 877933390,
+    "l1_rpc": "https://seed1.neo.org:10331",
+    "l1_chain_id": 860833102,
     "l2_chain_id": 1
   },
   "contracts": {
-    "rollup_hub": "0x...",
-    "shared_bridge": "0x...",
-    "governance_controller": "0x...",
-    "settlement_manager": "0x..."
+    "rollup_hub": "",
+    "shared_bridge": "",
+    "zk_verifier": "",
+    "governance_controller": ""
   },
   "sequencer": {
     "host": "0.0.0.0",

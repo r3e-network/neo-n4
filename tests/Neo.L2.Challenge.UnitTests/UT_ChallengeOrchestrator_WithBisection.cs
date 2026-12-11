@@ -365,4 +365,16 @@ public class UT_ChallengeOrchestrator_WithBisection
         Assert.IsTrue(fraud!.DisputedTxBytes.IsEmpty,
             "out-of-range disputedIndex → fall back to v1 witnessless");
     }
+
+    [TestMethod]
+    public async Task Bisection_RejectsSequencerCheckpointsMisrepresentingCommittedPostRoot()
+    {
+        var pre = H(0);
+        var honest = new[] { pre, H(1), H(2) };
+        var orch = new ChallengeOrchestrator(new FixedRootReplayer(honest[^1]));
+
+        // Sequencer committed fraudulent H(99) on L1, but handed honest[^1] == H(2) to bypass agreement check.
+        await Assert.ThrowsExactlyAsync<ArgumentException>(async () =>
+            await orch.InspectWithBisectionAsync(MkCommit(pre, H(99)), MkInputs(pre), honest, honest));
+    }
 }

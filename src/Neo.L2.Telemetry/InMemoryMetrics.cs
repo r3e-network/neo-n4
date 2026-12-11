@@ -9,6 +9,7 @@ namespace Neo.L2.Telemetry;
 public sealed class InMemoryMetrics : IL2Metrics, IMetricsSource
 {
     private const int MaxHistogramObservations = 100_000;
+    private const int MaxSeries = 10_000;
     private readonly ConcurrentDictionary<string, long> _counters = new();
     private readonly ConcurrentDictionary<string, double> _gauges = new();
     private readonly ConcurrentDictionary<string, List<double>> _histograms = new();
@@ -19,6 +20,7 @@ public sealed class InMemoryMetrics : IL2Metrics, IMetricsSource
     {
         ArgumentNullException.ThrowIfNull(name);
         var key = TaggedKey(name, tags);
+        if (!_counters.ContainsKey(key) && EntryCount >= MaxSeries) return;
         _counters.AddOrUpdate(key, delta, (_, existing) => existing + delta);
     }
 
@@ -31,6 +33,7 @@ public sealed class InMemoryMetrics : IL2Metrics, IMetricsSource
         {
             if (!_histograms.TryGetValue(key, out var list))
             {
+                if (EntryCount >= MaxSeries) return;
                 list = new List<double>();
                 _histograms[key] = list;
             }
@@ -46,6 +49,7 @@ public sealed class InMemoryMetrics : IL2Metrics, IMetricsSource
     {
         ArgumentNullException.ThrowIfNull(name);
         var key = TaggedKey(name, tags);
+        if (!_gauges.ContainsKey(key) && EntryCount >= MaxSeries) return;
         _gauges[key] = value;
     }
 
@@ -99,6 +103,16 @@ public sealed class InMemoryMetrics : IL2Metrics, IMetricsSource
         // zero-alloc calls, but the internal key construction needs ordering.
         var tagsArr = tags.ToArray();
         var ordered = tagsArr.OrderBy(t => t.Key, StringComparer.Ordinal);
-        return name + "{" + string.Join(",", ordered.Select(t => $"{t.Key}={t.Value}")) + "}";
+        return name + "{" + string.Join(",", ordered.Select(t => $"{EscapeTagComponent(t.Key)}={EscapeTagComponent(t.Value)}")) + "}";
+    }
+
+    private static string EscapeTagComponent(string? component)
+    {
+        if (string.IsNullOrEmpty(component)) return string.Empty;
+        return component
+            .Replace("\\", "\\\\", StringComparison.Ordinal)
+            .Replace(",", "\\,", StringComparison.Ordinal)
+            .Replace("=", "\\=", StringComparison.Ordinal)
+            .Replace("}", "\\}", StringComparison.Ordinal);
     }
 }

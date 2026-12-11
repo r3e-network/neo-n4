@@ -56,7 +56,7 @@ def check_source(path=CONTRACT):
     return digest
 
 
-REVIEWED_SOURCE_SHA256 = "e07131fbd2b7388088c3b6771e22f69816d48c4266569571f5ee66a516ea6947"
+REVIEWED_SOURCE_SHA256 = "52c87e1b4c029cd3d8e7d8bd3399497be9a865f813fed3dcdfcf098966cc5a27"
 
 
 def obligations():

@@ -26,7 +26,7 @@ public sealed class KeyedStateStore : IDisposable
 {
     private readonly IL2KeyValueStore _backing;
     private readonly bool _ownsBacking;
-    private bool _disposed;
+    private int _disposed;
 
     /// <summary>Construct with a default in-memory backing.</summary>
     public KeyedStateStore() : this(new InMemoryKeyValueStore(), ownsBacking: true) { }
@@ -43,17 +43,29 @@ public sealed class KeyedStateStore : IDisposable
     }
 
     /// <summary>Number of stored entries.</summary>
-    public int Count => checked((int)_backing.Count);
+    public int Count
+    {
+        get
+        {
+            ThrowIfDisposed();
+            return checked((int)_backing.Count);
+        }
+    }
 
     /// <summary>Insert or replace a value.</summary>
     public void Put(ReadOnlySpan<byte> key, ReadOnlySpan<byte> value)
     {
+        ThrowIfDisposed();
         ArgumentOutOfRangeException.ThrowIfZero(key.Length);
         _backing.Put(key, value);
     }
 
     /// <summary>Delete a key. Returns <c>true</c> if it existed.</summary>
-    public bool Delete(ReadOnlySpan<byte> key) => _backing.Delete(key);
+    public bool Delete(ReadOnlySpan<byte> key)
+    {
+        ThrowIfDisposed();
+        return _backing.Delete(key);
+    }
 
     /// <summary>
     /// Read a value, or an empty span if the key is missing.
@@ -66,10 +78,17 @@ public sealed class KeyedStateStore : IDisposable
     /// semantically meaningful — callers that need it must use <see cref="Contains"/>.
     /// </remarks>
     public ReadOnlyMemory<byte> Get(ReadOnlySpan<byte> key)
-        => _backing.Get(key) ?? Array.Empty<byte>();
+    {
+        ThrowIfDisposed();
+        return _backing.Get(key) ?? Array.Empty<byte>();
+    }
 
     /// <summary>True if a key is present.</summary>
-    public bool Contains(ReadOnlySpan<byte> key) => _backing.Contains(key);
+    public bool Contains(ReadOnlySpan<byte> key)
+    {
+        ThrowIfDisposed();
+        return _backing.Contains(key);
+    }
 
     /// <summary>
     /// Compute the deterministic Merkle root of the current store contents.
@@ -77,6 +96,7 @@ public sealed class KeyedStateStore : IDisposable
     /// </summary>
     public UInt256 ComputeRoot()
     {
+        ThrowIfDisposed();
         // Sort EXPLICITLY by unsigned byte order rather than relying on the backing
         // store's enumeration order.
         //
@@ -87,23 +107,22 @@ public sealed class KeyedStateStore : IDisposable
         // will not settle". Sorting here makes the root independent of the backend.
         var entries = _backing.EnumeratePrefix(ReadOnlySpan<byte>.Empty).ToList();
         if (entries.Count == 0) return UInt256.Zero;
-        entries.Sort(static (left, right) => CompareBytes(left.Key, right.Key));
+        if (!IsSorted(entries))
+            entries.Sort(static (left, right) => left.Key.AsSpan().SequenceCompareTo(right.Key.AsSpan()));
         var leaves = new UInt256[entries.Count];
         for (var i = 0; i < entries.Count; i++)
             leaves[i] = HashEntry(entries[i].Key, entries[i].Value);
         return Neo.L2.State.MerkleTree.ComputeRoot(leaves);
     }
 
-    /// <summary>Compare two byte ranges as UNSIGNED lexicographic sequences.</summary>
-    private static int CompareBytes(byte[] left, byte[] right)
+    private static bool IsSorted(List<(byte[] Key, byte[] Value)> entries)
     {
-        var shared = Math.Min(left.Length, right.Length);
-        for (var i = 0; i < shared; i++)
+        for (var i = 1; i < entries.Count; i++)
         {
-            var diff = left[i].CompareTo(right[i]);
-            if (diff != 0) return diff;
+            if (entries[i - 1].Key.AsSpan().SequenceCompareTo(entries[i].Key.AsSpan()) > 0)
+                return false;
         }
-        return left.Length.CompareTo(right.Length);
+        return true;
     }
 
     /// <summary>Canonical leaf hash for a (key, value) pair.</summary>
@@ -113,13 +132,26 @@ public sealed class KeyedStateStore : IDisposable
         // value would wrap to negative, surfacing only as a confusing
         // OverflowException from `new byte[neg]`.
         var size = checked(4 + key.Length + 4 + value.Length);
-        Span<byte> buffer = size <= 256 ? stackalloc byte[size] : new byte[size];
-        var pos = 0;
-        BinaryPrimitives.WriteInt32LittleEndian(buffer.Slice(pos, 4), key.Length); pos += 4;
-        key.CopyTo(buffer.Slice(pos, key.Length)); pos += key.Length;
-        BinaryPrimitives.WriteInt32LittleEndian(buffer.Slice(pos, 4), value.Length); pos += 4;
-        value.CopyTo(buffer.Slice(pos, value.Length)); pos += value.Length;
-        return new UInt256(Crypto.Hash256(buffer));
+        byte[]? rented = size > 256 ? System.Buffers.ArrayPool<byte>.Shared.Rent(size) : null;
+        try
+        {
+            Span<byte> buffer = rented is null ? stackalloc byte[size] : rented.AsSpan(0, size);
+            var pos = 0;
+            BinaryPrimitives.WriteInt32LittleEndian(buffer.Slice(pos, 4), key.Length); pos += 4;
+            key.CopyTo(buffer.Slice(pos, key.Length)); pos += key.Length;
+            BinaryPrimitives.WriteInt32LittleEndian(buffer.Slice(pos, 4), value.Length); pos += 4;
+            value.CopyTo(buffer.Slice(pos, value.Length)); pos += value.Length;
+            Span<byte> first = stackalloc byte[32];
+            Span<byte> second = stackalloc byte[32];
+            System.Security.Cryptography.SHA256.HashData(buffer, first);
+            System.Security.Cryptography.SHA256.HashData(first, second);
+            return new UInt256(second);
+        }
+        finally
+        {
+            if (rented is not null)
+                System.Buffers.ArrayPool<byte>.Shared.Return(rented);
+        }
     }
 
     /// <summary>Iterate the store in sorted-key order (test/debug helper).</summary>
@@ -130,13 +162,18 @@ public sealed class KeyedStateStore : IDisposable
     /// backends.
     /// </remarks>
     public IEnumerable<(byte[] Key, byte[] Value)> EnumerateSorted()
-        => _backing.EnumeratePrefix(ReadOnlySpan<byte>.Empty);
+    {
+        ThrowIfDisposed();
+        return _backing.EnumeratePrefix(ReadOnlySpan<byte>.Empty);
+    }
+
+    private void ThrowIfDisposed()
+        => ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
 
     /// <inheritdoc />
     public void Dispose()
     {
-        if (_disposed) return;
-        _disposed = true;
+        if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
         if (_ownsBacking) _backing.Dispose();
     }
 }

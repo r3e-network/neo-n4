@@ -31,9 +31,11 @@ namespace Neo.L2.Sdk;
 /// </remarks>
 public sealed class L2RpcClient : IDisposable
 {
+    private const int MaxResponseBytes = 16 * 1024 * 1024;
     private readonly HttpClient _http;
     private readonly Uri _endpoint;
     private readonly bool _ownsHttp;
+    private readonly KeyValuePair<string, string>[] _defaultHeaders;
     private long _nextId;
 
     /// <summary>The L2 chain id this client is bound to. Server responses must match.</summary>
@@ -49,12 +51,21 @@ public sealed class L2RpcClient : IDisposable
     /// Optional caller-owned <see cref="HttpClient"/>. When supplied, the SDK does not dispose it on
     /// <see cref="Dispose"/> — caller manages the lifetime. Leave <c>null</c> for the default behavior.
     /// </param>
-    public L2RpcClient(string endpoint, uint chainId, HttpClient? httpClient = null)
-        : this(ParseEndpoint(endpoint), chainId, httpClient)
+    /// <param name="defaultHeaders">Optional HTTP headers attached to every JSON-RPC POST request.</param>
+    public L2RpcClient(
+        string endpoint,
+        uint chainId,
+        HttpClient? httpClient = null,
+        IReadOnlyDictionary<string, string>? defaultHeaders = null)
+        : this(ParseEndpoint(endpoint), chainId, httpClient, defaultHeaders)
     { }
 
     /// <summary>Construct with a parsed <see cref="Uri"/> endpoint.</summary>
-    public L2RpcClient(Uri endpoint, uint chainId, HttpClient? httpClient = null)
+    /// <param name="endpoint">RPC endpoint URI.</param>
+    /// <param name="chainId">Expected chain id the endpoint serves.</param>
+    /// <param name="httpClient">Optional caller-owned <see cref="HttpClient"/>.</param>
+    /// <param name="defaultHeaders">Optional HTTP headers attached to every JSON-RPC POST request.</param>
+    public L2RpcClient(Uri endpoint, uint chainId, HttpClient? httpClient = null, IReadOnlyDictionary<string, string>? defaultHeaders = null)
     {
         ArgumentNullException.ThrowIfNull(endpoint);
         ChainIdValidator.ValidateL2(chainId, nameof(chainId));
@@ -62,11 +73,25 @@ public sealed class L2RpcClient : IDisposable
             throw new ArgumentException($"endpoint must be an absolute URI; got '{endpoint}'", nameof(endpoint));
         if (endpoint.Scheme is not ("http" or "https"))
             throw new ArgumentException($"endpoint scheme '{endpoint.Scheme}' must be http or https", nameof(endpoint));
+        if (string.IsNullOrWhiteSpace(endpoint.Host))
+            throw new ArgumentException($"endpoint must contain a host; got '{endpoint}'", nameof(endpoint));
+        if (!string.IsNullOrEmpty(endpoint.UserInfo))
+            throw new ArgumentException("endpoint URI must not contain userinfo credentials", nameof(endpoint));
+        _defaultHeaders = NormalizeHeaders(defaultHeaders);
         _endpoint = endpoint;
         ChainId = chainId;
         if (httpClient is null)
         {
-            _http = new HttpClient { Timeout = TimeSpan.FromSeconds(30) };
+            _http = new HttpClient(
+                new SocketsHttpHandler
+                {
+                    AllowAutoRedirect = false,
+                    PooledConnectionLifetime = TimeSpan.FromMinutes(2),
+                },
+                disposeHandler: true)
+            {
+                Timeout = TimeSpan.FromSeconds(30),
+            };
             _ownsHttp = true;
         }
         else
@@ -74,6 +99,22 @@ public sealed class L2RpcClient : IDisposable
             _http = httpClient;
             _ownsHttp = false;
         }
+    }
+
+    private static KeyValuePair<string, string>[] NormalizeHeaders(IReadOnlyDictionary<string, string>? headers)
+    {
+        if (headers is null || headers.Count == 0)
+            return [];
+        var list = new List<KeyValuePair<string, string>>(headers.Count);
+        foreach (var (key, value) in headers)
+        {
+            if (string.IsNullOrWhiteSpace(key))
+                throw new ArgumentException("header name cannot be null or whitespace", nameof(headers));
+            if (value is null)
+                throw new ArgumentException($"header '{key}' value cannot be null", nameof(headers));
+            list.Add(new KeyValuePair<string, string>(key, value));
+        }
+        return [.. list];
     }
 
     private static Uri ParseEndpoint(string endpoint)
@@ -128,6 +169,60 @@ public sealed class L2RpcClient : IDisposable
     }
 
     /// <summary>
+    /// <c>getlatestbatchnumber</c> — highest known batch number on this node, or
+    /// <c>null</c> before any batch has been sealed.
+    /// </summary>
+    public async Task<ulong?> GetLatestBatchNumberAsync(CancellationToken ct = default)
+    {
+        var p = new JArray { ChainId };
+        var result = await CallAsync("getlatestbatchnumber", p, ct).ConfigureAwait(false);
+        if (result is not JObject obj)
+            throw new L2RpcProtocolException("getlatestbatchnumber", "expected object response");
+        AssertResponseChainId(obj, "getlatestbatchnumber");
+        var latest = obj["latestBatchNumber"];
+        if (latest is null) return null;
+        return ReadUInt64Field(obj, "latestBatchNumber", "getlatestbatchnumber");
+    }
+
+    /// <summary>
+    /// Polls <c>getl2batchstatus</c> until <paramref name="batchNumber"/> reaches
+    /// <see cref="BatchStatus.Finalized"/>, or throws on timeout / revert / cancellation.
+    /// </summary>
+    public async Task<BatchStatusResponse> WaitForBatchFinalityAsync(
+        ulong batchNumber,
+        TimeSpan? timeout = null,
+        TimeSpan? pollInterval = null,
+        CancellationToken ct = default)
+    {
+        var effectiveTimeout = timeout ?? TimeSpan.FromSeconds(120);
+        var effectivePoll = pollInterval ?? TimeSpan.FromMilliseconds(500);
+        if (effectiveTimeout <= TimeSpan.Zero)
+            throw new ArgumentOutOfRangeException(nameof(timeout), "timeout must be positive");
+        if (effectivePoll <= TimeSpan.Zero)
+            throw new ArgumentOutOfRangeException(nameof(pollInterval), "pollInterval must be positive");
+
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        while (true)
+        {
+            ct.ThrowIfCancellationRequested();
+            var status = await GetBatchStatusAsync(batchNumber, ct).ConfigureAwait(false);
+            if (status.Status == BatchStatus.Finalized)
+                return status;
+            if (status.Status == BatchStatus.Reverted)
+                throw new L2RpcProtocolException(
+                    "getl2batchstatus",
+                    $"batch {batchNumber} reached status Reverted before finality");
+
+            var remaining = effectiveTimeout - sw.Elapsed;
+            if (remaining <= TimeSpan.Zero)
+                throw new TimeoutException(
+                    $"Batch {batchNumber} did not reach Finalized within {effectiveTimeout}; last status {status.StatusName}");
+            var delay = remaining < effectivePoll ? remaining : effectivePoll;
+            await Task.Delay(delay, ct).ConfigureAwait(false);
+        }
+    }
+
+    /// <summary>
     /// <c>getl2stateroot</c> — latest sealed state root. See
     /// <see cref="GetStateRootAtAsync(ulong, CancellationToken)"/> for a pinned-batch variant.
     /// </summary>
@@ -137,6 +232,17 @@ public sealed class L2RpcClient : IDisposable
         var result = await CallAsync("getl2stateroot", p, ct).ConfigureAwait(false)
             ?? throw new L2RpcProtocolException("getl2stateroot", "null result");
         return ParseUInt256("getl2stateroot", result);
+    }
+
+    /// <summary>
+    /// <c>getl2stateroot &lt;batch&gt;</c> — historical state root pinned to a specific batch number.
+    /// Returns <c>null</c> when the batch is unknown.
+    /// </summary>
+    public async Task<UInt256?> GetStateRootOrNullAtAsync(ulong batchNumber, CancellationToken ct = default)
+    {
+        var p = new JArray { ChainId, ULongWire(batchNumber) };
+        var result = await CallAsync("getl2stateroot", p, ct).ConfigureAwait(false);
+        return result is null ? null : ParseUInt256("getl2stateroot", result);
     }
 
     /// <summary>
@@ -197,7 +303,7 @@ public sealed class L2RpcClient : IDisposable
         var response = new DepositStatusResponse(
             SourceChainId: serverSourceChainId,
             Nonce: ReadUInt64Field(obj, "nonce", "getl1depositstatus"),
-            ConsumedOnL2: ((JBoolean)obj["consumedOnL2"]!).AsBoolean(),
+            ConsumedOnL2: ReadBooleanField(obj, "consumedOnL2", "getl1depositstatus"),
             IncludedInBatch: includedInBatch);
         if (response.Nonce != nonce)
             throw new L2RpcProtocolException(
@@ -215,7 +321,7 @@ public sealed class L2RpcClient : IDisposable
         var p = new JArray { l2Asset.ToString() };
         var result = await CallAsync("getcanonicalasset", p, ct).ConfigureAwait(false);
         if (result is null) return null;
-        return UInt160.Parse(result.AsString());
+        return ParseUInt160("getcanonicalasset", result);
     }
 
     /// <summary>
@@ -227,7 +333,7 @@ public sealed class L2RpcClient : IDisposable
         var p = new JArray { l1Asset.ToString(), ChainId };
         var result = await CallAsync("getbridgedasset", p, ct).ConfigureAwait(false);
         if (result is null) return null;
-        return UInt160.Parse(result.AsString());
+        return ParseUInt160("getbridgedasset", result);
     }
 
     /// <summary>
@@ -266,19 +372,27 @@ public sealed class L2RpcClient : IDisposable
         var exit = ReadByteField(obj, "exit", "getsecuritylabel");
         if (securityLevel > (byte)SecurityLevel.Validium)
             throw new L2RpcProtocolException("getsecuritylabel", $"unknown security level {securityLevel}");
-        if (daMode > (byte)DAMode.DAC)
-            throw new L2RpcProtocolException("getsecuritylabel", $"unknown public DA mode {daMode}");
+        if (daMode > (byte)DAMode.DAC && daMode != (byte)DAMode.Local)
+            throw new L2RpcProtocolException("getsecuritylabel", $"unknown DA mode {daMode}");
         if (sequencer > (byte)SequencerModel.Decentralized)
             throw new L2RpcProtocolException("getsecuritylabel", $"unknown sequencer model {sequencer}");
         if (exit > (byte)ExitModel.OperatorAssisted)
             throw new L2RpcProtocolException("getsecuritylabel", $"unknown exit model {exit}");
+        string? executionProfile = null;
+        if (obj.ContainsProperty("executionProfile") && obj["executionProfile"] is not null)
+        {
+            if (obj["executionProfile"] is not JString epToken)
+                throw new L2RpcProtocolException("getsecuritylabel", "field executionProfile must be a string");
+            executionProfile = epToken.AsString();
+        }
         return new SecurityLabelResponse(
             ChainId: ReadUInt32Field(obj, "chainId", "getsecuritylabel"),
             SecurityLevel: (SecurityLevel)securityLevel,
             DAMode: (DAMode)daMode,
-            GatewayEnabled: ((JBoolean)obj["gatewayEnabled"]!).AsBoolean(),
+            GatewayEnabled: ReadBooleanField(obj, "gatewayEnabled", "getsecuritylabel"),
             Sequencer: (SequencerModel)sequencer,
-            Exit: (ExitModel)exit);
+            Exit: (ExitModel)exit,
+            ExecutionProfile: executionProfile);
     }
 
     private static L2BatchView ParseBatch(JObject obj, string method)
@@ -295,15 +409,15 @@ public sealed class L2RpcClient : IDisposable
             BatchNumber: ReadUInt64Field(obj, "batchNumber", method),
             FirstBlock: ReadUInt64Field(obj, "firstBlock", method),
             LastBlock: ReadUInt64Field(obj, "lastBlock", method),
-            PreStateRoot: UInt256.Parse(obj["preStateRoot"]!.AsString()),
-            PostStateRoot: UInt256.Parse(obj["postStateRoot"]!.AsString()),
-            TxRoot: UInt256.Parse(obj["txRoot"]!.AsString()),
-            ReceiptRoot: UInt256.Parse(obj["receiptRoot"]!.AsString()),
-            WithdrawalRoot: UInt256.Parse(obj["withdrawalRoot"]!.AsString()),
-            L2ToL1MessageRoot: UInt256.Parse(obj["l2ToL1MessageRoot"]!.AsString()),
-            L2ToL2MessageRoot: UInt256.Parse(obj["l2ToL2MessageRoot"]!.AsString()),
-            DACommitment: UInt256.Parse(obj["daCommitment"]!.AsString()),
-            PublicInputHash: UInt256.Parse(obj["publicInputHash"]!.AsString()),
+            PreStateRoot: ReadUInt256Field(obj, "preStateRoot", method),
+            PostStateRoot: ReadUInt256Field(obj, "postStateRoot", method),
+            TxRoot: ReadUInt256Field(obj, "txRoot", method),
+            ReceiptRoot: ReadUInt256Field(obj, "receiptRoot", method),
+            WithdrawalRoot: ReadUInt256Field(obj, "withdrawalRoot", method),
+            L2ToL1MessageRoot: ReadUInt256Field(obj, "l2ToL1MessageRoot", method),
+            L2ToL2MessageRoot: ReadUInt256Field(obj, "l2ToL2MessageRoot", method),
+            DACommitment: ReadUInt256Field(obj, "daCommitment", method),
+            PublicInputHash: ReadUInt256Field(obj, "publicInputHash", method),
             ProofType: (ProofType)ReadProofType(obj, method),
             Proof: proof,
             EncodedWireFormat: encoded);
@@ -360,21 +474,25 @@ public sealed class L2RpcClient : IDisposable
         {
             Content = new StringContent(envelope.ToString(), Encoding.UTF8, "application/json"),
         };
+        foreach (var header in _defaultHeaders)
+            request.Headers.TryAddWithoutValidation(header.Key, header.Value);
         request.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
 
         HttpResponseMessage response;
-        try { response = await _http.SendAsync(request, ct).ConfigureAwait(false); }
+        try { response = await _http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false); }
         catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
         catch (OperationCanceledException ex) { throw new L2RpcTransportException(method, $"timeout: {ex.Message}"); }
         catch (HttpRequestException ex) { throw new L2RpcTransportException(method, $"http send failed: {ex.Message}"); }
 
         using var _scoped = response;
-        var body = await response.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
         if (!response.IsSuccessStatusCode)
         {
-            var snippet = body.Length <= 200 ? body : body[..200];
+            var errorBody = await ReadErrorSnippetAsync(response.Content, 4096, ct).ConfigureAwait(false);
+            var snippet = errorBody.Length <= 200 ? errorBody : errorBody[..200];
             throw new L2RpcTransportException(method, $"http {(int)response.StatusCode} {response.ReasonPhrase}: {snippet}");
         }
+
+        var body = await ReadBoundedBodyAsync(response.Content, method, ct).ConfigureAwait(false);
 
         JToken? parsed;
         try { parsed = JToken.Parse(body); }
@@ -391,16 +509,26 @@ public sealed class L2RpcClient : IDisposable
         if (!double.IsFinite(responseId) || Math.Truncate(responseId) != responseId || responseId != id)
             throw new L2RpcProtocolException(method, $"response id {responseId} does not match request id {id}");
 
-        if (responseObj["error"] is JObject err)
+        if (responseObj["error"] is { } errToken)
         {
-            var code = -32603;
-            if (err["code"] is JNumber cn)
+            if (errToken is JObject err)
             {
-                var d = cn.AsNumber();
-                if (d >= int.MinValue && d <= int.MaxValue) code = (int)d;
+                var code = -32603;
+                if (err["code"] is JNumber cn)
+                {
+                    var d = cn.AsNumber();
+                    if (double.IsFinite(d) && Math.Truncate(d) == d && d >= int.MinValue && d <= int.MaxValue)
+                        code = (int)d;
+                }
+                var message = err["message"] is JString msgToken ? msgToken.AsString() : "rpc error";
+                var errorData = err["data"] is { } dataToken
+                    ? (dataToken is JString ds ? ds.AsString() : dataToken.ToString())
+                    : null;
+                throw new L2RpcServerException(method, code, message, errorData);
             }
-            var message = err["message"]?.AsString() ?? "rpc error";
-            throw new L2RpcServerException(method, code, message);
+
+            var scalarMsg = errToken is JString errStr ? errStr.AsString() : errToken.ToString();
+            throw new L2RpcServerException(method, -32603, string.IsNullOrWhiteSpace(scalarMsg) ? "rpc error" : scalarMsg);
         }
 
         if (!responseObj.ContainsProperty("result"))
@@ -445,6 +573,20 @@ public sealed class L2RpcClient : IDisposable
         }
     }
 
+    private static UInt160 ParseUInt160(string method, JToken result)
+    {
+        if (result is not JString textToken)
+            throw new L2RpcProtocolException(method, "expected UInt160 string");
+        try
+        {
+            return UInt160.Parse(textToken.AsString());
+        }
+        catch (FormatException ex)
+        {
+            throw new L2RpcProtocolException(method, $"invalid UInt160: {ex.Message}");
+        }
+    }
+
     private static byte ReadByteField(JObject obj, string field, string method)
     {
         if (obj[field] is JNumber number)
@@ -475,6 +617,61 @@ public sealed class L2RpcClient : IDisposable
                 return (uint)value;
         }
         throw new L2RpcProtocolException(method, $"field {field} must be a u32 JSON number");
+    }
+
+    private static async Task<string> ReadBoundedBodyAsync(
+        HttpContent content,
+        string method,
+        CancellationToken ct)
+    {
+        if (content.Headers.ContentLength is > MaxResponseBytes)
+            throw new L2RpcProtocolException(method, $"response exceeds {MaxResponseBytes} bytes");
+        await using var stream = await content.ReadAsStreamAsync(ct).ConfigureAwait(false);
+        using var ms = new MemoryStream();
+        var buffer = new byte[16 * 1024];
+        while (true)
+        {
+            var remaining = (MaxResponseBytes - (int)ms.Length) + 1;
+            var toRead = Math.Min(buffer.Length, remaining);
+            var read = await stream.ReadAsync(buffer.AsMemory(0, toRead), ct).ConfigureAwait(false);
+            if (read == 0) break;
+            if (ms.Length + read > MaxResponseBytes)
+                throw new L2RpcProtocolException(method, $"response exceeds {MaxResponseBytes} bytes");
+            ms.Write(buffer, 0, read);
+        }
+        return Encoding.UTF8.GetString(ms.GetBuffer(), 0, (int)ms.Length);
+    }
+
+    private static async Task<string> ReadErrorSnippetAsync(
+        HttpContent content,
+        int maxBytes,
+        CancellationToken ct)
+    {
+        await using var stream = await content.ReadAsStreamAsync(ct).ConfigureAwait(false);
+        using var ms = new MemoryStream(Math.Min(maxBytes, 4096));
+        var buffer = new byte[Math.Min(maxBytes, 4096)];
+        while (ms.Length < maxBytes)
+        {
+            var toRead = Math.Min(buffer.Length, maxBytes - (int)ms.Length);
+            var read = await stream.ReadAsync(buffer.AsMemory(0, toRead), ct).ConfigureAwait(false);
+            if (read == 0) break;
+            ms.Write(buffer, 0, read);
+        }
+        return Encoding.UTF8.GetString(ms.GetBuffer(), 0, (int)ms.Length);
+    }
+
+    private static bool ReadBooleanField(JObject obj, string field, string method)
+    {
+        if (obj[field] is JBoolean boolean)
+            return boolean.AsBoolean();
+        throw new L2RpcProtocolException(method, $"field {field} must be a boolean");
+    }
+
+    private static UInt256 ReadUInt256Field(JObject obj, string field, string method)
+    {
+        var token = obj[field]
+            ?? throw new L2RpcProtocolException(method, $"field {field} is missing");
+        return ParseUInt256(method, token);
     }
 
     private static ulong ReadUInt64Field(JObject obj, string field, string method)

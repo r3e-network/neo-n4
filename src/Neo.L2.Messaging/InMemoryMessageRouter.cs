@@ -79,6 +79,7 @@ public sealed class InMemoryMessageRouter : IMessageRouter, IFinalizedMessagePro
     /// <inheritdoc />
     public ValueTask EnqueueOutboundAsync(IReadOnlyList<CrossChainMessage> messages, CancellationToken cancellationToken = default)
     {
+        ObjectDisposedException.ThrowIf(_disposed, this);
         cancellationToken.ThrowIfCancellationRequested();
         ArgumentNullException.ThrowIfNull(messages);
         foreach (var m in messages) _outbox.Add(m);
@@ -88,11 +89,16 @@ public sealed class InMemoryMessageRouter : IMessageRouter, IFinalizedMessagePro
     /// <inheritdoc />
     public ValueTask<ReadOnlyMemory<byte>?> GetMessageProofAsync(UInt256 messageHash, CancellationToken cancellationToken = default)
     {
+        ObjectDisposedException.ThrowIf(_disposed, this);
         cancellationToken.ThrowIfCancellationRequested();
         // Null UInt256 would NRE inside the underlying store's lookup; surface
         // it at the API boundary like the iter-148/149 sweep.
         ArgumentNullException.ThrowIfNull(messageHash);
-        var bytes = _finalized.Get(messageHash.GetSpan());
+        byte[]? bytes;
+        lock (_proofGate)
+        {
+            bytes = _finalized.Get(messageHash.GetSpan());
+        }
         if (bytes is null)
             return new ValueTask<ReadOnlyMemory<byte>?>((ReadOnlyMemory<byte>?)null);
         return new ValueTask<ReadOnlyMemory<byte>?>(new ReadOnlyMemory<byte>(bytes));
@@ -135,8 +141,12 @@ public sealed class InMemoryMessageRouter : IMessageRouter, IFinalizedMessagePro
     /// </remarks>
     public void RecordFinalized(UInt256 messageHash, ReadOnlyMemory<byte> proofBytes)
     {
+        ObjectDisposedException.ThrowIf(_disposed, this);
         ArgumentNullException.ThrowIfNull(messageHash);
-        _finalized.Put(messageHash.GetSpan(), proofBytes.Span);
+        lock (_proofGate)
+        {
+            _finalized.Put(messageHash.GetSpan(), proofBytes.Span);
+        }
     }
 
     /// <inheritdoc />

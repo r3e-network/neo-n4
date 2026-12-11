@@ -30,8 +30,8 @@ def source_digest(path):
     return hashlib.sha256(text.encode()).hexdigest()
 
 
-REVIEWED_SOURCE_SHA256 = ("5e91640f0599499c6c1d8a49beae1dc7afba3e52c6284745c0414c3e89dd07c4"
-                          ":f04c2ede93e11c77c8c4406a10737c5c2edf523be41dea4c9f8b43544b9b5928")
+REVIEWED_SOURCE_SHA256 = ("062cb228ec17982c4c4c01cf17e5c89062b1ba5bc40f96ccbc65a4264b89103c"
+                          ":4af9d0da31deb8b5f1390e128169fc1a359f36410399a176cc3e38a20b337a5d")
 
 
 def check_source(contract, plugin, reviewed):
@@ -59,8 +59,8 @@ def valid(pub, max_retries):
 
 
 def prove(pub, has_proof):
-    # Proving -> Proved (gains a proof); also used by recovery with retry reset.
-    guard = z3.And(valid(pub, 0), has_proof)
+    # Proving/Sealed -> Proved (gains a proof); Confirmed cannot be re-proved.
+    guard = z3.And(valid(pub, 0), z3.Or(pub.state == SEALED, pub.state == PROVING), has_proof)
     return guard, Pub(PROVED, pub.retry)
 
 
@@ -117,13 +117,25 @@ def obligations():
     yield "confirm_requires_submitted", z3.And(
         valid(pub, max_retries), c_guard, pub.state != SUBMITTED), z3.unsat
 
-    # Failure preserves progress: never confirms, retry is monotone non-decreasing.
+    # Confirmed is terminal across every transition (prove, submit, fail, recover).
+    pr_guard, pr_nxt = prove(pub, has_proof)
+    s_guard, s_nxt = submit(pub)
     f_guard, f_nxt = record_failure(pub, max_retries)
+    r_guard, r_nxt = recover(pub)
+    yield "confirmed_irreversible_under_prove", z3.And(
+        valid(pub, max_retries), pub.state == CONFIRMED, pr_guard, pr_nxt.state != CONFIRMED), z3.unsat
+    yield "confirmed_irreversible_under_submit", z3.And(
+        valid(pub, max_retries), pub.state == CONFIRMED, s_guard, s_nxt.state != CONFIRMED), z3.unsat
+    yield "confirmed_irreversible_under_failure", z3.And(
+        valid(pub, max_retries), pub.state == CONFIRMED, f_guard, f_nxt.state != CONFIRMED), z3.unsat
+    yield "confirmed_irreversible_under_recover", z3.And(
+        valid(pub, max_retries), pub.state == CONFIRMED, r_guard, r_nxt.state != CONFIRMED), z3.unsat
+
+    # Failure preserves progress: never confirms, retry is monotone non-decreasing.
     yield "failure_never_confirms", z3.And(f_guard, f_nxt.state == CONFIRMED), z3.unsat
     yield "failure_monotone_retry", z3.And(f_guard, f_nxt.retry < pub.retry), z3.unsat
 
     # Recovery only applies to a poisoned publication, resets retry to 0, and returns active.
-    r_guard, r_nxt = recover(pub)
     yield "recover_requires_poisoned", z3.And(r_guard, pub.state != POISONED), z3.unsat
     yield "recovery_resets_retry", z3.And(r_guard, r_nxt.retry != 0), z3.unsat
     yield "recovery_active_state", z3.And(r_guard, z3.Not(active(r_nxt.state))), z3.unsat

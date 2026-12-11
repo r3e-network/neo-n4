@@ -101,14 +101,14 @@ public class UT_InMemoryForcedInclusionSource
     }
 
     [TestMethod]
-    public async Task DrainAsync_ZeroOrNegativeMax_ReturnsEmpty()
+    public async Task DrainAsync_ZeroMaxReturnsEmpty_NegativeMaxThrows()
     {
-        // Boundary: max <= 0 short-circuits to empty before lock acquire.
         var src = new InMemoryForcedInclusionSource(1001);
         src.Enqueue(MkEntry(1, 1_700_000_000));
         Assert.AreEqual(0, (await src.DrainAsync(0)).Count);
-        Assert.AreEqual(0, (await src.DrainAsync(-5)).Count);
-        Assert.AreEqual(1, src.PendingCount, "DrainAsync with max<=0 must not consume");
+        await Assert.ThrowsExactlyAsync<ArgumentOutOfRangeException>(
+            async () => await src.DrainAsync(-5));
+        Assert.AreEqual(1, src.PendingCount, "DrainAsync(0) and invalid max must not consume");
     }
 
     [TestMethod]

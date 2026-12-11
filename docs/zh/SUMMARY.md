@@ -82,6 +82,7 @@
 
 # 审计证据
 
+- [功能、UX 与效率综合审计报告（2026-12-12）](../audit/functional-ux-efficiency-audit-2026-12-12.md)
 - [子系统验证审计（2026-08-30）](./audit/subsystem-verification-audit-2026-08-30.md)
 - [全系统审计（2026-08-29）](./audit/full-system-audit-2026-08-29.md)
 - [SP1 传递依赖安全公告（2026-08-28）](./audit/sp1-transitive-advisories-2026-08-28.md)

@@ -81,7 +81,8 @@ impl Ed25519FileSigner {
         if bytes.len() != 32 {
             return Err(SignerError::BadKeyLength(bytes.len()));
         }
-        let arr: [u8; 32] = bytes.try_into().map_err(|_| SignerError::InvalidKey)?;
+        let mut arr = Zeroizing::new([0u8; 32]);
+        arr.copy_from_slice(bytes);
         let sk = SigningKey::from_bytes(&arr);
         let vk = sk.verifying_key();
         Ok(Self { sk, vk })

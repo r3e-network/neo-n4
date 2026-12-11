@@ -1,8 +1,15 @@
+#[path = "../../sp1_runtime_support.rs"]
+mod sp1_runtime_support;
+
 mod daemon;
 mod protocol;
 
 #[cfg(unix)]
 mod prover;
+
+pub fn apply_memory_limit() -> u64 {
+    sp1_runtime_support::apply_memory_limit()
+}
 
 pub use daemon::{
     DEFAULT_MAX_QUEUE_BYTES, DEFAULT_MAX_QUEUE_TASKS, DaemonConfig, process_ready_requests,

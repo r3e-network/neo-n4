@@ -291,6 +291,62 @@ public class UT_ReferenceBatchExecutor
         Assert.AreEqual(UInt256.Zero, result.WithdrawalRoot, "failed tx must not leak withdrawals");
     }
 
+    [TestMethod]
+    public async Task ApplyBatch_NegativeOrOverflowingGas_FailsClosed()
+    {
+        var negativeExecutor = new StaticGasExecutor(-5);
+        var batchExecutor = new ReferenceBatchExecutor(negativeExecutor, new DerivedPostStateRootOracle());
+        await Assert.ThrowsExactlyAsync<InvalidDataException>(async () =>
+            await batchExecutor.ApplyBatchAsync(new BatchExecutionRequest
+            {
+                ChainId = 1001,
+                BatchNumber = 1,
+                PreStateRoot = UInt256.Zero,
+                Transactions = new ReadOnlyMemory<byte>[] { new byte[] { 0x01 } },
+                L1MessagesConsumed = Array.Empty<CrossChainMessage>(),
+                BlockContext = SampleContext(),
+                BlockTimeline = SingleBlockTimeline(1),
+            }));
+
+        var overflowExecutor = new StaticGasExecutor(long.MaxValue - 1);
+        var overflowBatchExecutor = new ReferenceBatchExecutor(overflowExecutor, new DerivedPostStateRootOracle());
+        await Assert.ThrowsExactlyAsync<InvalidDataException>(async () =>
+            await overflowBatchExecutor.ApplyBatchAsync(new BatchExecutionRequest
+            {
+                ChainId = 1001,
+                BatchNumber = 1,
+                PreStateRoot = UInt256.Zero,
+                Transactions = new ReadOnlyMemory<byte>[] { new byte[] { 0x01 }, new byte[] { 0x02 } },
+                L1MessagesConsumed = Array.Empty<CrossChainMessage>(),
+                BlockContext = SampleContext(),
+                BlockTimeline = SingleBlockTimeline(2),
+            }));
+    }
+
+    private sealed class StaticGasExecutor(long gas) : ITransactionExecutor
+    {
+        public TransactionEffectsProfile EffectsProfile => TransactionEffectsProfile.ExecutorDeclared;
+        public ValueTask<TransactionExecutionResult> ExecuteAsync(
+            ReadOnlyMemory<byte> serializedTx,
+            BatchBlockContext batchContext,
+            L2BlockContext blockContext,
+            CancellationToken cancellationToken = default)
+            => ValueTask.FromResult(new TransactionExecutionResult
+            {
+                TxHash = new UInt256(Neo.Cryptography.Crypto.Hash256(serializedTx.Span)),
+                Receipt = new Receipt
+                {
+                    TxHash = new UInt256(Neo.Cryptography.Crypto.Hash256(serializedTx.Span)),
+                    Success = true,
+                    GasConsumed = gas,
+                    StorageDeltaHash = UInt256.Zero,
+                    EventsHash = UInt256.Zero,
+                },
+                Withdrawals = [],
+                Messages = [],
+            });
+    }
+
     private sealed class FailingExecutor : ITransactionExecutor
     {
         private readonly UInt256 _txHash;

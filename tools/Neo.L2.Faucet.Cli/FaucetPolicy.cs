@@ -41,8 +41,13 @@ public sealed class FaucetPolicy
             return DripDecision.Reject($"amount must be positive, got {amount}");
         if (amount > MaxPerDrip)
             return DripDecision.Reject($"amount {amount} exceeds per-drip cap {MaxPerDrip}");
+        if (amount > MaxPerRecipientLifetime)
+            return DripDecision.Reject($"amount {amount} exceeds lifetime cap {MaxPerRecipientLifetime}");
         if (entry is not null)
         {
+            if (nowUnixSeconds < entry.LastDripUnixSeconds)
+                return DripDecision.Reject(
+                    $"clock regression detected: current time {nowUnixSeconds} precedes last drip {entry.LastDripUnixSeconds}");
             var elapsed = nowUnixSeconds - entry.LastDripUnixSeconds;
             if (elapsed < CooldownSeconds)
             {

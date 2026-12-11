@@ -83,13 +83,15 @@ public sealed class L2PayoutRelayRuntime : IDisposable
         INeoTransactionSigner l2Signer)
     {
         ValidateOptions(options, l1Signer, l2Signer);
-        var l1Rpc = new JsonRpcClient(options.L1RpcEndpoint);
-        var l2Rpc = new JsonRpcClient(options.L2RpcEndpoint);
+        JsonRpcClient? l1Rpc = null;
+        JsonRpcClient? l2Rpc = null;
         PersistentL2PayoutOutbox? outbox = null;
         RpcL1PayoutQueueScanner? scanner = null;
         L2PayoutRelay? relay = null;
         try
         {
+            l1Rpc = new JsonRpcClient(options.L1RpcEndpoint);
+            l2Rpc = new JsonRpcClient(options.L2RpcEndpoint);
             var store = new RocksDbKeyValueStore(options.DataDirectory);
             outbox = new PersistentL2PayoutOutbox(store, ownsStore: true);
             var l1Sender = new RpcTransactionSender(
@@ -119,8 +121,8 @@ public sealed class L2PayoutRelayRuntime : IDisposable
             relay?.Dispose();
             scanner?.Dispose();
             outbox?.Dispose();
-            l1Rpc.Dispose();
-            l2Rpc.Dispose();
+            l2Rpc?.Dispose();
+            l1Rpc?.Dispose();
             throw;
         }
     }

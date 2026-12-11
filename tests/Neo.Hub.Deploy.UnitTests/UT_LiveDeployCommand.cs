@@ -22,6 +22,20 @@ public class UT_LiveDeployCommand
         Assert.AreEqual(42L, Neo.L2.Settlement.Rpc.NeoGas.ParseRpcValue("42"));
     }
 
+    [TestMethod]
+    public void BuildDeployData_UnsafePrecisionOrFractionalNumber_FailsClosed()
+    {
+        const long maxSafe = 9_007_199_254_740_991L;
+        var okParam = LiveDeployCommand.BuildDeployData(new JArray { new JNumber(maxSafe) });
+        Assert.AreEqual(ContractParameterType.Integer, okParam.Type);
+        Assert.AreEqual(new System.Numerics.BigInteger(maxSafe), (System.Numerics.BigInteger)okParam.Value!);
+
+        Assert.ThrowsExactly<ArgumentOutOfRangeException>(() =>
+            LiveDeployCommand.BuildDeployData(new JArray { new JNumber(9_007_199_254_740_996d) }));
+        Assert.ThrowsExactly<ArgumentOutOfRangeException>(() =>
+            LiveDeployCommand.BuildDeployData(new JArray { new JNumber(1.5d) }));
+    }
+
     private static readonly byte[] AsymmetricProgramVKey = Convert.FromHexString(
         "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f");
     private static readonly UInt256 FraudReplayDomain = new(
@@ -484,7 +498,7 @@ public class UT_LiveDeployCommand
         Assert.IsTrue(actions.All(static action => action.CompletionCheck is not null),
             "every production post-deploy mutation must be resumable from its exact target state");
 
-        Assert.AreEqual(9, actions.Length);
+        Assert.AreEqual(14, actions.Length);
         Assert.AreEqual("RollupHub.SetForcedInclusionFee", actions[0].Name);
         Assert.AreEqual("RollupHub.SetGovernanceController", actions[1].Name);
         Assert.AreEqual("SharedBridge.SetSettlementManager", actions[2].Name);
@@ -494,6 +508,24 @@ public class UT_LiveDeployCommand
         Assert.AreEqual("ZkVerifier.RegisterProofVerifier.Sp1", actions[6].Name);
         Assert.AreEqual("ZkVerifier.DisableEnvelopeOnlyPermanently.Sp1", actions[7].Name);
         Assert.AreEqual("ZkVerifier.LockProofSystemConfiguration.Sp1", actions[8].Name);
+        Assert.AreEqual("ZkVerifier.RegisterVerificationKey.Sp1Gateway", actions[9].Name);
+        Assert.AreEqual("ZkVerifier.LockGatewayProofSystemConfiguration.Sp1", actions[10].Name);
+        Assert.AreEqual("GovernanceController.RegisterGovernanceTarget.RollupHub", actions[11].Name);
+        Assert.AreEqual("GovernanceController.RegisterGovernanceTarget.SharedBridge", actions[12].Name);
+        Assert.AreEqual("ZkVerifier.LockRegistry", actions[13].Name);
+
+        var actionsWithEmergency = LiveDeployCommand.BuildPostDeployCalls(
+            hashes,
+            hashes["Gas"],
+            100_000,
+            programVKey,
+            1001,
+            FraudReplayDomain,
+            GatewayProgramVKey,
+            GatewayReplayDomain,
+            emergencyCouncil: hashes["Owner"]).ToArray();
+        Assert.AreEqual(15, actionsWithEmergency.Length);
+        Assert.AreEqual("GovernanceController.SetEmergencyCouncil", actionsWithEmergency[14].Name);
 
         using (var expected = new ScriptBuilder())
         {
@@ -671,6 +703,13 @@ public class UT_LiveDeployCommand
         await smokes["ZkVerifier.IsEnvelopeOnlyAllowed.Sp1"].RunAsync(new StubRpcClient(BooleanResult(false)));
         await smokes["ZkVerifier.IsProofSystemConfigurationLocked.Sp1"].RunAsync(new StubRpcClient(BooleanResult(true)));
         await smokes["ZkVerifier.GetLockedVerificationKey.Sp1"].RunAsync(new StubRpcClient(Hash256Result(programVKey)));
+        await smokes["ZkVerifier.IsVerificationKeyRegistered.Sp1Gateway"].RunAsync(new StubRpcClient(BooleanResult(true)));
+        await smokes["ZkVerifier.IsGatewayProofSystemConfigurationLocked.Sp1"].RunAsync(new StubRpcClient(BooleanResult(true)));
+        await smokes["ZkVerifier.GetLockedGatewayVerificationKey.Sp1"].RunAsync(new StubRpcClient(Hash256Result(GatewayProgramVKey)));
+        await smokes["GovernanceController.HasGovernanceTarget.RollupHub"].RunAsync(
+            new StubRpcClient(IntegerResult(1), HashResult(hashes["RollupHub"])));
+        await smokes["GovernanceController.HasGovernanceTarget.SharedBridge"].RunAsync(
+            new StubRpcClient(IntegerResult(2), HashResult(hashes["RollupHub"]), HashResult(hashes["SharedBridge"])));
     }
 
     [TestMethod]
@@ -700,6 +739,9 @@ public class UT_LiveDeployCommand
             ("ZkVerifier.IsEnvelopeOnlyLocked.Sp1", BooleanResult(false)),
             ("ZkVerifier.IsEnvelopeOnlyAllowed.Sp1", BooleanResult(true)),
             ("ZkVerifier.IsProofSystemConfigurationLocked.Sp1", BooleanResult(false)),
+            ("ZkVerifier.IsVerificationKeyRegistered.Sp1Gateway", BooleanResult(false)),
+            ("ZkVerifier.IsGatewayProofSystemConfigurationLocked.Sp1", BooleanResult(false)),
+            ("ZkVerifier.GetLockedGatewayVerificationKey.Sp1", Hash256Result(UInt256.Zero)),
             ("SharedBridge.GetSettlementManager", HashResult(UInt160.Zero)),
             ("RollupHub.GetSharedBridge", HashResult(UInt160.Zero)),
             ("RollupHub.GetGovernanceController", HashResult(UInt160.Zero)),

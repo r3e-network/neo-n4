@@ -39,7 +39,7 @@ public sealed class ContinuityCheck : IAuditCheck
             var prev = batches[i - 1];
             var cur = batches[i];
 
-            if (cur.BatchNumber != prev.BatchNumber + 1)
+            if (prev.BatchNumber == ulong.MaxValue || cur.BatchNumber != prev.BatchNumber + 1)
             {
                 findings.Add(new AuditFinding
                 {

@@ -26,7 +26,7 @@ def source_digest(path):
     return hashlib.sha256(text.encode()).hexdigest()
 
 
-REVIEWED_SOURCE_SHA256 = "9b7f23fd10f5b32454743d767bdadc5da30492d485f9b68766de8a4b49d417ed"
+REVIEWED_SOURCE_SHA256 = "b4c4569ab1920d53e3d694f5b0e0d4689a00a46d3f4d0046e2e6edc92b9e5717"
 
 
 def check_source(path):
@@ -40,56 +40,63 @@ def check_source(path):
 class Proposal:
     count: object      # approval count (GetApprovalCount), monotone non-decreasing
     threshold: object  # M-of-N threshold (constant per epoch)
-    approved: object   # true once count first reached threshold (approvedAt recorded)
+    approved: object   # true once count first reached threshold (approvedAt > 0 recorded)
+    approved_at: object  # timestamp recorded once when count first crossed threshold
     vetoed: object     # permanent council veto
     epoch_match: object  # proposal epoch == current council epoch
-    now: object        # wall-clock time, monotone non-decreasing
+    now: object        # wall-clock time, monotone non-decreasing, positive (> 0)
     timelock: object   # configured timelock in the same unit as now
 
 
 def symbolic():
     return Proposal(z3.Int("count"), z3.Int("threshold"), z3.Bool("approved"),
-                    z3.Bool("vetoed"), z3.Bool("epoch_match"), z3.Int("now"), z3.Int("timelock"))
+                    z3.Int("approved_at"), z3.Bool("vetoed"), z3.Bool("epoch_match"),
+                    z3.Int("now"), z3.Int("timelock"))
 
 
 def gate(p):
-    # IsApprovedAndTimelocked: epoch matches, not vetoed, approvedAt set (threshold reached),
+    # IsApprovedAndTimelocked: epoch matches, not vetoed, approvedAt recorded (> 0),
     # and now >= approvedAt + timelock.
-    return z3.And(p.epoch_match, z3.Not(p.vetoed), p.approved, p.now >= p.timelock)
+    return z3.And(p.epoch_match, z3.Not(p.vetoed), p.approved,
+                  p.approved_at > 0, p.now >= p.approved_at + p.timelock)
 
 
 def invariant(p):
-    # approved is recorded only on threshold reach, and the timer only moves forward.
-    return z3.And(p.count >= 0, p.threshold > 0, p.timelock >= 0,
-                  z3.Implies(p.approved, p.count >= p.threshold),
-                  p.epoch_match == p.epoch_match)  # placeholder to keep shape explicit
+    # approved is recorded only on threshold reach with approved_at > 0, never before.
+    return z3.And(p.count >= 0, p.threshold > 0, p.timelock >= 0, p.now > 0,
+                  z3.Implies(p.approved, z3.And(p.count >= p.threshold, p.approved_at > 0)),
+                  z3.Implies(z3.Not(p.approved), p.approved_at == 0),
+                  z3.Implies(p.approved, p.now >= p.approved_at))
 
 
 def approve(p, inc):
-    # ApproveProposal: count' = count + 1; on first crossing of threshold set approved.
-    # The veto window cannot start before threshold reach.
-    crossed = z3.And(p.count < p.threshold, p.count + inc >= p.threshold)
+    # ApproveProposal: count' = count + 1; on FIRST crossing of threshold set approvedAt = now.
+    # Later votes past threshold keep approvedAt immutable so they cannot reset the timer.
+    crossed = z3.And(p.count < p.threshold, p.count + inc >= p.threshold, z3.Not(p.approved))
+    next_approved_at = z3.If(crossed, p.now, p.approved_at)
     return z3.And(invariant(p), inc == 1), Proposal(
         p.count + inc, p.threshold,
-        z3.Or(p.approved, z3.And(crossed, inc == 1)),
+        z3.Or(p.approved, crossed),
+        next_approved_at,
         p.vetoed, p.epoch_match, p.now, p.timelock)
 
 
 def veto(p):
-    return invariant(p), Proposal(p.count, p.threshold, p.approved,
+    return invariant(p), Proposal(p.count, p.threshold, p.approved, p.approved_at,
                                   z3.BoolVal(True), p.epoch_match, p.now, p.timelock)
 
 
 def advance_time(p, dt):
     return z3.And(invariant(p), dt >= 0), Proposal(
-        p.count, p.threshold, p.approved, p.vetoed, p.epoch_match, p.now + dt, p.timelock)
+        p.count, p.threshold, p.approved, p.approved_at,
+        p.vetoed, p.epoch_match, p.now + dt, p.timelock)
 
 
 def obligations():
     p = symbolic()
     inc, dt = z3.Int("inc"), z3.Int("dt")
-    init = Proposal(z3.IntVal(0), z3.IntVal(3), z3.BoolVal(False), z3.BoolVal(False),
-                    z3.BoolVal(True), z3.IntVal(0), z3.IntVal(100))
+    init = Proposal(z3.IntVal(0), z3.IntVal(3), z3.BoolVal(False), z3.IntVal(0),
+                    z3.BoolVal(False), z3.BoolVal(True), z3.IntVal(10), z3.IntVal(100))
 
     yield "initial_invariant", z3.Not(invariant(init)), z3.unsat
     yield "initial_not_approved", z3.And(invariant(init), init.approved), z3.unsat
@@ -108,36 +115,41 @@ def obligations():
         # Gate implies not vetoed.
         yield name + "_gate_implies_not_vetoed", z3.And(
             premise, gate(nxt), nxt.vetoed), z3.unsat
-        # Gate implies timelock elapsed.
+        # Gate implies timelock elapsed since approved_at.
         yield name + "_gate_implies_timelock", z3.And(
-            premise, gate(nxt), z3.Not(nxt.now >= nxt.timelock)), z3.unsat
+            premise, gate(nxt), z3.Not(nxt.now >= nxt.approved_at + nxt.timelock)), z3.unsat
         # Gate implies epoch match.
         yield name + "_gate_implies_epoch", z3.And(
             premise, gate(nxt), z3.Not(nxt.epoch_match)), z3.unsat
 
+    # Subsequent approvals after first threshold crossing cannot mutate approved_at.
+    app_guard, app_nxt = approve(p, inc)
+    yield "approve_approved_at_immutable", z3.And(
+        invariant(p), app_guard, p.approved, app_nxt.approved_at != p.approved_at), z3.unsat
+
     # A proposal can never reach threshold and be vetoed and still satisfy the gate.
     yield "veto_blocks_gate", z3.And(
-        invariant(p), p.approved, p.now >= p.timelock,
-        gate(Proposal(p.count, p.threshold, p.approved, z3.BoolVal(True),
+        invariant(p), p.approved, p.now >= p.approved_at + p.timelock,
+        gate(Proposal(p.count, p.threshold, p.approved, p.approved_at, z3.BoolVal(True),
                       p.epoch_match, p.now, p.timelock))), z3.unsat
 
     # Negative controls: drop exactly one conjunct of the gate and it admits a bad state.
     # (a) missing threshold-reach conjunct -> an unapproved proposal could gate.
     yield "negative_control_gate_without_threshold", z3.And(
         invariant(p), p.epoch_match, z3.Not(p.vetoed), z3.Not(p.approved),
-        p.now >= p.timelock), z3.sat
+        p.now >= p.approved_at + p.timelock), z3.sat
     # (b) missing veto conjunct -> a vetoed proposal could gate.
     yield "negative_control_gate_while_vetoed", z3.And(
         invariant(p), p.epoch_match, p.vetoed, p.approved,
-        p.now >= p.timelock), z3.sat
-    # (c) missing timelock conjunct -> an action could execute before the delay window.
+        p.now >= p.approved_at + p.timelock), z3.sat
+    # (c) missing timelock conjunct -> an action could execute before approved_at + timelock.
     yield "negative_control_gate_before_timelock", z3.And(
         invariant(p), p.epoch_match, z3.Not(p.vetoed), p.approved,
-        p.now < p.timelock), z3.sat
+        p.now < p.approved_at + p.timelock), z3.sat
     # (d) missing epoch-match conjunct -> a stale-epoch proposal could gate.
     yield "negative_control_gate_stale_epoch", z3.And(
         invariant(p), z3.Not(p.epoch_match), z3.Not(p.vetoed), p.approved,
-        p.now >= p.timelock), z3.sat
+        p.now >= p.approved_at + p.timelock), z3.sat
 
 
 def solve(name, formula, expected, timeout_ms=10000):

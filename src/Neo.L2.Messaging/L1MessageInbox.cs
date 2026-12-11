@@ -110,11 +110,17 @@ public sealed class L1MessageInbox
         ArgumentNullException.ThrowIfNull(messages);
         lock (_gate)
         {
-            var removePending = false;
+            var seenKeys = new HashSet<(uint, ulong)>();
+            var pendingLookup = _pending.ToDictionary(m => (m.SourceChainId, m.Nonce));
+            var toConsume = new List<((uint, ulong) Key, UInt256 MessageHash, bool WasPending)>(messages.Count);
+
             foreach (var message in messages)
             {
                 ArgumentNullException.ThrowIfNull(message);
+                ArgumentNullException.ThrowIfNull(message.MessageHash);
                 var key = (message.SourceChainId, message.Nonce);
+                if (!seenKeys.Add(key))
+                    throw new InvalidDataException($"Duplicate L1 message ({key.Item1},{key.Item2}) in confirm batch");
                 if (_consumed.TryGetValue(key, out var consumedHash))
                 {
                     if (!consumedHash.Equals(message.MessageHash))
@@ -125,17 +131,20 @@ public sealed class L1MessageInbox
                 if (_reserved.TryGetValue(key, out var reserved) && !reserved.Equals(message))
                     throw new InvalidDataException(
                         $"L1 message ({key.Item1},{key.Item2}) differs from its reservation");
-                var pending = _pending.FirstOrDefault(
-                    candidate => candidate.SourceChainId == message.SourceChainId
-                        && candidate.Nonce == message.Nonce);
-                if (pending is not null && !pending.Equals(message))
+                if (pendingLookup.TryGetValue(key, out var pending) && !pending.Equals(message))
                     throw new InvalidDataException(
                         $"L1 message ({key.Item1},{key.Item2}) differs from its ready entry");
 
-                removePending |= pending is not null;
+                toConsume.Add((key, message.MessageHash, pending is not null));
+            }
+
+            var removePending = false;
+            foreach (var (key, messageHash, wasPending) in toConsume)
+            {
+                removePending |= wasPending;
                 _pendingKeys.Remove(key);
                 _reserved.Remove(key);
-                _consumed.Add(key, message.MessageHash);
+                _consumed.Add(key, messageHash);
             }
             if (removePending) RebuildPendingFromKeys();
         }
@@ -147,10 +156,16 @@ public sealed class L1MessageInbox
         ArgumentNullException.ThrowIfNull(messages);
         lock (_gate)
         {
+            var seenKeys = new HashSet<(uint, ulong)>();
+            var toRelease = new List<((uint, ulong) Key, CrossChainMessage Reserved)>(messages.Count);
+
             foreach (var message in messages)
             {
                 ArgumentNullException.ThrowIfNull(message);
+                ArgumentNullException.ThrowIfNull(message.MessageHash);
                 var key = (message.SourceChainId, message.Nonce);
+                if (!seenKeys.Add(key))
+                    throw new InvalidDataException($"Duplicate L1 message ({key.Item1},{key.Item2}) in release batch");
                 if (_consumed.TryGetValue(key, out var consumedHash))
                 {
                     if (!consumedHash.Equals(message.MessageHash))
@@ -162,10 +177,16 @@ public sealed class L1MessageInbox
                 if (!reserved.Equals(message))
                     throw new InvalidDataException(
                         $"L1 message ({key.Item1},{key.Item2}) differs from its reservation");
-                _reserved.Remove(key);
-                if (!_pendingKeys.Add(key))
+                if (_pendingKeys.Contains(key))
                     throw new InvalidOperationException(
                         $"L1 message ({key.Item1},{key.Item2}) is already ready");
+                toRelease.Add((key, reserved));
+            }
+
+            foreach (var (key, reserved) in toRelease)
+            {
+                _reserved.Remove(key);
+                _pendingKeys.Add(key);
                 _pending.Enqueue(reserved);
             }
         }

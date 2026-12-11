@@ -86,9 +86,17 @@ public sealed class L2Batch
             throw new ArgumentOutOfRangeException(nameof(blockIndex), $"blockIndex {blockIndex} precedes FirstBlock {FirstBlock}");
         if (blockIndex < LastBlock)
             throw new ArgumentOutOfRangeException(nameof(blockIndex), $"blockIndex {blockIndex} is older than LastBlock {LastBlock}; blocks must be appended in order");
-        if (blockIndex != LastBlock && blockIndex != LastBlock + 1)
+        if (_blockRuns.Count == 0)
+        {
+            if (blockIndex != LastBlock && (LastBlock == ulong.MaxValue || blockIndex != LastBlock + 1))
+                throw new ArgumentOutOfRangeException(nameof(blockIndex),
+                    $"blockIndex {blockIndex} is non-contiguous after {LastBlock}; blocks must be sequential with no gaps");
+        }
+        else if (LastBlock == ulong.MaxValue || blockIndex != LastBlock + 1)
+        {
             throw new ArgumentOutOfRangeException(nameof(blockIndex),
-                $"blockIndex {blockIndex} is non-contiguous after {LastBlock}; blocks must be sequential with no gaps");
+                $"blockIndex {blockIndex} must be sequential ({LastBlock} -> next); duplicate or gapped blocks are rejected");
+        }
         if (_blockRuns.Count > 0 && blockTimestamp < _blockRuns[^1].Timestamp)
             throw new ArgumentOutOfRangeException(nameof(blockTimestamp),
                 $"blockTimestamp {blockTimestamp} precedes the previous block's timestamp {_blockRuns[^1].Timestamp}");

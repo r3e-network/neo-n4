@@ -82,4 +82,42 @@ public class UT_FaucetPolicy
         Assert.AreEqual(new BigInteger(100_000_000), FaucetPolicy.Default.MaxPerDrip);  // 1 GAS
         Assert.AreEqual(new BigInteger(10_000_000_000), FaucetPolicy.Default.MaxPerRecipientLifetime);  // 100 GAS
     }
+
+    [TestMethod]
+    public void ClockRegression_RejectedInsteadOfUnderflowingCooldown()
+    {
+        var entry = new FaucetEntry { LastDripUnixSeconds = 2000, TotalDripped = 100, TotalCount = 1 };
+        var d = Tight.Decide(amount: 100, nowUnixSeconds: 1500, entry: entry);
+        Assert.IsFalse(d.Allowed);
+        StringAssert.Contains(d.RejectReason!, "clock regression");
+    }
+
+    [TestMethod]
+    public void FirstDrip_RespectsLifetimeCapEvenWhenLowerThanMaxPerDrip()
+    {
+        var policy = new FaucetPolicy
+        {
+            CooldownSeconds = 10,
+            MaxPerDrip = 1000,
+            MaxPerRecipientLifetime = 500,
+        };
+        var d = policy.Decide(amount: 600, nowUnixSeconds: 1000, entry: null);
+        Assert.IsFalse(d.Allowed);
+        StringAssert.Contains(d.RejectReason!, "lifetime cap");
+    }
+
+    [TestMethod]
+    public void DripCommand_InvalidNumericPolicyOption_ReturnsUsageErrorOne()
+    {
+        var rc = Program.Main(
+        [
+            "drip",
+            "--bridge", "0x" + new string('1', 40),
+            "--asset", "0x" + new string('2', 40),
+            "--recipient", "0x" + new string('3', 40),
+            "--target-chain", "1001",
+            "--cooldown-seconds", "not-a-uint",
+        ]);
+        Assert.AreEqual(1, rc);
+    }
 }

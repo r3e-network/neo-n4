@@ -143,12 +143,23 @@ public sealed class AtomicFileQueueTransport
                 };
                 if (!OperatingSystem.IsWindows())
                     options.UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite;
+                if (File.Exists(path))
+                    RejectReparsePoint(path, "SP1 queue publisher lock");
                 var stream = new FileStream(path, options);
-                SetPrivateFile(path);
-                EnsurePrivateFile(path);
-                return stream;
+                try
+                {
+                    RejectReparsePoint(path, "SP1 queue publisher lock");
+                    SetPrivateFile(path);
+                    EnsurePrivateFile(path);
+                    return stream;
+                }
+                catch
+                {
+                    stream.Dispose();
+                    throw;
+                }
             }
-            catch (IOException) when (stopwatch.Elapsed < _resultTimeout)
+            catch (IOException ex) when (IsTransientLockContention(ex) && stopwatch.Elapsed < _resultTimeout)
             {
                 var remaining = _resultTimeout - stopwatch.Elapsed;
                 await Task.Delay(
@@ -164,15 +175,24 @@ public sealed class AtomicFileQueueTransport
         var requestCount = 0;
         foreach (var path in Directory.EnumerateFiles(_directory, "*", SearchOption.TopDirectoryOnly))
         {
-            RejectReparsePoint(path, "SP1 queue artifact");
-            EnsurePrivateFile(path);
             var name = Path.GetFileName(path);
+            if (name.Contains(".tmp-", StringComparison.Ordinal))
+                continue;
+            try
+            {
+                RejectReparsePoint(path, "SP1 queue artifact");
+                EnsurePrivateFile(path);
+                totalBytes = checked(totalBytes + new FileInfo(path).Length);
+            }
+            catch (FileNotFoundException)
+            {
+                continue;
+            }
             if (name.EndsWith(Sp1BatchFileQueueProtocol.RequestSuffix, StringComparison.Ordinal)
                 || name.EndsWith(
                     Sp1BatchFileQueueProtocol.RequestSuffix + ".done",
                     StringComparison.Ordinal))
                 requestCount++;
-            totalBytes = checked(totalBytes + new FileInfo(path).Length);
         }
         if (requestCount >= _maximumRequestCount)
             throw new InvalidOperationException(
@@ -267,7 +287,7 @@ public sealed class AtomicFileQueueTransport
             throw new InvalidDataException(
                 $"{Path.GetFileName(path)} exceeds the {maximumLength}-byte protocol limit");
         var bytes = await ReadAllBytesWithSharingViolationRetryAsync(
-            path, cancellationToken).ConfigureAwait(false);
+            path, maximumLength, cancellationToken).ConfigureAwait(false);
         if (bytes.Length > maximumLength || bytes.LongLength != length)
             throw new InvalidDataException(
                 $"{Path.GetFileName(path)} changed while being read");
@@ -276,6 +296,7 @@ public sealed class AtomicFileQueueTransport
 
     private async ValueTask<byte[]> ReadAllBytesWithSharingViolationRetryAsync(
         string path,
+        int maximumLength,
         CancellationToken cancellationToken)
     {
         var stopwatch = Stopwatch.StartNew();
@@ -283,7 +304,28 @@ public sealed class AtomicFileQueueTransport
         {
             try
             {
-                return await File.ReadAllBytesAsync(path, cancellationToken).ConfigureAwait(false);
+                await using var stream = new FileStream(
+                    path,
+                    FileMode.Open,
+                    FileAccess.Read,
+                    FileShare.Read,
+                    bufferSize: 4096,
+                    FileOptions.Asynchronous | FileOptions.SequentialScan);
+                using var ms = new MemoryStream((int)Math.Min(maximumLength, stream.CanSeek ? stream.Length : 4096));
+                var bufferSize = (int)Math.Min(8192L, Math.Max(1L, (long)maximumLength + 1L));
+                var buffer = new byte[bufferSize];
+                while (true)
+                {
+                    var remaining = ((long)maximumLength - ms.Length) + 1L;
+                    var toRead = (int)Math.Min(buffer.Length, remaining);
+                    var read = await stream.ReadAsync(buffer.AsMemory(0, toRead), cancellationToken).ConfigureAwait(false);
+                    if (read == 0) break;
+                    if (ms.Length + read > maximumLength)
+                        throw new InvalidDataException(
+                            $"{Path.GetFileName(path)} exceeds the {maximumLength}-byte protocol limit");
+                    ms.Write(buffer, 0, read);
+                }
+                return ms.ToArray();
             }
             catch (FileNotFoundException)
             {
@@ -306,13 +348,26 @@ public sealed class AtomicFileQueueTransport
         }
     }
 
+    private static bool IsTransientLockContention(IOException ex)
+        => ex is not FileNotFoundException
+            and not DirectoryNotFoundException
+            and not PathTooLongException;
+
     private string Resolve(string fileName)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(fileName);
         if (!string.Equals(fileName, Path.GetFileName(fileName), StringComparison.Ordinal)
-            || fileName is "." or "..")
-            throw new InvalidDataException("SP1 queue filenames must be single path leaves");
-        return Path.Combine(_directory, fileName);
+            || fileName is "." or ".."
+            || fileName.Contains(':', StringComparison.Ordinal)
+            || fileName.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0)
+            throw new InvalidDataException("SP1 queue filenames must be valid single path leaves");
+        var combined = Path.GetFullPath(Path.Combine(_directory, fileName));
+        var rootWithSep = _directory.EndsWith(Path.DirectorySeparatorChar)
+            ? _directory
+            : _directory + Path.DirectorySeparatorChar;
+        if (!combined.StartsWith(rootWithSep, OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal))
+            throw new InvalidDataException("SP1 queue filenames must resolve inside queue directory");
+        return combined;
     }
 
     private static void RejectReparsePoint(string path, string description)

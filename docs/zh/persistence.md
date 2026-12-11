@@ -129,8 +129,8 @@ var store = new InMemoryL2RpcStore(
     ownsProofs: true);
 ```
 
-提款 + 消息证明共享同一个 RocksDB(用 1 字节 key 前缀区分)。其它 RPC 状态(批次、
-资产映射、充值)仍是内存的 —— 都可以从 L1 重建。
+提款证明、消息证明、批次记录、充值状态与资产映射共享同一个 RocksDB（通过 1 字节
+前缀区分），节点重启时经由 `RehydrateFromProofStore()` 自动全量还原，与 L1 数据源共同保持可恢复性。
 
 ### 5. 强制纳入的已用 nonce 集合(`Neo.L2.ForcedInclusion.InMemoryForcedInclusionSource`)
 

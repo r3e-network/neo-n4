@@ -7,8 +7,28 @@ namespace Neo.L2.Explore.Commands;
 /// <see langword="null"/> on missing/invalid args (caller has already printed
 /// the diagnostic via <see cref="Console.Error"/>).
 /// </summary>
+internal enum PositionalUlongKind
+{
+    Absent = 0,
+    Present = 1,
+    Invalid = 2,
+}
+
+internal readonly record struct PositionalUlongResult(PositionalUlongKind Kind, ulong Value);
+
 internal static class CommonArgs
 {
+    public static string RedactEndpoint(string endpoint)
+    {
+        if (Uri.TryCreate(endpoint, UriKind.Absolute, out var uri)
+            && (uri.Scheme == Uri.UriSchemeHttp || uri.Scheme == Uri.UriSchemeHttps))
+        {
+            return uri.IsDefaultPort
+                ? $"{uri.Scheme}://{uri.Host}/"
+                : $"{uri.Scheme}://{uri.Host}:{uri.Port}/";
+        }
+        return endpoint;
+    }
     public static (string endpoint, uint chainId)? Parse(string[] args)
     {
         var endpoint = ArgGet(args, "--endpoint");
@@ -38,11 +58,8 @@ internal static class CommonArgs
         return null;
     }
 
-    public static ulong? ParsePositionalUlong(string[] args, string description)
+    public static PositionalUlongResult ParsePositionalUlongResult(string[] args, string description)
     {
-        // First positional arg that doesn't start with "--" — pre-flag tokens are
-        // the subcommand args. After --endpoint / --chain-id are consumed, the
-        // remaining positional is the count or batch number.
         for (var i = 0; i < args.Length; i++)
         {
             var a = args[i];
@@ -54,10 +71,16 @@ internal static class CommonArgs
             if (!ulong.TryParse(a, out var n))
             {
                 Console.Error.WriteLine($"❌ {description} must be a non-negative integer, got '{a}'");
-                return null;
+                return new PositionalUlongResult(PositionalUlongKind.Invalid, 0);
             }
-            return n;
+            return new PositionalUlongResult(PositionalUlongKind.Present, n);
         }
-        return null;
+        return new PositionalUlongResult(PositionalUlongKind.Absent, 0);
+    }
+
+    public static ulong? ParsePositionalUlong(string[] args, string description)
+    {
+        var result = ParsePositionalUlongResult(args, description);
+        return result.Kind == PositionalUlongKind.Present ? result.Value : null;
     }
 }

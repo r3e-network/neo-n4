@@ -144,10 +144,12 @@ async fn assert_typed_case(client: &L2RpcClient, test_case: &Value) {
         }
         "latest-state-root" => assert_eq!(client.get_latest_state_root().await.unwrap(), *expected),
         "historical-state-root" => assert_eq!(
-            client
-                .get_state_root_at(read_u64(&params[1]))
-                .await
-                .unwrap(),
+            serde_json::json!(
+                client
+                    .get_state_root_at(read_u64(&params[1]))
+                    .await
+                    .unwrap()
+            ),
             *expected
         ),
         "withdrawal-proof" => assert_eq!(

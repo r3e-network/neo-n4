@@ -34,6 +34,10 @@ public static class ExternalMessageHasher
         ArgumentNullException.ThrowIfNull(message.Sender);
         ArgumentNullException.ThrowIfNull(message.Recipient);
         ArgumentNullException.ThrowIfNull(message.SourceTxRef);
+        if (!Enum.IsDefined(message.Direction))
+            throw new ArgumentException($"Unsupported external bridge direction: {message.Direction}", nameof(message));
+        if (!Enum.IsDefined(message.MessageType))
+            throw new ArgumentException($"Unsupported external bridge message type: {message.MessageType}", nameof(message));
         if (message.Payload.Length > MaxPayloadSize)
             throw new ArgumentException(
                 $"External bridge payload exceeds {MaxPayloadSize} bytes.", nameof(message));

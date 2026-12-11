@@ -77,15 +77,23 @@ public sealed class L2SettlementPlugin : Plugin, ISealedBatchSink
                 + "in settlement plugin config (deploy-report blockIndex)");
 
         var rpc = new JsonRpcClient(production.RpcEndpoint.AbsoluteUri);
-        return RpcSharedBridgeDepositSource.OpenFromChainDirectory(
-            chainDirectory,
-            rpc,
-            production.SharedBridgeHash,
-            production.ChainId,
-            production.L2BridgeHash,
-            settings.SharedBridgeDeploymentHeight,
-            settings.L1FinalityDepth,
-            ownsRpc: true);
+        try
+        {
+            return RpcSharedBridgeDepositSource.OpenFromChainDirectory(
+                chainDirectory,
+                rpc,
+                production.SharedBridgeHash,
+                production.ChainId,
+                production.L2BridgeHash,
+                settings.SharedBridgeDeploymentHeight,
+                settings.L1FinalityDepth,
+                ownsRpc: true);
+        }
+        catch
+        {
+            rpc.Dispose();
+            throw;
+        }
     }
 
     /// <summary>
@@ -103,14 +111,22 @@ public sealed class L2SettlementPlugin : Plugin, ISealedBatchSink
                 + "in settlement plugin config (deploy-report blockIndex)");
 
         var rpc = new JsonRpcClient(production.RpcEndpoint.AbsoluteUri);
-        return RpcForcedInclusionSource.OpenFromChainDirectory(
-            chainDirectory,
-            rpc,
-            production.ForcedInclusionHash,
-            production.ChainId,
-            settings.ForcedInclusionDeploymentHeight,
-            settings.L1FinalityDepth,
-            ownsRpc: true);
+        try
+        {
+            return RpcForcedInclusionSource.OpenFromChainDirectory(
+                chainDirectory,
+                rpc,
+                production.ForcedInclusionHash,
+                production.ChainId,
+                settings.ForcedInclusionDeploymentHeight,
+                settings.L1FinalityDepth,
+                ownsRpc: true);
+        }
+        catch
+        {
+            rpc.Dispose();
+            throw;
+        }
     }
 
     /// <summary>
@@ -138,15 +154,23 @@ public sealed class L2SettlementPlugin : Plugin, ISealedBatchSink
                 + "or SharedBridgeDeploymentHeight in settlement plugin config (deploy-report blockIndex)");
 
         var rpc = new JsonRpcClient(production.RpcEndpoint.AbsoluteUri);
-        return RpcMessageRouter.OpenFromChainDirectory(
-            chainDirectory,
-            rpc,
-            messagingHash,
-            production.ChainId,
-            deployHeight,
-            settings.L1FinalityDepth,
-            openFinalizedProofStore: openFinalizedProofStore,
-            ownsRpc: true);
+        try
+        {
+            return RpcMessageRouter.OpenFromChainDirectory(
+                chainDirectory,
+                rpc,
+                messagingHash,
+                production.ChainId,
+                deployHeight,
+                settings.L1FinalityDepth,
+                openFinalizedProofStore: openFinalizedProofStore,
+                ownsRpc: true);
+        }
+        catch
+        {
+            rpc.Dispose();
+            throw;
+        }
     }
 
     /// <summary>
@@ -218,7 +242,8 @@ public sealed class L2SettlementPlugin : Plugin, ISealedBatchSink
         Func<UInt256>? sequencerCommitteeHash = null,
         int? maxAutomaticRetries = null,
         ISettlementWindowFinalizer? settlementWindowFinalizer = null,
-        IFinalizedMessageProofSink? finalizedMessageProofSink = null)
+        IFinalizedMessageProofSink? finalizedMessageProofSink = null,
+        IFinalizedBatchSink? finalizedBatchSink = null)
     {
         ArgumentNullException.ThrowIfNull(batchPlugin);
         ArgumentNullException.ThrowIfNull(executor);
@@ -251,6 +276,13 @@ public sealed class L2SettlementPlugin : Plugin, ISealedBatchSink
             throw new InvalidOperationException(
                 "L1 message inbox wiring requires l1FinalizedHeight and sequencerCommitteeHash providers");
 
+        if (finalizedMessageProofSink is not null && profile.ProofType != ProofType.Zk)
+        {
+            throw new ArgumentException(
+                "finalizedMessageProofSink is only supported for ZK settlement profiles",
+                nameof(finalizedMessageProofSink));
+        }
+
         var finalizedMessageProofSinks = new List<IFinalizedMessageProofSink>();
         if (profile.ProofType == ProofType.Zk)
         {
@@ -275,7 +307,8 @@ public sealed class L2SettlementPlugin : Plugin, ISealedBatchSink
             forcedInclusionFinalizer,
             maxAutomaticRetries ?? 3,
             settlementWindowFinalizer,
-            finalizedMessageProofSinks);
+            finalizedMessageProofSinks,
+            finalizedBatchSinks: finalizedBatchSink is null ? null : new[] { finalizedBatchSink });
         _pipeline = pipeline;
         try
         {
@@ -301,7 +334,7 @@ public sealed class L2SettlementPlugin : Plugin, ISealedBatchSink
             throw;
         }
         _batchPlugin = batchPlugin;
-        if (_settings.Enabled) _ = ReconcileSafelyAsync();
+        if (_settings.Enabled) ScheduleBackgroundReconcile();
     }
 
     /// <summary>
@@ -350,7 +383,8 @@ public sealed class L2SettlementPlugin : Plugin, ISealedBatchSink
         int messageRouterMaximumBlocksPerScan = 256,
         IEnumerable<ulong>? knownInboundMessageNonces = null,
         IL2KeyValueStore? messageRouterFinalizedProofStore = null,
-        IFinalizedMessageProofSink? finalizedMessageProofSink = null)
+        IFinalizedMessageProofSink? finalizedMessageProofSink = null,
+        IFinalizedBatchSink? finalizedBatchSink = null)
     {
         ArgumentNullException.ThrowIfNull(batchPlugin);
         ArgumentNullException.ThrowIfNull(executor);
@@ -452,7 +486,8 @@ public sealed class L2SettlementPlugin : Plugin, ISealedBatchSink
                 sequencerCommitteeHash,
                 maxAutomaticRetries,
                 composition.SettlementWindowFinalizer,
-                finalizedMessageProofSink);
+                finalizedMessageProofSink,
+                finalizedBatchSink);
             _productionComposition = composition;
             return composition.ForcedInclusionSource;
         }
@@ -491,7 +526,8 @@ public sealed class L2SettlementPlugin : Plugin, ISealedBatchSink
         IMessageRouter? messageRouter = null,
         Func<uint>? l1FinalizedHeight = null,
         int? maxAutomaticRetries = null,
-        IFinalizedMessageProofSink? finalizedMessageProofSink = null)
+        IFinalizedMessageProofSink? finalizedMessageProofSink = null,
+        IFinalizedBatchSink? finalizedBatchSink = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(chainDirectory);
         ArgumentNullException.ThrowIfNull(layout);
@@ -521,8 +557,10 @@ public sealed class L2SettlementPlugin : Plugin, ISealedBatchSink
             sequencerCommitteeHash: sequencerCommitteeHash,
             sharedBridgeDepositEventStore: layout.SharedBridgeDeposits,
             messageRouterEventStore: layout.MessageRouterEvents,
+            messageRouterFinalizedProofStore: layout.MessageRouterFinalizedProofs,
             maxAutomaticRetries: maxAutomaticRetries,
-            finalizedMessageProofSink: finalizedMessageProofSink);
+            finalizedMessageProofSink: finalizedMessageProofSink,
+            finalizedBatchSink: finalizedBatchSink);
     }
 
     internal L2SettlementProductionComposition? ProductionComposition =>
@@ -671,7 +709,7 @@ public sealed class L2SettlementPlugin : Plugin, ISealedBatchSink
             ?? throw new InvalidOperationException("settlement pipeline is not wired");
         var postStateRoot = await pipeline.PersistAsync(batch, cancellationToken)
             .ConfigureAwait(false);
-        _ = ReconcileSafelyAsync();
+        ScheduleBackgroundReconcile();
         return postStateRoot;
     }
 
@@ -792,20 +830,105 @@ public sealed class L2SettlementPlugin : Plugin, ISealedBatchSink
         return pipeline.GetInitialStateRootAsync(cancellationToken);
     }
 
+    private readonly CancellationTokenSource _shutdownCts = new();
+    private readonly Lock _reconcileScheduleGate = new();
+    private Task? _activeReconcileTask;
+    private bool _reconcilePending;
+    private bool _disposed;
+
     /// <inheritdoc />
     protected override void Dispose(bool disposing)
     {
         if (disposing)
         {
+            Task? activeReconcileTask;
+            lock (_reconcileScheduleGate)
+            {
+                if (_disposed)
+                {
+                    base.Dispose(disposing);
+                    return;
+                }
+                _disposed = true;
+                _reconcilePending = false;
+                activeReconcileTask = _activeReconcileTask;
+            }
+
+            try { _shutdownCts.Cancel(); }
+            catch (ObjectDisposedException) { }
+
             var productionComposition = _productionComposition;
+            var pipeline = _pipeline;
             _productionComposition = null;
             _batchPlugin?.RemoveSealedBatchSink(this);
-            _pipeline?.Dispose();
             _pipeline = null;
             _batchPlugin = null;
-            productionComposition?.Dispose();
+
+            var completed = activeReconcileTask is null || activeReconcileTask.IsCompleted;
+            if (!completed && activeReconcileTask is not null)
+            {
+                try { completed = activeReconcileTask.Wait(TimeSpan.FromSeconds(5)); }
+                catch { completed = true; }
+            }
+
+            if (completed || activeReconcileTask is null)
+            {
+                pipeline?.Dispose();
+                productionComposition?.Dispose();
+                _shutdownCts.Dispose();
+            }
+            else
+            {
+                var shutdownCts = _shutdownCts;
+                _ = activeReconcileTask.ContinueWith(
+                    _ =>
+                    {
+                        pipeline?.Dispose();
+                        productionComposition?.Dispose();
+                        shutdownCts.Dispose();
+                    },
+                    CancellationToken.None,
+                    TaskContinuationOptions.ExecuteSynchronously,
+                    TaskScheduler.Default);
+            }
         }
         base.Dispose(disposing);
+    }
+
+    private void ScheduleBackgroundReconcile()
+    {
+        lock (_reconcileScheduleGate)
+        {
+            if (_disposed || _shutdownCts.IsCancellationRequested) return;
+            if (_activeReconcileTask is not null && !_activeReconcileTask.IsCompleted)
+            {
+                _reconcilePending = true;
+                return;
+            }
+            _activeReconcileTask = Task.Run(RunBackgroundReconcileLoopAsync);
+        }
+    }
+
+    private async Task RunBackgroundReconcileLoopAsync()
+    {
+        while (!_shutdownCts.IsCancellationRequested)
+        {
+            var succeeded = await ReconcileSafelyAsync(cancellationToken: _shutdownCts.Token).ConfigureAwait(false);
+            lock (_reconcileScheduleGate)
+            {
+                if (!succeeded || !_reconcilePending || _disposed || _shutdownCts.IsCancellationRequested)
+                {
+                    _reconcilePending = false;
+                    _activeReconcileTask = null;
+                    return;
+                }
+                _reconcilePending = false;
+            }
+        }
+        lock (_reconcileScheduleGate)
+        {
+            _activeReconcileTask = null;
+        }
     }
 
     /// <summary>
@@ -826,25 +949,30 @@ public sealed class L2SettlementPlugin : Plugin, ISealedBatchSink
         return resolved;
     }
 
-    private async Task ReconcileSafelyAsync(
+    private async Task<bool> ReconcileSafelyAsync(
         int maximumBatches = int.MaxValue,
         CancellationToken cancellationToken = default)
     {
         var pipeline = _pipeline;
-        if (pipeline is null || !_settings.Enabled) return;
+        if (pipeline is null || !_settings.Enabled) return true;
         try
         {
             await pipeline.ReconcileAsync(maximumBatches, cancellationToken)
                 .ConfigureAwait(false);
+            return true;
+        }
+        catch (OperationCanceledException)
+        {
+            return false;
         }
         catch (Exception exception) when (exception is not OutOfMemoryException
-            and not StackOverflowException
-            and not OperationCanceledException)
+            and not StackOverflowException)
         {
             _metrics.SafeIncrementCounter(
                 MetricNames.SubmitFailures,
                 1,
                 ("exception", exception.GetType().Name));
+            return false;
         }
     }
 }

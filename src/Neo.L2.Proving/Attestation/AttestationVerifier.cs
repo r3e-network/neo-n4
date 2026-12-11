@@ -29,7 +29,15 @@ public sealed class AttestationVerifier : IL2ProofVerifier
     public AttestationVerifier(IEnumerable<ECPoint> validators, int threshold)
     {
         ArgumentNullException.ThrowIfNull(validators);
-        _validatorSet = new HashSet<ECPoint>(validators);
+        _validatorSet = new HashSet<ECPoint>();
+        foreach (var validator in validators)
+        {
+            ArgumentNullException.ThrowIfNull(validator, nameof(validators));
+            if (!AttestationMessage.IsValidSecp256r1(validator))
+                throw new ArgumentException(
+                    "Validator public key must be a non-infinity secp256r1 point", nameof(validators));
+            _validatorSet.Add(validator);
+        }
         if (_validatorSet.Count == 0)
             throw new ArgumentException("Validator set must not be empty", nameof(validators));
         if (threshold <= 0 || threshold > _validatorSet.Count)
@@ -57,7 +65,7 @@ public sealed class AttestationVerifier : IL2ProofVerifier
             return new ValueTask<ProofVerificationResult>(ProofVerificationResult.Fail($"decode: {ex.Message}"));
         }
 
-        var canonicalBytes = BatchSerializer.EncodePublicInputs(publicInputs);
+        var message = AttestationMessage.Build(publicInputs);
         var seen = new HashSet<ECPoint>();
         foreach (var s in payload.Signatures)
         {
@@ -74,7 +82,7 @@ public sealed class AttestationVerifier : IL2ProofVerifier
             if (s.Signature.Length != 64)
                 return new ValueTask<ProofVerificationResult>(
                     ProofVerificationResult.Fail($"signature length {s.Signature.Length} != 64"));
-            if (!Crypto.VerifySignature(canonicalBytes, s.Signature.Span, s.PublicKey))
+            if (!Crypto.VerifySignature(message, s.Signature.Span, s.PublicKey))
                 return new ValueTask<ProofVerificationResult>(
                     ProofVerificationResult.Fail($"signature verification failed for {s.PublicKey}"));
         }

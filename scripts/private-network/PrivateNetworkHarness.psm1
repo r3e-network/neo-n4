@@ -4,10 +4,23 @@ function New-SecureWorkingDirectory {
     param([string]$BasePath = [IO.Path]::GetTempPath())
 
     $path = Join-Path $BasePath ("neo-n4-private-network-" + [Guid]::NewGuid().ToString("N"))
-    New-Item -ItemType Directory -Path $path -ErrorAction Stop | Out-Null
+    $isWindowsHost = [System.Runtime.InteropServices.RuntimeInformation]::IsOSPlatform(
+        [System.Runtime.InteropServices.OSPlatform]::Windows)
+    if ($isWindowsHost) {
+        New-Item -ItemType Directory -Path $path -ErrorAction Stop | Out-Null
+    }
+    elseif ($PSVersionTable.PSVersion.Major -ge 7) {
+        $mode = [System.IO.UnixFileMode]::UserRead -bor
+            [System.IO.UnixFileMode]::UserWrite -bor
+            [System.IO.UnixFileMode]::UserExecute
+        [System.IO.Directory]::CreateDirectory($path, $mode) | Out-Null
+    }
+    else {
+        New-Item -ItemType Directory -Path $path -ErrorAction Stop | Out-Null
+    }
 
     try {
-        if ($IsWindows) {
+        if ($isWindowsHost) {
             $identity = [Security.Principal.WindowsIdentity]::GetCurrent().User
             if ($null -eq $identity) {
                 throw "Unable to resolve the current Windows identity for temporary-directory ACLs."

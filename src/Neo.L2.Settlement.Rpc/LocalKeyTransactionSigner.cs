@@ -1,3 +1,4 @@
+using System.Security.Cryptography;
 using Neo.Cryptography;
 using Neo.Extensions.VM;
 using Neo.Network.P2P.Payloads;
@@ -20,13 +21,22 @@ public sealed class LocalKeyTransactionSigner : INeoTransactionSigner, IDisposab
     public const string DefaultOperatorWifEnvironmentVariable = "NEO_N4_OPERATOR_WIF";
 
     private readonly KeyPair _key;
+    private readonly Lock _gate = new();
     private bool _disposed;
 
     /// <summary>Constructs an owned signer by copying the supplied private key.</summary>
     public LocalKeyTransactionSigner(KeyPair key, WitnessScope scope = WitnessScope.CalledByEntry)
     {
         ArgumentNullException.ThrowIfNull(key);
-        _key = new KeyPair(key.PrivateKey.ToArray());
+        var copy = key.PrivateKey.ToArray();
+        try
+        {
+            _key = new KeyPair(copy);
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(copy);
+        }
         Scope = scope;
         var verificationScript = Contract.CreateSignatureRedeemScript(_key.PublicKey);
         Account = verificationScript.ToScriptHash();
@@ -46,19 +56,27 @@ public sealed class LocalKeyTransactionSigner : INeoTransactionSigner, IDisposab
         {
             if (payload.Length != 34 || payload[0] != 0x80 || payload[33] != 0x01)
                 throw new FormatException("WIF payload is not a compressed Neo private key.");
-            var key = new KeyPair(payload[1..33]);
+            var rawKey = payload[1..33];
             try
             {
-                return new LocalKeyTransactionSigner(key, scope);
+                var key = new KeyPair(rawKey);
+                try
+                {
+                    return new LocalKeyTransactionSigner(key, scope);
+                }
+                finally
+                {
+                    CryptographicOperations.ZeroMemory(key.PrivateKey);
+                }
             }
             finally
             {
-                key.PrivateKey.AsSpan().Clear();
+                CryptographicOperations.ZeroMemory(rawKey);
             }
         }
         finally
         {
-            payload.AsSpan().Clear();
+            CryptographicOperations.ZeroMemory(payload);
         }
     }
 
@@ -98,8 +116,11 @@ public sealed class LocalKeyTransactionSigner : INeoTransactionSigner, IDisposab
     /// <inheritdoc />
     public Witness CreatePlaceholderWitness()
     {
-        ObjectDisposedException.ThrowIf(_disposed, this);
-        return CreateWitness(new byte[64]);
+        lock (_gate)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            return CreateWitness(new byte[64]);
+        }
     }
 
     /// <inheritdoc />
@@ -108,18 +129,24 @@ public sealed class LocalKeyTransactionSigner : INeoTransactionSigner, IDisposab
         uint network,
         CancellationToken cancellationToken = default)
     {
-        ObjectDisposedException.ThrowIf(_disposed, this);
         ArgumentNullException.ThrowIfNull(transaction);
         cancellationToken.ThrowIfCancellationRequested();
-        return ValueTask.FromResult(CreateWitness(transaction.Sign(_key, network)));
+        lock (_gate)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            return ValueTask.FromResult(CreateWitness(transaction.Sign(_key, network)));
+        }
     }
 
     /// <inheritdoc />
     public void Dispose()
     {
-        if (_disposed) return;
-        _key.PrivateKey.AsSpan().Clear();
-        _disposed = true;
+        lock (_gate)
+        {
+            if (_disposed) return;
+            CryptographicOperations.ZeroMemory(_key.PrivateKey);
+            _disposed = true;
+        }
     }
 
     private Witness CreateWitness(byte[] signature)

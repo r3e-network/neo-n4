@@ -37,6 +37,10 @@ internal sealed class NeoContractHarness : IDisposable
             new StorageItem(PolicyContract.DefaultStoragePrice));
 
         AddContract(NativeContract.CryptoLib.GetContractState(ProtocolSettings.Default, 0));
+        AddContract(NativeContract.ContractManagement.GetContractState(ProtocolSettings.Default, 0));
+        AddContract(NativeContract.Policy.GetContractState(ProtocolSettings.Default, 0));
+        _snapshot.Add(new KeyBuilder(NativeContract.ContractManagement.Id, 15), new StorageItem(10));
+        _snapshot.Add(new KeyBuilder(NativeContract.ContractManagement.Id, 20), new StorageItem(0));
         ContractHash = AddContract(
             VerifierContractId,
             Sp1Groth16VerifierArtifact.Nef,
@@ -94,6 +98,37 @@ internal sealed class NeoContractHarness : IDisposable
 
     private void PutRouterStorage(byte[] key, byte[] value) =>
         _snapshot.Add(new StorageKey { Id = RouterContractId, Key = key }, new StorageItem(value));
+
+    internal UInt160 InvokeDeploy()
+    {
+        var nef = Sp1Groth16VerifierArtifact.Nef;
+        var manifest = System.Text.Encoding.UTF8.GetBytes(Sp1Groth16VerifierArtifact.ManifestJson);
+        using var script = new ScriptBuilder();
+        script.EmitDynamicCall(NativeContract.ContractManagement.Hash, "deploy", nef, manifest, null);
+        var tx = new Neo.Network.P2P.Payloads.Transaction
+        {
+            Nonce = 1,
+            ValidUntilBlock = 100,
+            Signers = [new Neo.Network.P2P.Payloads.Signer { Account = UInt160.Zero, Scopes = Neo.Network.P2P.Payloads.WitnessScope.CalledByEntry }],
+            Attributes = [],
+            Witnesses = [],
+            Script = script.ToArray(),
+        };
+        using var engine = ApplicationEngine.Create(
+            TriggerType.Application,
+            container: tx,
+            snapshot: _snapshot,
+            settings: ProtocolSettings.Default,
+            gas: ExecutionFeeLimit);
+        // Remove pre-seeded stub at ContractHash so ContractManagement.Deploy installs and invokes _deploy.
+        _snapshot.Delete(new KeyBuilder(NativeContract.ContractManagement.Id, 8).Add(ContractHash));
+        _snapshot.Delete(new KeyBuilder(NativeContract.ContractManagement.Id, 12).Add(VerifierContractId));
+        engine.LoadScript(tx.Script);
+        var state = engine.Execute();
+        if (state != VMState.HALT)
+            throw new InvalidOperationException($"Deploy failed: {engine.FaultException}");
+        return ContractHash;
+    }
 
     internal VmInvocation<bool> InvokeBoolean(string method, params object?[] args) =>
         Invoke(method, static item => item.GetBoolean(), args);

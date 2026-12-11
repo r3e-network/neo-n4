@@ -75,12 +75,22 @@ internal static class BootstrapGenesisCommand
         {
             statePath = Path.GetFullPath(Path.Combine(path, RelativeStateDir));
             if (Directory.Exists(statePath)
-                && Directory.EnumerateFileSystemEntries(statePath).Any()
-                && !force)
+                && Directory.EnumerateFileSystemEntries(statePath).Any())
             {
-                Console.Error.WriteLine($"State directory is non-empty: {statePath}");
-                Console.Error.WriteLine("Pass --force only after reviewing whether the prior genesis may be discarded.");
-                return 3;
+                if (!force)
+                {
+                    Console.Error.WriteLine($"State directory is non-empty: {statePath}");
+                    Console.Error.WriteLine("Pass --force only after reviewing whether the prior genesis may be discarded.");
+                    return 3;
+                }
+                var fullRoot = Path.GetFullPath(path);
+                var relative = Path.GetRelativePath(fullRoot, statePath);
+                if (relative == "." || relative.StartsWith("..", StringComparison.Ordinal) || Path.IsPathRooted(relative))
+                {
+                    Console.Error.WriteLine($"Refusing to clear unsafe state path: {statePath}");
+                    return 3;
+                }
+                Directory.Delete(statePath, recursive: true);
             }
             Directory.CreateDirectory(statePath);
             storeKind = "RocksDbKeyValueStore";
@@ -102,16 +112,24 @@ internal static class BootstrapGenesisCommand
             StoreKind: storeKind,
             StateDirectory: string.IsNullOrEmpty(statePath) ? null : statePath,
             CreatedAtUtc: DateTime.UtcNow.ToString("o"));
-        File.WriteAllText(
-            manifestPath,
-            JsonSerializer.Serialize(
+        var manifestJson = JsonSerializer.Serialize(
                 manifest,
                 new JsonSerializerOptions
                 {
                     WriteIndented = true,
                     PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
                 })
-                + Environment.NewLine);
+            + Environment.NewLine;
+        var tmpManifestPath = manifestPath + $".tmp-{Guid.NewGuid():N}";
+        try
+        {
+            File.WriteAllText(tmpManifestPath, manifestJson);
+            File.Move(tmpManifestPath, manifestPath, overwrite: true);
+        }
+        finally
+        {
+            try { if (File.Exists(tmpManifestPath)) File.Delete(tmpManifestPath); } catch { }
+        }
 
         Console.WriteLine($"Bootstrapped genesis for chain {chainId}");
         Console.WriteLine($"  store            = {storeKind}");

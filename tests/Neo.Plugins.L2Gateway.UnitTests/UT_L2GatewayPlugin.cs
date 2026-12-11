@@ -480,7 +480,7 @@ public class UT_L2GatewayPlugin
     }
 
     [TestMethod]
-    public void ConfigureGlobalRootPublicationFromChainDirectory_LoadsMessageRouter()
+    public async Task ConfigureGlobalRootPublicationFromChainDirectory_LoadsMessageRouter()
     {
         var dir = Path.Combine(Path.GetTempPath(), "neo-n4-gw-cfg-pub-" + Guid.NewGuid().ToString("N"));
         var configDir = Path.Combine(dir, "Plugins", "Neo.Plugins.L2Gateway");
@@ -522,6 +522,11 @@ public class UT_L2GatewayPlugin
             // Profile installed; empty durable outbox → no pending publication.
             Assert.IsFalse(plugin.HasPendingPublication);
             Assert.IsInstanceOfType(plugin.Aggregator, typeof(BinaryTreeAggregator));
+
+            plugin.ReceiveBatch(SampleCommitment());
+            await plugin.PublishAggregateAsync(1);
+            Assert.IsNotNull(publisher.LastBinding);
+            Assert.AreEqual(settlementManager, publisher.LastBinding.MessageRouter);
         }
         finally
         {

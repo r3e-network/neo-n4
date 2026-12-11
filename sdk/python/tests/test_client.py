@@ -1,6 +1,7 @@
 import unittest
 
 from neo_n4_sdk import (
+    BatchStatus,
     DAMode,
     ExitModel,
     L2RpcClient,
@@ -33,7 +34,7 @@ class L2RpcClientTests(unittest.TestCase):
     chain_id = 1099
 
     def test_package_exposes_version(self):
-        self.assertEqual(__version__, "0.1.0")
+        self.assertEqual(__version__, "1.1.0")
 
     def test_ctor_rejects_zero_chain_id(self):
         with self.assertRaises(L2RpcProtocolError):
@@ -94,19 +95,29 @@ class L2RpcClientTests(unittest.TestCase):
         transport = StubTransport(lambda request: ok_response(request, {
             "chainId": self.chain_id,
             "securityLevel": SecurityLevel.VALIDIUM,
-            "daMode": DAMode.NEOFS,
+            "daMode": DAMode.LOCAL,
             "gatewayEnabled": True,
-            "sequencer": SequencerModel.DBFT_COMMITTEE,
+            "sequencer": SequencerModel.DECENTRALIZED,
             "exit": ExitModel.DELAYED,
+            "executionProfile": "sp1-stateful-neovm-v1",
         }))
         client = L2RpcClient(self.endpoint, self.chain_id, transport=transport)
 
         label = client.get_security_label()
         self.assertEqual(label.security_level, SecurityLevel.VALIDIUM)
-        self.assertEqual(label.da_mode, DAMode.NEOFS)
+        self.assertEqual(label.da_mode, DAMode.LOCAL)
         self.assertTrue(label.gateway_enabled)
-        self.assertEqual(label.sequencer, SequencerModel.DBFT_COMMITTEE)
+        self.assertEqual(label.sequencer, SequencerModel.DECENTRALIZED)
         self.assertEqual(label.exit, ExitModel.DELAYED)
+        self.assertEqual(label.execution_profile, "sp1-stateful-neovm-v1")
+
+    def test_get_state_root_at_returns_none_for_unknown_batch(self):
+        client = L2RpcClient(
+            self.endpoint,
+            self.chain_id,
+            transport=StubTransport(lambda request: ok_response(request, None)),
+        )
+        self.assertIsNone(client.get_state_root_at(999))
 
     def test_server_error_surfaces_with_code(self):
         def handler(request):
@@ -144,6 +155,94 @@ class L2RpcClientTests(unittest.TestCase):
             client.get_security_level()
         self.assertEqual(raised.exception.expected, self.chain_id)
         self.assertEqual(raised.exception.got, 9999)
+
+    def test_rejects_userinfo_invalid_timeout_unicode_digits_and_hex_whitespace(self) -> None:
+        with self.assertRaises(L2RpcProtocolError):
+            L2RpcClient("https://user:pass@node.example:30332", self.chain_id)
+        with self.assertRaises(L2RpcProtocolError):
+            L2RpcClient(self.endpoint, self.chain_id, timeout=0)
+        with self.assertRaises(L2RpcProtocolError):
+            L2RpcClient(self.endpoint, self.chain_id, timeout=float("nan"))
+
+        bad_u64 = L2RpcClient(
+            self.endpoint,
+            self.chain_id,
+            transport=StubTransport(
+                lambda request: ok_response(
+                    request,
+                    {
+                        "chainId": self.chain_id,
+                        "batchNumber": "١٢٣",
+                        "status": 1,
+                        "statusName": "Pending",
+                    },
+                )
+            ),
+        )
+        with self.assertRaises(L2RpcProtocolError):
+            bad_u64.get_batch_status(1)
+
+        bad_hex = L2RpcClient(
+            self.endpoint,
+            self.chain_id,
+            transport=StubTransport(lambda request: ok_response(request, "CA FE")),
+        )
+        with self.assertRaises(L2RpcProtocolError):
+            bad_hex.get_withdrawal_proof("0x" + "00" * 32)
+
+        unknown_enum = L2RpcClient(
+            self.endpoint,
+            self.chain_id,
+            transport=StubTransport(
+                lambda request: ok_response(request, {"chainId": self.chain_id, "level": 99})
+            ),
+        )
+        with self.assertRaises(L2RpcProtocolError):
+            unknown_enum.get_security_level()
+
+    def test_get_latest_batch_number_wait_for_finality_and_headers_validation(self) -> None:
+        with self.assertRaises(L2RpcProtocolError):
+            L2RpcClient(self.endpoint, self.chain_id, headers={"": "x"})
+
+        calls = {"count": 0}
+
+        def handler(request):
+            calls["count"] += 1
+            method = request["method"]
+            if method == "getlatestbatchnumber":
+                val = None if calls["count"] == 1 else "11"
+                return ok_response(request, {"chainId": self.chain_id, "latestBatchNumber": val})
+            if method == "getl2batchstatus":
+                batch_arg = request["params"][1]
+                if batch_arg == "12":
+                    return ok_response(
+                        request,
+                        {"chainId": self.chain_id, "batchNumber": "12", "status": 4, "statusName": "Reverted"},
+                    )
+                finalized = calls["count"] >= 4
+                return ok_response(
+                    request,
+                    {
+                        "chainId": self.chain_id,
+                        "batchNumber": "11",
+                        "status": int(BatchStatus.FINALIZED if finalized else BatchStatus.PENDING),
+                        "statusName": "Finalized" if finalized else "Pending",
+                    },
+                )
+            raise AssertionError(f"unexpected method {method}")
+
+        client = L2RpcClient(
+            self.endpoint,
+            self.chain_id,
+            transport=StubTransport(handler),
+            headers={"Authorization": "Bearer secret"},
+        )
+        self.assertIsNone(client.get_latest_batch_number())
+        self.assertEqual(client.get_latest_batch_number(), 11)
+        final = client.wait_for_batch_finality(11, timeout_seconds=2.0, poll_interval_seconds=0.005)
+        self.assertEqual(final.status, BatchStatus.FINALIZED)
+        with self.assertRaises(L2RpcProtocolError):
+            client.wait_for_batch_finality(12, timeout_seconds=2.0, poll_interval_seconds=0.005)
 
 
 if __name__ == "__main__":

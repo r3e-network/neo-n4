@@ -59,7 +59,8 @@ public sealed class ProofBoundRpcGlobalRootPublisher : IProofBoundGlobalRootPubl
     private readonly SignAndSendAsync _signAndSend;
     private readonly ReconciledGlobalRootPublisher _reconciled;
     private readonly bool _ownsRpc;
-    private bool _disposed;
+    private int _disposedInt;
+    private bool _disposed => Volatile.Read(ref _disposedInt) != 0;
 
     /// <summary>Construct a complete proof-bound RPC publisher.</summary>
     /// <param name="rpc">L1 Neo JSON-RPC client.</param>
@@ -116,12 +117,20 @@ public sealed class ProofBoundRpcGlobalRootPublisher : IProofBoundGlobalRootPubl
         ArgumentNullException.ThrowIfNull(signAndSend);
         var endpoints = L1DeployedEndpoints.FromChainDirectory(chainDirectory);
         var rpc = new JsonRpcClient(endpoints.RpcEndpoint.AbsoluteUri);
-        return new ProofBoundRpcGlobalRootPublisher(
-            rpc,
-            endpoints.RollupHub,
-            endpoints.SharedBridge,
-            signAndSend,
-            ownsRpc: true);
+        try
+        {
+            return new ProofBoundRpcGlobalRootPublisher(
+                rpc,
+                endpoints.RollupHub,
+                endpoints.SharedBridge,
+                signAndSend,
+                ownsRpc: true);
+        }
+        catch
+        {
+            rpc.Dispose();
+            throw;
+        }
     }
 
     /// <summary>
@@ -152,14 +161,22 @@ public sealed class ProofBoundRpcGlobalRootPublisher : IProofBoundGlobalRootPubl
             with
         { ExpectedNetwork = network };
         var rpc = new JsonRpcClient(endpoints.RpcEndpoint.AbsoluteUri);
-        var sender = new RpcTransactionSender(rpc, signer, senderOptions);
-        var signAndSend = CreateSignAndSend(sender);
-        return new ProofBoundRpcGlobalRootPublisher(
-            rpc,
-            endpoints.RollupHub,
-            endpoints.SharedBridge,
-            signAndSend,
-            ownsRpc: true);
+        try
+        {
+            var sender = new RpcTransactionSender(rpc, signer, senderOptions);
+            var signAndSend = CreateSignAndSend(sender);
+            return new ProofBoundRpcGlobalRootPublisher(
+                rpc,
+                endpoints.RollupHub,
+                endpoints.SharedBridge,
+                signAndSend,
+                ownsRpc: true);
+        }
+        catch
+        {
+            rpc.Dispose();
+            throw;
+        }
     }
 
     /// <summary>
@@ -256,8 +273,7 @@ public sealed class ProofBoundRpcGlobalRootPublisher : IProofBoundGlobalRootPubl
     /// <inheritdoc />
     public void Dispose()
     {
-        if (_disposed) return;
-        _disposed = true;
+        if (Interlocked.Exchange(ref _disposedInt, 1) != 0) return;
         if (_ownsRpc) _rpc.Dispose();
         GC.SuppressFinalize(this);
     }

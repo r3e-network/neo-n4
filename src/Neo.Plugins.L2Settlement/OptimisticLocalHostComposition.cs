@@ -139,7 +139,8 @@ public sealed class OptimisticLocalHostComposition : LocalHostCompositionBase
                 prover.Prover
                     ?? throw new InvalidOperationException("Optimistic prover Wire did not install IL2Prover"),
                 signer,
-                rpcHttpClient: rpcHttpClient);
+                rpcHttpClient: rpcHttpClient,
+                finalizedBatchSink: rpcStore);
 
             bridge = L2BridgePlugin.CreateFromChainDirectory(root);
             bridge.WithMetrics(metrics.Metrics);

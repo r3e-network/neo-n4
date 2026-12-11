@@ -73,7 +73,14 @@ internal sealed class SystemOperatorProcessRunner : IOperatorProcessRunner
 
         if (!process.HasExited)
         {
-            process.Kill(entireProcessTree: true);
+            try
+            {
+                process.Kill(entireProcessTree: true);
+            }
+            catch (Exception ex) when (ex is InvalidOperationException or System.ComponentModel.Win32Exception)
+            {
+                return;
+            }
             await process.WaitForExitAsync().ConfigureAwait(false);
         }
     }
@@ -114,7 +121,8 @@ internal sealed class OperatorShutdown : IDisposable
     private void OnCancelKeyPress(object? sender, ConsoleCancelEventArgs eventArgs)
     {
         eventArgs.Cancel = true;
-        _source.Cancel();
+        try { _source.Cancel(); }
+        catch (ObjectDisposedException) { }
     }
 }
 
@@ -170,7 +178,9 @@ internal static class OperatorExecutableResolver
 
     private static string? ResolvePath(string value, string baseDirectory)
     {
-        if (Path.IsPathFullyQualified(value) || value.Contains(Path.DirectorySeparatorChar))
+        if (Path.IsPathFullyQualified(value)
+            || value.Contains(Path.DirectorySeparatorChar)
+            || value.Contains(Path.AltDirectorySeparatorChar))
         {
             var fullPath = Path.GetFullPath(value, baseDirectory);
             return File.Exists(fullPath) ? fullPath : null;

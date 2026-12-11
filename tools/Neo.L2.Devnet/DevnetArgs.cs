@@ -19,13 +19,8 @@ public static class DevnetArgs
     public static int? ParseMetricsPort(string[] args)
     {
         ArgumentNullException.ThrowIfNull(args);
-        for (var i = 0; i < args.Length - 1; i++)
-        {
-            if (args[i] == "--metrics-port" && int.TryParse(args[i + 1], out var port))
-            {
-                return Telemetry.PortValidator.Validate(port, "--metrics-port");
-            }
-        }
+        if (TryGetFlagValue(args, "--metrics-port", out var raw) && int.TryParse(raw, out var port))
+            return Telemetry.PortValidator.Validate(port, "--metrics-port");
         return null;
     }
 
@@ -33,22 +28,14 @@ public static class DevnetArgs
     public static string? ParseDataDir(string[] args)
     {
         ArgumentNullException.ThrowIfNull(args);
-        for (var i = 0; i < args.Length - 1; i++)
-        {
-            if (args[i] == "--data-dir") return args[i + 1];
-        }
-        return null;
+        return TryGetFlagValue(args, "--data-dir", out var value) ? value : null;
     }
 
     /// <summary>Parse <c>--config &lt;path&gt;</c>. Returns null when absent.</summary>
     public static string? ParseConfigPath(string[] args)
     {
         ArgumentNullException.ThrowIfNull(args);
-        for (var i = 0; i < args.Length - 1; i++)
-        {
-            if (args[i] == "--config") return args[i + 1];
-        }
-        return null;
+        return TryGetFlagValue(args, "--config", out var value) ? value : null;
     }
 
     /// <summary>
@@ -61,17 +48,33 @@ public static class DevnetArgs
     public static string ParseExecutor(string[] args)
     {
         ArgumentNullException.ThrowIfNull(args);
-        for (var i = 0; i < args.Length - 1; i++)
-        {
-            if (args[i] != "--executor") continue;
-            var value = args[i + 1];
-            if (value == "reference" || value == "counter" || value == "neovm") return value;
-            if (value == "riscv" || value == "neovm2-riscv" || value == "riscv2") return "riscv";
-            Console.Error.WriteLine(
-                $"--executor '{value}' not recognized; falling back to 'reference'. " +
-                "Valid values: reference, counter, riscv, neovm2-riscv, neovm.");
+        if (!TryGetFlagValue(args, "--executor", out var value))
             return "reference";
-        }
+        if (value == "reference" || value == "counter" || value == "neovm") return value;
+        if (value == "riscv" || value == "neovm2-riscv" || value == "riscv2") return "riscv";
+        Console.Error.WriteLine(
+            $"--executor '{value}' not recognized; falling back to 'reference'. " +
+            "Valid values: reference, counter, riscv, neovm2-riscv, neovm.");
         return "reference";
+    }
+
+    private static bool TryGetFlagValue(string[] args, string name, out string value)
+    {
+        var prefix = name + "=";
+        for (var i = 0; i < args.Length; i++)
+        {
+            if (args[i] == name && i + 1 < args.Length)
+            {
+                value = args[i + 1];
+                return true;
+            }
+            if (args[i].StartsWith(prefix, StringComparison.Ordinal))
+            {
+                value = args[i][prefix.Length..];
+                return true;
+            }
+        }
+        value = string.Empty;
+        return false;
     }
 }

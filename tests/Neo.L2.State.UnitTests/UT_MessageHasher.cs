@@ -583,6 +583,32 @@ public class UT_MessageHasher
         }
     }
 
+    [TestMethod]
+    public void DecodeWithdrawal_RejectsNonMinimalAmountEncoding()
+    {
+        var req = new WithdrawalRequest
+        {
+            ChainId = 1001U,
+            EmittingContract = UInt160.Zero,
+            L2Sender = new UInt160(Enumerable.Repeat((byte)0x11, 20).ToArray()),
+            L1Recipient = new UInt160(Enumerable.Repeat((byte)0x22, 20).ToArray()),
+            L2Asset = new UInt160(Enumerable.Repeat((byte)0x33, 20).ToArray()),
+            L1Asset = UInt160.Parse("0x" + new string('e', 40)),
+            Amount = new BigInteger(1),
+            Nonce = 1,
+        };
+        var canonical = MessageHasher.EncodeWithdrawal(req);
+        // Replace 1-byte amount [0x01] + nonce with 2-byte non-minimal [0x01, 0x00].
+        var prefix = canonical[..^10]; // up to amountLength byte (10 = 1 len + 1 val + 8 nonce)
+        var nonMinimal = new byte[canonical.Length + 1];
+        prefix.CopyTo(nonMinimal, 0);
+        nonMinimal[prefix.Length] = 2; // amountLength = 2
+        nonMinimal[prefix.Length + 1] = 0x01;
+        nonMinimal[prefix.Length + 2] = 0x00;
+        canonical[^8..].CopyTo(nonMinimal, prefix.Length + 3);
+        Assert.ThrowsExactly<InvalidDataException>(() => MessageHasher.DecodeWithdrawal(nonMinimal));
+    }
+
     private static CrossChainMessage GenerateRandomCrossChainMessage(Random rng)
     {
         var payloadSize = rng.Next(0, 257); // 0 to 256 bytes payload

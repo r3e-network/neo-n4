@@ -151,6 +151,8 @@ public sealed class MerkleTree
         ArgumentNullException.ThrowIfNull(proof.Siblings);
         if (proof.Siblings.Count > 64)
             throw new ArgumentException("Path depth exceeds 64", nameof(proof));
+        if (proof.LeafIndex < 0)
+            return false;
 
         var current = proof.Leaf;
         // Position binding: PathBitmap and LeafIndex travel as independent fields (both are
@@ -186,7 +188,11 @@ public sealed class MerkleTree
         Span<byte> buf = stackalloc byte[64];
         left.GetSpan().CopyTo(buf);
         right.GetSpan().CopyTo(buf[32..]);
-        return new UInt256(Crypto.Hash256(buf));
+        Span<byte> first = stackalloc byte[32];
+        Span<byte> second = stackalloc byte[32];
+        System.Security.Cryptography.SHA256.HashData(buf, first);
+        System.Security.Cryptography.SHA256.HashData(first, second);
+        return new UInt256(second);
     }
 }
 
@@ -213,4 +219,24 @@ public sealed record MerkleProof
 
     /// <summary>Verify this proof reconstructs to <paramref name="expectedRoot"/>. Equivalent to <c>MerkleTree.Verify(this, expectedRoot)</c>.</summary>
     public bool Verify(UInt256 expectedRoot) => MerkleTree.Verify(this, expectedRoot);
+
+    /// <inheritdoc />
+    public bool Equals(MerkleProof? other) => other is not null
+        && Equals(Leaf, other.Leaf)
+        && LeafIndex == other.LeafIndex
+        && PathBitmap == other.PathBitmap
+        && (ReferenceEquals(Siblings, other.Siblings)
+            || (Siblings is not null && other.Siblings is not null && Siblings.SequenceEqual(other.Siblings)));
+
+    /// <inheritdoc />
+    public override int GetHashCode()
+    {
+        var hash = new HashCode();
+        hash.Add(Leaf);
+        hash.Add(LeafIndex);
+        hash.Add(PathBitmap);
+        if (Siblings is not null)
+            foreach (var s in Siblings) hash.Add(s);
+        return hash.ToHashCode();
+    }
 }

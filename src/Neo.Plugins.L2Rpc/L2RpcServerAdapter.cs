@@ -28,6 +28,9 @@ internal sealed class L2RpcServerAdapter : IDisposable
     [RpcMethod(Name = "getl2batchstatus")]
     public JToken GetL2BatchStatus(JArray parameters) => Invoke(() => _methods.GetL2BatchStatus(parameters));
 
+    [RpcMethod(Name = "getlatestbatchnumber")]
+    public JToken GetLatestBatchNumber(JArray parameters) => Invoke(() => _methods.GetLatestBatchNumber(parameters));
+
     [RpcMethod(Name = "getl2stateroot")]
     public JToken GetL2StateRoot(JArray parameters) => Invoke(() => _methods.GetL2StateRoot(parameters));
 

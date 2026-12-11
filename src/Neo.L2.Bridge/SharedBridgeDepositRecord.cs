@@ -79,6 +79,8 @@ public sealed record SharedBridgeDepositRecord
         if (amountLen <= 0 || amountLen > MaxAmountBytes || pos + amountLen != bytes.Length)
             throw new InvalidDataException(
                 $"invalid SharedBridge deposit amount length {amountLen} (have {bytes.Length}, fixed {FixedHeaderSize})");
+        if (bytes[pos + amountLen - 1] == 0)
+            throw new InvalidDataException("non-canonical SharedBridge deposit amount encoding has trailing zero bytes");
         var amount = new BigInteger(bytes.Slice(pos, amountLen), isUnsigned: true, isBigEndian: false);
         if (amount <= BigInteger.Zero)
             throw new InvalidDataException("SharedBridge deposit amount must be positive");

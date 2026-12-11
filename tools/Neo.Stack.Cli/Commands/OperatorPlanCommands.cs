@@ -141,14 +141,22 @@ internal static class RegisterChainCommand
                         Console.Error.WriteLine($"failed to read --genesis-manifest: {ex.Message}");
                         return Task.FromResult(4);
                     }
-                    if (genesisStateRootValue.Length > 0
-                        && UInt256.TryParse(genesisStateRootValue, out var explicitRoot)
-                        && explicitRoot is not null
-                        && !explicitRoot.Equals(genesisStateRoot))
+                    if (genesisStateRootValue.Length > 0)
                     {
-                        Console.Error.WriteLine(
-                            "--genesis-state-root differs from --genesis-manifest initialStateRoot");
-                        return Task.FromResult(4);
+                        if (!UInt256.TryParse(genesisStateRootValue, out var explicitRoot)
+                            || explicitRoot is null
+                            || explicitRoot.Equals(UInt256.Zero))
+                        {
+                            Console.Error.WriteLine(
+                                "--genesis-state-root must be a valid non-zero UInt256");
+                            return Task.FromResult(4);
+                        }
+                        if (!explicitRoot.Equals(genesisStateRoot))
+                        {
+                            Console.Error.WriteLine(
+                                "--genesis-state-root differs from --genesis-manifest initialStateRoot");
+                            return Task.FromResult(4);
+                        }
                     }
                 }
                 else if (!UInt256.TryParse(genesisStateRootValue, out var parsedRoot)
@@ -644,8 +652,8 @@ internal static class SubmitBatchCommand
                 return 5;
             }
 
-            if (!TryParseHash256(args, "--l1-message-hash", out var l1MessageHash)
-                || !TryParseHash256(args, "--block-context-hash", out var blockContextHash))
+            if (!TryParseHash256(args, "--l1-message-hash", out var l1MessageHash, allowZero: true)
+                || !TryParseHash256(args, "--block-context-hash", out var blockContextHash, allowZero: false))
             {
                 return 6;
             }
@@ -701,15 +709,19 @@ internal static class SubmitBatchCommand
         return 0;
     }
 
-    private static bool TryParseHash256(string[] args, string option, out UInt256 hash)
+    private static bool TryParseHash256(string[] args, string option, out UInt256 hash, bool allowZero = false)
     {
         var value = ArgUtil.Get(args, option, "");
-        if (UInt256.TryParse(value, out var parsed) && parsed is not null && parsed != UInt256.Zero)
+        if (UInt256.TryParse(value, out var parsed)
+            && parsed is not null
+            && (allowZero || parsed != UInt256.Zero))
         {
             hash = parsed;
             return true;
         }
-        Console.Error.WriteLine($"{option} <non-zero UInt256> is required with --broadcast");
+        Console.Error.WriteLine(allowZero
+            ? $"{option} <UInt256> is required with --broadcast"
+            : $"{option} <non-zero UInt256> is required with --broadcast");
         hash = UInt256.Zero;
         return false;
     }

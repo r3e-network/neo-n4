@@ -23,6 +23,8 @@ public static class MessageBuilder
         // Reject at the boundary so the operator sees which argument was wrong.
         ArgumentNullException.ThrowIfNull(sender);
         ArgumentNullException.ThrowIfNull(receiver);
+        if (!Enum.IsDefined(messageType))
+            throw new ArgumentException($"Unsupported message type: {messageType}", nameof(messageType));
         // Self-routed messages have no transport: there is no L1→L1 or L2→L2 route
         // when source == target. Surface the misconfig at build time, not later when
         // the gateway silently drops the message.

@@ -234,6 +234,11 @@ public class UT_ExecutionStateTransaction
         public IEnumerable<(byte[] Key, byte[] Value)> EnumeratePrefix(ReadOnlySpan<byte> prefix) =>
             _inner.EnumeratePrefix(prefix);
 
+        public IEnumerable<(byte[] Key, byte[] Value)> EnumerateRange(
+            ReadOnlySpan<byte> startInclusive,
+            ReadOnlySpan<byte> endExclusive) =>
+            _inner.EnumerateRange(startInclusive, endExclusive);
+
         public void Dispose() => _inner.Dispose();
 
         private void FailIfConfigured()

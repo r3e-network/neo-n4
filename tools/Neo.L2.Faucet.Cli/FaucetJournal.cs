@@ -32,32 +32,81 @@ public sealed class FaucetJournal
         _store = store;
     }
 
-    /// <summary>Read the current journal entry for <paramref name="recipient"/>; null if no prior drips.</summary>
-    public FaucetEntry? Get(UInt160 recipient)
+    /// <summary>Read the current journal entry for <paramref name="recipient"/> (default scope); null if no prior drips.</summary>
+    public FaucetEntry? Get(UInt160 recipient) => Get(0U, UInt160.Zero, recipient);
+
+    /// <summary>Read the current journal entry for (<paramref name="targetChain"/>, <paramref name="asset"/>, <paramref name="recipient"/>); null if no prior drips.</summary>
+    public FaucetEntry? Get(uint targetChain, UInt160 asset, UInt160 recipient)
     {
+        ArgumentNullException.ThrowIfNull(asset);
         ArgumentNullException.ThrowIfNull(recipient);
-        var bytes = _store.Get(recipient.GetSpan());
+        var bytes = _store.Get(BuildKey(targetChain, asset, recipient));
         return bytes is null ? null : Decode(bytes);
     }
 
+    /// <summary>List all persisted drip entries for <paramref name="recipient"/> across all chains and assets.</summary>
+    public IReadOnlyList<(uint TargetChain, UInt160 Asset, FaucetEntry Entry)> ListByRecipient(UInt160 recipient)
+    {
+        ArgumentNullException.ThrowIfNull(recipient);
+        var recipientSpan = recipient.GetSpan();
+        var results = new List<(uint, UInt160, FaucetEntry)>();
+        foreach (var (key, value) in _store.EnumeratePrefix(ReadOnlySpan<byte>.Empty))
+        {
+            if (key.Length == UInt160.Length && key.AsSpan().SequenceEqual(recipientSpan))
+            {
+                results.Add((0U, UInt160.Zero, Decode(value)));
+            }
+            else if (key.Length == 4 + UInt160.Length + UInt160.Length
+                && key.AsSpan(4 + UInt160.Length, UInt160.Length).SequenceEqual(recipientSpan))
+            {
+                var chainId = BinaryPrimitives.ReadUInt32LittleEndian(key.AsSpan(0, 4));
+                var asset = new UInt160(key.AsSpan(4, UInt160.Length));
+                results.Add((chainId, asset, Decode(value)));
+            }
+        }
+        return results;
+    }
+
     /// <summary>
-    /// Append a successful drip: bump <c>lastDripUnixSeconds</c>, add to
+    /// Append a successful drip (default scope): bump <c>lastDripUnixSeconds</c>, add to
     /// <c>totalDripped</c>, increment <c>totalCount</c>.
     /// </summary>
     public void RecordDrip(UInt160 recipient, ulong nowUnixSeconds, BigInteger amount)
+        => RecordDrip(0U, UInt160.Zero, recipient, nowUnixSeconds, amount);
+
+    /// <summary>
+    /// Append a successful drip scoped by (<paramref name="targetChain"/>, <paramref name="asset"/>, <paramref name="recipient"/>):
+    /// bump <c>lastDripUnixSeconds</c>, add to <c>totalDripped</c>, increment <c>totalCount</c>.
+    /// </summary>
+    public void RecordDrip(uint targetChain, UInt160 asset, UInt160 recipient, ulong nowUnixSeconds, BigInteger amount)
     {
+        ArgumentNullException.ThrowIfNull(asset);
         ArgumentNullException.ThrowIfNull(recipient);
         if (amount <= 0)
             throw new ArgumentException("amount must be positive", nameof(amount));
 
-        var existing = Get(recipient);
+        var key = BuildKey(targetChain, asset, recipient);
+        var existingBytes = _store.Get(key);
+        var existing = existingBytes is null ? null : Decode(existingBytes);
         var entry = new FaucetEntry
         {
             LastDripUnixSeconds = nowUnixSeconds,
             TotalDripped = (existing?.TotalDripped ?? BigInteger.Zero) + amount,
-            TotalCount = (existing?.TotalCount ?? 0) + 1,
+            TotalCount = checked((existing?.TotalCount ?? 0) + 1),
         };
-        _store.Put(recipient.GetSpan(), Encode(entry));
+        _store.Put(key, Encode(entry));
+    }
+
+    private static byte[] BuildKey(uint targetChain, UInt160 asset, UInt160 recipient)
+    {
+        if (targetChain == 0U && asset.Equals(UInt160.Zero))
+            return recipient.GetSpan().ToArray();
+
+        var key = new byte[4 + UInt160.Length + UInt160.Length];
+        BinaryPrimitives.WriteUInt32LittleEndian(key.AsSpan(0, 4), targetChain);
+        asset.GetSpan().CopyTo(key.AsSpan(4, UInt160.Length));
+        recipient.GetSpan().CopyTo(key.AsSpan(4 + UInt160.Length, UInt160.Length));
+        return key;
     }
 
     private static FaucetEntry Decode(ReadOnlySpan<byte> bytes)
@@ -81,6 +130,8 @@ public sealed class FaucetJournal
 
     private static byte[] Encode(FaucetEntry entry)
     {
+        if (entry.TotalDripped < 0)
+            throw new InvalidOperationException($"totalDripped must be non-negative, got {entry.TotalDripped}");
         var buf = new byte[28];
         BinaryPrimitives.WriteUInt64LittleEndian(buf.AsSpan(0, 8), entry.LastDripUnixSeconds);
         // BigInteger.TryWriteBytes truncates at the destination size — defense

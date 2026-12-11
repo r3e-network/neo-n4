@@ -22,7 +22,7 @@ class DAFailoverModelTests(unittest.TestCase):
 
     def test_changed_source_requires_review(self):
         source = verification.CONTRACT.read_text(encoding="utf-8-sig")
-        anchor = 'catch (IOException ex) when (IsTransient(ex))'
+        anchor = 'catch (Exception ex) when (IsTransient(ex, cancellationToken))'
         self.assertIn(anchor, source)
         with tempfile.TemporaryDirectory() as directory:
             changed = Path(directory) / "FailoverDAWriter.cs"

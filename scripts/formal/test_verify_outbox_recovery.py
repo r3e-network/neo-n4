@@ -14,7 +14,10 @@ class OutboxRecoveryModelTests(unittest.TestCase):
         self.assertEqual("passed", report["status"])
         self.assertEqual(0, report["exitCode"])
         self.assertFalse(report["wholeSystemVerified"])
-        self.assertEqual(7, len(report["obligations"]))
+        self.assertEqual(8, len(report["obligations"]))
+        negative = [o for o in report["obligations"] if o["name"].startswith("negative_control_")]
+        self.assertEqual(2, len(negative))
+        self.assertTrue(all(o["actual"] == "sat" and o["passed"] for o in negative))
 
     def test_changed_source_requires_review(self):
         source = verification.CONTRACT.read_text(encoding="utf-8-sig")

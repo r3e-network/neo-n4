@@ -1,48 +1,78 @@
 {
   "schema": "neo-n4/end-to-end-conservation/v1",
   "wholeSystemVerified": false,
-  "scope": "End-to-end asset conservation: L2 total supply \u2264 L1 locked balance",
+  "scope": "End-to-end asset conservation: L2 total supply <= L1 locked balance",
   "obligations": [
     {
+      "name": "initial_state_feasible",
+      "expected": "sat",
+      "actual": "sat",
+      "passed": true
+    },
+    {
       "name": "initial_state_satisfies_invariant",
+      "expected": "unsat",
+      "actual": "unsat",
+      "passed": true
+    },
+    {
+      "name": "deposit_feasible",
       "expected": "sat",
       "actual": "sat",
       "passed": true
     },
     {
       "name": "deposit_preserves_invariant",
+      "expected": "unsat",
+      "actual": "unsat",
+      "passed": true
+    },
+    {
+      "name": "withdrawal_feasible",
       "expected": "sat",
       "actual": "sat",
       "passed": true
     },
     {
       "name": "withdrawal_preserves_invariant",
+      "expected": "unsat",
+      "actual": "unsat",
+      "passed": true
+    },
+    {
+      "name": "l2_to_l2_transfer_feasible",
       "expected": "sat",
       "actual": "sat",
       "passed": true
     },
     {
       "name": "l2_to_l2_transfer_preserves_total",
-      "expected": "sat",
-      "actual": "sat",
+      "expected": "unsat",
+      "actual": "unsat",
       "passed": true
     },
     {
       "name": "l2_to_l2_transfer_preserves_invariant",
-      "expected": "sat",
-      "actual": "sat",
+      "expected": "unsat",
+      "actual": "unsat",
       "passed": true
     },
     {
       "name": "multiple_deposits_preserve_invariant",
+      "expected": "unsat",
+      "actual": "unsat",
+      "passed": true
+    },
+    {
+      "name": "equilibrium_withdrawal_feasible",
       "expected": "sat",
       "actual": "sat",
       "passed": true
     },
     {
       "name": "equilibrium_withdrawal_maintains_equality",
-      "expected": "sat",
-      "actual": "sat",
+      "expected": "unsat",
+      "actual": "unsat",
       "passed": true
     },
     {
@@ -52,9 +82,15 @@
       "passed": true
     },
     {
-      "name": "zero_supply_chain_does_not_break_invariant",
+      "name": "zero_supply_chain_feasible",
       "expected": "sat",
       "actual": "sat",
+      "passed": true
+    },
+    {
+      "name": "zero_supply_chain_does_not_break_invariant",
+      "expected": "unsat",
+      "actual": "unsat",
       "passed": true
     },
     {
@@ -66,7 +102,8 @@
         "locked_balance": "2",
         "l2_supply_0": "1",
         "l2_supply_2": "0",
-        "l2_supply_1": "1"
+        "l2_supply_1": "1",
+        "supply_increase": "1"
       }
     },
     {
@@ -78,32 +115,40 @@
         "locked_balance": "2",
         "l2_supply_0": "1",
         "l2_supply_2": "0",
-        "l2_supply_1": "1"
+        "l2_supply_1": "1",
+        "over_withdraw": "3"
       }
     },
     {
-      "name": "negative_control_supply_exceeds_locked",
-      "expected": "unsat",
-      "actual": "unsat",
-      "passed": true
+      "name": "negative_control_unlock_without_l2_burn",
+      "expected": "sat",
+      "actual": "sat",
+      "passed": true,
+      "witness": {
+        "locked_balance": "2",
+        "l2_supply_0": "1",
+        "l2_supply_2": "0",
+        "l2_supply_1": "1",
+        "withdraw": "1"
+      }
     }
   ],
   "status": "passed",
   "trustedAssumptions": [
     "handwritten composition of bridge and settlement models",
-    "symbolic reasoning over N=3 L2 chains (representative)",
-    "models deposit/withdrawal/transfer operations abstractly",
+    "refutation proofs (And(premise, Not(inv')) -> unsat) over N=3 L2 chains",
+    "models deposit/withdrawal/transfer operations abstractly with withdraw <= locked_balance",
     "assumes per-operation atomicity (transaction isolation)",
     "does not model concurrent operations or Byzantine actors",
     "does not verify C#/NeoVM runtime or cryptographic proofs"
   ],
   "contracts": {
-    "SharedBridge": "D:\\Git\\neo-n4\\contracts\\NeoHub.SharedBridge\\SharedBridgeContract.cs",
+    "SharedBridge": "D:\\Git\\neo-n4\\contracts\\NeoHub.SharedBridge\\SharedBridgeContract.EscrowAndMessaging.cs",
     "RollupHub": "D:\\Git\\neo-n4\\contracts\\NeoHub.RollupHub\\RollupHubContract.cs"
   },
   "reviewedDigests": {
-    "SharedBridge": "d61fc74607a77d8c0536e6f66025c758d197b58df29aa0c251ddd125c9f57ac2",
-    "RollupHub": "7affa989e4663bc23c00366b4d1a66519e00981e463fd9a02a4b0b95f3561183"
+    "SharedBridge": "6504683a788cef70896d365477f9cc53dbbcaf82cc957087bb6dd138550ace58",
+    "RollupHub": "1b2d2f6babebc94d41b5fb2badeb253e1770a248bb1b6aae334f42d7c6d81859"
   },
   "exitCode": 0
 }

@@ -50,9 +50,20 @@ internal static class CommitteeBlobCommand
             return 1;
         }
 
-        IEnumerable<string> pubHexes = pubsRaw is not null
-            ? pubsRaw.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
-            : File.ReadAllLines(pubsFile!);
+        IEnumerable<string> pubHexes;
+        if (pubsRaw is not null)
+        {
+            pubHexes = pubsRaw.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+        }
+        else
+        {
+            if (!File.Exists(pubsFile!))
+            {
+                Console.Error.WriteLine($"❌ --pubs-file not found: {pubsFile}");
+                return 1;
+            }
+            pubHexes = File.ReadAllLines(pubsFile!);
+        }
 
         var pubs = new List<byte[]>();
         var ethAddrs = new List<byte[]>();
@@ -61,7 +72,7 @@ internal static class CommitteeBlobCommand
         {
             var trimmed = raw.Trim();
             if (trimmed.Length == 0) continue;
-            var hex = trimmed.StartsWith("0x") ? trimmed.Substring(2) : trimmed;
+            var hex = trimmed.StartsWith("0x", StringComparison.OrdinalIgnoreCase) ? trimmed.Substring(2) : trimmed;
             if (hex.Length != 66)
             {
                 Console.Error.WriteLine(
@@ -77,6 +88,11 @@ internal static class CommitteeBlobCommand
             try
             {
                 pubkey = ECPoint.DecodePoint(bytes, ECCurve.Secp256k1);
+                if (pubkey.IsInfinity)
+                {
+                    Console.Error.WriteLine($"❌ pubkey at index {idx} is infinity");
+                    return 2;
+                }
             }
             catch (Exception ex)
             {
@@ -143,17 +159,15 @@ internal static class CommitteeBlobCommand
     private static byte[]? HexDecode(string s)
     {
         if (s.Length % 2 != 0) { Console.Error.WriteLine("❌ odd-length hex"); return null; }
-        var bytes = new byte[s.Length / 2];
-        for (var i = 0; i < bytes.Length; i++)
+        for (var i = 0; i < s.Length; i++)
         {
-            if (!byte.TryParse(s.AsSpan(2 * i, 2), System.Globalization.NumberStyles.HexNumber, null, out var v))
+            if (!Uri.IsHexDigit(s[i]))
             {
-                Console.Error.WriteLine($"❌ invalid hex byte at offset {2 * i}");
+                Console.Error.WriteLine($"❌ invalid hex character at offset {i}");
                 return null;
             }
-            bytes[i] = v;
         }
-        return bytes;
+        return Convert.FromHexString(s);
     }
 
     private static bool BytesEqual(byte[] a, byte[] b)

@@ -20,6 +20,7 @@ import z3
 ROOT = Path(__file__).resolve().parents[2]
 CONTRACT = ROOT / "src/Neo.L2.Batch/BatchSerializer.cs"
 HUB = ROOT / "contracts/NeoHub.RollupHub/RollupHubContract.cs"
+HUB_SETTLEMENT = ROOT / "contracts/NeoHub.RollupHub/RollupHubContract.Settlement.cs"
 SPEC = ROOT / "doc.md"
 
 # Source anchors fail closed on layout drift; they are not a C# parser. The offset table
@@ -29,8 +30,8 @@ SOURCE_ANCHORS = {
     CONTRACT: ["Total = 4 + 8 + 8 + 8 + 9×32 + 1 + 4 = 321 bytes",
                "PublicInputs V2 layout (384 bytes, fixed)"],
     HUB: ["private const int OffsetProofType = 316;",
-          "private const int HeaderMinLength = 321;",
-          "var buf = new byte[bindForcedQueue ? 384 : 352];"],
+          "private const int HeaderMinLength = 321;"],
+    HUB_SETTLEMENT: ["var buf = new byte[bindForcedQueue ? 384 : 352];"],
 }
 
 

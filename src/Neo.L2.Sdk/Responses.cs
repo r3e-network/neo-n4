@@ -26,7 +26,54 @@ public sealed record L2BatchView(
     UInt256 PublicInputHash,
     ProofType ProofType,
     byte[] Proof,
-    byte[] EncodedWireFormat);
+    byte[] EncodedWireFormat)
+{
+    public bool Equals(L2BatchView? other)
+    {
+        if (other is null)
+            return false;
+        if (ReferenceEquals(this, other))
+            return true;
+        return ChainId == other.ChainId
+            && BatchNumber == other.BatchNumber
+            && FirstBlock == other.FirstBlock
+            && LastBlock == other.LastBlock
+            && PreStateRoot.Equals(other.PreStateRoot)
+            && PostStateRoot.Equals(other.PostStateRoot)
+            && TxRoot.Equals(other.TxRoot)
+            && ReceiptRoot.Equals(other.ReceiptRoot)
+            && WithdrawalRoot.Equals(other.WithdrawalRoot)
+            && L2ToL1MessageRoot.Equals(other.L2ToL1MessageRoot)
+            && L2ToL2MessageRoot.Equals(other.L2ToL2MessageRoot)
+            && DACommitment.Equals(other.DACommitment)
+            && PublicInputHash.Equals(other.PublicInputHash)
+            && ProofType == other.ProofType
+            && Proof.AsSpan().SequenceEqual(other.Proof)
+            && EncodedWireFormat.AsSpan().SequenceEqual(other.EncodedWireFormat);
+    }
+
+    public override int GetHashCode()
+    {
+        var hash = new HashCode();
+        hash.Add(ChainId);
+        hash.Add(BatchNumber);
+        hash.Add(FirstBlock);
+        hash.Add(LastBlock);
+        hash.Add(PreStateRoot);
+        hash.Add(PostStateRoot);
+        hash.Add(TxRoot);
+        hash.Add(ReceiptRoot);
+        hash.Add(WithdrawalRoot);
+        hash.Add(L2ToL1MessageRoot);
+        hash.Add(L2ToL2MessageRoot);
+        hash.Add(DACommitment);
+        hash.Add(PublicInputHash);
+        hash.Add(ProofType);
+        hash.AddBytes(Proof);
+        hash.AddBytes(EncodedWireFormat);
+        return hash.ToHashCode();
+    }
+}
 
 /// <summary>Typed view of the <c>getl2batchstatus</c> response.</summary>
 public sealed record BatchStatusResponse(
@@ -56,4 +103,5 @@ public sealed record SecurityLabelResponse(
     DAMode DAMode,
     bool GatewayEnabled,
     SequencerModel Sequencer,
-    ExitModel Exit);
+    ExitModel Exit,
+    string? ExecutionProfile = null);

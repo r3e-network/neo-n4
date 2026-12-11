@@ -15,6 +15,9 @@ namespace Neo.L2.Persistence;
 public sealed class KeyValueProofWitnessStore : IProofWitnessStore
 {
     private static ReadOnlySpan<byte> ArtifactPrefix => "PWIT"u8;
+    private static ReadOnlySpan<byte> OrderedArtifactPrefix => "PWI2"u8;
+    private static ReadOnlySpan<byte> OrderedIndexReadyPrefix => "PWIM"u8;
+    private static ReadOnlySpan<byte> ReconciledWatermarkPrefix => "PWWK"u8;
     private static ReadOnlySpan<byte> ProofPrefix => "PWRF"u8;
     private static ReadOnlySpan<byte> SettlementRecoveryPrefix => "PWRC"u8;
     private static ReadOnlySpan<byte> QuarantinedArtifactPrefix => "PWQA"u8;
@@ -24,6 +27,7 @@ public sealed class KeyValueProofWitnessStore : IProofWitnessStore
     private readonly IL2KeyValueStore _store;
     private readonly bool _ownsStore;
     private readonly Lock _mutationGate = new();
+    private readonly HashSet<uint> _migratedChains = [];
     private bool _disposed;
 
     /// <summary>Create a witness store over a shared key-value backend.</summary>
@@ -46,16 +50,16 @@ public sealed class KeyValueProofWitnessStore : IProofWitnessStore
         ArgumentNullException.ThrowIfNull(artifact);
         ThrowIfDisposed();
         var key = ArtifactKey(artifact.ChainId, artifact.BatchNumber);
+        var orderedKey = OrderedArtifactKey(artifact.ChainId, artifact.BatchNumber);
         var rollbackKey = SettlementRollbackKey(artifact.ChainId);
         var encoded = ProofWitnessArtifactSerializer.Encode(artifact);
 
         for (var attempt = 0; attempt < 8; attempt++)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            if (TryPutIfConditionsMatch(
-                    key,
-                    encoded,
-                    [(rollbackKey, null)]))
+            if (TryPutMutationsIfConditionsMatch(
+                    [(key, encoded), (orderedKey, Array.Empty<byte>())],
+                    [(rollbackKey, null), (key, null)]))
             {
                 return ValueTask.CompletedTask;
             }
@@ -66,7 +70,10 @@ public sealed class KeyValueProofWitnessStore : IProofWitnessStore
             if (currentBytes is null) continue;
             var current = ProofWitnessArtifactSerializer.Decode(currentBytes);
             if (current.ContentHash.Equals(artifact.ContentHash))
+            {
+                _store.TryPut(orderedKey, Array.Empty<byte>());
                 return ValueTask.CompletedTask;
+            }
             throw new InvalidOperationException(
                 $"Conflicting proof witness for chain {artifact.ChainId}, batch {artifact.BatchNumber}: " +
                 $"stored {HashHex(current.ContentHash)}, attempted {HashHex(artifact.ContentHash)}");
@@ -99,27 +106,124 @@ public sealed class KeyValueProofWitnessStore : IProofWitnessStore
         [EnumeratorCancellation] CancellationToken cancellationToken = default)
     {
         ThrowIfDisposed();
-        var prefix = ArtifactChainPrefix(chainId);
-        var artifacts = new List<ProofWitnessArtifactV1>();
-        foreach (var (key, value) in _store.EnumeratePrefix(prefix))
+        EnsureOrderedIndexPopulated(chainId);
+        var startKey = OrderedArtifactChainPrefix(chainId);
+        var endKey = OrderedArtifactChainEndKey(chainId);
+        var orderedKeys = _store.EnumerateRange(startKey, endKey).Select(static kv => kv.Key).ToArray();
+        foreach (var orderedKey in orderedKeys)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            if (key.Length != ArtifactPrefix.Length + 4 + 8)
-                throw new InvalidDataException("Malformed proof witness storage key length");
-            var keyBatchNumber = BinaryPrimitives.ReadUInt64LittleEndian(key.AsSpan(8, 8));
-            var artifact = ProofWitnessArtifactSerializer.Decode(value);
-            if (artifact.ChainId != chainId || artifact.BatchNumber != keyBatchNumber)
-                throw new InvalidDataException(
-                    "Proof witness value identity does not match its storage key");
-            artifacts.Add(artifact);
-        }
-
-        foreach (var artifact in artifacts.OrderBy(static artifact => artifact.BatchNumber))
-        {
-            cancellationToken.ThrowIfCancellationRequested();
-            yield return artifact;
+            if (!TryLoadArtifactFromOrderedKey(chainId, orderedKey, out var artifact))
+                yield break;
+            yield return artifact!;
             await Task.Yield();
         }
+    }
+
+    /// <inheritdoc />
+    public async IAsyncEnumerable<ProofWitnessArtifactV1> EnumerateCommittedFromAsync(
+        uint chainId,
+        ulong startingBatchNumber,
+        [EnumeratorCancellation] CancellationToken cancellationToken = default)
+    {
+        ThrowIfDisposed();
+        var effectiveStart = startingBatchNumber == 0 ? 1UL : startingBatchNumber;
+        EnsureOrderedIndexPopulated(chainId);
+        var startKey = OrderedArtifactKey(chainId, effectiveStart);
+        var endKey = OrderedArtifactChainEndKey(chainId);
+        var orderedKeys = _store.EnumerateRange(startKey, endKey).Select(static kv => kv.Key).ToArray();
+        foreach (var orderedKey in orderedKeys)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (!TryLoadArtifactFromOrderedKey(chainId, orderedKey, out var artifact))
+                yield break;
+            yield return artifact!;
+            await Task.Yield();
+        }
+    }
+
+    /// <inheritdoc />
+    public ValueTask<ulong> GetFullyReconciledWatermarkAsync(
+        uint chainId,
+        CancellationToken cancellationToken = default)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        ThrowIfDisposed();
+        var bytes = _store.Get(ReconciledWatermarkKey(chainId));
+        if (bytes is null) return ValueTask.FromResult(0UL);
+        if (bytes.Length != sizeof(ulong))
+            throw new InvalidDataException("Malformed reconciled watermark length");
+        return ValueTask.FromResult(BinaryPrimitives.ReadUInt64LittleEndian(bytes));
+    }
+
+    /// <inheritdoc />
+    public ValueTask SetFullyReconciledWatermarkAsync(
+        uint chainId,
+        ulong batchNumber,
+        CancellationToken cancellationToken = default)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        ThrowIfDisposed();
+        if (batchNumber == 0) return ValueTask.CompletedTask;
+
+        var artifactKey = ArtifactKey(chainId, batchNumber);
+        var key = ReconciledWatermarkKey(chainId);
+        var rollbackKey = SettlementRollbackKey(chainId);
+        var nextBytes = new byte[sizeof(ulong)];
+        BinaryPrimitives.WriteUInt64LittleEndian(nextBytes, batchNumber);
+
+        for (var attempt = 0; attempt < 8; attempt++)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var artifactBytes = _store.Get(artifactKey)
+                ?? throw new InvalidOperationException(
+                    $"Cannot advance reconciled watermark to missing chain {chainId}, batch {batchNumber}");
+            var currentBytes = _store.Get(key);
+            if (currentBytes is not null)
+            {
+                if (currentBytes.Length != sizeof(ulong))
+                    throw new InvalidDataException("Malformed reconciled watermark length");
+                if (BinaryPrimitives.ReadUInt64LittleEndian(currentBytes) >= batchNumber)
+                    return ValueTask.CompletedTask;
+            }
+            if (_store.Get(rollbackKey) is not null)
+                throw new InvalidOperationException(
+                    "cannot advance reconciled watermark while reverted execution state is being restored");
+
+            if (_store is IAtomicL2KeyValueStore atomicStore)
+            {
+                if (atomicStore.CompareExchangeBatch(
+                    [
+                        (rollbackKey, (ReadOnlyMemory<byte>?)null),
+                        (artifactKey, (ReadOnlyMemory<byte>?)artifactBytes),
+                        (key, AsExpected(currentBytes)),
+                    ],
+                    [(key, (ReadOnlyMemory<byte>?)nextBytes)]))
+                {
+                    return ValueTask.CompletedTask;
+                }
+            }
+            else
+            {
+                lock (_mutationGate)
+                {
+                    if (_store.Get(rollbackKey) is not null)
+                        throw new InvalidOperationException(
+                            "cannot advance reconciled watermark while reverted execution state is being restored");
+                    var actualArtifact = _store.Get(artifactKey);
+                    if (actualArtifact is null || !actualArtifact.AsSpan().SequenceEqual(artifactBytes))
+                        continue;
+                    var actual = _store.Get(key);
+                    var same = (actual is null && currentBytes is null)
+                        || (actual is not null && currentBytes is not null && actual.AsSpan().SequenceEqual(currentBytes));
+                    if (!same) continue;
+                    _store.Put(key, nextBytes);
+                    return ValueTask.CompletedTask;
+                }
+            }
+        }
+
+        throw new InvalidOperationException("Reconciled watermark changed repeatedly during update");
     }
 
     /// <inheritdoc />
@@ -538,12 +642,36 @@ public sealed class KeyValueProofWitnessStore : IProofWitnessStore
         ArgumentNullException.ThrowIfNull(artifactContentHash);
         ThrowIfDisposed();
         var key = SettlementRecoveryKey(artifactContentHash);
-        var currentBytes = _store.Get(key);
-        if (currentBytes is null) return ValueTask.CompletedTask;
-        var current = SettlementRecoveryCheckpointSerializer.Decode(currentBytes);
-        ValidateRecoveryBinding(current, chainId, batchNumber, artifactContentHash);
-        _store.Delete(key);
-        return ValueTask.CompletedTask;
+        for (var attempt = 0; attempt < 8; attempt++)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var currentBytes = _store.Get(key);
+            if (currentBytes is null) return ValueTask.CompletedTask;
+            var current = SettlementRecoveryCheckpointSerializer.Decode(currentBytes);
+            ValidateRecoveryBinding(current, chainId, batchNumber, artifactContentHash);
+            if (_store is IAtomicL2KeyValueStore atomicStore)
+            {
+                if (atomicStore.CompareExchangeBatch(
+                    [(key, (ReadOnlyMemory<byte>?)currentBytes)],
+                    [(key, (ReadOnlyMemory<byte>?)null)]))
+                {
+                    return ValueTask.CompletedTask;
+                }
+            }
+            else
+            {
+                lock (_mutationGate)
+                {
+                    var actual = _store.Get(key);
+                    if (actual is null) return ValueTask.CompletedTask;
+                    if (!actual.AsSpan().SequenceEqual(currentBytes)) continue;
+                    _store.Delete(key);
+                    return ValueTask.CompletedTask;
+                }
+            }
+        }
+        throw new InvalidOperationException(
+            "Settlement recovery changed repeatedly while clearing recovery state");
     }
 
     /// <inheritdoc />
@@ -581,15 +709,25 @@ public sealed class KeyValueProofWitnessStore : IProofWitnessStore
                 return ValueTask.FromResult(existingRollback);
             }
 
+            EnsureOrderedIndexPopulated(chainId);
+
             for (var attempt = 0; attempt < 8; attempt++)
             {
                 cancellationToken.ThrowIfCancellationRequested();
-                var current = _store.EnumeratePrefix(ReadOnlySpan<byte>.Empty).ToList();
-                var tail = current
-                    .Where(pair => IsArtifactKeyForChainAtOrAfter(
-                        pair.Key, chainId, firstBatchNumber))
-                    .Select(pair => (Pair: pair, Artifact: ProofWitnessArtifactSerializer.Decode(pair.Value)))
-                    .OrderBy(static item => item.Artifact.BatchNumber)
+                var startKey = OrderedArtifactKey(chainId, firstBatchNumber);
+                var endKey = OrderedArtifactChainEndKey(chainId);
+                var tail = _store.EnumerateRange(startKey, endKey)
+                    .Select(ordered =>
+                    {
+                        var artifact = LoadArtifactFromOrderedKey(chainId, ordered.Key);
+                        var artifactKey = ArtifactKey(chainId, artifact.BatchNumber);
+                        var artifactBytes = _store.Get(artifactKey)
+                            ?? throw new InvalidDataException("Missing proof witness payload for ordered index key");
+                        return (
+                            Pair: (Key: artifactKey, Value: artifactBytes),
+                            OrderedKey: ordered.Key,
+                            Artifact: artifact);
+                    })
                     .ToArray();
                 if (tail.Length == 0 || tail[0].Artifact.BatchNumber != firstBatchNumber)
                     throw new InvalidOperationException(
@@ -615,39 +753,84 @@ public sealed class KeyValueProofWitnessStore : IProofWitnessStore
                     TargetStateRoot = new UInt256(
                         tail[0].Artifact.ExecutionPayload.PreStateRoot.GetSpan()),
                 };
-                var replacement = new SortedDictionary<byte[], byte[]>(
-                    LexicographicByteArrayComparer.Instance);
-                foreach (var pair in current)
-                    replacement.Add(pair.Key, pair.Value);
-                foreach (var (pair, artifact) in tail)
+
+                var expected = new List<(ReadOnlyMemory<byte> Key, ReadOnlyMemory<byte>? ExpectedValue)>
                 {
-                    replacement.Remove(pair.Key);
-                    PutExact(
-                        replacement,
-                        QuarantinedArtifactKey(artifact.ContentHash),
-                        pair.Value,
-                        "quarantined proof witness");
+                    (rollbackKey, (ReadOnlyMemory<byte>?)null),
+                };
+                var mutations = new List<(ReadOnlyMemory<byte> Key, ReadOnlyMemory<byte>? NewValue)>();
+
+                var watermarkKey = ReconciledWatermarkKey(chainId);
+                var watermarkBytes = _store.Get(watermarkKey);
+                expected.Add((watermarkKey, AsExpected(watermarkBytes)));
+                if (watermarkBytes is not null)
+                {
+                    if (watermarkBytes.Length != sizeof(ulong))
+                        throw new InvalidDataException("Malformed reconciled watermark length");
+                    var watermark = BinaryPrimitives.ReadUInt64LittleEndian(watermarkBytes);
+                    if (watermark >= firstBatchNumber)
+                    {
+                        if (firstBatchNumber > 1)
+                        {
+                            var rewoundBytes = new byte[sizeof(ulong)];
+                            BinaryPrimitives.WriteUInt64LittleEndian(rewoundBytes, firstBatchNumber - 1);
+                            mutations.Add((watermarkKey, (ReadOnlyMemory<byte>?)rewoundBytes));
+                        }
+                        else
+                        {
+                            mutations.Add((watermarkKey, (ReadOnlyMemory<byte>?)null));
+                        }
+                    }
+                }
+
+                if (checkpoint.LastBatchNumber < ulong.MaxValue)
+                {
+                    expected.Add((ArtifactKey(chainId, checkpoint.LastBatchNumber + 1), (ReadOnlyMemory<byte>?)null));
+                }
+
+                foreach (var (pair, orderedKey, artifact) in tail)
+                {
+                    expected.Add((pair.Key, (ReadOnlyMemory<byte>?)pair.Value));
+                    mutations.Add((pair.Key, (ReadOnlyMemory<byte>?)null));
+
+                    var existingOrdered = _store.Get(orderedKey);
+                    expected.Add((orderedKey, AsExpected(existingOrdered)));
+                    if (existingOrdered is not null)
+                        mutations.Add((orderedKey, (ReadOnlyMemory<byte>?)null));
+
+                    var quarantinedArtifactKey = QuarantinedArtifactKey(artifact.ContentHash);
+                    var existingQa = _store.Get(quarantinedArtifactKey);
+                    expected.Add((quarantinedArtifactKey, AsExpected(existingQa)));
+                    if (existingQa is not null && !existingQa.AsSpan().SequenceEqual(pair.Value))
+                        throw new InvalidDataException("conflicting quarantined proof witness archive");
+                    if (existingQa is null)
+                        mutations.Add((quarantinedArtifactKey, (ReadOnlyMemory<byte>?)pair.Value));
 
                     var proofKey = ProofKey(artifact.ContentHash);
-                    if (replacement.Remove(proofKey, out var proofBytes))
+                    var proofBytes = _store.Get(proofKey);
+                    expected.Add((proofKey, AsExpected(proofBytes)));
+                    if (proofBytes is not null)
                     {
-                        PutExact(
-                            replacement,
-                            QuarantinedProofKey(artifact.ContentHash),
-                            proofBytes,
-                            "quarantined proof manifest");
+                        mutations.Add((proofKey, (ReadOnlyMemory<byte>?)null));
+                        var quarantinedProofKey = QuarantinedProofKey(artifact.ContentHash);
+                        var existingQp = _store.Get(quarantinedProofKey);
+                        expected.Add((quarantinedProofKey, AsExpected(existingQp)));
+                        if (existingQp is not null && !existingQp.AsSpan().SequenceEqual(proofBytes))
+                            throw new InvalidDataException("conflicting quarantined proof manifest archive");
+                        if (existingQp is null)
+                            mutations.Add((quarantinedProofKey, (ReadOnlyMemory<byte>?)proofBytes));
                     }
-                    replacement.Remove(SettlementRecoveryKey(artifact.ContentHash));
-                }
-                replacement.Add(
-                    rollbackKey,
-                    SettlementRollbackCheckpointSerializer.Encode(checkpoint));
 
-                if (atomicStore.CompareExchangeAll(
-                    current.Select(static pair =>
-                        ((ReadOnlyMemory<byte>)pair.Key, (ReadOnlyMemory<byte>)pair.Value)),
-                    replacement.Select(static pair =>
-                        ((ReadOnlyMemory<byte>)pair.Key, (ReadOnlyMemory<byte>)pair.Value))))
+                    var recoveryKey = SettlementRecoveryKey(artifact.ContentHash);
+                    var recoveryBytes = _store.Get(recoveryKey);
+                    expected.Add((recoveryKey, AsExpected(recoveryBytes)));
+                    if (recoveryBytes is not null)
+                        mutations.Add((recoveryKey, (ReadOnlyMemory<byte>?)null));
+                }
+
+                mutations.Add((rollbackKey, (ReadOnlyMemory<byte>?)SettlementRollbackCheckpointSerializer.Encode(checkpoint)));
+
+                if (atomicStore.CompareExchangeBatch(expected, mutations))
                 {
                     return ValueTask.FromResult(checkpoint);
                 }
@@ -805,6 +988,123 @@ public sealed class KeyValueProofWitnessStore : IProofWitnessStore
         return key;
     }
 
+    private static byte[] OrderedArtifactKey(uint chainId, ulong batchNumber)
+    {
+        var key = new byte[OrderedArtifactPrefix.Length + sizeof(uint) + sizeof(ulong)];
+        OrderedArtifactPrefix.CopyTo(key);
+        BinaryPrimitives.WriteUInt32BigEndian(key.AsSpan(OrderedArtifactPrefix.Length, sizeof(uint)), chainId);
+        BinaryPrimitives.WriteUInt64BigEndian(key.AsSpan(OrderedArtifactPrefix.Length + sizeof(uint), sizeof(ulong)), batchNumber);
+        return key;
+    }
+
+    private static byte[] OrderedArtifactChainPrefix(uint chainId)
+    {
+        var key = new byte[OrderedArtifactPrefix.Length + sizeof(uint)];
+        OrderedArtifactPrefix.CopyTo(key);
+        BinaryPrimitives.WriteUInt32BigEndian(key.AsSpan(OrderedArtifactPrefix.Length, sizeof(uint)), chainId);
+        return key;
+    }
+
+    private static byte[] OrderedArtifactChainEndKey(uint chainId)
+    {
+        if (chainId == uint.MaxValue)
+        {
+            var maxEnd = new byte[OrderedArtifactPrefix.Length + sizeof(uint)];
+            OrderedArtifactPrefix.CopyTo(maxEnd);
+            maxEnd[OrderedArtifactPrefix.Length - 1] = (byte)'3';
+            return maxEnd;
+        }
+        return OrderedArtifactChainPrefix(chainId + 1);
+    }
+
+    private static byte[] OrderedIndexReadyKey(uint chainId)
+    {
+        var key = new byte[OrderedIndexReadyPrefix.Length + sizeof(uint)];
+        OrderedIndexReadyPrefix.CopyTo(key);
+        BinaryPrimitives.WriteUInt32BigEndian(key.AsSpan(OrderedIndexReadyPrefix.Length, sizeof(uint)), chainId);
+        return key;
+    }
+
+    private void EnsureOrderedIndexPopulated(uint chainId)
+    {
+        lock (_mutationGate)
+        {
+            if (_migratedChains.Contains(chainId))
+                return;
+            var readyKey = OrderedIndexReadyKey(chainId);
+            if (_store.Get(readyKey) is null)
+            {
+                var prefix = ArtifactChainPrefix(chainId);
+                foreach (var (key, _) in _store.EnumeratePrefix(prefix))
+                {
+                    if (key.Length != ArtifactPrefix.Length + sizeof(uint) + sizeof(ulong))
+                        throw new InvalidDataException("Malformed proof witness storage key length");
+                    var batchNumber = BinaryPrimitives.ReadUInt64LittleEndian(key.AsSpan(8, 8));
+                    _store.TryPut(OrderedArtifactKey(chainId, batchNumber), Array.Empty<byte>());
+                }
+                _store.Put(readyKey, new byte[] { 1 });
+            }
+            _migratedChains.Add(chainId);
+        }
+    }
+
+    private bool TryLoadArtifactFromOrderedKey(
+        uint chainId,
+        byte[] orderedKey,
+        out ProofWitnessArtifactV1? artifact)
+    {
+        if (orderedKey.Length != OrderedArtifactPrefix.Length + sizeof(uint) + sizeof(ulong))
+            throw new InvalidDataException("Malformed ordered proof witness storage key length");
+        var keyBatchNumber = BinaryPrimitives.ReadUInt64BigEndian(
+            orderedKey.AsSpan(OrderedArtifactPrefix.Length + sizeof(uint), sizeof(ulong)));
+        var value = _store.Get(ArtifactKey(chainId, keyBatchNumber));
+        if (value is null)
+        {
+            // If a concurrent QuarantineRevertedTailAsync deleted both the artifact and
+            // its ordered index entry after our upfront key snapshot, terminate cleanly.
+            if (_store.Get(orderedKey) is null)
+            {
+                artifact = null;
+                return false;
+            }
+            throw new InvalidDataException(
+                $"Missing proof witness payload for chain {chainId}, batch {keyBatchNumber}");
+        }
+        artifact = ProofWitnessArtifactSerializer.Decode(value);
+        if (artifact.ChainId != chainId || artifact.BatchNumber != keyBatchNumber)
+            throw new InvalidDataException(
+                "Proof witness value identity does not match its storage key");
+        return true;
+    }
+
+    private ProofWitnessArtifactV1 LoadArtifactFromOrderedKey(uint chainId, byte[] orderedKey)
+    {
+        if (orderedKey.Length != OrderedArtifactPrefix.Length + sizeof(uint) + sizeof(ulong))
+            throw new InvalidDataException("Malformed ordered proof witness storage key length");
+        var keyBatchNumber = BinaryPrimitives.ReadUInt64BigEndian(
+            orderedKey.AsSpan(OrderedArtifactPrefix.Length + sizeof(uint), sizeof(ulong)));
+        var value = _store.Get(ArtifactKey(chainId, keyBatchNumber))
+            ?? throw new InvalidDataException(
+                $"Missing proof witness payload for chain {chainId}, batch {keyBatchNumber}");
+        var artifact = ProofWitnessArtifactSerializer.Decode(value);
+        if (artifact.ChainId != chainId || artifact.BatchNumber != keyBatchNumber)
+            throw new InvalidDataException(
+                "Proof witness value identity does not match its storage key");
+        return artifact;
+    }
+
+    private static ReadOnlyMemory<byte>? AsExpected(byte[]? bytes)
+        => bytes is null ? (ReadOnlyMemory<byte>?)null : (ReadOnlyMemory<byte>)bytes;
+
+    private static byte[] ReconciledWatermarkKey(uint chainId)
+    {
+        var key = new byte[ReconciledWatermarkPrefix.Length + sizeof(uint)];
+        ReconciledWatermarkPrefix.CopyTo(key);
+        BinaryPrimitives.WriteUInt32LittleEndian(
+            key.AsSpan(ReconciledWatermarkPrefix.Length), chainId);
+        return key;
+    }
+
     private static byte[] ProofKey(UInt256 artifactContentHash)
     {
         var key = new byte[ProofPrefix.Length + UInt256.Length];
@@ -858,21 +1158,6 @@ public sealed class KeyValueProofWitnessStore : IProofWitnessStore
                 key.AsSpan(ArtifactPrefix.Length + sizeof(uint), sizeof(ulong)))
                 >= firstBatchNumber;
 
-    private static void PutExact(
-        IDictionary<byte[], byte[]> entries,
-        byte[] key,
-        byte[] value,
-        string description)
-    {
-        if (entries.TryGetValue(key, out var existing))
-        {
-            if (!existing.AsSpan().SequenceEqual(value))
-                throw new InvalidDataException($"conflicting {description} archive");
-            return;
-        }
-        entries.Add(key, value);
-    }
-
     private byte[] ValidateRecoveryArtifact(
         uint chainId,
         ulong batchNumber,
@@ -892,6 +1177,13 @@ public sealed class KeyValueProofWitnessStore : IProofWitnessStore
         byte[] key,
         byte[] value,
         IReadOnlyList<(byte[] Key, byte[]? ExpectedValue)> conditions)
+        => TryPutMutationsIfConditionsMatch(
+            [(key, value)],
+            conditions.Append((key, (byte[]?)null)).ToArray());
+
+    private bool TryPutMutationsIfConditionsMatch(
+        IReadOnlyList<(byte[] Key, byte[] Value)> puts,
+        IReadOnlyList<(byte[] Key, byte[]? ExpectedValue)> conditions)
     {
         if (_store is IAtomicL2KeyValueStore atomicStore)
         {
@@ -900,11 +1192,12 @@ public sealed class KeyValueProofWitnessStore : IProofWitnessStore
                     (Key: (ReadOnlyMemory<byte>)condition.Key,
                      ExpectedValue: condition.ExpectedValue is null
                         ? (ReadOnlyMemory<byte>?)null
-                        : condition.ExpectedValue))
-                .Append((key, (ReadOnlyMemory<byte>?)null));
-            return atomicStore.CompareExchangeBatch(
-                expected,
-                [(key, (ReadOnlyMemory<byte>?)value)]);
+                        : condition.ExpectedValue));
+            var mutations = puts
+                .Select(static put =>
+                    (Key: (ReadOnlyMemory<byte>)put.Key,
+                     Value: (ReadOnlyMemory<byte>?)put.Value));
+            return atomicStore.CompareExchangeBatch(expected, mutations);
         }
 
         lock (_mutationGate)
@@ -922,7 +1215,11 @@ public sealed class KeyValueProofWitnessStore : IProofWitnessStore
                     return false;
                 }
             }
-            return _store.TryPut(key, value);
+            if (!_store.TryPut(puts[0].Key, puts[0].Value))
+                return false;
+            for (var index = 1; index < puts.Count; index++)
+                _store.Put(puts[index].Key, puts[index].Value);
+            return true;
         }
     }
 

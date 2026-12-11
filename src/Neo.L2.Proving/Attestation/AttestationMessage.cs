@@ -66,4 +66,18 @@ public static class AttestationMessage
         ArgumentNullException.ThrowIfNull(right);
         return left.EncodePoint(true).AsSpan().SequenceCompareTo(right.EncodePoint(true));
     }
+
+    internal static bool IsValidSecp256r1(ECPoint point)
+    {
+        if (point.IsInfinity || point.Size != 33) return false;
+        try
+        {
+            _ = point.CompareTo(ECCurve.Secp256r1.G);
+            return true;
+        }
+        catch (InvalidOperationException)
+        {
+            return false;
+        }
+    }
 }

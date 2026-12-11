@@ -463,15 +463,12 @@ public sealed class UT_ZkVerifier_MultisigRoute_Vm
         return new TestKey(ecdsa, compressed);
     }
 
-    /// <summary>Sign a 32-byte message with secp256r1 + SHA-256, as the verifier expects.</summary>
-    private static byte[] Sign(TestKey key, byte[] message)
+    /// <summary>Sign the canonical 40-byte N4ATTST1 attestation message for <paramref name="publicInputHash"/>.</summary>
+    private static byte[] Sign(TestKey key, byte[] publicInputHash)
     {
-        // `SignData` with the default `DSASignatureFormat` produces the IEEE P1363 form:
-        // a 64-byte raw r || s with each component in LITTLE-endian order.
-        //
-        // That is exactly what Neo's `Crypto.VerifySignature` consumes on this platform:
-        // its non-OSX branch calls `ecdsa.VerifyData(message, signature, SHA256)`, and
-        // .NET's `VerifyData` accepts the IEEE P1363 encoding (it rejects DER).
+        var message = new byte[8 + publicInputHash.Length];
+        "N4ATTST1"u8.CopyTo(message);
+        publicInputHash.CopyTo(message, 8);
         var signature = key.Signer.SignData(message, HashAlgorithmName.SHA256);
         if (signature.Length != 64)
         {
@@ -565,4 +562,55 @@ public sealed class UT_ZkVerifier_MultisigRoute_Vm
             + "this is the supported pre-production testing pattern");
     }
 
+    [TestMethod]
+    public void MultisigVerifier_PerChainQuorum_TrailingBytes_AndLockGovernance_H2_M5()
+    {
+        var (engine, verifier, owner) = DeployZkVerifier();
+        var gc = engine.Deploy<NeoHubGovernanceController>(
+            NeoHubGovernanceController.Nef, NeoHubGovernanceController.Manifest,
+            new object[] { owner, new Neo.Cryptography.ECC.ECPoint[] { GenKey(1).PublicPoint() }, (BigInteger)1, (BigInteger)100 });
+        var multisig = engine.Deploy<NeoHubMultisigVerifier>(
+            NeoHubMultisigVerifier.Nef, NeoHubMultisigVerifier.Manifest, owner);
+        multisig.GovernanceController = gc.Hash;
+        multisig.MinQuorum = 1;
+        multisig.SetChainMinQuorum(ChainId, 2);
+        Assert.AreEqual((BigInteger)2, multisig.GetChainMinQuorum(ChainId));
+
+        var seqA = GenKey(2);
+        var seqB = GenKey(3);
+        gc.RegisterSequencer(ChainId, seqA.PublicPoint(), UInt160.Parse("0x" + new string('e', 40)));
+        gc.RegisterSequencer(ChainId, seqB.PublicPoint(), UInt160.Parse("0x" + new string('e', 40)));
+        verifier.RegisterMultisigVerifier(multisig.Hash, true);
+
+        var publicInputHash = R(0xA1);
+        var onePayload = BuildMultisigPayload((seqA.CompressedPublicKey, Sign(seqA, publicInputHash)));
+        Assert.IsFalse(verifier.VerifyProof(BuildCommitment(ProofTypeMultisig, onePayload, publicInputHash, ChainId)));
+
+        var twoPayload = BuildMultisigPayload(
+            (seqA.CompressedPublicKey, Sign(seqA, publicInputHash)),
+            (seqB.CompressedPublicKey, Sign(seqB, publicInputHash)));
+        var validCommitment = BuildCommitment(ProofTypeMultisig, twoPayload, publicInputHash, ChainId);
+        Assert.IsTrue(verifier.VerifyProof(validCommitment));
+
+        // H2: trailing byte must fail.
+        Assert.IsFalse(verifier.VerifyProof(validCommitment.Concat(new byte[] { 0x00 }).ToArray()));
+
+        // M5: LockGovernance prevents owner from lowering quorum.
+        multisig.LockGovernance();
+        Assert.IsTrue(multisig.IsGovernanceLocked!.Value);
+        Assert.ThrowsExactly<TestException>(() => multisig.MinQuorum = 1);
+        Assert.ThrowsExactly<TestException>(() => multisig.SetChainMinQuorum(ChainId, 1));
+
+        // Post-lock quorum adjustment succeeds through GovernanceController relay.
+        var member1 = GenKey(1).PublicPoint();
+        gc.RegisterGovernanceTarget(multisig.Hash);
+        var setQuorumAction = multisig.BuildSetChainMinQuorumAction(ChainId, 1)!;
+        engine.SetTransactionSigners(member1);
+        var qPid = gc.CreateProposal(member1, setQuorumAction)!.Value;
+        gc.Approve(qPid, member1);
+        engine.PersistingBlock.Advance(TimeSpan.FromSeconds(101));
+        engine.SetTransactionSigners(owner);
+        gc.RelayGovernanceAction(0, setQuorumAction, qPid);
+        Assert.AreEqual((BigInteger)1, multisig.GetChainMinQuorum(ChainId));
+    }
 }

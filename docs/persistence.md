@@ -137,9 +137,10 @@ var store = new InMemoryL2RpcStore(
     ownsProofs: true);
 ```
 
-Withdrawal + message proofs share a single RocksDB (1-byte key prefixes
-disambiguate). Other RPC state (batches, asset mappings, deposits) is still
-in-memory — it's rebuildable from L1.
+Withdrawal + message proofs, batch records, deposit records, and asset mappings
+share a single RocksDB (1-byte key prefixes disambiguate) and are automatically
+rehydrated on restart via `RehydrateFromProofStore()`, keeping all indexed RPC
+state durable alongside L1 sources.
 
 ### 5. Forced-inclusion consumed-nonce set (`Neo.L2.ForcedInclusion.InMemoryForcedInclusionSource`)
 

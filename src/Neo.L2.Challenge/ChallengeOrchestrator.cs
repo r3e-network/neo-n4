@@ -161,6 +161,13 @@ public sealed class ChallengeOrchestrator
                     $"sequencerCheckpoints[{i}] is null", nameof(sequencerCheckpoints));
         }
 
+        if (!challengerCheckpoints[0].Equals(claimedCommitment.PreStateRoot))
+            throw new ArgumentException("challengerCheckpoints[0] != commitment.PreStateRoot", nameof(challengerCheckpoints));
+        if (!sequencerCheckpoints[0].Equals(claimedCommitment.PreStateRoot))
+            throw new ArgumentException("sequencerCheckpoints[0] != commitment.PreStateRoot", nameof(sequencerCheckpoints));
+        if (!sequencerCheckpoints[^1].Equals(claimedCommitment.PostStateRoot))
+            throw new ArgumentException("sequencerCheckpoints[^1] != commitment.PostStateRoot", nameof(sequencerCheckpoints));
+
         // No fraud if checkpoints agree at the end.
         if (challengerCheckpoints[^1].Equals(sequencerCheckpoints[^1]))
             return null;

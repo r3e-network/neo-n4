@@ -38,6 +38,7 @@ impl<S: SignAndSend> NeoRpcSubmitterBuilder<S> {
     pub fn build(self) -> Result<NeoRpcSubmitter<S>, NeoRpcError> {
         let client = reqwest::blocking::Client::builder()
             .timeout(self.request_timeout)
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|e| NeoRpcError::Http(format!("client build: {e}")))?;
         Ok(NeoRpcSubmitter {

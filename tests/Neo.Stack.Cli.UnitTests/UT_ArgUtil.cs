@@ -54,14 +54,11 @@ public class UT_ArgUtil
     }
 
     [TestMethod]
-    public void Get_EqualsSyntaxNotSupported_FallsBackToDefault()
+    public void Get_EqualsSyntax_ReturnsValue()
     {
-        // ArgUtil only handles `--flag value`, not `--flag=value`. Pin this so
-        // an operator using `--chain-id=1099` knows their flag won't take effect
-        // (and a future change to support equals-form is an explicit feature add,
-        // not a silent semantic change).
-        var args = new[] { "--chain-id=1099" };
-        Assert.AreEqual("default", ArgUtil.Get(args, "--chain-id", "default"));
+        var args = new[] { "--chain-id=1099", "--template=zk-rollup" };
+        Assert.AreEqual("1099", ArgUtil.Get(args, "--chain-id", "default"));
+        Assert.AreEqual("zk-rollup", ArgUtil.Get(args, "--template", "default"));
     }
 
     [TestMethod]

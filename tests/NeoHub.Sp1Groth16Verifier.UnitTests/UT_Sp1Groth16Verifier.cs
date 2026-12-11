@@ -52,7 +52,7 @@ public class UT_Sp1Groth16Verifier
         StringAssert.Contains(permission, "0x726cb6e0cd8628a1350a611384688911ab75f51b");
         foreach (var method in new[]
         {
-            "bn254Add", "bn254Deserialize", "bn254Equal", "bn254Mul", "bn254Pairing", "sha256",
+            "bn254Add", "bn254Deserialize", "bn254Equal", "bn254Mul", "bn254Pairing", "bn254Serialize", "sha256",
         })
         {
             StringAssert.Contains(permission, method);
@@ -139,6 +139,35 @@ public class UT_Sp1Groth16Verifier
         Assert.AreEqual(VMState.HALT, routed.State, routed.Fault);
         Assert.IsTrue(routed.Result, "the production router must preserve the terminal verifier result");
         Assert.IsLessThanOrEqualTo(100_00000000L, routed.FeeConsumed);
+    }
+
+    [TestMethod]
+    public void DeployPrecomputation_ReducesVerificationFeeAndMatchesUncachedResult()
+    {
+        AssertVectorIntegrity();
+        using var uncachedHarness = new NeoContractHarness();
+        var uncached = uncachedHarness.InvokeBoolean(
+            "verifyZkProof",
+            Sp1,
+            Sp1Groth16PositiveVector.ProgramVKey,
+            Sp1Groth16PositiveVector.PublicInputHash,
+            Sp1Groth16PositiveVector.Proof);
+        Assert.AreEqual(VMState.HALT, uncached.State, uncached.Fault);
+        Assert.IsTrue(uncached.Result);
+
+        using var cachedHarness = new NeoContractHarness();
+        cachedHarness.InvokeDeploy();
+
+        var cached = cachedHarness.InvokeBoolean(
+            "verifyZkProof",
+            Sp1,
+            Sp1Groth16PositiveVector.ProgramVKey,
+            Sp1Groth16PositiveVector.PublicInputHash,
+            Sp1Groth16PositiveVector.Proof);
+        Assert.AreEqual(VMState.HALT, cached.State, cached.Fault);
+        Assert.IsTrue(cached.Result);
+        Assert.IsLessThan(uncached.FeeConsumed, cached.FeeConsumed,
+            "deploy-time pairing and base-IC precomputation must reduce per-proof CPU fee");
     }
 
     [TestMethod]

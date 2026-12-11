@@ -231,9 +231,11 @@ public class UT_E2E_CustomExecutor_FullStack
                     $"roots at positions {i} and {j} collided (state should have been distinct)");
 
         // Final state check: after 3 batches each writing two counters, the store should
-        // hold 6 distinct counter entries.
-        var finalEntries = stateStore.EnumerateSorted().ToList();
-        Assert.AreEqual(6, finalEntries.Count,
+        // hold 6 distinct counter entries (alongside persisted monotonic nonce entries).
+        var counterEntries = stateStore.EnumerateSorted()
+            .Where(e => e.Key.AsSpan().StartsWith(Sample.CounterChainExecutor.CounterChainExecutor.CounterKeyPrefix))
+            .ToList();
+        Assert.AreEqual(6, counterEntries.Count,
             "store should hold one counter entry per (sender, batch) — 2 senders × 3 batches");
 
         // Spot-check Alice's counter for the last batch matches what the executor wrote.

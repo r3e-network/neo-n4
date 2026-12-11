@@ -21,24 +21,42 @@ public static class MessageHasher
 
     /// <summary>Compute the leaf hash for a <see cref="CrossChainMessage"/>.</summary>
     public static UInt256 HashMessage(CrossChainMessage message)
-        => new(Crypto.Hash256(EncodeMessage(message)));
+    {
+        ValidateMessage(message);
+        var size = checked(4 + 4 + 8 + 20 + 20 + 1 + 4 + message.Payload.Length);
+        byte[]? rented = size > 512 ? System.Buffers.ArrayPool<byte>.Shared.Rent(size) : null;
+        try
+        {
+            Span<byte> span = rented is null ? stackalloc byte[size] : rented.AsSpan(0, size);
+            WriteMessage(message, span);
+            return Hash256Span(span);
+        }
+        finally
+        {
+            if (rented is not null)
+                System.Buffers.ArrayPool<byte>.Shared.Return(rented);
+        }
+    }
 
     /// <summary>Encode the canonical message-hash preimage.</summary>
     public static byte[] EncodeMessage(CrossChainMessage message)
     {
-        ArgumentNullException.ThrowIfNull(message);
-        // Defense at the cryptographic-primitive boundary: CrossChainMessage's UInt160
-        // fields are reference types and `required` only forces "must be set," not
-        // "non-null." Callers like MessageBuilder.Build already validate (iter 146),
-        // but HashMessage is a static utility that anything can call directly — guard
-        // here too so a null field can't reach GetSpan().
-        ArgumentNullException.ThrowIfNull(message.Sender);
-        ArgumentNullException.ThrowIfNull(message.Receiver);
-        // checked: payload is unbounded — a near-int.MaxValue payload would wrap.
+        ValidateMessage(message);
         var size = checked(4 + 4 + 8 + 20 + 20 + 1 + 4 + message.Payload.Length);
         var buffer = new byte[size];
-        var span = buffer.AsSpan();
+        WriteMessage(message, buffer);
+        return buffer;
+    }
 
+    private static void ValidateMessage(CrossChainMessage message)
+    {
+        ArgumentNullException.ThrowIfNull(message);
+        ArgumentNullException.ThrowIfNull(message.Sender);
+        ArgumentNullException.ThrowIfNull(message.Receiver);
+    }
+
+    private static void WriteMessage(CrossChainMessage message, Span<byte> span)
+    {
         var pos = 0;
         BinaryPrimitives.WriteUInt32LittleEndian(span.Slice(pos, 4), message.SourceChainId); pos += 4;
         BinaryPrimitives.WriteUInt32LittleEndian(span.Slice(pos, 4), message.TargetChainId); pos += 4;
@@ -50,9 +68,16 @@ public static class MessageHasher
         message.Payload.Span.CopyTo(span.Slice(pos));
         pos += message.Payload.Length;
 
-        if (pos != size) throw new InvalidOperationException("HashMessage internal length mismatch");
+        if (pos != span.Length) throw new InvalidOperationException("HashMessage internal length mismatch");
+    }
 
-        return buffer;
+    private static UInt256 Hash256Span(ReadOnlySpan<byte> input)
+    {
+        Span<byte> first = stackalloc byte[32];
+        Span<byte> second = stackalloc byte[32];
+        System.Security.Cryptography.SHA256.HashData(input, first);
+        System.Security.Cryptography.SHA256.HashData(first, second);
+        return new UInt256(second);
     }
 
     /// <summary>Decode a canonical message preimage and recompute its message hash.</summary>
@@ -105,17 +130,27 @@ public static class MessageHasher
     /// different L1 asset.
     /// </remarks>
     public static UInt256 HashWithdrawal(WithdrawalRequest withdrawal)
-        => new(Crypto.Hash256(EncodeWithdrawal(withdrawal)));
+    {
+        var amountBytes = PrepareWithdrawalAmountBytes(withdrawal);
+        var size = 4 + 20 + 20 + 20 + 8 + 20 + 20 + 4 + amountBytes.Length;
+        Span<byte> span = stackalloc byte[size];
+        WriteWithdrawal(withdrawal, amountBytes, span);
+        return Hash256Span(span);
+    }
 
     /// <summary>Encode the canonical withdrawal-hash preimage.</summary>
     public static byte[] EncodeWithdrawal(WithdrawalRequest withdrawal)
     {
+        var amountBytes = PrepareWithdrawalAmountBytes(withdrawal);
+        var size = 4 + 20 + 20 + 20 + 8 + 20 + 20 + 4 + amountBytes.Length;
+        var buffer = new byte[size];
+        WriteWithdrawal(withdrawal, amountBytes, buffer);
+        return buffer;
+    }
+
+    private static byte[] PrepareWithdrawalAmountBytes(WithdrawalRequest withdrawal)
+    {
         ArgumentNullException.ThrowIfNull(withdrawal);
-        // Defense at the cryptographic-primitive boundary: WithdrawalRequest's UInt160
-        // fields are reference types and `required` only forces "must be set," not
-        // "non-null." Callers like WithdrawalProcessor.Stage already validate (iter 147),
-        // but HashWithdrawal is a static utility that anything can call directly — guard
-        // here too so a null field can't reach GetSpan().
         ArgumentNullException.ThrowIfNull(withdrawal.EmittingContract);
         ArgumentNullException.ThrowIfNull(withdrawal.L2Sender);
         ArgumentNullException.ThrowIfNull(withdrawal.L1Recipient);
@@ -124,11 +159,11 @@ public static class MessageHasher
         var amountBytes = withdrawal.Amount.ToByteArray(isUnsigned: true, isBigEndian: false);
         if (amountBytes.Length > 64)
             throw new ArgumentException("Withdrawal amount exceeds 64 bytes", nameof(withdrawal));
+        return amountBytes;
+    }
 
-        var size = 4 + 20 + 20 + 20 + 8 + 20 + 20 + 4 + amountBytes.Length;
-        var buffer = new byte[size];
-        var span = buffer.AsSpan();
-
+    private static void WriteWithdrawal(WithdrawalRequest withdrawal, byte[] amountBytes, Span<byte> span)
+    {
         var pos = 0;
         BinaryPrimitives.WriteUInt32LittleEndian(span.Slice(pos, 4), withdrawal.ChainId); pos += 4;
         withdrawal.EmittingContract.GetSpan().CopyTo(span.Slice(pos, 20)); pos += 20;
@@ -140,9 +175,7 @@ public static class MessageHasher
         BinaryPrimitives.WriteInt32LittleEndian(span.Slice(pos, 4), amountBytes.Length); pos += 4;
         amountBytes.AsSpan().CopyTo(span.Slice(pos, amountBytes.Length)); pos += amountBytes.Length;
 
-        if (pos != size) throw new InvalidOperationException("HashWithdrawal internal length mismatch");
-
-        return buffer;
+        if (pos != span.Length) throw new InvalidOperationException("HashWithdrawal internal length mismatch");
     }
 
     /// <summary>Decode a canonical withdrawal-hash preimage.</summary>
@@ -160,8 +193,10 @@ public static class MessageHasher
         var l1Asset = new UInt160(bytes.Slice(position, 20)); position += 20;
         var l1Recipient = new UInt160(bytes.Slice(position, 20)); position += 20;
         var amountLength = BinaryPrimitives.ReadInt32LittleEndian(bytes.Slice(position, 4)); position += 4;
-        if (amountLength < 0 || amountLength > 64 || position + amountLength != bytes.Length)
+        if (amountLength <= 0 || amountLength > 64 || position + amountLength != bytes.Length)
             throw new InvalidDataException($"invalid withdrawal amount length {amountLength}");
+        if (amountLength > 1 && bytes[position + amountLength - 1] == 0)
+            throw new InvalidDataException("non-canonical withdrawal amount encoding has trailing zero bytes");
         var amount = new BigInteger(
             bytes.Slice(position, amountLength), isUnsigned: true, isBigEndian: false);
         position += amountLength;

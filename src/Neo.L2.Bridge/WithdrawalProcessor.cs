@@ -49,7 +49,7 @@ public sealed class WithdrawalProcessor
     public void WithMetrics(IL2Metrics metrics)
     {
         ArgumentNullException.ThrowIfNull(metrics);
-        _metrics = metrics;
+        Volatile.Write(ref _metrics, metrics);
     }
 
     /// <summary>
@@ -58,22 +58,28 @@ public sealed class WithdrawalProcessor
     public UInt256 Stage(WithdrawalRequest request)
     {
         ArgumentNullException.ThrowIfNull(request);
-        // Defensive: WithdrawalRequest's UInt160 fields are reference types — `required`
-        // forces them to be set but doesn't prevent null. A null EmittingContract /
-        // L2Sender / L1Recipient / L2Asset would surface only deep in
-        // MessageHasher.HashWithdrawal's GetSpan() with a NullReferenceException and no
-        // link back to the bad field. Catch them at the API boundary.
         ArgumentNullException.ThrowIfNull(request.EmittingContract);
         ArgumentNullException.ThrowIfNull(request.L2Sender);
         ArgumentNullException.ThrowIfNull(request.L1Recipient);
         ArgumentNullException.ThrowIfNull(request.L2Asset);
+        ArgumentNullException.ThrowIfNull(request.L1Asset);
         UInt256 leaf;
         try
         {
-            if (!_registry.TryGetByL2(request.L2Asset, out var mapping) || mapping is null)
+            if (request.ChainId != LocalChainId)
+                throw new ArgumentException(
+                    $"Withdrawal ChainId {request.ChainId} does not match LocalChainId {LocalChainId}.",
+                    nameof(request));
+            if (request.L1Recipient.Equals(UInt160.Zero))
+                throw new ArgumentException("Withdrawal L1Recipient must be non-zero.", nameof(request));
+            if (!_registry.TryGetByL2(request.L2Asset, LocalChainId, out var mapping) || mapping is null)
                 throw new InvalidOperationException($"Unknown L2 asset {request.L2Asset}");
             if (!mapping.Active)
                 throw new InvalidOperationException($"Asset {request.L2Asset} is inactive");
+            if (!request.L1Asset.Equals(mapping.L1Asset))
+                throw new ArgumentException(
+                    $"Withdrawal L1Asset {request.L1Asset} does not match mapping L1Asset {mapping.L1Asset}.",
+                    nameof(request));
             if (request.Amount <= 0)
                 throw new ArgumentException("Withdrawal amount must be positive", nameof(request));
 
@@ -93,17 +99,10 @@ public sealed class WithdrawalProcessor
         }
         catch (Exception ex) when (ex is not OutOfMemoryException)
         {
-            // Metric calls are isolated so a defective sink can't double-count or
-            // mask the original business exception. Same swallow-and-rethrow as the
-            // success path below.
-            try { _metrics.IncrementCounter(MetricNames.WithdrawalsRejected); } catch { }
+            try { Volatile.Read(ref _metrics).IncrementCounter(MetricNames.WithdrawalsRejected); } catch { }
             throw;
         }
-        // Success counter outside the lock + outside the try: a defective metrics sink
-        // would otherwise leave the staged tree mutation committed but throw to the
-        // caller, who would then think the operation failed. The catch above would also
-        // fire (double-counting). Now metrics failure is invisible to the caller.
-        try { _metrics.IncrementCounter(MetricNames.WithdrawalsStaged); } catch { }
+        try { Volatile.Read(ref _metrics).IncrementCounter(MetricNames.WithdrawalsStaged); } catch { }
         return leaf;
     }
 
@@ -113,25 +112,17 @@ public sealed class WithdrawalProcessor
     /// </summary>
     public (UInt256 Root, WithdrawalTree Tree) SealBatch()
     {
+        WithdrawalTree sealed_;
         lock (_gate)
         {
-            var sealed_ = _tree;
-            // Promote the about-to-seal batch's nonces into the cross-batch consumed
-            // set BEFORE clearing _byNonce. After SealBatch returns, the next call to
-            // Stage on a duplicate (sender, nonce) sees it in _consumedAcrossBatches
-            // and rejects it.
+            sealed_ = _tree;
             foreach (var key in _byNonce.Keys)
             {
                 _consumedAcrossBatches.Add(key);
                 _consumedOrder.Enqueue(key);
             }
-            // Evict oldest entries if over capacity. The L1 settlement contract
-            // provides definitive replay protection for finalized withdrawals,
-            // so evicting here is safe — it only affects pre-settlement L2-level
-            // deduplication as a defense-in-depth measure.
             while (_consumedAcrossBatches.Count > MaxConsumedAcrossBatches)
             {
-                // Evict the oldest half of entries
                 var toEvict = _consumedAcrossBatches.Count / 2;
                 for (var i = 0; i < toEvict && _consumedOrder.Count > 0; i++)
                 {
@@ -141,7 +132,7 @@ public sealed class WithdrawalProcessor
             }
             _tree = new WithdrawalTree();
             _byNonce.Clear();
-            return (sealed_.Root, sealed_);
         }
+        return (sealed_.Root, sealed_);
     }
 }

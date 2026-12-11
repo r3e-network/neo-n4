@@ -45,6 +45,9 @@ public sealed record MultisigProofPayload
             var s = Signatures[i] ?? throw new ArgumentException(
                 $"Signatures[{i}] is null", nameof(Signatures));
             ArgumentNullException.ThrowIfNull(s.PublicKey);
+            if (!AttestationMessage.IsValidSecp256r1(s.PublicKey))
+                throw new ArgumentException(
+                    $"Signatures[{i}].PublicKey must be a non-infinity secp256r1 point", nameof(Signatures));
             // Per-signer Signature length must be exactly 64 — Span.CopyTo with a
             // shorter source silently zero-pads the destination, producing an Encode
             // that's structurally valid but semantically wrong (signature won't verify).

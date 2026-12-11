@@ -342,7 +342,7 @@ CONTRACT_DIRS = sorted((ROOT / "contracts").glob("NeoHub.*"))
 
 
 def strip_comments(text: str) -> str:
-    """Remove `//` line comments and `/* */` block comments, preserving line count.
+    """Remove `//` line comments and `/* */` block comments, preserving line count and string literals.
 
     The comment text is replaced by spaces so reported line numbers stay accurate.
     """
@@ -350,7 +350,37 @@ def strip_comments(text: str) -> str:
     index = 0
     length = len(text)
     while index < length:
-        if text.startswith("//", index):
+        if text.startswith('@"', index):
+            index += 2
+            while index < length:
+                if text.startswith('""', index):
+                    index += 2
+                elif text[index] == '"':
+                    index += 1
+                    break
+                else:
+                    index += 1
+        elif text[index] == '"':
+            index += 1
+            while index < length:
+                if text[index] == "\\" and index + 1 < length:
+                    index += 2
+                elif text[index] == '"':
+                    index += 1
+                    break
+                else:
+                    index += 1
+        elif text[index] == "'":
+            index += 1
+            while index < length:
+                if text[index] == "\\" and index + 1 < length:
+                    index += 2
+                elif text[index] == "'":
+                    index += 1
+                    break
+                else:
+                    index += 1
+        elif text.startswith("//", index):
             end = text.find("\n", index)
             if end == -1:
                 end = length
@@ -485,11 +515,12 @@ def gate_cross_contract_call_targets() -> None:
     # `Contract.Call(asset, "transfer", ...)`, where `asset` is a token contract deployed
     # by someone else.
     EXTERNAL_ABI_NAMES = {
-        "transfer",       # NEP-17
-        "balanceOf",      # NEP-17
-        "decimals",       # NEP-17
-        "symbol",         # NEP-17
-        "totalSupply",    # NEP-17
+        "transfer",             # NEP-17
+        "balanceOf",            # NEP-17
+        "decimals",             # NEP-17
+        "symbol",               # NEP-17
+        "totalSupply",          # NEP-17
+        "onCrossChainMessage",  # external L2->L1 receiver callback
     }
 
     call = re.compile(r'Contract\.Call\(\s*\w+\s*,\s*"([A-Za-z_]\w*)"')

@@ -313,10 +313,21 @@ public class UT_RpcSettlementClient
     [TestMethod]
     public async Task SettlementClient_GetTransactionStatus_DistinguishesPendingAndConfirmed()
     {
-        var stub = new StubHandler
+        var confirmed = false;
+        var stub = new RoutingHandler((method, id) =>
         {
-            ResponseBody = "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"hash\":\"0x01\"}}",
-        };
+            if (method == "getrawtransaction")
+            {
+                return confirmed
+                    ? $"{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{{\"hash\":\"0x01\",\"blockhash\":\"0x02\"}}}}"
+                    : $"{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{{\"hash\":\"0x01\"}}}}";
+            }
+            if (method == "getapplicationlog")
+            {
+                return $"{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{{\"executions\":[{{\"vmstate\":\"HALT\"}}]}}}}";
+            }
+            throw new InvalidOperationException($"unexpected RPC method {method}");
+        });
         using var http = new HttpClient(stub);
         var rpc = new JsonRpcClient(FakeEndpoint, http);
         using var settlement = new RpcSettlementClient(
@@ -328,11 +339,112 @@ public class UT_RpcSettlementClient
             SettlementTransactionStatus.Pending,
             await settlement.GetTransactionStatusAsync(UInt256.Zero));
 
-        stub.ResponseBody =
-            "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"hash\":\"0x01\",\"blockhash\":\"0x02\"}}";
+        confirmed = true;
         Assert.AreEqual(
             SettlementTransactionStatus.Confirmed,
             await settlement.GetTransactionStatusAsync(UInt256.Zero));
+    }
+
+    [TestMethod]
+    public async Task SettlementClient_GetTransactionStatus_FaultedApplicationLogReturnsReverted()
+    {
+        var stub = new RoutingHandler((method, id) =>
+        {
+            if (method == "getrawtransaction")
+                return $"{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{{\"hash\":\"0x01\",\"blockhash\":\"0x02\"}}}}";
+            if (method == "getapplicationlog")
+                return $"{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{{\"executions\":[{{\"vmstate\":\"FAULT\"}}]}}}}";
+            throw new InvalidOperationException($"unexpected RPC method {method}");
+        });
+        using var http = new HttpClient(stub);
+        var rpc = new JsonRpcClient(FakeEndpoint, http);
+        using var settlement = new RpcSettlementClient(
+            rpc,
+            UInt160.Parse("0x" + new string('1', 40)),
+            (sm, method, bytes, l1h, bch, forced, ct) => new ValueTask<UInt256>(UInt256.Zero));
+
+        Assert.AreEqual(
+            SettlementTransactionStatus.Reverted,
+            await settlement.GetTransactionStatusAsync(UInt256.Zero));
+    }
+
+    [TestMethod]
+    public async Task JsonRpcClient_UnknownTransactionDoesNotTripCircuitBreaker()
+    {
+        var breaker = new CircuitBreaker("unknown-tx-test", failureThreshold: 1, openTimeout: TimeSpan.FromMinutes(5));
+        var stub = new StubHandler
+        {
+            ResponseBody = "{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-100,\"message\":\"Unknown transaction\"}}",
+        };
+        using var http = new HttpClient(stub);
+        using var rpc = new JsonRpcClient(FakeEndpoint, http, breaker);
+
+        await Assert.ThrowsExactlyAsync<JsonRpcException>(async () =>
+            await rpc.CallAsync("getrawtransaction", new JArray { "0x00" }));
+        Assert.AreEqual(CircuitState.Closed, breaker.State);
+        Assert.AreEqual(0, breaker.FailureCount);
+    }
+
+    [TestMethod]
+    public async Task JsonRpcClient_CallerCancellationReleasesHalfOpenProbe()
+    {
+        var now = DateTimeOffset.UtcNow;
+        var breaker = new CircuitBreaker(
+            "cancel-probe-test",
+            failureThreshold: 1,
+            openTimeout: TimeSpan.FromSeconds(5),
+            timeProvider: new FixedAdvanceTimeProvider(now, out var advance));
+        breaker.RecordFailure();
+        Assert.AreEqual(CircuitState.Open, breaker.State);
+        advance(TimeSpan.FromSeconds(6));
+        Assert.AreEqual(CircuitState.HalfOpen, breaker.State);
+
+        var throwCancel = true;
+        var stub = new RoutingHandler((_, id) =>
+        {
+            if (throwCancel) throw new TaskCanceledException("caller aborted");
+            return $"{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":42}}";
+        });
+        using var http = new HttpClient(stub);
+        using var rpc = new JsonRpcClient(FakeEndpoint, http, breaker);
+
+        using var cts = new CancellationTokenSource();
+        cts.Cancel();
+        await Assert.ThrowsExactlyAsync<TaskCanceledException>(async () =>
+            await rpc.CallAsync("ping", new JArray(), cts.Token));
+        Assert.AreEqual(CircuitState.HalfOpen, breaker.State);
+
+        throwCancel = false;
+        var res = await rpc.CallAsync("ping", new JArray());
+        Assert.AreEqual(42, (int)res!.AsNumber());
+        Assert.AreEqual(CircuitState.Closed, breaker.State);
+    }
+
+    private sealed class RoutingHandler(Func<string, long, string> respond) : HttpMessageHandler
+    {
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            var body = await request.Content!.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
+            var obj = (JObject)JToken.Parse(body)!;
+            var method = obj["method"]!.AsString();
+            var id = (long)obj["id"]!.AsNumber();
+            var response = respond(method, id);
+            return new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent(response, Encoding.UTF8, "application/json"),
+            };
+        }
+    }
+
+    private sealed class FixedAdvanceTimeProvider : global::System.TimeProvider
+    {
+        private DateTimeOffset _now;
+        public FixedAdvanceTimeProvider(DateTimeOffset start, out Action<TimeSpan> advance)
+        {
+            _now = start;
+            advance = delta => _now += delta;
+        }
+        public override DateTimeOffset GetUtcNow() => _now;
     }
 
     [TestMethod]
@@ -644,6 +756,44 @@ public class UT_RpcSettlementClient
             await client.CallAsync("ping", new JArray()));
         Assert.AreEqual(-32603, ex.Code);
         StringAssert.Contains(ex.Message, "999");
+        StringAssert.Contains(ex.Message, "request id");
+    }
+
+    [TestMethod]
+    public void JsonRpcClient_RejectsEmbeddedUserInfo()
+    {
+        var ex = Assert.ThrowsExactly<ArgumentException>(
+            () => new JsonRpcClient("https://user:secret@localhost:10332"));
+        StringAssert.Contains(ex.Message, "userinfo");
+    }
+
+    [TestMethod]
+    public async Task JsonRpcClient_RejectsOversizedResponseBody()
+    {
+        var huge = "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":\"" + new string('a', 512) + "\"}";
+        var stub = new StubHandler { ResponseBody = huge };
+        using var http = new HttpClient(stub);
+        using var client = new JsonRpcClient(FakeEndpoint, http, maxResponseBytes: 128);
+
+        var ex = await Assert.ThrowsExactlyAsync<JsonRpcException>(async () =>
+            await client.CallAsync("ping", new JArray()));
+        Assert.AreEqual(-32603, ex.Code);
+        StringAssert.Contains(ex.Message, "byte limit");
+    }
+
+    [TestMethod]
+    public async Task JsonRpcClient_RejectsFractionalResponseId()
+    {
+        var stub = new StubHandler
+        {
+            ResponseBody = "{\"jsonrpc\":\"2.0\",\"id\":1.5,\"result\":42}",
+        };
+        using var http = new HttpClient(stub);
+        using var client = new JsonRpcClient(FakeEndpoint, http);
+
+        var ex = await Assert.ThrowsExactlyAsync<JsonRpcException>(async () =>
+            await client.CallAsync("ping", new JArray()));
+        Assert.AreEqual(-32603, ex.Code);
         StringAssert.Contains(ex.Message, "request id");
     }
 }

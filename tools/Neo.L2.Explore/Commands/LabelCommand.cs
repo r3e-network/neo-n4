@@ -20,7 +20,7 @@ internal static class LabelCommand
         using var client = clientFactory(endpoint, chainId, null);
         var label = await client.GetSecurityLabelAsync();
 
-        Console.WriteLine($"chain {label.ChainId} @ {endpoint}");
+        Console.WriteLine($"chain {label.ChainId} @ {CommonArgs.RedactEndpoint(endpoint)}");
         Console.WriteLine($"  securityLevel  = {label.SecurityLevel}");
         Console.WriteLine($"  daMode         = {label.DAMode}");
         Console.WriteLine($"  gatewayEnabled = {label.GatewayEnabled}");

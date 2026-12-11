@@ -21,7 +21,8 @@ public sealed class Sp1StatefulBatchExecutor :
     IInitialStateRootProvider,
     ICurrentStateRootProvider,
     ICommittedProofWitnessStateSink,
-    IRevertibleCommittedProofWitnessStateSink
+    IRevertibleCommittedProofWitnessStateSink,
+    IDisposable
 {
     private static readonly TimeSpan DefaultExecutionTimeout = TimeSpan.FromMinutes(30);
     private static readonly TimeSpan MaximumExecutionTimeout = TimeSpan.FromHours(24);
@@ -36,6 +37,14 @@ public sealed class Sp1StatefulBatchExecutor :
     private Sp1NativeExecutionOutputV1? _hotPathNativeOutput;
     private UInt256? _hotPathPayloadHash;
     private UInt256? _hotPathStateWitnessHash;
+    private string? _stagedDirectory;
+    private string? _stagedExecutablePath;
+    private int _disposedInt;
+    private bool _disposed
+    {
+        get => Volatile.Read(ref _disposedInt) != 0;
+        set => Volatile.Write(ref _disposedInt, value ? 1 : 0);
+    }
 
     /// <summary>Create a fail-closed executor for one pinned native SP1 runtime binary.</summary>
     public Sp1StatefulBatchExecutor(
@@ -82,8 +91,7 @@ public sealed class Sp1StatefulBatchExecutor :
         RejectReparsePoint(_executablePath, "native SP1 execution binary");
         _scratchDirectory = Path.GetFullPath(scratchDirectory ?? Path.Combine(
             Path.GetTempPath(), "neo-n4-sp1-executor"));
-        Directory.CreateDirectory(_scratchDirectory);
-        RejectReparsePoint(_scratchDirectory, "native SP1 scratch directory");
+        CreatePrivateDirectory(_scratchDirectory, "native SP1 scratch directory");
 
         _stateSource = stateSource;
         _executableSha256 = executableSha256.ToArray();
@@ -101,7 +109,7 @@ public sealed class Sp1StatefulBatchExecutor :
         CancellationToken cancellationToken = default)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        var root = _stateSource.CaptureCurrent().StateRoot;
+        var root = _stateSource.CaptureCurrentRoot();
         return ValueTask.FromResult(new UInt256(root.GetSpan()));
     }
 
@@ -121,12 +129,14 @@ public sealed class Sp1StatefulBatchExecutor :
         SealedBatch batch,
         CancellationToken cancellationToken = default)
     {
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposedInt) != 0, this);
         ArgumentNullException.ThrowIfNull(batch);
         await _executionGate.WaitAsync(cancellationToken).ConfigureAwait(false);
         var invocationDirectory = Path.Combine(
             _scratchDirectory, Guid.NewGuid().ToString("N"));
         try
         {
+            ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposedInt) != 0, this);
             var snapshot = _stateSource.Capture(batch.PreStateRoot);
             var payload = batch.ToExecutionPayload();
             var payloadBytes = ExecutionPayloadSerializer.Encode(payload);
@@ -166,6 +176,7 @@ public sealed class Sp1StatefulBatchExecutor :
         ProofWitnessArtifactV1 artifact,
         CancellationToken cancellationToken = default)
     {
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposedInt) != 0, this);
         ArgumentNullException.ThrowIfNull(durableStore);
         ArgumentNullException.ThrowIfNull(artifact);
         await _executionGate.WaitAsync(cancellationToken).ConfigureAwait(false);
@@ -173,6 +184,7 @@ public sealed class Sp1StatefulBatchExecutor :
             _scratchDirectory, Guid.NewGuid().ToString("N"));
         try
         {
+            ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposedInt) != 0, this);
             var durableArtifact = await durableStore.GetAsync(
                 artifact.ChainId, artifact.BatchNumber, cancellationToken)
                 .ConfigureAwait(false);
@@ -182,6 +194,7 @@ public sealed class Sp1StatefulBatchExecutor :
                     ProofWitnessArtifactSerializer.Encode(artifact)))
                 throw new InvalidOperationException(
                     "SP1 state transition requires the exact durable proof artifact");
+            if (_stateSource.CaptureCurrentRoot().Equals(artifact.ExecutionResult.PostStateRoot)) return;
             var current = _stateSource.CaptureCurrent();
             if (current.StateRoot.Equals(artifact.ExecutionResult.PostStateRoot)) return;
             if (!current.StateRoot.Equals(artifact.ExecutionPayload.PreStateRoot))
@@ -248,11 +261,13 @@ public sealed class Sp1StatefulBatchExecutor :
         SettlementRollbackCheckpoint checkpoint,
         CancellationToken cancellationToken = default)
     {
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposedInt) != 0, this);
         ArgumentNullException.ThrowIfNull(durableStore);
         ArgumentNullException.ThrowIfNull(checkpoint);
         await _executionGate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
+            ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposedInt) != 0, this);
             var artifact = await durableStore.GetQuarantinedArtifactAsync(
                 checkpoint.RevertedArtifactContentHash, cancellationToken).ConfigureAwait(false)
                 ?? throw new InvalidOperationException(
@@ -333,18 +348,27 @@ public sealed class Sp1StatefulBatchExecutor :
         ReadOnlyMemory<byte> stateWitness,
         CancellationToken cancellationToken)
     {
-        Directory.CreateDirectory(invocationDirectory);
-        RejectReparsePoint(invocationDirectory, "native SP1 invocation directory");
-        var invocationExecutable = Path.Combine(
-            invocationDirectory,
-            OperatingSystem.IsWindows()
-                ? "neo-zkvm-executor.exe"
-                : "neo-zkvm-executor");
-        await CopyPinnedExecutableAsync(
-            _executablePath,
-            invocationExecutable,
-            _executableSha256,
-            cancellationToken).ConfigureAwait(false);
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        CreatePrivateDirectory(invocationDirectory, "native SP1 invocation directory");
+        if (_stagedExecutablePath is null || !File.Exists(_stagedExecutablePath))
+        {
+            if (_stagedDirectory is not null) TryDeleteDirectory(_stagedDirectory);
+            _stagedDirectory = Path.Combine(
+                Path.GetTempPath(), "neo-n4-sp1-staged-" + Guid.NewGuid().ToString("N"));
+            CreatePrivateDirectory(_stagedDirectory, "native SP1 staged directory");
+            var stagedExecutable = Path.Combine(
+                _stagedDirectory,
+                OperatingSystem.IsWindows()
+                    ? "neo-zkvm-executor.exe"
+                    : "neo-zkvm-executor");
+            await CopyPinnedExecutableAsync(
+                _executablePath,
+                stagedExecutable,
+                _executableSha256,
+                cancellationToken).ConfigureAwait(false);
+            _stagedExecutablePath = stagedExecutable;
+        }
+        var invocationExecutable = _stagedExecutablePath;
         var payloadPath = Path.Combine(invocationDirectory, "payload.bin");
         var stateWitnessPath = Path.Combine(invocationDirectory, "pre-state.bin");
         var outputPath = Path.Combine(invocationDirectory, "result.bin");
@@ -380,10 +404,9 @@ public sealed class Sp1StatefulBatchExecutor :
             FileAccess.Write,
             FileShare.None,
             bufferSize: 4096,
-            FileOptions.Asynchronous | FileOptions.WriteThrough);
+            FileOptions.Asynchronous);
         await stream.WriteAsync(bytes, cancellationToken).ConfigureAwait(false);
         await stream.FlushAsync(cancellationToken).ConfigureAwait(false);
-        stream.Flush(flushToDisk: true);
     }
 
     private static async ValueTask CopyPinnedExecutableAsync(
@@ -400,29 +423,39 @@ public sealed class Sp1StatefulBatchExecutor :
             FileShare.Read,
             bufferSize: 64 * 1024,
             FileOptions.Asynchronous | FileOptions.SequentialScan);
-        await using var destination = new FileStream(
-            destinationPath,
-            FileMode.CreateNew,
-            FileAccess.Write,
-            FileShare.None,
-            bufferSize: 64 * 1024,
-            FileOptions.Asynchronous | FileOptions.WriteThrough);
-        using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
-        var buffer = new byte[64 * 1024];
-        while (true)
+        try
         {
-            var read = await source.ReadAsync(buffer, cancellationToken).ConfigureAwait(false);
-            if (read == 0) break;
-            hash.AppendData(buffer, 0, read);
-            await destination.WriteAsync(
-                buffer.AsMemory(0, read), cancellationToken).ConfigureAwait(false);
+            await using var destination = new FileStream(
+                destinationPath,
+                FileMode.CreateNew,
+                FileAccess.Write,
+                FileShare.None,
+                bufferSize: 64 * 1024,
+                FileOptions.Asynchronous);
+            using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+            var buffer = new byte[64 * 1024];
+            while (true)
+            {
+                var read = await source.ReadAsync(buffer, cancellationToken).ConfigureAwait(false);
+                if (read == 0) break;
+                hash.AppendData(buffer, 0, read);
+                await destination.WriteAsync(
+                    buffer.AsMemory(0, read), cancellationToken).ConfigureAwait(false);
+            }
+            var actualSha256 = hash.GetHashAndReset();
+            if (!actualSha256.AsSpan().SequenceEqual(expectedSha256.Span))
+                throw new InvalidDataException(
+                    "Native SP1 execution binary SHA-256 differs from the pinned operator digest");
+            await destination.FlushAsync(cancellationToken).ConfigureAwait(false);
+            destination.Flush(flushToDisk: true);
         }
-        var actualSha256 = hash.GetHashAndReset();
-        if (!actualSha256.AsSpan().SequenceEqual(expectedSha256.Span))
-            throw new InvalidDataException(
-                "Native SP1 execution binary SHA-256 differs from the pinned operator digest");
-        await destination.FlushAsync(cancellationToken).ConfigureAwait(false);
-        destination.Flush(flushToDisk: true);
+        catch
+        {
+            try { File.Delete(destinationPath); }
+            catch (IOException) { }
+            catch (UnauthorizedAccessException) { }
+            throw;
+        }
         if (!OperatingSystem.IsWindows())
             File.SetUnixFileMode(
                 destinationPath,
@@ -437,15 +470,31 @@ public sealed class Sp1StatefulBatchExecutor :
         if (!File.Exists(path))
             throw new InvalidDataException("Native SP1 executor did not produce result.bin");
         RejectReparsePoint(path, "native SP1 execution result");
-        var length = new FileInfo(path).Length;
-        if (length < 0 || length > maximumLength)
+        await using var stream = new FileStream(
+            path,
+            FileMode.Open,
+            FileAccess.Read,
+            FileShare.Read,
+            bufferSize: 64 * 1024,
+            FileOptions.Asynchronous | FileOptions.SequentialScan);
+        if (stream.CanSeek && stream.Length > maximumLength)
             throw new InvalidDataException(
                 $"Native SP1 execution result exceeds {maximumLength} bytes");
-        var bytes = await File.ReadAllBytesAsync(path, cancellationToken).ConfigureAwait(false);
-        if (bytes.LongLength != length || bytes.Length > maximumLength)
-            throw new InvalidDataException(
-                "Native SP1 execution result changed while being read");
-        return bytes;
+        using var ms = new MemoryStream();
+        var buffer = new byte[Math.Min(64 * 1024, maximumLength + 1)];
+        while (true)
+        {
+            var remaining = ((long)maximumLength - ms.Length) + 1L;
+            var toRead = (int)Math.Min(buffer.Length, remaining);
+            var read = await stream.ReadAsync(buffer.AsMemory(0, toRead), cancellationToken)
+                .ConfigureAwait(false);
+            if (read == 0) break;
+            if (ms.Length + read > maximumLength)
+                throw new InvalidDataException(
+                    $"Native SP1 execution result exceeds {maximumLength} bytes");
+            ms.Write(buffer, 0, read);
+        }
+        return ms.ToArray();
     }
 
     private static string NormalizeDiagnostic(string diagnostic)
@@ -460,12 +509,54 @@ public sealed class Sp1StatefulBatchExecutor :
             throw new InvalidDataException($"{description} must not be a symbolic link");
     }
 
+    private static void CreatePrivateDirectory(string path, string description)
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            Directory.CreateDirectory(path);
+            RejectReparsePoint(path, description);
+            return;
+        }
+        const UnixFileMode expected = UnixFileMode.UserRead
+            | UnixFileMode.UserWrite
+            | UnixFileMode.UserExecute;
+        Directory.CreateDirectory(path, expected);
+        RejectReparsePoint(path, description);
+        File.SetUnixFileMode(path, expected);
+        if ((File.GetUnixFileMode(path) & (UnixFileMode.GroupRead | UnixFileMode.GroupWrite | UnixFileMode.GroupExecute
+            | UnixFileMode.OtherRead | UnixFileMode.OtherWrite | UnixFileMode.OtherExecute)) != 0)
+            throw new InvalidDataException($"{description} permissions must not allow group or world access");
+    }
+
     private static void TryDeleteDirectory(string path)
     {
         if (!Directory.Exists(path)) return;
         try { Directory.Delete(path, recursive: true); }
         catch (IOException) { }
         catch (UnauthorizedAccessException) { }
+    }
+
+    /// <inheritdoc />
+    public void Dispose()
+    {
+        if (Interlocked.Exchange(ref _disposedInt, 1) != 0) return;
+        var acquired = false;
+        try
+        {
+            _executionGate.Wait();
+            acquired = true;
+            if (_stagedDirectory is not null)
+            {
+                TryDeleteDirectory(_stagedDirectory);
+                _stagedDirectory = null;
+                _stagedExecutablePath = null;
+            }
+        }
+        finally
+        {
+            if (acquired) _executionGate.Release();
+            _executionGate.Dispose();
+        }
     }
 }
 
@@ -516,20 +607,29 @@ internal sealed class SystemSp1NativeExecutionProcess : ISp1NativeExecutionProce
         using var process = new Process { StartInfo = startInfo };
         if (!process.Start())
             throw new InvalidOperationException("Failed to start native SP1 executor");
+        using var overflowCts = new CancellationTokenSource();
         var standardOutput = ReadBoundedAsync(
-            process.StandardOutput.BaseStream, MaximumDiagnosticBytes);
+            process.StandardOutput.BaseStream, MaximumDiagnosticBytes, overflowCts);
         var standardError = ReadBoundedAsync(
-            process.StandardError.BaseStream, MaximumDiagnosticBytes);
+            process.StandardError.BaseStream, MaximumDiagnosticBytes, overflowCts);
         var processExit = process.WaitForExitAsync();
         using var timeout = new CancellationTokenSource(request.Timeout);
         using var linked = CancellationTokenSource.CreateLinkedTokenSource(
-            cancellationToken, timeout.Token);
+            cancellationToken, timeout.Token, overflowCts.Token);
         try
         {
             await Task.WhenAll(processExit, standardOutput, standardError)
                 .WaitAsync(linked.Token).ConfigureAwait(false);
         }
-        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+        catch (OperationCanceledException) when (overflowCts.IsCancellationRequested)
+        {
+            Kill(process);
+            if (standardOutput.IsFaulted) await standardOutput.ConfigureAwait(false);
+            if (standardError.IsFaulted) await standardError.ConfigureAwait(false);
+            throw new InvalidDataException(
+                $"Native SP1 diagnostic output exceeds {MaximumDiagnosticBytes} bytes");
+        }
+        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested && timeout.IsCancellationRequested)
         {
             Kill(process);
             throw new TimeoutException(
@@ -547,7 +647,10 @@ internal sealed class SystemSp1NativeExecutionProcess : ISp1NativeExecutionProce
             Encoding.UTF8.GetString(await standardError.ConfigureAwait(false)));
     }
 
-    private static async Task<byte[]> ReadBoundedAsync(Stream stream, int maximumLength)
+    private static async Task<byte[]> ReadBoundedAsync(
+        Stream stream,
+        int maximumLength,
+        CancellationTokenSource overflowCts)
     {
         using var output = new MemoryStream();
         var buffer = new byte[4096];
@@ -556,8 +659,11 @@ internal sealed class SystemSp1NativeExecutionProcess : ISp1NativeExecutionProce
             var read = await stream.ReadAsync(buffer).ConfigureAwait(false);
             if (read == 0) return output.ToArray();
             if (output.Length + read > maximumLength)
+            {
+                try { overflowCts.Cancel(); } catch (ObjectDisposedException) { }
                 throw new InvalidDataException(
                     $"Native SP1 diagnostic output exceeds {maximumLength} bytes");
+            }
             output.Write(buffer, 0, read);
         }
     }

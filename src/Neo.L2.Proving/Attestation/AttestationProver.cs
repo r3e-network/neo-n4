@@ -33,10 +33,10 @@ public sealed class AttestationProver : IL2Prover
         if (request.Kind != ProofType.Multisig)
             throw new ArgumentException($"AttestationProver expects ProofType.Multisig, got {request.Kind}", nameof(request));
 
-        var canonicalBytes = BatchSerializer.EncodePublicInputs(request.PublicInputs);
         var publicInputHash = StateRootCalculator.HashPublicInputs(request.PublicInputs);
+        var message = AttestationMessage.Build(publicInputHash);
 
-        var signatures = await _signers.SignAsync(canonicalBytes, cancellationToken).ConfigureAwait(false)
+        var signatures = await _signers.SignAsync(message, cancellationToken).ConfigureAwait(false)
             ?? throw new InvalidOperationException("ISignerSet.SignAsync returned null");
         var payload = new MultisigProofPayload { Signatures = signatures };
 

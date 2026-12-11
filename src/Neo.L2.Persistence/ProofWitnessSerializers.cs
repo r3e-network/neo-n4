@@ -117,7 +117,11 @@ internal static class SettlementRecoveryCheckpointSerializer
             ? Array.Empty<byte>()
             : Encoding.UTF8.GetBytes(checkpoint.LastError);
         if (errorBytes.Length > MaxErrorBytes)
-            errorBytes = errorBytes.AsSpan(0, MaxErrorBytes).ToArray();
+        {
+            var len = MaxErrorBytes;
+            while (len > 0 && (errorBytes[len] & 0xC0) == 0x80) len--;
+            errorBytes = errorBytes.AsSpan(0, len).ToArray();
+        }
         var encodedSize = checked(FixedSize + errorBytes.Length);
         var writer = new ManifestWireWriter(encodedSize);
         writer.WriteBytes(Magic);
@@ -154,15 +158,27 @@ internal static class SettlementRecoveryCheckpointSerializer
         if (reserved[0] != 0 || reserved[1] != 0)
             throw new InvalidDataException(
                 "Settlement recovery reserved bytes must be zero");
+        var chainId = reader.ReadUInt32("chain id");
+        var batchNumber = reader.ReadUInt64("batch number");
+        var artifactContentHash = reader.ReadUInt256("artifact hash");
+        var rawRetryCount = reader.ReadUInt32("retry count");
+        if (rawRetryCount > int.MaxValue)
+            throw new InvalidDataException($"Settlement recovery retry count {rawRetryCount} out of range");
+        var rawFirstFailure = reader.ReadUInt64("first failure");
+        if (rawFirstFailure > long.MaxValue)
+            throw new InvalidDataException("Settlement recovery first failure timestamp out of range");
+        var rawLastFailure = reader.ReadUInt64("last failure");
+        if (rawLastFailure > long.MaxValue)
+            throw new InvalidDataException("Settlement recovery last failure timestamp out of range");
         var checkpoint = new SettlementRecoveryCheckpoint
         {
-            ChainId = reader.ReadUInt32("chain id"),
-            BatchNumber = reader.ReadUInt64("batch number"),
-            ArtifactContentHash = reader.ReadUInt256("artifact hash"),
+            ChainId = chainId,
+            BatchNumber = batchNumber,
+            ArtifactContentHash = artifactContentHash,
             State = (SettlementRecoveryState)stateByte,
-            RetryCount = checked((int)reader.ReadUInt32("retry count")),
-            FirstFailureAtUnixMilliseconds = checked((long)reader.ReadUInt64("first failure")),
-            LastFailureAtUnixMilliseconds = checked((long)reader.ReadUInt64("last failure")),
+            RetryCount = (int)rawRetryCount,
+            FirstFailureAtUnixMilliseconds = (long)rawFirstFailure,
+            LastFailureAtUnixMilliseconds = (long)rawLastFailure,
             LastError = DecodeError(reader.ReadLengthPrefixedBytes(MaxErrorBytes, "last error")),
         };
         reader.EnsureEnd();

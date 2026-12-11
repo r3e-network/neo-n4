@@ -12,7 +12,7 @@ namespace Neo.L2.Telemetry;
 /// </remarks>
 public static class Log
 {
-    private static ILogProvider _provider = ConsoleLogProvider.Instance;
+    private static volatile ILogProvider _provider = ConsoleLogProvider.Instance;
 
     /// <summary>Replace the log provider at startup.</summary>
     public static void WithProvider(ILogProvider provider)
@@ -85,13 +85,19 @@ public sealed class ConsoleLogProvider : ILogProvider
             _ => "???",
         };
         var args = FormatArgs(arg1, arg2);
+        var safeMsg = SanitizeLine(message);
         var line = args.Length == 0
-            ? $"{ts} [{levelStr}] {message}"
-            : $"{ts} [{levelStr}] {message} {args}";
+            ? $"{ts} [{levelStr}] {safeMsg}"
+            : $"{ts} [{levelStr}] {safeMsg} {args}";
         if (ex is not null)
-            line += $" exception={ex.GetType().Name}: {ex.Message}";
+            line += $" exception={ex.GetType().Name}: {SanitizeLine(ex.Message)}";
         Console.Error.WriteLine(line);
     }
+
+    private static string SanitizeLine(string? text)
+        => string.IsNullOrEmpty(text)
+            ? string.Empty
+            : text.Replace("\r", "\\r", StringComparison.Ordinal).Replace("\n", "\\n", StringComparison.Ordinal);
 
     private static string FormatArgs(
         (string Key, object? Value)? arg1, (string Key, object? Value)? arg2)
@@ -99,9 +105,9 @@ public sealed class ConsoleLogProvider : ILogProvider
         if (arg1 is null && arg2 is null) return "";
         var parts = new System.Text.StringBuilder();
         if (arg1 is var a1 && a1.HasValue)
-            parts.Append($"{a1.Value.Key}={a1.Value.Value}");
+            parts.Append($"{SanitizeLine(a1.Value.Key)}={SanitizeLine(a1.Value.Value?.ToString())}");
         if (arg2 is var a2 && a2.HasValue)
-            parts.Append($" {a2.Value.Key}={a2.Value.Value}");
+            parts.Append($" {SanitizeLine(a2.Value.Key)}={SanitizeLine(a2.Value.Value?.ToString())}");
         return parts.ToString();
     }
 }

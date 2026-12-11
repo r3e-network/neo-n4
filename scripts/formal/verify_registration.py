@@ -17,7 +17,7 @@ import z3
 
 ROOT = Path(__file__).resolve().parents[2]
 CONTRACT = ROOT / "contracts/NeoHub.RollupHub/RollupHubContract.cs"
-REVIEWED_SOURCE_SHA256 = "7affa989e4663bc23c00366b4d1a66519e00981e463fd9a02a4b0b95f3561183"
+REVIEWED_SOURCE_SHA256 = "1b2d2f6babebc94d41b5fb2badeb253e1770a248bb1b6aae334f42d7c6d81859"
 
 
 def source_digest(path):

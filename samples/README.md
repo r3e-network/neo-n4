@@ -39,7 +39,7 @@ sequencer-signed optimistic payload for `Optimistic`, and `MockRiscVProver`
 for `Zk` (a preview stand-in; production Zk proofs are produced out-of-process
 by `bridge/neo-zkvm-host`). What the devnet still does not do is prove that a
 route exists on L1: `neo-stack validate <config>` checks the declared
-`proofType` against `SettlementManager.IsProofTypeCompatible` and against the
+`proofType` against `RollupHub.IsProofTypeCompatible` (and `ProofRouting`) and against the
 routes the production bundle freezes.
 
 Each sample includes the `template`, `chainMode`, `vm`, and the §16.2 label
@@ -77,7 +77,7 @@ other Elastic Network L2s without waiting on L1.
 or enterprise networks where the L1 anchor isn't a trust anchor — it's just
 a discovery + asset-bridge endpoint. Settlement is a committee attestation
 rather than a validity proof. `proofType=None` is not available at any layer:
-`SettlementManager.IsProofTypeCompatible` has no None row, `VerifierRegistry`
+`RollupHub.IsProofTypeCompatible` has no None row, `RollupHub` / `ZkVerifier`
 refuses to register a route for byte 0, and the batcher cannot build a None
 proof artifact. Caveat: the shipped production bundle registers only the Zk
 route before locking `VerifierRegistry`, so a sidechain that must settle

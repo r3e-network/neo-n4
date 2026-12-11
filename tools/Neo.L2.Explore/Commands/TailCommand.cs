@@ -24,7 +24,9 @@ internal static class TailCommand
         if (parsed is null) return 1;
         var (endpoint, chainId) = parsed.Value;
 
-        var requested = CommonArgs.ParsePositionalUlong(args, "tail count") ?? 5UL;
+        var requestedResult = CommonArgs.ParsePositionalUlongResult(args, "tail count");
+        if (requestedResult.Kind == PositionalUlongKind.Invalid) return 1;
+        var requested = requestedResult.Kind == PositionalUlongKind.Present ? requestedResult.Value : 5UL;
         if (requested == 0)
         {
             Console.Error.WriteLine("❌ tail count must be at least 1");
@@ -44,7 +46,7 @@ internal static class TailCommand
             return 2;
         }
 
-        Console.WriteLine($"chain {chainId} @ {endpoint} — last {requested} batches");
+        Console.WriteLine($"chain {chainId} @ {CommonArgs.RedactEndpoint(endpoint)} — last {requested} batches");
         ulong remaining = requested;
         ulong cursor = head.Value;
         while (remaining > 0)

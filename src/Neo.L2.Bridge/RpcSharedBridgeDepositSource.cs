@@ -1,4 +1,5 @@
-using System.Collections.Concurrent;
+using System;
+using System.Collections.Generic;
 using Neo.L2.Persistence;
 using Neo.L2.Settlement.Rpc;
 
@@ -8,22 +9,17 @@ namespace Neo.L2.Bridge;
 /// Production <see cref="ISharedBridgeDepositSource"/>: durable event discovery plus
 /// <c>GetDeposit</c> materialization into canonical L1→L2 deposit messages.
 /// </summary>
-/// <remarks>
-/// Wire into <c>L2BatchPlugin</c> via <c>WireL1MessageInbox</c> / <c>WithDepositSource</c> so
-/// SharedBridge deposits enter the batcher L1 inbox with reserve → durable-seal confirm
-/// lifecycle. Production composition calls <see cref="ScanAsync"/> at seal time
-/// (<c>L1MessageDrain.FromDeposits</c>) so newly finalized deposits are discovered without a
-/// separate poll loop; operators may still call <see cref="ScanAsync"/> proactively.
-/// </remarks>
 public sealed class RpcSharedBridgeDepositSource : ISharedBridgeDepositSource, IDisposable
 {
+    private const int MaxConsumedCache = 100_000;
     private readonly JsonRpcClient _rpc;
     private readonly UInt160 _sharedBridgeHash;
     private readonly UInt160 _l2BridgeHash;
     private readonly RpcSharedBridgeDepositScanner _scanner;
-    private readonly ConcurrentDictionary<ulong, CrossChainMessage> _ready = new();
-    private readonly ConcurrentDictionary<ulong, CrossChainMessage> _reserved = new();
-    private readonly ConcurrentDictionary<ulong, byte> _consumed = new();
+    private readonly SortedDictionary<ulong, CrossChainMessage> _ready = new();
+    private readonly Dictionary<ulong, CrossChainMessage> _reserved = new();
+    private readonly HashSet<ulong> _consumed = new();
+    private readonly Queue<ulong> _consumedOrder = new();
     private readonly Lock _gate = new();
     private readonly IL2KeyValueStore _store;
     private readonly bool _ownsRpc;
@@ -112,17 +108,25 @@ public sealed class RpcSharedBridgeDepositSource : ISharedBridgeDepositSource, I
             root, NeoHubDeployReport.RelativeSharedBridgeDepositEventStoreDir);
         System.IO.Directory.CreateDirectory(absolute);
         var store = new RocksDbKeyValueStore(absolute);
-        return new RpcSharedBridgeDepositSource(
-            rpc,
-            sharedBridgeHash,
-            chainId,
-            l2BridgeHash,
-            store,
-            startHeight,
-            finalityDepth,
-            maximumBlocksPerScan,
-            ownsRpc,
-            ownsStore: true);
+        try
+        {
+            return new RpcSharedBridgeDepositSource(
+                rpc,
+                sharedBridgeHash,
+                chainId,
+                l2BridgeHash,
+                store,
+                startHeight,
+                finalityDepth,
+                maximumBlocksPerScan,
+                ownsRpc,
+                ownsStore: true);
+        }
+        catch
+        {
+            store.Dispose();
+            throw;
+        }
     }
 
     /// <inheritdoc />
@@ -137,7 +141,7 @@ public sealed class RpcSharedBridgeDepositSource : ISharedBridgeDepositSource, I
         get
         {
             ThrowIfDisposed();
-            return _ready.Count;
+            lock (_gate) return _ready.Count;
         }
     }
 
@@ -150,7 +154,7 @@ public sealed class RpcSharedBridgeDepositSource : ISharedBridgeDepositSource, I
         get
         {
             ThrowIfDisposed();
-            return _reserved.Count;
+            lock (_gate) return _reserved.Count;
         }
     }
 
@@ -162,7 +166,7 @@ public sealed class RpcSharedBridgeDepositSource : ISharedBridgeDepositSource, I
         get
         {
             ThrowIfDisposed();
-            return _consumed.Count;
+            lock (_gate) return _consumed.Count;
         }
     }
 
@@ -173,12 +177,15 @@ public sealed class RpcSharedBridgeDepositSource : ISharedBridgeDepositSource, I
         var discovered = new List<ulong>();
         var scanned = await _scanner.ScanAsync(discovered.Add, cancellationToken).ConfigureAwait(false);
 
-        foreach (var nonce in _scanner.LoadTrackedNonces())
+        lock (_gate)
         {
-            if (!_ready.ContainsKey(nonce)
-                && !_reserved.ContainsKey(nonce)
-                && !_consumed.ContainsKey(nonce))
-                discovered.Add(nonce);
+            foreach (var nonce in _scanner.LoadTrackedNonces())
+            {
+                if (!_ready.ContainsKey(nonce)
+                    && !_reserved.ContainsKey(nonce)
+                    && !_consumed.Contains(nonce))
+                    discovered.Add(nonce);
+            }
         }
 
         foreach (var nonce in discovered.Distinct().OrderBy(n => n))
@@ -197,11 +204,16 @@ public sealed class RpcSharedBridgeDepositSource : ISharedBridgeDepositSource, I
 
         lock (_gate)
         {
-            return _ready
-                .OrderBy(pair => pair.Key)
-                .Take(maxMessages)
-                .Select(pair => pair.Value)
-                .ToArray();
+            if (_ready.Count == 0) return Array.Empty<CrossChainMessage>();
+            var count = Math.Min(maxMessages, _ready.Count);
+            var result = new CrossChainMessage[count];
+            var i = 0;
+            foreach (var pair in _ready)
+            {
+                if (i == count) break;
+                result[i++] = pair.Value;
+            }
+            return result;
         }
     }
 
@@ -216,20 +228,23 @@ public sealed class RpcSharedBridgeDepositSource : ISharedBridgeDepositSource, I
 
         lock (_gate)
         {
-            var selected = _ready
-                .OrderBy(pair => pair.Key)
-                .Take(maxMessages)
-                .ToArray();
-            var result = new CrossChainMessage[selected.Length];
-            for (var i = 0; i < selected.Length; i++)
+            if (_ready.Count == 0) return Array.Empty<CrossChainMessage>();
+            var count = Math.Min(maxMessages, _ready.Count);
+            var result = new CrossChainMessage[count];
+            var nonces = new ulong[count];
+            var i = 0;
+            foreach (var pair in _ready)
             {
-                var nonce = selected[i].Key;
-                var message = selected[i].Value;
-                if (!_ready.TryRemove(nonce, out _))
-                    throw new InvalidOperationException(
-                        $"deposit nonce {nonce} disappeared during drain");
-                _reserved[nonce] = message;
-                result[i] = message;
+                if (i == count) break;
+                nonces[i] = pair.Key;
+                result[i] = pair.Value;
+                i++;
+            }
+            for (var j = 0; j < count; j++)
+            {
+                var nonce = nonces[j];
+                _ready.Remove(nonce);
+                _reserved[nonce] = result[j];
             }
             return result;
         }
@@ -239,13 +254,18 @@ public sealed class RpcSharedBridgeDepositSource : ISharedBridgeDepositSource, I
     public void ConfirmConsumed(ulong nonce)
     {
         ThrowIfDisposed();
+        _scanner.ForgetNonce(nonce);
         lock (_gate)
         {
-            _ready.TryRemove(nonce, out _);
-            _reserved.TryRemove(nonce, out _);
-            _consumed[nonce] = 1;
+            _ready.Remove(nonce);
+            _reserved.Remove(nonce);
+            if (_consumed.Add(nonce))
+            {
+                _consumedOrder.Enqueue(nonce);
+                while (_consumed.Count > MaxConsumedCache && _consumedOrder.TryDequeue(out var evicted))
+                    _consumed.Remove(evicted);
+            }
         }
-        _scanner.ForgetNonce(nonce);
     }
 
     /// <inheritdoc />
@@ -257,9 +277,9 @@ public sealed class RpcSharedBridgeDepositSource : ISharedBridgeDepositSource, I
         {
             foreach (var nonce in nonces)
             {
-                if (_consumed.ContainsKey(nonce))
+                if (_consumed.Contains(nonce))
                     continue;
-                if (_reserved.TryRemove(nonce, out var message))
+                if (_reserved.Remove(nonce, out var message))
                     _ready[nonce] = message;
             }
         }
@@ -276,10 +296,13 @@ public sealed class RpcSharedBridgeDepositSource : ISharedBridgeDepositSource, I
 
     private async ValueTask MaterializeAsync(ulong nonce, CancellationToken cancellationToken)
     {
-        if (_consumed.ContainsKey(nonce)
-            || _ready.ContainsKey(nonce)
-            || _reserved.ContainsKey(nonce))
-            return;
+        lock (_gate)
+        {
+            if (_consumed.Contains(nonce)
+                || _ready.ContainsKey(nonce)
+                || _reserved.ContainsKey(nonce))
+                return;
+        }
 
         var raw = await RpcContractReader.InvokeReadAsync(
             _rpc,
@@ -300,7 +323,7 @@ public sealed class RpcSharedBridgeDepositSource : ISharedBridgeDepositSource, I
         var message = record.ToCrossChainMessage(ChainId, _l2BridgeHash);
         lock (_gate)
         {
-            if (_consumed.ContainsKey(nonce) || _reserved.ContainsKey(nonce))
+            if (_consumed.Contains(nonce) || _reserved.ContainsKey(nonce))
                 return;
             _ready[nonce] = message;
         }

@@ -145,13 +145,8 @@ public class UT_NewL2Command
     }
 
     [TestMethod]
-    public void InvalidName_RejectedByScaffoldStep_AfterEarlierStepsRan()
+    public void InvalidName_RejectedUpFront_BeforeWritingArtifacts()
     {
-        // create-chain + init-l2 don't validate the name (it's scaffold-executor's
-        // concern). So an invalid name reaches scaffold-executor mid-flow; the
-        // composite must propagate scaffold-executor's exit code (1) and surface the
-        // failed-step diagnostic. The earlier-step artifacts ARE on disk by then —
-        // operators can inspect what was written before the failure.
         var rc = NewL2Command.Run(new[]
         {
             "--name", "1Bad",  // digit-first → invalid identifier
@@ -159,12 +154,10 @@ public class UT_NewL2Command
             "--output", _tempDir,
         });
         Assert.AreEqual(1, rc);
-        // create-chain ran successfully before the abort.
-        Assert.IsTrue(File.Exists(Path.Combine(_tempDir, "chain.config.json")),
-            "create-chain ran (and produced its artifact) before scaffold-executor rejected the name");
-        // scaffold-executor never created its dir.
+        Assert.IsFalse(File.Exists(Path.Combine(_tempDir, "chain.config.json")),
+            "invalid-name check must abort before writing partial artifacts");
         Assert.IsFalse(Directory.Exists(Path.Combine(_tempDir, "1BadExecutor")),
-            "invalid-name scaffold step must not create the executor dir");
+            "invalid-name must not create the executor dir");
     }
 
     [TestMethod]

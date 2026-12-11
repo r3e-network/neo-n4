@@ -123,18 +123,17 @@ public sealed class L2DataCacheAdapter : DataCache
         IEnumerable<(byte[] Key, byte[] Value)> filtered;
         if (direction == SeekDirection.Forward)
         {
-            filtered = _store.EnumeratePrefix(ReadOnlySpan<byte>.Empty)
-                .Where(kv => LexicographicByteArrayComparer.Instance.Compare(kv.Key, keyOrPrefix) >= 0);
+            filtered = _store.EnumerateRange(keyOrPrefix, ReadOnlySpan<byte>.Empty);
         }
         else
         {
-            filtered = _store.EnumeratePrefix(ReadOnlySpan<byte>.Empty)
-                .Where(kv => LexicographicByteArrayComparer.Instance.Compare(kv.Key, keyOrPrefix) <= 0)
-                .Reverse();
+            filtered = _store.EnumerateReverse(keyOrPrefix);
         }
 
         foreach (var (k, v) in filtered)
         {
+            if (k.Length < sizeof(int))
+                continue;
             // Construct StorageKey via the implicit byte[] cast — Neo's
             // StorageKey internal ctor that parses [4B Id LE][KeyBytes] is
             // exposed only as an implicit conversion. StorageItem has a

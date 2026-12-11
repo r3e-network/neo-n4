@@ -53,6 +53,11 @@ public static class Program
             Console.Error.WriteLine($"❌ RPC failed: {ex.Message}");
             return 3;
         }
+        catch (Exception ex)
+        {
+            Console.Error.WriteLine($"❌ {ex.Message}");
+            return 1;
+        }
     }
 
     /// <summary>Default <see cref="L2RpcClient"/> factory; tests substitute their own.</summary>

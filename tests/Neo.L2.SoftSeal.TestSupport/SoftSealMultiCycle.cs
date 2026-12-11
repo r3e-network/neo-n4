@@ -330,7 +330,7 @@ public static class SoftSealMultiCycle
     {
         Assert.IsTrue(n >= 2);
         var softL2Asset = UInt160.Parse("0x" + new string('2', 40));
-        var softL1Asset = UInt160.Parse("0x" + new string('3', 40));
+        var softL1Asset = UInt160.Parse("0x" + new string('1', 40));
         var softSender = Account((byte)(0xB0 + (n & 0x0F)));
         var wdLeaf = host.StageWithdrawal(new WithdrawalRequest
         {

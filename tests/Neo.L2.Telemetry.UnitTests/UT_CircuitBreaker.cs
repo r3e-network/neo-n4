@@ -101,6 +101,35 @@ public class UT_CircuitBreaker
         Assert.IsTrue(cb.TryEnter());
     }
 
+    [TestMethod]
+    public void HalfOpen_CancelProbe_AllowsSubsequentProbe()
+    {
+        var clock = new ManualTimeProvider(DateTimeOffset.UtcNow);
+        var cb = new CircuitBreaker(
+            "test",
+            failureThreshold: 1,
+            openTimeout: TimeSpan.FromSeconds(10),
+            timeProvider: clock);
+
+        cb.RecordFailure();
+        clock.Advance(TimeSpan.FromSeconds(11));
+        Assert.IsTrue(cb.TryEnter());
+        Assert.IsFalse(cb.TryEnter(), "probe already in flight");
+
+        cb.CancelProbe();
+        Assert.AreEqual(CircuitState.HalfOpen, cb.State);
+        Assert.IsTrue(cb.TryEnter(), "cancelled probe must release half-open slot");
+    }
+
+    [TestMethod]
+    public void Constructor_RejectsNonPositiveOpenTimeout()
+    {
+        Assert.ThrowsExactly<ArgumentOutOfRangeException>(
+            () => new CircuitBreaker("test", openTimeout: TimeSpan.Zero));
+        Assert.ThrowsExactly<ArgumentOutOfRangeException>(
+            () => new CircuitBreaker("test", openTimeout: TimeSpan.FromSeconds(-1)));
+    }
+
     private sealed class ManualTimeProvider(DateTimeOffset start) : TimeProvider
     {
         private DateTimeOffset _utcNow = start;

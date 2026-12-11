@@ -29,7 +29,7 @@ namespace Sample.WithdrawalDemo;
 [ContractDescription("Sample dApp: initiate an L2→L1 withdrawal via L2BridgeContract.")]
 [ContractVersion("0.1.0")]
 [ContractSourceCode("https://github.com/r3e-network/neo-n4/tree/master/samples/contracts/Sample.WithdrawalDemo")]
-[ContractPermission(Permission.Any, Method.Any)]
+[ContractPermission(Permission.Any, "initiateWithdrawal")]
 public class WithdrawalDemo : SmartContract
 {
     private const byte KeyL2BridgeContract = 0x01;
@@ -82,6 +82,11 @@ public class WithdrawalDemo : SmartContract
     /// </remarks>
     public static ulong WithdrawTo(UInt160 l2Asset, BigInteger amount, UInt160 l1Recipient)
     {
+        // L2BridgeContract burns from Runtime.CallingScriptHash (this contract's balance).
+        // Require owner authorization so arbitrary callers cannot drain contract-held assets;
+        // production multi-user vaults must additionally track per-depositor balances.
+        var owner = (UInt160)(Storage.Get(new byte[] { KeyOwner }) ?? throw new Exception("owner unset"));
+        ExecutionEngine.Assert(Runtime.CheckWitness(owner), "not authorized");
         ExecutionEngine.Assert(amount > 0, "amount must be positive");
         ExecutionEngine.Assert(l1Recipient.IsValid && !l1Recipient.IsZero, "invalid l1Recipient");
         ExecutionEngine.Assert(l2Asset.IsValid && !l2Asset.IsZero, "invalid l2Asset");

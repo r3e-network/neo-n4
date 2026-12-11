@@ -62,6 +62,17 @@ public static class KeyedStateMerkleTree
     public static UInt256 ComputeRoot(IEnumerable<(byte[] Key, byte[] Value)> pairs)
     {
         ArgumentNullException.ThrowIfNull(pairs);
+        var leaves = SortAndHash(pairs.Select(static p => ((ReadOnlyMemory<byte>)p.Key, (ReadOnlyMemory<byte>)p.Value)));
+        return MerkleTree.ComputeRoot(leaves);
+    }
+
+    /// <summary>
+    /// Compute the root of a binary Merkle tree over <paramref name="pairs"/> without copying key/value buffers.
+    /// Empty input → <see cref="UInt256.Zero"/>.
+    /// </summary>
+    public static UInt256 ComputeRoot(IEnumerable<(ReadOnlyMemory<byte> Key, ReadOnlyMemory<byte> Value)> pairs)
+    {
+        ArgumentNullException.ThrowIfNull(pairs);
         var leaves = SortAndHash(pairs);
         return MerkleTree.ComputeRoot(leaves);
     }
@@ -78,10 +89,10 @@ public static class KeyedStateMerkleTree
     public static IReadOnlyList<UInt256> Prove(IEnumerable<(byte[] Key, byte[] Value)> pairs, int leafIndex)
     {
         ArgumentNullException.ThrowIfNull(pairs);
-        var leaves = SortAndHash(pairs);
-        if (leaves.Length <= 1) return Array.Empty<UInt256>();
+        var leaves = SortAndHash(pairs.Select(static p => ((ReadOnlyMemory<byte>)p.Key, (ReadOnlyMemory<byte>)p.Value)));
         if (leafIndex < 0 || leafIndex >= leaves.Length)
             throw new ArgumentOutOfRangeException(nameof(leafIndex), $"leafIndex {leafIndex} out of [0, {leaves.Length})");
+        if (leaves.Length <= 1) return Array.Empty<UInt256>();
 
         var tree = new MerkleTree(leaves);
         var proof = tree.GetProof(leafIndex);
@@ -103,7 +114,11 @@ public static class KeyedStateMerkleTree
         ArgumentNullException.ThrowIfNull(siblings);
         if (totalLeaves <= 0) return false;
         if (leafIndex < 0 || leafIndex >= totalLeaves) return false;
+        if (key.Length > MaxKeySize || value.Length > MaxValueSize) return false;
         if (totalLeaves == 1) return siblings.Count == 0 && HashLeaf(key, value) == root;
+        if (siblings.Count > 64) return false;
+        var expectedDepth = System.Numerics.BitOperations.Log2((uint)totalLeaves - 1u) + 1;
+        if (siblings.Count != expectedDepth) return false;
 
         // Neo classic walk: leaf-to-root, every level has a sibling, idx bit
         // decides left/right. Same loop the on-chain verifier runs.
@@ -118,7 +133,7 @@ public static class KeyedStateMerkleTree
                 : HashPair(sib, current);
             idx >>= 1;
         }
-        return current == root;
+        return idx == 0UL && current == root;
     }
 
     /// <summary>Hash one leaf with length-prefixed key + value (canonical, unambiguous).</summary>
@@ -126,25 +141,51 @@ public static class KeyedStateMerkleTree
     {
         ArgumentNullException.ThrowIfNull(key);
         ArgumentNullException.ThrowIfNull(value);
+        return HashLeaf(key.AsSpan(), value.AsSpan());
+    }
+
+    /// <summary>Hash one leaf with length-prefixed key + value without allocating for small leaves.</summary>
+    public static UInt256 HashLeaf(ReadOnlySpan<byte> key, ReadOnlySpan<byte> value)
+    {
         if (key.Length > MaxKeySize)
             throw new ArgumentException($"Key exceeds max size {MaxKeySize} (got {key.Length})", nameof(key));
         if (value.Length > MaxValueSize)
             throw new ArgumentException($"Value exceeds max size {MaxValueSize} (got {value.Length})", nameof(value));
         var size = checked(4 + key.Length + 4 + value.Length);
-        var buf = new byte[size];
-        BinaryPrimitives.WriteInt32LittleEndian(buf.AsSpan(0, 4), key.Length);
-        key.CopyTo(buf.AsSpan(4));
-        BinaryPrimitives.WriteInt32LittleEndian(buf.AsSpan(4 + key.Length, 4), value.Length);
-        value.CopyTo(buf.AsSpan(8 + key.Length));
-        return new UInt256(Crypto.Hash256(buf));
+        byte[]? rented = size > 512 ? System.Buffers.ArrayPool<byte>.Shared.Rent(size) : null;
+        try
+        {
+            Span<byte> buf = rented is null ? stackalloc byte[size] : rented.AsSpan(0, size);
+            BinaryPrimitives.WriteInt32LittleEndian(buf.Slice(0, 4), key.Length);
+            key.CopyTo(buf.Slice(4));
+            BinaryPrimitives.WriteInt32LittleEndian(buf.Slice(4 + key.Length, 4), value.Length);
+            value.CopyTo(buf.Slice(8 + key.Length));
+            Span<byte> first = stackalloc byte[32];
+            Span<byte> second = stackalloc byte[32];
+            System.Security.Cryptography.SHA256.HashData(buf, first);
+            System.Security.Cryptography.SHA256.HashData(first, second);
+            return new UInt256(second);
+        }
+        finally
+        {
+            if (rented is not null)
+                System.Buffers.ArrayPool<byte>.Shared.Return(rented);
+        }
     }
 
-    private static UInt256[] SortAndHash(IEnumerable<(byte[] Key, byte[] Value)> pairs)
+    private static UInt256[] SortAndHash(IEnumerable<(ReadOnlyMemory<byte> Key, ReadOnlyMemory<byte> Value)> pairs)
     {
-        return pairs
-            .OrderBy(p => p.Key, LexicographicByteArrayComparer.Instance)
-            .Select(p => HashLeaf(p.Key, p.Value))
-            .ToArray();
+        var sorted = pairs.ToArray();
+        Array.Sort(sorted, static (left, right) => left.Key.Span.SequenceCompareTo(right.Key.Span));
+        for (var i = 1; i < sorted.Length; i++)
+        {
+            if (sorted[i - 1].Key.Span.SequenceEqual(sorted[i].Key.Span))
+                throw new ArgumentException("Duplicate key in state Merkle tree input.", nameof(pairs));
+        }
+        var leaves = new UInt256[sorted.Length];
+        for (var i = 0; i < sorted.Length; i++)
+            leaves[i] = HashLeaf(sorted[i].Key.Span, sorted[i].Value.Span);
+        return leaves;
     }
 
     private static UInt256 HashPair(UInt256 left, UInt256 right)
@@ -154,6 +195,10 @@ public static class KeyedStateMerkleTree
         Span<byte> buf = stackalloc byte[64];
         left.GetSpan().CopyTo(buf);
         right.GetSpan().CopyTo(buf[32..]);
-        return new UInt256(Crypto.Hash256(buf));
+        Span<byte> first = stackalloc byte[32];
+        Span<byte> second = stackalloc byte[32];
+        System.Security.Cryptography.SHA256.HashData(buf, first);
+        System.Security.Cryptography.SHA256.HashData(first, second);
+        return new UInt256(second);
     }
 }

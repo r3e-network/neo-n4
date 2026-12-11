@@ -477,7 +477,7 @@ public class UT_RpcMessageRouter
             Assert.IsTrue(Directory.Exists(Path.Combine(
                 dir, NeoHubDeployReport.RelativeMessageRouterEventStoreDir)));
             Assert.IsTrue(Directory.Exists(Path.Combine(
-                dir, NeoHubDeployReport.RelativeRpcProofStoreDir)));
+                dir, NeoHubDeployReport.RelativeMessageRouterProofStoreDir)));
         }
         finally
         {

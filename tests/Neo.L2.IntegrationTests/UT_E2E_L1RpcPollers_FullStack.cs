@@ -399,11 +399,12 @@ public class UT_E2E_L1RpcPollers_FullStack
                         return Bytes(Array.Empty<byte>());
                     }
                 case "isRegistered":
+                case "isSequencerRegistered":
                     {
                         var chain = uint.Parse(args[0]!["value"]!.AsString());
                         var pubBytes = Convert.FromBase64String(args[1]!["value"]!.AsString());
                         var key = ECPoint.DecodePoint(pubBytes, ECCurve.Secp256r1);
-                        return Boolean(_sequencers.ContainsKey((chain, key)));
+                        return Boolean(_sequencers.TryGetValue((chain, key), out var v) && v.status != 0);
                     }
                 case "getMaxCommitteeSize":
                     return Integer(21);

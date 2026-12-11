@@ -71,7 +71,7 @@ dotnet run --project tools/Neo.L2.Devnet -- 5
 
 刚才发生了什么：
 
-- **3 个排序器**注册进委员会（`NeoHub.SequencerRegistry` 的内存后备）。
+- **3 个排序器**注册进委员会（`RollupHub` 排序器集合的内存后备）。
 - **5 个批次**依次跑过 `ReferenceBatchExecutor`,每个批次包含一笔充值 + 一笔提款。
 - **5 个平台资产映射**已经注册:NEO 是 0→8,GAS 是 8→8,USDT/USDC 是 6→6,
   BTC 是 8→8。这套目录资产的 L2 asset id 内置在 r3e N4 core fork 里,
@@ -109,28 +109,31 @@ dotnet run --project tools/Neo.Hub.Deploy -- plan \
     --plan deploy-plan.json --output bundle.json
 ```
 
-`bundle.json` 是一份拓扑排序、依赖已解析的合约部署调用序列(共 6 步)——每个
-`$step:<name>` 占位符都替换成了确定性的 stub 哈希。生产部署会把 bundle 喂给一个带钱包
-的执行器,让它对每一步签名并广播。
+`bundle.json` 是一份拓扑排序、依赖已解析的 4-Pillar Lean NeoHub 合约部署调用序列
+（`Sp1Groth16Verifier`、`ZkVerifier`、`GovernanceController`、`RollupHub`、`SharedBridge`
+以及可选的 `MultisigVerifier`）——每个 `$step:<name>` 占位符都替换成了确定性的 stub 哈希。
+生产部署会把 bundle 喂给一个带钱包的执行器，让它对每一步签名并广播。
 
-`plan` 命令还会打印 bundle 自身无法完成的接线动作,例如:
+`plan` 命令还会打印 bundle 自身无法完成的接线动作，例如：
 
 ```
 Required post-deploy actions:
-  - SequencerBond.RegisterSlasher(OptimisticChallenge)
-      # enable Phase-3 challenge slashing
-  - ChainRegistry.SetGovernanceController(GovernanceController)
-      # enable §16.1 admission policy
-  - VerifierRegistry.SetGovernanceController(GovernanceController)
-      # enable §16 council-veto path
+  - RollupHub.SetGovernanceController(GovernanceController)
+      # enable §16.1 admission & governance policy
+  - SharedBridge.SetSettlementManager(RollupHub)
+      # bind L1 escrow settlement hub
+  - RollupHub.SetSharedBridge(SharedBridge)
+      # enable atomic L1<->L2 bridge commitments
+  - ZkVerifier.RegisterVerificationKey(...)
+      # register pinned SP1 program vkey & verifier bindings
 ```
 
 ## 第 5 步 —— 构建一个智能合约
 
 ```bash
-dotnet build contracts/NeoHub.ChainRegistry/NeoHub.ChainRegistry.csproj /p:NuGetAudit=false
-nccs contracts/NeoHub.ChainRegistry/NeoHub.ChainRegistry.csproj \
-    --output contracts/NeoHub.ChainRegistry/bin/sc
+dotnet build contracts/NeoHub.RollupHub/NeoHub.RollupHub.csproj /p:NuGetAudit=false
+nccs contracts/NeoHub.RollupHub/NeoHub.RollupHub.csproj \
+    --output contracts/NeoHub.RollupHub/bin/sc
 ```
 
 `dotnet build` 负责 C# 合约类型检查。`nccs` 显式产出部署工具和 CI 使用的

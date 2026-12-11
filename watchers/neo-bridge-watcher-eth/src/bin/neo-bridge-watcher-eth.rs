@@ -28,8 +28,8 @@
 //! eth_rpc_url         = "https://rpc.sepolia.org"
 //! eth_router_address  = "0xabcdef..."          # 20-byte hex
 //! neo_rpc_url         = "https://rpc.testnet.neo.org"
-//! neo_escrow_address  = "0x1111..."            # 20-byte LE hex
-//! neo_signer_address  = "0xcafe..."            # 20-byte LE hex
+//! neo_escrow_address  = "0x1111..."            # 20-byte big-endian Neo UInt160 display hex
+//! neo_signer_address  = "0xcafe..."            # 20-byte big-endian Neo UInt160 display hex
 //! signer_key_path     = "watcher.priv"         # 32-byte raw secp256k1 priv
 //! journal_dir         = "./journal"
 //!
@@ -106,7 +106,9 @@ fn install_shutdown_handlers() {
 /// return early (true) if shutdown is requested. Lets the daemon
 /// respond to SIGTERM within ~100ms even if it was mid-poll-interval.
 fn interruptible_sleep(duration: Duration) -> bool {
-    let end = Instant::now() + duration;
+    let Some(end) = Instant::now().checked_add(duration) else {
+        return SHUTDOWN_REQUESTED.load(Ordering::Acquire);
+    };
     while Instant::now() < end {
         if SHUTDOWN_REQUESTED.load(Ordering::Acquire) {
             return true;
@@ -574,22 +576,27 @@ fn journal_info(config: &Config) -> Result<(), String> {
         0
     };
 
-    // Read consumed.log (12-byte records: 4B chainId LE + 8B nonce LE).
-    // Truncated trailing records are dropped (replay-safe; matches what
-    // FileJournal::open does on startup).
+    // Read consumed.log (4B `N4J2` magic + 16-byte records: 4B extChainId LE + 4B neoChainId LE + 8B nonce LE).
     let consumed_path = dir.join("consumed.log");
     let consumed_bytes = if consumed_path.exists() {
         std::fs::read(&consumed_path).map_err(|e| format!("read consumed.log: {e}"))?
     } else {
         Vec::new()
     };
-    let record_count = consumed_bytes.len() / 12;
-    let truncated = consumed_bytes.len() % 12 != 0;
+    let payload = if consumed_bytes.starts_with(b"N4J2") {
+        &consumed_bytes[4..]
+    } else if consumed_bytes.is_empty() {
+        &[][..]
+    } else {
+        return Err("consumed.log has unsupported/missing N4J2 header".into());
+    };
+    let record_count = payload.len() / 16;
+    let truncated = payload.len() % 16 != 0;
 
     // Group counts by chain id for the summary.
     use std::collections::BTreeMap;
     let mut per_chain: BTreeMap<u32, u64> = BTreeMap::new();
-    for chunk in consumed_bytes.as_chunks::<12>().0 {
+    for chunk in payload.as_chunks::<16>().0 {
         let chain_id = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
         *per_chain.entry(chain_id).or_insert(0) += 1;
     }
@@ -613,17 +620,19 @@ fn journal_info(config: &Config) -> Result<(), String> {
     }
 
     // Print last 5 records for quick visual sanity-check.
-    let total = consumed_bytes.len() / 12;
+    let total = record_count;
     if total > 0 {
         let preview = total.min(5);
-        let start = (total - preview) * 12;
+        let start = (total - preview) * 16;
         println!("recent (last {preview} records):");
-        for chunk in consumed_bytes[start..].as_chunks::<12>().0 {
+        for chunk in payload[start..].as_chunks::<16>().0 {
             let chain_id = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+            let neo_chain_id = u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
             let nonce = u64::from_le_bytes([
-                chunk[4], chunk[5], chunk[6], chunk[7], chunk[8], chunk[9], chunk[10], chunk[11],
+                chunk[8], chunk[9], chunk[10], chunk[11], chunk[12], chunk[13], chunk[14],
+                chunk[15],
             ]);
-            println!("  chain=0x{chain_id:08X}  nonce={nonce}");
+            println!("  chain=0x{chain_id:08X}  neoChain={neo_chain_id}  nonce={nonce}");
         }
     }
 
@@ -636,8 +645,10 @@ fn journal_info(config: &Config) -> Result<(), String> {
 /// or non-existent — in either case the watcher would never see
 /// Locked events from it, so we hard-fail at preflight.
 fn probe_eth_get_code(rpc_url: &str, address: [u8; 20], timeout: Duration) -> Result<(), String> {
+    use neo_bridge_watcher_eth::live::json_rpc_types::{decode_hex_bytes, read_json_rpc_response};
     let client = reqwest::blocking::Client::builder()
         .timeout(timeout)
+        .redirect(reqwest::redirect::Policy::none())
         .build()
         .map_err(|e| format!("build client: {e}"))?;
     let req = serde_json::json!({
@@ -646,22 +657,23 @@ fn probe_eth_get_code(rpc_url: &str, address: [u8; 20], timeout: Duration) -> Re
         "method": "eth_getCode",
         "params": [format!("0x{}", hex::encode(address)), "latest"]
     });
-    let resp: serde_json::Value = client
+    let http_resp = client
         .post(rpc_url)
         .json(&req)
         .send()
-        .map_err(|e| format!("send: {e}"))?
-        .json()
-        .map_err(|e| format!("parse JSON-RPC response: {e}"))?;
-    if let Some(err) = resp.get("error") {
-        return Err(format!("rpc error: {err}"));
+        .map_err(|e| format!("send: {e}"))?;
+    let resp = read_json_rpc_response::<String>(http_resp)?;
+    if let Some(err) = resp.error {
+        return Err(format!("rpc error {}: {}", err.code, err.message));
+    }
+    if resp.id != Some(1) {
+        return Err(format!("unexpected response id {:?}", resp.id));
     }
     let code = resp
-        .get("result")
-        .and_then(|v| v.as_str())
+        .result
         .ok_or_else(|| "response missing string `result`".to_string())?;
-    let stripped = code.strip_prefix("0x").unwrap_or(code);
-    if stripped.is_empty() {
+    let bytes = decode_hex_bytes(&code).map_err(|e| format!("invalid bytecode {e}"))?;
+    if bytes.is_empty() {
         return Err(format!(
             "address has no bytecode — either an EOA or non-existent. \
              Did you pass the right router address? (got '{code}')"
@@ -675,8 +687,10 @@ fn probe_eth_get_code(rpc_url: &str, address: [u8; 20], timeout: Duration) -> Re
 /// field. We don't care what's in `result` — just that the endpoint
 /// is reachable + speaks the dialect.
 fn probe_neo_rpc(rpc_url: &str, timeout: Duration) -> Result<(), String> {
+    use neo_bridge_watcher_eth::live::json_rpc_types::read_json_rpc_response;
     let client = reqwest::blocking::Client::builder()
         .timeout(timeout)
+        .redirect(reqwest::redirect::Policy::none())
         .build()
         .map_err(|e| format!("build client: {e}"))?;
     let req = serde_json::json!({
@@ -685,17 +699,19 @@ fn probe_neo_rpc(rpc_url: &str, timeout: Duration) -> Result<(), String> {
         "method": "getversion",
         "params": []
     });
-    let resp: serde_json::Value = client
+    let http_resp = client
         .post(rpc_url)
         .json(&req)
         .send()
-        .map_err(|e| format!("send: {e}"))?
-        .json()
-        .map_err(|e| format!("parse JSON-RPC response: {e}"))?;
-    if let Some(err) = resp.get("error") {
-        return Err(format!("rpc error: {err}"));
+        .map_err(|e| format!("send: {e}"))?;
+    let resp = read_json_rpc_response::<serde_json::Value>(http_resp)?;
+    if let Some(err) = resp.error {
+        return Err(format!("rpc error {}: {}", err.code, err.message));
     }
-    if resp.get("result").is_none() {
+    if resp.id != Some(1) {
+        return Err(format!("unexpected response id {:?}", resp.id));
+    }
+    if resp.result.is_none() {
         return Err("response has no `result` and no `error`".into());
     }
     Ok(())
@@ -704,7 +720,10 @@ fn probe_neo_rpc(rpc_url: &str, timeout: Duration) -> Result<(), String> {
 fn load_config(path: &PathBuf) -> Result<Config, String> {
     let text =
         std::fs::read_to_string(path).map_err(|e| format!("read {}: {e}", path.display()))?;
-    toml::from_str(&text).map_err(|e| format!("parse {}: {e}", path.display()))
+    let cfg: Config =
+        toml::from_str(&text).map_err(|e| format!("parse {}: {e}", path.display()))?;
+    cfg.validate()?;
+    Ok(cfg)
 }
 
 fn run(config: Config, allow_stub_signer: bool) -> Result<(), String> {
@@ -868,11 +887,12 @@ fn run(config: Config, allow_stub_signer: bool) -> Result<(), String> {
                     );
                     if let Err(e) = core.recover_already_consumed() {
                         error!("recovery journal write failed: {e:?}");
+                        health_state.record_error(format!("recovery: {e:?}"));
                         // Journal write failure means the nonce is NOT marked
                         // consumed locally. Sleep with backoff and retry rather
                         // than continuing to the next iteration — otherwise the
                         // daemon re-processes the same event in a tight loop.
-                        backoff_secs = (backoff_secs * 2).min(config.poll.backoff_max_secs);
+                        backoff_secs = backoff_secs.saturating_mul(2).min(config.poll.backoff_max_secs);
                         interruptible_sleep(Duration::from_secs(backoff_secs));
                         continue;
                     }
@@ -891,7 +911,7 @@ fn run(config: Config, allow_stub_signer: bool) -> Result<(), String> {
                 );
                 health_state.record_error(format!("submit: {submit_err:?}"));
                 interruptible_sleep(delay);
-                backoff_secs = (backoff_secs * 2).min(config.poll.backoff_max_secs);
+                backoff_secs = backoff_secs.saturating_mul(2).min(config.poll.backoff_max_secs);
             }
             Err(CoreError::EventSource(es_err)) => {
                 let delay = jittered_backoff(backoff_secs);
@@ -901,7 +921,7 @@ fn run(config: Config, allow_stub_signer: bool) -> Result<(), String> {
                 );
                 health_state.record_error(format!("event_source: {es_err:?}"));
                 interruptible_sleep(delay);
-                backoff_secs = (backoff_secs * 2).min(config.poll.backoff_max_secs);
+                backoff_secs = backoff_secs.saturating_mul(2).min(config.poll.backoff_max_secs);
             }
             Err(other) => {
                 // Build / Sign / Proof / Journal errors are typically
@@ -916,7 +936,7 @@ fn run(config: Config, allow_stub_signer: bool) -> Result<(), String> {
                 );
                 health_state.record_error(format!("{other:?}"));
                 interruptible_sleep(delay);
-                backoff_secs = (backoff_secs * 2).min(config.poll.backoff_max_secs);
+                backoff_secs = backoff_secs.saturating_mul(2).min(config.poll.backoff_max_secs);
             }
         }
     }

@@ -55,10 +55,34 @@ public class UT_ScaffoldExecutorCommand
             "RootNamespace must match the project name");
         StringAssert.Contains(csproj, "<AssemblyName>FooExecutor</AssemblyName>",
             "AssemblyName must match the project name");
-        StringAssert.Contains(csproj, "..\\..\\..\\src\\Neo.L2.Abstractions\\Neo.L2.Abstractions.csproj",
-            "must reference Abstractions via 3-up relative path (matches in-monorepo placement)");
-        StringAssert.Contains(csproj, "..\\..\\..\\src\\Neo.L2.Executor\\Neo.L2.Executor.csproj",
-            "must reference Executor via 3-up relative path");
+        var abstractionsLine = csproj.Split('\n')
+            .Single(l => l.Contains("Neo.L2.Abstractions.csproj", StringComparison.Ordinal));
+        var executorLine = csproj.Split('\n')
+            .Single(l => l.Contains("Neo.L2.Executor.csproj", StringComparison.Ordinal));
+        var absInclude = abstractionsLine.Split('"')[1];
+        var execInclude = executorLine.Split('"')[1];
+        Assert.IsTrue(
+            File.Exists(Path.GetFullPath(Path.Combine(_tempDir, absInclude))),
+            $"Abstractions ProjectReference '{absInclude}' must resolve from '{_tempDir}'");
+        Assert.IsTrue(
+            File.Exists(Path.GetFullPath(Path.Combine(_tempDir, execInclude))),
+            $"Executor ProjectReference '{execInclude}' must resolve from '{_tempDir}'");
+    }
+
+    [TestMethod]
+    public void EmittedWithTests_PassesThreeArgumentsToExecuteAsync()
+    {
+        ScaffoldExecutorCommand.Run(new[] { "--name", "Bar", "--output", _tempDir, "--with-tests" });
+        var testsDir = _tempDir + ".UnitTests";
+        try
+        {
+            var testSrc = File.ReadAllText(Path.Combine(testsDir, "UT_BarExecutor.cs"));
+            StringAssert.Contains(testSrc, "ExecuteAsync(tx, Context(), BlockCtx())");
+        }
+        finally
+        {
+            if (Directory.Exists(testsDir)) Directory.Delete(testsDir, recursive: true);
+        }
     }
 
     [TestMethod]

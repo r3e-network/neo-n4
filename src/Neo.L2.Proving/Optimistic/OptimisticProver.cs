@@ -50,6 +50,8 @@ public sealed class OptimisticProver : IL2Prover
             throw new ArgumentException("bondContract must be non-zero", nameof(bondContract));
         if (bondTxHash.Equals(UInt256.Zero))
             throw new ArgumentException("bondTxHash must be non-zero", nameof(bondTxHash));
+        if (sequencerKey.PublicKey.IsInfinity)
+            throw new ArgumentException("sequencer public key must not be infinity", nameof(sequencerKey));
 
         // Own a copy so callers can clear temporary material after construction.
         _sequencerKey = new KeyPair(sequencerKey.PrivateKey.ToArray());
@@ -78,9 +80,15 @@ public sealed class OptimisticProver : IL2Prover
                 nameof(request));
         ArgumentNullException.ThrowIfNull(request.PublicInputs);
 
-        var canonicalBytes = BatchSerializer.EncodePublicInputs(request.PublicInputs);
+        var submittedAt = _submittedAtUnixMs();
+        var signingPayload = OptimisticProofPayload.ComputeSigningPayload(
+            request.PublicInputs,
+            _bondContract,
+            _bondTxHash,
+            submittedAt,
+            _sequencerAccount);
         var publicInputHash = StateRootCalculator.HashPublicInputs(request.PublicInputs);
-        var signature = Crypto.Sign(canonicalBytes, _sequencerKey);
+        var signature = Crypto.Sign(signingPayload, _sequencerKey);
         if (signature is null || signature.Length != 64)
             throw new InvalidOperationException(
                 $"sequencer signature length {signature?.Length ?? 0} != 64");
@@ -89,7 +97,7 @@ public sealed class OptimisticProver : IL2Prover
         {
             BondContract = _bondContract,
             BondTxHash = _bondTxHash,
-            SubmittedAt = _submittedAtUnixMs(),
+            SubmittedAt = submittedAt,
             Sequencer = _sequencerAccount,
             SequencerSignature = signature,
         };

@@ -72,7 +72,28 @@ internal static class Program
             PrintUsage();
             return 0;
         }
-        var batches = args.Length > 0 && int.TryParse(args[0], out var n) ? n : 3;
+        try
+        {
+            return await RunAsync(args).ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            Console.Error.WriteLine($"devnet error: {ex.Message}");
+            return 1;
+        }
+    }
+
+    private static async Task<int> RunAsync(string[] args)
+    {
+        var batches = 3;
+        if (args.Length > 0 && !args[0].StartsWith("-", StringComparison.Ordinal))
+        {
+            if (!int.TryParse(args[0], out batches) || batches < 0)
+            {
+                Console.Error.WriteLine($"batches count must be a non-negative integer, got '{args[0]}'");
+                return 1;
+            }
+        }
         var metricsPort = DevnetArgs.ParseMetricsPort(args);
         var dataDir = DevnetArgs.ParseDataDir(args);
         var configPath = DevnetArgs.ParseConfigPath(args);
@@ -84,6 +105,7 @@ internal static class Program
         // declared proofType (or the floor route the label accepts) selects the prover
         // below, so the commitment always matches the advertised label.
         var labelOverrides = DevnetLabelOverrides.ReadFromConfig(configPath);
+        var chainId = labelOverrides.ChainId;
         var proofKind = labelOverrides.ProofKind;
         if (!ProofRouting.AcceptsProofType(labelOverrides.SecurityLevel, proofKind))
         {
@@ -95,7 +117,7 @@ internal static class Program
 
         Console.WriteLine("┌─────────────────────────────────────────────┐");
         Console.WriteLine("│  Neo Elastic Network — devnet runner v0.2    │");
-        Console.WriteLine($"│  chainId = {LocalChainId}, batches = {batches,2}                      │");
+        Console.WriteLine($"│  chainId = {chainId}, batches = {batches,2}                      │");
         Console.WriteLine("└─────────────────────────────────────────────┘");
         Console.WriteLine();
         if (dataDir is not null)
@@ -111,15 +133,15 @@ internal static class Program
 
         // ---- Wire components ----
         var registry = new AssetRegistry();
-        registry.Register(PlatformAssets.CreateGasMapping(GasL1, LocalChainId) with { L2Asset = GasL2 });
-        registry.Register(PlatformAssets.CreateNeoMapping(NeoL1, LocalChainId) with { L2Asset = NeoL2 });
-        registry.Register(PlatformAssets.CreateUsdtMapping(UsdtL1, LocalChainId) with { L2Asset = UsdtL2 });
-        registry.Register(PlatformAssets.CreateUsdcMapping(UsdcL1, LocalChainId) with { L2Asset = UsdcL2 });
-        registry.Register(PlatformAssets.CreateBtcMapping(BtcL1, LocalChainId) with { L2Asset = BtcL2 });
+        registry.Register(PlatformAssets.CreateGasMapping(GasL1, chainId) with { L2Asset = GasL2 });
+        registry.Register(PlatformAssets.CreateNeoMapping(NeoL1, chainId) with { L2Asset = NeoL2 });
+        registry.Register(PlatformAssets.CreateUsdtMapping(UsdtL1, chainId) with { L2Asset = UsdtL2 });
+        registry.Register(PlatformAssets.CreateUsdcMapping(UsdcL1, chainId) with { L2Asset = UsdcL2 });
+        registry.Register(PlatformAssets.CreateBtcMapping(BtcL1, chainId) with { L2Asset = BtcL2 });
         Console.WriteLine($"[wire] asset registry: 5 platform mappings (NEO 0→8, GAS/USDT/USDC/BTC fixed decimals; sample GAS L1={Truncate160(GasL1)} → L2={Truncate160(GasL2)})");
 
-        var depositProcessor = new DepositProcessor(LocalChainId, registry);
-        var withdrawalProcessor = new WithdrawalProcessor(LocalChainId, registry);
+        var depositProcessor = new DepositProcessor(chainId, registry);
+        var withdrawalProcessor = new WithdrawalProcessor(chainId, registry);
 
         var validators = Enumerable.Range(1, 4).Select(i => GenKey((byte)i)).ToList();
 
@@ -162,8 +184,8 @@ internal static class Program
         // but a clean dispose flushes the memtable + closes file handles deterministically
         // so a restart re-opens against a tidy DB rather than the WAL replay path.
         using var committeeProvider = committeeStore is null
-            ? new InMemorySequencerCommitteeProvider(LocalChainId, maxCommitteeSize: 7)
-            : new InMemorySequencerCommitteeProvider(LocalChainId, committeeStore, ownsStore: true, maxCommitteeSize: 7);
+            ? new InMemorySequencerCommitteeProvider(chainId, maxCommitteeSize: 7)
+            : new InMemorySequencerCommitteeProvider(chainId, committeeStore, ownsStore: true, maxCommitteeSize: 7);
         // Skip re-registration if the store already had members from a prior run.
         if ((await committeeProvider.GetActiveCommitteeAsync()).Count == 0)
         {
@@ -188,14 +210,14 @@ internal static class Program
 
         var rpcProofStore = MaybeRocks(dataDir, "rpc-proofs");
         using var rpcStore = rpcProofStore is null
-            ? new InMemoryL2RpcStore(LocalChainId, labelOverrides.SecurityLevel)
+            ? new InMemoryL2RpcStore(chainId, labelOverrides.SecurityLevel)
             {
                 DAMode = labelOverrides.DAMode,
                 GatewayEnabled = labelOverrides.GatewayEnabled,
                 Sequencer = labelOverrides.Sequencer,
                 Exit = labelOverrides.Exit,
             }
-            : new InMemoryL2RpcStore(LocalChainId, labelOverrides.SecurityLevel, rpcProofStore, ownsProofs: true)
+            : new InMemoryL2RpcStore(chainId, labelOverrides.SecurityLevel, rpcProofStore, ownsProofs: true)
             {
                 DAMode = labelOverrides.DAMode,
                 GatewayEnabled = labelOverrides.GatewayEnabled,
@@ -216,9 +238,14 @@ internal static class Program
         // path here is safe — InMemoryDAWriter, NeoFsLikeDAWriter, and PersistentDAWriter
         // all implement IDisposable. If a future writer doesn't, IDisposable becomes
         // optional and `daWriter as IDisposable` returns null which `using` tolerates.
+        var writerMode = dataDir is not null
+            ? DAMode.Local
+            : labelOverrides.DAMode is DAMode.Local or DAMode.NeoFS
+                ? labelOverrides.DAMode
+                : DAMode.NeoFS;
         IDAWriter daWriter = dataDir is null
-            ? L2DAPlugin.BuildDefaultWriter(DAMode.NeoFS, dataDir: null)
-            : L2DAPlugin.BuildDefaultWriter(DAMode.NeoFS, Path.Combine(dataDir, "da"));
+            ? L2DAPlugin.BuildDefaultWriter(writerMode, dataDir: null)
+            : L2DAPlugin.BuildDefaultWriter(DAMode.Local, Path.Combine(dataDir, "da"));
         using var daWriterDispose = daWriter as IDisposable;
         Console.WriteLine($"[wire] DA writer = {daWriter.GetType().Name} (mode={daWriter.Mode})");
 
@@ -231,14 +258,15 @@ internal static class Program
         // domain stateStore — native-contract storage layout differs from KeyedStateStore's).
         // The store is disposed at end-of-run via DeferredDispose's `using` contract.
         IL2KeyValueStore? neovmStore = null;
+        using var neovmDispose = new DeferredDispose(() => neovmStore?.Dispose());
         switch (executorMode)
         {
             case "counter":
                 txExec = new CounterChainExecutor(
-                    chainId: LocalChainId,
+                    chainId: chainId,
                     state: new KeyedStateStoreAdapter(stateStore),
                     emittingContract: GasL2);  // sentinel for the demo
-                Console.WriteLine($"[wire] tx executor = CounterChainExecutor (chainId={LocalChainId}, --executor counter)");
+                Console.WriteLine($"[wire] tx executor = CounterChainExecutor (chainId={chainId}, --executor counter)");
                 break;
             case "neovm":
                 // Legacy NeoVM compatibility: useful for N3-era script checks, but not
@@ -296,7 +324,7 @@ internal static class Program
                 Nonce = (ulong)batchNum,
                 Amount = depositAmount,
             };
-            var localDepositSource = new InMemorySharedBridgeDepositSource(LocalChainId, L2BridgeNative);
+            var localDepositSource = new InMemorySharedBridgeDepositSource(chainId, L2BridgeNative);
             localDepositSource.Enqueue(depositRecord);
             // Production: L2BatchPlugin.WireL1MessageInbox drains + confirms after durable seal.
             // Devnet mirrors reserve → process → confirm without a Neo node.
@@ -314,7 +342,7 @@ internal static class Program
             var withdrawalAmount = new BigInteger(10_000 * batchNum);
             var withdrawal = new WithdrawalRequest
             {
-                ChainId = LocalChainId,
+                ChainId = chainId,
                 EmittingContract = UInt160.Zero,
                 L2Sender = Alice,
                 L1Recipient = Bob,
@@ -377,7 +405,7 @@ internal static class Program
             };
             var execReq = new BatchExecutionRequest
             {
-                ChainId = LocalChainId,
+                ChainId = chainId,
                 BatchNumber = (ulong)batchNum,
                 PreStateRoot = preStateRoot,
                 Transactions = txList,
@@ -411,7 +439,7 @@ internal static class Program
             // so the proof binds to *this* DA layer.
             var daReceipt = await daWriter.PublishAsync(new DAPublishRequest
             {
-                ChainId = LocalChainId,
+                ChainId = chainId,
                 BatchNumber = (ulong)batchNum,
                 Payload = daPayload,
             });
@@ -420,8 +448,8 @@ internal static class Program
             // 5. Sign + verify.
             var publicInputs = new PublicInputs
             {
-                ChainId = LocalChainId,
-                ForcedQueueBinding = ForcedQueueBinding.Compute(LocalChainId, 0, []),
+                ChainId = chainId,
+                ForcedQueueBinding = ForcedQueueBinding.Compute(chainId, 0, []),
                 BatchNumber = (ulong)batchNum,
                 FirstBlock = (ulong)(100 * batchNum),
                 LastBlock = (ulong)(100 * batchNum + 50),
@@ -445,7 +473,7 @@ internal static class Program
 
             var commitment = new L2BatchCommitment
             {
-                ChainId = LocalChainId,
+                ChainId = chainId,
                 BatchNumber = (ulong)batchNum,
                 FirstBlock = (ulong)(100 * batchNum),
                 LastBlock = (ulong)(100 * batchNum + 50),
@@ -556,7 +584,7 @@ internal static class Program
 
         Console.WriteLine();
         Console.WriteLine("───── post-run RPC snapshot ─────");
-        var latest = rpc.GetL2StateRoot(new Json.JArray { LocalChainId });
+        var latest = rpc.GetL2StateRoot(new Json.JArray { chainId });
         Console.WriteLine($"  getl2stateroot:   {latest!.AsString()}");
         Console.WriteLine($"  state entries:    {stateStore.Count}");
         Console.WriteLine($"  committee active: {(await committeeProvider.GetActiveCommitteeAsync()).Count}");
@@ -565,7 +593,7 @@ internal static class Program
         // strongest-default values for dimensions the devnet doesn't explicitly set.
         // Showcasing this here makes the new getsecuritylabel RPC visible to operators
         // following the devnet output as an introduction to the system.
-        var label = (Json.JObject)rpc.GetSecurityLabel(new Json.JArray { LocalChainId })!;
+        var label = (Json.JObject)rpc.GetSecurityLabel(new Json.JArray { chainId })!;
         Console.WriteLine($"  getsecuritylabel: securityLevel={label["securityLevelName"]!.AsString()} " +
             $"daMode={label["daModeName"]!.AsString()} sequencer={label["sequencerName"]!.AsString()} " +
             $"exit={label["exitName"]!.AsString()} gateway={label["gatewayEnabled"]!.AsBoolean()}");
@@ -606,11 +634,12 @@ internal static class Program
 
         Console.WriteLine();
         Console.WriteLine("✅ devnet run complete.");
-        // Explicit dispose for the conditionally-allocated neovm state store.
-        // Other stores use `using var` directly; this one is conditional on the
-        // --executor flag so it has to be disposed manually here.
-        neovmStore?.Dispose();
         return 0;
+    }
+
+    private sealed class DeferredDispose(Action onDispose) : IDisposable
+    {
+        public void Dispose() => onDispose();
     }
 
     // Argument-parsing helpers moved to DevnetArgs.cs for direct unit testability

@@ -25,7 +25,7 @@
 
   <ItemGroup>
     <Compile Remove="UT_AwsKmsTransactionSigner.cs;UT_AzureKeyVaultTransactionSigner.cs;
-        UT_HsmCliTransactionSigner.cs;UT_KmsHsmSignerIntegration.cs" />
+        UT_KmsHsmSignerIntegration.cs" />
   </ItemGroup>
 
 </Project>

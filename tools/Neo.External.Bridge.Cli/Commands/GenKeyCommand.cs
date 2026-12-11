@@ -62,51 +62,47 @@ internal static class GenKeyCommand
             }
             catch
             {
-                // Reroll; vanishingly rare.
+                CryptographicOperations.ZeroMemory(priv);
             }
         }
 
-        var pub33 = key.PublicKey.EncodePoint(true);
-        // Uncompressed = 0x04 || X(32) || Y(32). Strip the 0x04 prefix to get
-        // the raw 64 bytes that Eth's address derivation hashes.
-        var pubUncompressed = key.PublicKey.EncodePoint(false);
-        var ethAddrFull = pubUncompressed.AsSpan(1).ToArray().Keccak256();
-        var ethAddr = ethAddrFull.AsSpan(12, 20).ToArray();
+        try
+        {
+            var pub33 = key.PublicKey.EncodePoint(true);
+            // Uncompressed = 0x04 || X(32) || Y(32). Strip the 0x04 prefix to get
+            // the raw 64 bytes that Eth's address derivation hashes.
+            var pubUncompressed = key.PublicKey.EncodePoint(false);
+            var ethAddrFull = pubUncompressed.AsSpan(1).ToArray().Keccak256();
+            var ethAddr = ethAddrFull.AsSpan(12, 20).ToArray();
 
-        if (File.Exists(outPath))
-        {
-            Console.Error.WriteLine($"❌ refusing to overwrite existing file: {outPath}");
-            Console.Error.WriteLine($"   delete it first or pass --out <new-path>");
-            return 1;
-        }
-        if (!TryWritePrivateKey(outPath, priv))
-            return 1;
-        // Best-effort: tighten file permissions so a fresh-install umask (often
-        // 022) doesn't leave the priv key world-readable. Skip on Windows where
-        // File.SetUnixFileMode isn't supported (and POSIX modes don't apply).
-        if (!OperatingSystem.IsWindows())
-        {
-            try
+            if (File.Exists(outPath))
             {
-                File.SetUnixFileMode(outPath, UnixFileMode.UserRead | UnixFileMode.UserWrite);
+                Console.Error.WriteLine($"❌ refusing to overwrite existing file: {outPath}");
+                Console.Error.WriteLine($"   delete it first or pass --out <new-path>");
+                return 1;
             }
-            catch { /* best-effort */ }
-        }
+            if (!TryWritePrivateKey(outPath, priv))
+                return 1;
 
-        Console.WriteLine($"# wrote private key to {outPath} (0600 if POSIX)");
-        Console.WriteLine($"pub33   = 0x{HexLower(pub33)}");
-        Console.WriteLine($"ethAddr = 0x{HexLower(ethAddr)}");
-        if (printPriv)
-        {
-            Console.WriteLine($"priv32  = 0x{HexLower(priv)}");
-            Console.Error.WriteLine("⚠ --print-priv echoed the private key. Make sure your shell history");
-            Console.Error.WriteLine("  is not logged anywhere persistent (~/.bash_history, etc).");
+            Console.WriteLine($"# wrote private key to {outPath} (0600 if POSIX)");
+            Console.WriteLine($"pub33   = 0x{HexLower(pub33)}");
+            Console.WriteLine($"ethAddr = 0x{HexLower(ethAddr)}");
+            if (printPriv)
+            {
+                Console.WriteLine($"priv32  = 0x{HexLower(priv)}");
+                Console.Error.WriteLine("⚠ --print-priv echoed the private key. Make sure your shell history");
+                Console.Error.WriteLine("  is not logged anywhere persistent (~/.bash_history, etc).");
+            }
+            Console.WriteLine();
+            Console.WriteLine("Next: register this watcher in the committee. Use `committee-blob`");
+            Console.WriteLine("with all watcher pub33s to build the Neo blob, and the ethAddr list");
+            Console.WriteLine("for `NeoExternalBridgeRouter.setCommittee` on the Eth side.");
+            return 0;
         }
-        Console.WriteLine();
-        Console.WriteLine("Next: register this watcher in the committee. Use `committee-blob`");
-        Console.WriteLine("with all watcher pub33s to build the Neo blob, and the ethAddr list");
-        Console.WriteLine("for `NeoExternalBridgeRouter.setCommittee` on the Eth side.");
-        return 0;
+        finally
+        {
+            CryptographicOperations.ZeroMemory(priv);
+        }
     }
 
     internal static string HexLower(byte[] b) => Convert.ToHexStringLower(b);
@@ -115,7 +111,15 @@ internal static class GenKeyCommand
     {
         try
         {
-            using var output = new FileStream(outPath, FileMode.CreateNew, FileAccess.Write, FileShare.None);
+            var options = new FileStreamOptions
+            {
+                Mode = FileMode.CreateNew,
+                Access = FileAccess.Write,
+                Share = FileShare.None,
+            };
+            if (!OperatingSystem.IsWindows())
+                options.UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite;
+            using var output = new FileStream(outPath, options);
             output.Write(priv);
             return true;
         }

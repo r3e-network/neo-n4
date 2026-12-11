@@ -62,4 +62,12 @@ public class UT_TokenBucketRateLimiter
         Assert.ThrowsExactly<ArgumentOutOfRangeException>(() => rl.TryConsume(0));
         Assert.ThrowsExactly<ArgumentOutOfRangeException>(() => rl.TryConsume(-1));
     }
+
+    [TestMethod]
+    public void Constructor_RejectsNaNAndInfinityRefillRate()
+    {
+        Assert.ThrowsExactly<ArgumentOutOfRangeException>(() => new TokenBucketRateLimiter(double.NaN));
+        Assert.ThrowsExactly<ArgumentOutOfRangeException>(() => new TokenBucketRateLimiter(double.PositiveInfinity));
+        Assert.ThrowsExactly<ArgumentOutOfRangeException>(() => new TokenBucketRateLimiter(double.NegativeInfinity));
+    }
 }

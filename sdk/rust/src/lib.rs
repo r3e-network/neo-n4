@@ -9,8 +9,10 @@ mod security_label_response;
 mod security_level_response;
 mod wire;
 
+use std::fmt;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use thiserror::Error;
 
 pub use batch_status_response::BatchStatusResponse;
@@ -55,6 +57,7 @@ pub enum DAMode {
     NeoFS,
     External,
     DAC,
+    Local,
     Unknown(u8),
 }
 
@@ -65,6 +68,7 @@ impl DAMode {
             1 => Self::NeoFS,
             2 => Self::External,
             3 => Self::DAC,
+            255 => Self::Local,
             other => Self::Unknown(other),
         }
     }
@@ -74,7 +78,7 @@ impl DAMode {
 pub enum SequencerModel {
     Centralized,
     DbftCommittee,
-    PoSRotation,
+    Decentralized,
     Unknown(u8),
 }
 
@@ -83,7 +87,7 @@ impl SequencerModel {
         match b {
             0 => Self::Centralized,
             1 => Self::DbftCommittee,
-            2 => Self::PoSRotation,
+            2 => Self::Decentralized,
             other => Self::Unknown(other),
         }
     }
@@ -187,21 +191,55 @@ pub type Result<T> = std::result::Result<T, L2RpcError>;
 
 // ─── client ────────────────────────────────────────────────────────
 
-#[derive(Debug)]
+#[derive(Clone)]
 pub struct L2RpcClient {
     endpoint: String,
     chain_id: u32,
     http: reqwest::Client,
-    next_id: AtomicI64,
+    next_id: Arc<AtomicI64>,
+}
+
+impl fmt::Debug for L2RpcClient {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let redacted = match reqwest::Url::parse(&self.endpoint) {
+            Ok(mut url) => {
+                let _ = url.set_username("");
+                let _ = url.set_password(None);
+                url.set_query(None);
+                url.set_fragment(None);
+                url.to_string()
+            }
+            Err(_) => "<redacted>".to_string(),
+        };
+        f.debug_struct("L2RpcClient")
+            .field("endpoint", &redacted)
+            .field("chain_id", &self.chain_id)
+            .field("next_id", &self.next_id)
+            .finish_non_exhaustive()
+    }
 }
 
 impl L2RpcClient {
     pub fn new(endpoint: impl Into<String>, chain_id: u32) -> Result<Self> {
+        Self::with_timeout(endpoint, chain_id, Duration::from_secs(30))
+    }
+
+    pub fn with_timeout(
+        endpoint: impl Into<String>,
+        chain_id: u32,
+        timeout: Duration,
+    ) -> Result<Self> {
         let endpoint = endpoint.into();
         if chain_id == 0 {
             return Err(L2RpcError::Protocol {
                 method: "<ctor>".to_string(),
                 message: "chainId 0 is reserved for L1".to_string(),
+            });
+        }
+        if timeout.is_zero() {
+            return Err(L2RpcError::Protocol {
+                method: "<ctor>".to_string(),
+                message: "timeout must be positive".to_string(),
             });
         }
         // Validate URL via reqwest's parsing — keeps the dep tree minimal vs
@@ -216,8 +254,21 @@ impl L2RpcClient {
                 message: format!("endpoint scheme '{}' must be http(s)", parsed.scheme()),
             });
         }
+        if parsed.host_str().is_none() {
+            return Err(L2RpcError::Protocol {
+                method: "<ctor>".to_string(),
+                message: "endpoint URL must contain a host".to_string(),
+            });
+        }
+        if !parsed.username().is_empty() || parsed.password().is_some() {
+            return Err(L2RpcError::Protocol {
+                method: "<ctor>".to_string(),
+                message: "endpoint URL must not contain userinfo credentials".to_string(),
+            });
+        }
         let http = reqwest::Client::builder()
-            .timeout(Duration::from_secs(30))
+            .timeout(timeout)
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|error| L2RpcError::Transport {
                 method: "<ctor>".to_string(),
@@ -227,12 +278,82 @@ impl L2RpcClient {
             endpoint,
             chain_id,
             http,
-            next_id: AtomicI64::new(0),
+            next_id: Arc::new(AtomicI64::new(0)),
         })
+    }
+
+    pub fn endpoint(&self) -> &str {
+        &self.endpoint
     }
 
     pub fn chain_id(&self) -> u32 {
         self.chain_id
+    }
+
+    pub async fn get_latest_batch_number(&self) -> Result<Option<u64>> {
+        #[derive(serde::Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct LatestBatchResponse {
+            chain_id: u32,
+            #[serde(default, deserialize_with = "crate::wire::deserialize_optional_u64")]
+            latest_batch_number: Option<u64>,
+        }
+        let value = self
+            .call("getlatestbatchnumber", serde_json::json!([self.chain_id]))
+            .await?;
+        let resp: LatestBatchResponse =
+            serde_json::from_value(value).map_err(|error| L2RpcError::Protocol {
+                method: "getlatestbatchnumber".to_string(),
+                message: format!("decode failed: {error}"),
+            })?;
+        if resp.chain_id != self.chain_id {
+            return Err(L2RpcError::MismatchedChainId {
+                method: "getlatestbatchnumber".to_string(),
+                expected: self.chain_id,
+                got: resp.chain_id,
+            });
+        }
+        Ok(resp.latest_batch_number)
+    }
+
+    pub async fn wait_for_batch_finality(
+        &self,
+        batch_number: u64,
+        timeout: Duration,
+        poll_interval: Duration,
+    ) -> Result<BatchStatusResponse> {
+        if timeout.is_zero() || poll_interval.is_zero() {
+            return Err(L2RpcError::Protocol {
+                method: "getl2batchstatus".to_string(),
+                message: "timeout and poll_interval must be positive".to_string(),
+            });
+        }
+        let deadline = Instant::now() + timeout;
+        loop {
+            let status = self.get_batch_status(batch_number).await?;
+            if status.status() == BatchStatus::Finalized {
+                return Ok(status);
+            }
+            if status.status() == BatchStatus::Reverted {
+                return Err(L2RpcError::Protocol {
+                    method: "getl2batchstatus".to_string(),
+                    message: format!(
+                        "batch {batch_number} reached status Reverted before finality"
+                    ),
+                });
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return Err(L2RpcError::Transport {
+                    method: "getl2batchstatus".to_string(),
+                    message: format!(
+                        "batch {batch_number} did not reach Finalized within {:?} (last status {})",
+                        timeout, status.status_name
+                    ),
+                });
+            }
+            tokio::time::sleep((deadline - now).min(poll_interval)).await;
+        }
     }
 
     pub async fn get_batch(&self, batch_number: u64) -> Result<Option<L2BatchView>> {
@@ -313,16 +434,19 @@ impl L2RpcClient {
             })
     }
 
-    pub async fn get_state_root_at(&self, batch_number: u64) -> Result<String> {
+    pub async fn get_state_root_at(&self, batch_number: u64) -> Result<Option<String>> {
         let value = self
             .call(
                 "getl2stateroot",
                 serde_json::json!([self.chain_id, u64_wire(batch_number)]),
             )
             .await?;
+        if value.is_null() {
+            return Ok(None);
+        }
         value
             .as_str()
-            .map(String::from)
+            .map(|s| Some(s.to_string()))
             .ok_or_else(|| L2RpcError::Protocol {
                 method: "getl2stateroot".to_string(),
                 message: "expected string".to_string(),
@@ -494,7 +618,7 @@ impl L2RpcClient {
             "id": id,
         });
 
-        let response = self
+        let mut response = self
             .http
             .post(&self.endpoint)
             .json(&body)
@@ -507,29 +631,59 @@ impl L2RpcClient {
 
         let status = response.status();
         if !status.is_success() {
-            let text = response
-                .text()
-                .await
-                .unwrap_or_else(|_| "<no body>".to_string());
-            let snippet = if text.len() > 200 {
-                &text[..200]
+            const MAX_ERROR_SNIPPET_BYTES: usize = 4096;
+            let mut snippet_bytes = Vec::new();
+            while let Ok(Some(chunk)) = response.chunk().await {
+                let remaining = MAX_ERROR_SNIPPET_BYTES - snippet_bytes.len();
+                if remaining == 0 {
+                    break;
+                }
+                let take = chunk.len().min(remaining);
+                snippet_bytes.extend_from_slice(&chunk[..take]);
+                if snippet_bytes.len() >= MAX_ERROR_SNIPPET_BYTES {
+                    break;
+                }
+            }
+            let text = if snippet_bytes.is_empty() {
+                "<no body>".to_string()
             } else {
-                &text
+                String::from_utf8_lossy(&snippet_bytes).into_owned()
             };
+            let snippet = truncate_utf8(&text, 200);
             return Err(L2RpcError::Transport {
                 method: method.to_string(),
                 message: format!("http {status}: {snippet}"),
             });
         }
 
-        let envelope: serde_json::Value =
-            response
-                .json()
-                .await
-                .map_err(|error| L2RpcError::Protocol {
+        const MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
+        if let Some(len) = response.content_length() {
+            if len > MAX_RESPONSE_BYTES as u64 {
+                return Err(L2RpcError::Protocol {
                     method: method.to_string(),
-                    message: format!("parse error: {error}"),
-                })?;
+                    message: format!("response exceeds {MAX_RESPONSE_BYTES} bytes"),
+                });
+            }
+        }
+        let mut raw = Vec::new();
+        while let Some(chunk) = response.chunk().await.map_err(|error| L2RpcError::Transport {
+            method: method.to_string(),
+            message: format!("read failed: {error}"),
+        })? {
+            if raw.len().saturating_add(chunk.len()) > MAX_RESPONSE_BYTES {
+                return Err(L2RpcError::Protocol {
+                    method: method.to_string(),
+                    message: format!("response exceeds {MAX_RESPONSE_BYTES} bytes"),
+                });
+            }
+            raw.extend_from_slice(&chunk);
+        }
+
+        let envelope: serde_json::Value =
+            serde_json::from_slice(&raw).map_err(|error| L2RpcError::Protocol {
+                method: method.to_string(),
+                message: format!("parse error: {error}"),
+            })?;
         if envelope.get("jsonrpc").and_then(|value| value.as_str()) != Some("2.0") {
             return Err(L2RpcError::Protocol {
                 method: method.to_string(),
@@ -544,20 +698,41 @@ impl L2RpcClient {
             });
         }
         if let Some(error) = envelope.get("error").filter(|v| !v.is_null()) {
-            let code = error
+            let Some(err_obj) = error.as_object() else {
+                let scalar = error
+                    .as_str()
+                    .map(|s| s.to_string())
+                    .unwrap_or_else(|| error.to_string());
+                return Err(L2RpcError::Server {
+                    method: method.to_string(),
+                    code: -32603,
+                    message: scalar,
+                });
+            };
+            let code = err_obj
                 .get("code")
                 .and_then(|v| v.as_i64())
                 .and_then(|c| i32::try_from(c).ok())
                 .unwrap_or(-32603);
-            let msg = error
+            let msg = err_obj
                 .get("message")
                 .and_then(|v| v.as_str())
                 .unwrap_or("rpc error")
                 .to_string();
+            let message = match err_obj.get("data").filter(|v| !v.is_null()) {
+                Some(data) => {
+                    let data_str = data
+                        .as_str()
+                        .map(|s| s.to_string())
+                        .unwrap_or_else(|| data.to_string());
+                    format!("{msg} - {data_str}")
+                }
+                None => msg,
+            };
             return Err(L2RpcError::Server {
                 method: method.to_string(),
                 code,
-                message: msg,
+                message,
             });
         }
         envelope
@@ -568,6 +743,17 @@ impl L2RpcClient {
                 message: "response is missing result".to_string(),
             })
     }
+}
+
+fn truncate_utf8(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
 }
 
 fn u64_wire(value: u64) -> String {

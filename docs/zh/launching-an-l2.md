@@ -759,30 +759,25 @@ timelock 的精确 `RevertBatchViaProposal(chainId,batchNumber,proposalId)` acti
 > `ContractManagement.Deploy` 之后才存在。把钱包返回的四个真实哈希与签名 genesis root
 > 一并传入下面 `register-chain` 的 5 个必填 flag —— **不要**用 bundle 中的 stub 哈希。
 
-所有 6 步部署 + post-deploy 接线完成后，把**真实链上**合约哈希（由你的钱包从
-每次 `ContractManagement.Deploy` 调用返回）和签名 genesis root 传入 `register-chain`
-的 5 个 flag:
+完成 Lean NeoHub 核心支柱（`Sp1Groth16Verifier` → `ZkVerifier` → `GovernanceController` →
+`RollupHub` → `SharedBridge`）部署与 post-deploy 接线后，把**真实链上**合约哈希与签名
+genesis root 传入 `register-chain`（其中 `--message` 可指向统一消息面 `SharedBridge` 哈希，
+同时支持 `--rollup-hub` 指定目标 `NeoHub.RollupHub`）：
 
 ```bash
 neo-stack register-chain --chain-id 1099 --output ./my-l2 \
-    --operator <你多签部署返回的真实哈希> \
-    --verifier <你 VerifierRegistry 部署返回的真实哈希> \
-    --bridge <你 bridge-adapter 部署返回的真实哈希> \
-    --message <你 MessageRouter 部署返回的真实哈希> \
+    --operator <你排序器/多签操作员的真实哈希> \
+    --verifier <你 ZkVerifier 部署返回的真实哈希> \
+    --bridge <你 SharedBridge 部署返回的真实哈希> \
+    --message <你 SharedBridge 部署返回的真实哈希> \
+    --rollup-hub <你 RollupHub 部署返回的真实哈希> \
     --genesis-state-root <签名 deployment manifest 中的非零根>
 ```
 
-这会输出规范 91 字节 `configBytes` 与不可变创世根，让钱包调用
-`registerChain(chainId, configBytes, genesisStateRoot)`。该根必须等于审阅后的 genesis
-bootstrap 所观察并写入签名 deployment manifest 的值；batch 1 的 `preStateRoot` 不匹配该
-链上 trust anchor 时必须拒绝，后续 config 更新也不能替换它。
-`ChainRegistry.RegisterChain`(准入模式 0)或 `ChainRegistry.RegisterChainPublic`
-(准入模式 1 + 2 —— 由 `GovernanceController.GetAdmissionMode` 把关的 §16.1
-3 阶段流程)。
-
-`RegisterChain` 一返回,L2 就活了 —— 排序器 + 批处理器 + 证明者插件开始产出批次
-(上文 5 命令路径里的 `start-sequencer` / `start-batcher` / `start-prover`),
-每批次的 commitment 经 L1 上的 `SettlementManager.SubmitBatchV2` 流通。
+这会输出规范 91 字节 `configBytes` 与不可变创世根，让钱包调用 `RollupHub.RegisterChain`
+或 `RollupHub.RegisterChainPublic`（由 `GovernanceController.GetAdmissionMode` 把关的
+§16.1 流程）。`submit-batch` 则向 `NeoHub.RollupHub` 提交批次（兼容别名 `--settlement-manager`，
+无入站消息时允许零值 `--l1-message-hash`）。
 
 ---
 
@@ -793,19 +788,20 @@ bootstrap 所观察并写入签名 deployment manifest 的值；batch 1 的 `pre
 dotnet run --project tools/Neo.L2.Devnet -- 3 --metrics-port 9090
 curl http://127.0.0.1:9090/metrics | grep l2_batch_sealed
 
-# 在 L1 上 register-chain 之后,查 NeoHub:
-neo-cli invoke <ChainRegistryHash> getChainConfig <chainId>
+# 在 L1 上 register-chain 之后,查 NeoHub.RollupHub:
+neo-cli invoke <RollupHubHash> getChainConfig <chainId>
 # → 返回 91 字节(按 §16.2 编码的 L2ChainConfig);为空 = 未注册
-neo-cli invoke <ChainRegistryHash> getGenesisStateRoot <chainId>
+neo-cli invoke <RollupHubHash> getGenesisStateRoot <chainId>
 # → 返回不可变、非零的 batch-1 pre-state trust anchor
 
-# 或把 5 维 §16.2 安全标签作为单一对象查询:
-neo-cli invoke <ChainRegistryHash> getSecurityLevel <chainId>
-neo-cli invoke <ChainRegistryHash> getSequencerModel <chainId>
-neo-cli invoke <ChainRegistryHash> getExitModel <chainId>
-neo-cli invoke <ChainRegistryHash> getDAMode <chainId>
-neo-cli invoke <ChainRegistryHash> getGatewayEnabled <chainId>
-neo-cli invoke <ChainRegistryHash> getPermissionlessExit <chainId>
+# 或查询 5 维 §16.2 安全标签与最新批次高度:
+neo-cli invoke <RollupHubHash> getSecurityLevel <chainId>
+neo-cli invoke <RollupHubHash> getSequencerModel <chainId>
+neo-cli invoke <RollupHubHash> getExitModel <chainId>
+neo-cli invoke <RollupHubHash> getDAMode <chainId>
+neo-cli invoke <RollupHubHash> getGatewayEnabled <chainId>
+neo-cli invoke <RollupHubHash> getPermissionlessExit <chainId>
+# L2 RPC 亦提供 O(1) 的 `getlatestbatchnumber`（四语言 SDK 均已封装 getLatestBatchNumber / waitForBatchFinality）
 ```
 
 一条已注册、产出批次的链发出 `l2.batch.sealed`、`l2.settlement.submitted`、
@@ -897,9 +893,8 @@ post-state 与 public-input hash；随后 SP1 在 zkVM 内重新执行生成的 
 因此证明绑定 HALT/FAULT、gas、receipt、storage/event effects、post-state、提款/消息根
 与结算 public inputs。篡改任一绑定字节都会被 native 校验或 proof verification 拒绝。
 
-链上结算 tx 经 `NeoHub.SettlementManager.SubmitBatchV2` 提交 `<name>.proof.bin`、
-`<name>.proof.vk` 和 public-input 承诺。`VerifierRegistry` 派发到已注册 verifier,
-证明通过则链最终化。
+链上结算 tx 经 `NeoHub.RollupHub.SubmitBatchV2` / `SubmitAndFinalizeBatchV2` 提交 `<name>.proof.bin`、
+`<name>.proof.vk` 和 public-input 承诺，并由 `ZkVerifier` / `MultisigVerifier` 完成验证并最终化。
 
 ### 提交前在链下校验证明
 

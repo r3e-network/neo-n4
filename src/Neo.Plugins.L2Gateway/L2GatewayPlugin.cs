@@ -38,6 +38,7 @@ public sealed class L2GatewayPlugin : Plugin
     private int _maxAutomaticRetries = DefaultMaxAutomaticRetries;
     private bool _publicationInProgress;
     private bool _enabled = true;
+    private bool _disposed;
 
     private sealed record PublicationProfile(
         IGatewayProofProver ProofProver,
@@ -333,7 +334,7 @@ public sealed class L2GatewayPlugin : Plugin
         ConfigureGlobalRootPublication(
             proofProver,
             publisher,
-            endpoints.MessageRouter,
+            endpoints.RollupHub,
             replayDomain,
             verificationKeyId,
             maxAutomaticRetries);
@@ -458,6 +459,7 @@ public sealed class L2GatewayPlugin : Plugin
         ArgumentNullException.ThrowIfNull(commitment);
         lock (_stateGate)
         {
+            ObjectDisposedException.ThrowIf(_disposed, this);
             if (!_enabled) return;
             if (_outbox is not null && !_outbox.Enqueue(commitment)) return;
             _aggregator.Submit(commitment);
@@ -487,6 +489,7 @@ public sealed class L2GatewayPlugin : Plugin
         ulong batchEpoch,
         CancellationToken cancellationToken = default)
     {
+        ObjectDisposedException.ThrowIf(_disposed, this);
         if (!_enabled) return UInt256.Zero;
         await _publicationGate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
@@ -496,6 +499,7 @@ public sealed class L2GatewayPlugin : Plugin
             PersistentGatewayOutbox outbox;
             lock (_stateGate)
             {
+                ObjectDisposedException.ThrowIf(_disposed, this);
                 profile = _publicationProfile
                     ?? throw new InvalidOperationException("global-root publication is not configured");
                 outbox = _outbox
@@ -519,21 +523,30 @@ public sealed class L2GatewayPlugin : Plugin
             {
                 var commitment = _aggregator.Aggregate();
                 if (commitment is null) return UInt256.Zero;
-                attempt = new PublicationAttempt(
-                    batchEpoch,
-                    commitment,
-                    profile,
-                    DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
-                attempt.Binding = GatewayProofBindingSerializer.Create(
-                    profile.MessageRouter,
-                    profile.ReplayDomain,
-                    batchEpoch,
-                    commitment,
-                    profile.ProofProver.ProofSystem,
-                    profile.VerificationKeyId);
-                lock (_stateGate) _pendingPublication = attempt;
-                outbox.SavePublication(attempt.ToCheckpoint());
-                EmitOutboxMetrics();
+                try
+                {
+                    var created = new PublicationAttempt(
+                        batchEpoch,
+                        commitment,
+                        profile,
+                        DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
+                    created.Binding = GatewayProofBindingSerializer.Create(
+                        profile.MessageRouter,
+                        profile.ReplayDomain,
+                        batchEpoch,
+                        commitment,
+                        profile.ProofProver.ProofSystem,
+                        profile.VerificationKeyId);
+                    outbox.SavePublication(created.ToCheckpoint());
+                    attempt = created;
+                    lock (_stateGate) _pendingPublication = attempt;
+                    EmitOutboxMetrics();
+                }
+                catch
+                {
+                    RestorePendingConstituents(commitment.Constituents);
+                    throw;
+                }
             }
 
             try
@@ -612,6 +625,7 @@ public sealed class L2GatewayPlugin : Plugin
     {
         lock (_stateGate)
         {
+            ObjectDisposedException.ThrowIf(_disposed, this);
             if (_publicationInProgress)
                 throw new InvalidOperationException("cannot recover while publication is in progress");
             var attempt = _pendingPublication
@@ -620,12 +634,18 @@ public sealed class L2GatewayPlugin : Plugin
                 throw new InvalidOperationException("pending Gateway publication is not poisoned");
             var outbox = _outbox
                 ?? throw new InvalidOperationException("Gateway persistent outbox is not configured");
-            attempt.State = attempt.Proof.IsEmpty
+            var nextState = attempt.Proof.IsEmpty
                 ? GatewayOutboxState.Proving
                 : GatewayOutboxState.Proved;
+            outbox.SavePublication(attempt.ToCheckpoint() with
+            {
+                State = nextState,
+                RetryCount = 0,
+                LastError = null,
+            });
+            attempt.State = nextState;
             attempt.RetryCount = 0;
             attempt.LastError = null;
-            outbox.SavePublication(attempt.ToCheckpoint());
         }
         EmitOutboxMetrics();
     }
@@ -635,13 +655,47 @@ public sealed class L2GatewayPlugin : Plugin
         Exception exception,
         PersistentGatewayOutbox outbox)
     {
-        attempt.RetryCount = checked(attempt.RetryCount + 1);
-        attempt.LastError = exception.Message;
-        if (attempt.RetryCount >= _maxAutomaticRetries)
-            attempt.State = GatewayOutboxState.Poisoned;
-        outbox.SavePublication(attempt.ToCheckpoint());
+        var nextRetry = checked(attempt.RetryCount + 1);
+        var nextError = exception.Message;
+        var nextState = nextRetry >= _maxAutomaticRetries
+            ? GatewayOutboxState.Poisoned
+            : attempt.State;
+        try
+        {
+            outbox.SavePublication(attempt.ToCheckpoint() with
+            {
+                State = nextState,
+                RetryCount = nextRetry,
+                LastError = nextError,
+            });
+            attempt.RetryCount = nextRetry;
+            attempt.LastError = nextError;
+            attempt.State = nextState;
+        }
+        catch (Exception persistEx)
+        {
+            Logs.RuntimeLogger.Warning(
+                "Failed to persist Gateway failure checkpoint for epoch {Epoch}: {Error}",
+                attempt.BatchEpoch, persistEx.Message);
+        }
         _metrics.SafeIncrementCounter(RetryMetric);
         EmitOutboxMetrics();
+    }
+
+    private void RestorePendingConstituents(IReadOnlyList<L2BatchCommitment> constituents)
+    {
+        if (_aggregator is BinaryTreeAggregator binary)
+        {
+            binary.RestorePending(constituents);
+            return;
+        }
+        if (_aggregator is PassThroughAggregator pass)
+        {
+            pass.RestorePending(constituents);
+            return;
+        }
+        foreach (var constituent in constituents)
+            _aggregator.Submit(constituent);
     }
 
     private static void ValidateRecoveredProfile(
@@ -708,7 +762,19 @@ public sealed class L2GatewayPlugin : Plugin
     {
         if (disposing)
         {
-            _publicationGate.Dispose();
+            lock (_stateGate)
+            {
+                if (_disposed)
+                {
+                    base.Dispose(disposing);
+                    return;
+                }
+                _disposed = true;
+            }
+            if (_publicationGate.Wait(TimeSpan.FromSeconds(5)))
+            {
+                try { _publicationGate.Dispose(); } catch { }
+            }
             if (_ownsOutbox) _outbox?.Dispose();
         }
         base.Dispose(disposing);

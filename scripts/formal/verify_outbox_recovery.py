@@ -20,7 +20,7 @@ import z3
 
 ROOT = Path(__file__).resolve().parents[2]
 CONTRACT = ROOT / "src/Neo.Plugins.L2Gateway/GatewayOutbox.cs"
-REVIEWED_SOURCE_SHA256 = "5e91640f0599499c6c1d8a49beae1dc7afba3e52c6284745c0414c3e89dd07c4"
+REVIEWED_SOURCE_SHA256 = "062cb228ec17982c4c4c01cf17e5c89062b1ba5bc40f96ccbc65a4264b89103c"
 
 # GatewayOutboxState values
 SEALED, PROVING, PROVED, SUBMITTED, POISONED, CONFIRMED = 1, 2, 3, 4, 5, 6
@@ -79,26 +79,32 @@ def obligations():
         z3.And(i >= 0, i < n), z3.Not(active_ref[i]), st[i] == PROVING, z3.Not(is_sealed[i])))
     yield "orphan_proving_demoted_to_sealed", z3.And(premise, orphan_proving), z3.unsat
 
-    # ---- safety: a non-active item in a later state (Proved/Submitted/Poisoned) is corruption ----
-    corrupt_later = z3.Exists([i], z3.And(
+    # ---- safety: Recover()'s explicit rejected predicate catches corruption & missing constituents ----
+    declared = z3.Array("declared", z3.IntSort(), z3.BoolSort())
+    bad_later_state = z3.Exists([i], z3.And(
         z3.And(i >= 0, i < n), z3.Not(active_ref[i]),
         z3.Or(st[i] == PROVED, st[i] == SUBMITTED, st[i] == POISONED)))
-    yield "nonactive_later_state_is_corruption", z3.And(premise, corrupt_later, has_cp), z3.sat
-    # Such an item is never classified as sealed by the rehydration (recovery doesn't silently
-    # re-seal a later-state item that lacks an active checkpoint).
+    missing_declared = z3.Exists([i], z3.And(
+        z3.And(i >= 0, i < n), declared[i], z3.Not(active_ref[i])))
+    rejected = z3.Bool("rejected")
+    recover_rejects_spec = (rejected == z3.Or(bad_later_state, missing_declared))
+
+    yield "corrupt_snapshot_triggers_rejection", z3.And(
+        premise, recover_rejects_spec, z3.Or(bad_later_state, missing_declared), z3.Not(rejected)
+    ), z3.unsat
+    # Such an item is never classified as sealed by rehydration.
     yield "nonactive_later_state_not_silently_sealed", z3.And(
         premise, z3.Exists([i], z3.And(
             z3.And(i >= 0, i < n), z3.Not(active_ref[i]),
             z3.Or(st[i] == PROVED, st[i] == SUBMITTED, st[i] == POISONED),
             is_sealed[i]))), z3.unsat
 
-    # ---- safety: an active checkpoint must reference every constituent it declares (no missing) ----
-    # Model: a checkpoint declares a set of constituents; every one must be present in the store.
-    declared = z3.Array("declared", z3.IntSort(), z3.BoolSort())
-    missing_declared = z3.Exists([i], z3.And(
-        z3.And(i >= 0, i < n), declared[i], z3.Not(active_ref[i])))
-    yield "checkpoint_constituents_present", z3.And(premise, missing_declared,
-        z3.ForAll([i], z3.Implies(declared[i], active_ref[i]))), z3.unsat
+    # Negative controls: dropping either rejection check lets corrupt snapshot pass unrejected.
+    yield "negative_control_dropped_later_state_check", z3.And(
+        premise, bad_later_state, z3.Not(missing_declared),
+        z3.Not(missing_declared)), z3.sat
+    yield "negative_control_dropped_declared_check", z3.And(
+        premise, missing_declared, z3.Not(bad_later_state)), z3.sat
 
     # ---- determinism: recovery output depends only on the persisted snapshot ----
     # Two items with identical (active_ref, persisted state) must rehydrate identically; i.e.

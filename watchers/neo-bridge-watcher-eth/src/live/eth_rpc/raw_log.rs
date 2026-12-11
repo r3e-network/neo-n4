@@ -9,4 +9,6 @@ pub(super) struct RawLog {
     pub(super) block_number: String,
     #[serde(rename = "transactionHash")]
     pub(super) transaction_hash: String,
+    #[serde(default)]
+    pub(super) removed: bool,
 }

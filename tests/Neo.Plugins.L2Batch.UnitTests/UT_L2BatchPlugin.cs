@@ -629,7 +629,7 @@ public class UT_L2BatchPlugin
     }
 
     [TestMethod]
-    public void ForcedInclusion_TrackedNonFinalEntryFailsClosedWithoutEarlyConsumption()
+    public void ForcedInclusion_TrackedNonFinalHeadDefersWithoutSkippingOrEarlyConsumption()
     {
         var source = new FakeForcedInclusionSource(1001)
         {
@@ -648,13 +648,39 @@ public class UT_L2BatchPlugin
         plugin.WithForcedInclusionSource(source);
         plugin.WithSealedBatchSink(sink, 1001);
 
+        plugin.ProcessCommittedBlock(1, 1000, 11, NoTxs());
+
+        Assert.AreEqual(1, sink.PersistedBatches.Count, "normal L2 batching may pipeline while head forced tx awaits finality");
+        Assert.AreEqual(0, sink.PersistedBatches[0].ForcedInclusionNonces.Count);
+        Assert.AreEqual(int.MaxValue, source.LastDrainMaximum);
+        Assert.AreEqual(1001U, sink.LastTrackedForcedInclusionChainId);
+        Assert.AreEqual(0, source.ConfirmConsumedCount);
+    }
+
+    [TestMethod]
+    public void ForcedInclusion_TrackedNonHeadGapFailsClosedWithoutEarlyConsumption()
+    {
+        var source = new FakeForcedInclusionSource(1001)
+        {
+            Entries =
+            [
+                ForcedEntry(1, 0xA1),
+                ForcedEntry(2, 0xA2),
+            ],
+        };
+        var sink = new DurableSink
+        {
+            TrackedForcedInclusionNonces = [2],
+        };
+        using var plugin = new L2BatchPlugin(OneBlockSettings());
+        plugin.WithForcedInclusionSource(source);
+        plugin.WithSealedBatchSink(sink, 1001);
+
         var error = Assert.ThrowsExactly<InvalidOperationException>(
             () => plugin.ProcessCommittedBlock(1, 1000, 11, NoTxs()));
 
-        StringAssert.Contains(error.Message, "wait for finality");
-        Assert.AreEqual(0, sink.PersistedBatches.Count, "must not skip a durable, non-final queue head");
-        Assert.AreEqual(int.MaxValue, source.LastDrainMaximum);
-        Assert.AreEqual(1001U, sink.LastTrackedForcedInclusionChainId);
+        StringAssert.Contains(error.Message, "out of FIFO order");
+        Assert.AreEqual(0, sink.PersistedBatches.Count);
         Assert.AreEqual(0, source.ConfirmConsumedCount);
     }
 
@@ -764,6 +790,81 @@ public class UT_L2BatchPlugin
         plugin.ProcessCommittedBlock(1, 1100, 11, NoTxs());
 
         Assert.AreEqual(initialStateRoot, sink.PersistedBatches.Single().PreStateRoot);
+    }
+
+    [TestMethod]
+    public void WireL1MessageInbox_ForcedDrainFailureAfterL1Drain_ReleasesReservationsAndRetries()
+    {
+        var deposits = new InMemorySharedBridgeDepositSource(1001, L2BridgeHash);
+        deposits.Enqueue(DepositRecord(nonce: 3, amount: 50));
+        using var router = new InMemoryMessageRouter();
+        var l1Call = L1CallMessage(nonce: 8);
+        router.Inbox.Enqueue(l1Call);
+        var forced = new ThrowingOnceForcedInclusionSource(1001);
+        var sink = new DurableSink();
+
+        using var plugin = new L2BatchPlugin(OneBlockSettings());
+        plugin.WireL1MessageInbox(
+            1001,
+            () => 42u,
+            () => CommitteeHash,
+            deposits,
+            router);
+        plugin.WithForcedInclusionSource(forced);
+        plugin.WithSealedBatchSink(sink, 1001);
+
+        Assert.ThrowsExactly<InvalidOperationException>(
+            () => plugin.ProcessCommittedBlock(1, 1000, 11, NoTxs()));
+        Assert.IsFalse(plugin.HasOpenBatch);
+        Assert.AreEqual(1, deposits.Peek(10).Count, "deposit reservation must be released after fresh-batch failure");
+
+        plugin.ProcessCommittedBlock(1, 1000, 11, NoTxs());
+        Assert.AreEqual(1, sink.PersistedBatches.Count);
+        Assert.AreEqual(2, sink.PersistedBatches[0].L1Messages.Count);
+    }
+
+    [TestMethod]
+    public void OnBatchSealed_SubscriberCanReadPluginStatusWithoutLockRecursion()
+    {
+        var sink = new DurableSink();
+        using var plugin = new L2BatchPlugin(OneBlockSettings());
+        ulong observedAck = 0;
+        bool observedPending = true;
+        plugin.OnBatchSealed += (_, batch) =>
+        {
+            observedAck = plugin.LastAcknowledgedBatchNumber;
+            observedPending = plugin.HasPendingSealedBatch;
+            Assert.AreEqual(batch.BatchNumber, observedAck);
+        };
+        plugin.WithSealedBatchSink(sink, 1001);
+
+        plugin.ProcessCommittedBlock(1, 1000, 11, NoTxs());
+        Assert.AreEqual(1UL, observedAck);
+        Assert.IsFalse(observedPending);
+    }
+
+    private sealed class ThrowingOnceForcedInclusionSource(uint chainId) : IForcedInclusionSource
+    {
+        private bool _threw;
+        public uint ChainId { get; } = chainId;
+
+        public ValueTask<IReadOnlyList<ForcedInclusionEntry>> DrainAsync(
+            int max,
+            CancellationToken cancellationToken = default)
+        {
+            if (!_threw)
+            {
+                _threw = true;
+                throw new InvalidOperationException("forced inclusion RPC blip");
+            }
+            return ValueTask.FromResult<IReadOnlyList<ForcedInclusionEntry>>([]);
+        }
+
+        public ValueTask ConfirmConsumedAsync(ulong nonce, CancellationToken cancellationToken = default)
+            => ValueTask.CompletedTask;
+
+        public ValueTask<bool> HasOverdueEntryAsync(uint nowUnixSeconds, CancellationToken cancellationToken = default)
+            => ValueTask.FromResult(false);
     }
 
     private static readonly UInt160 L2BridgeHash = UInt160.Parse("0x" + new string('e', 40));

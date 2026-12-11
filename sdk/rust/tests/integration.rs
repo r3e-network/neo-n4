@@ -85,6 +85,53 @@ async fn get_security_label_decodes_all_dimensions() {
     assert!(label.gateway_enabled);
     assert_eq!(label.sequencer(), SequencerModel::DbftCommittee);
     assert_eq!(label.exit(), ExitModel::Delayed);
+    assert_eq!(label.execution_profile, None);
+    assert_eq!(DAMode::from_u8(255), DAMode::Local);
+    assert_eq!(SequencerModel::from_u8(2), SequencerModel::Decentralized);
+}
+
+#[tokio::test]
+async fn get_security_label_decodes_execution_profile_and_nullable_state_root() {
+    let mut server = Server::new_async().await;
+    let _m1 = server
+        .mock("POST", "/")
+        .match_body(mockito::Matcher::PartialJson(serde_json::json!({
+            "method": "getsecuritylabel"
+        })))
+        .with_status(200)
+        .with_body(rpc_response(
+            1,
+            serde_json::json!({
+                "chainId": 1099,
+                "securityLevel": 3,
+                "daMode": 255,
+                "gatewayEnabled": false,
+                "sequencer": 2,
+                "exit": 0,
+                "executionProfile": "sp1-stateful-neovm-v1",
+            }),
+        ))
+        .create_async()
+        .await;
+    let _m2 = server
+        .mock("POST", "/")
+        .match_body(mockito::Matcher::PartialJson(serde_json::json!({
+            "method": "getl2stateroot"
+        })))
+        .with_status(200)
+        .with_body(rpc_response(2, serde_json::Value::Null))
+        .create_async()
+        .await;
+
+    let client = L2RpcClient::new(server.url(), 1099).unwrap();
+    let label = client.get_security_label().await.unwrap();
+    assert_eq!(label.da_mode(), DAMode::Local);
+    assert_eq!(label.sequencer(), SequencerModel::Decentralized);
+    assert_eq!(
+        label.execution_profile.as_deref(),
+        Some("sp1-stateful-neovm-v1")
+    );
+    assert_eq!(client.get_state_root_at(999).await.unwrap(), None);
 }
 
 #[tokio::test]
@@ -178,4 +225,96 @@ async fn mismatched_chain_id_surfaces_as_mismatch_error() {
         }
         other => panic!("expected MismatchedChainId, got {other:?}"),
     }
+}
+
+#[tokio::test]
+async fn rejects_userinfo_and_redacts_debug_and_validates_hex_in_batch_view() {
+    assert!(L2RpcClient::new("https://user:secret@node.example:30332", 1099).is_err());
+    let client = L2RpcClient::new("https://node.example:30332/?apiKey=secret", 1099).unwrap();
+    let debug_str = format!("{client:?}");
+    assert!(!debug_str.contains("apiKey=secret"));
+
+    let mut server = Server::new_async().await;
+    let zero_root = format!("0x{}", "00".repeat(32));
+    let _ = server
+        .mock("POST", "/")
+        .with_status(200)
+        .with_body(rpc_response(
+            1,
+            serde_json::json!({
+                "chainId": 1099,
+                "batchNumber": "1",
+                "firstBlock": "1",
+                "lastBlock": "2",
+                "preStateRoot": zero_root,
+                "postStateRoot": zero_root,
+                "txRoot": zero_root,
+                "receiptRoot": zero_root,
+                "withdrawalRoot": zero_root,
+                "l2ToL1MessageRoot": zero_root,
+                "l2ToL2MessageRoot": zero_root,
+                "daCommitment": zero_root,
+                "publicInputHash": zero_root,
+                "proofType": 0,
+                "proof": "not hex!",
+                "encoded": "0x"
+            }),
+        ))
+        .create_async()
+        .await;
+    let rpc = L2RpcClient::new(server.url(), 1099).unwrap();
+    assert!(matches!(rpc.get_batch(1).await, Err(L2RpcError::Protocol { .. })));
+}
+
+#[tokio::test]
+async fn get_latest_batch_number_wait_for_finality_and_clone_work() {
+    let mut server = Server::new_async().await;
+    let _m1 = server
+        .mock("POST", "/")
+        .match_body(mockito::Matcher::Regex(r#""id":1[,}]"#.into()))
+        .with_status(200)
+        .with_body(rpc_response(
+            1,
+            serde_json::json!({"chainId": 1099, "latestBatchNumber": "9"}),
+        ))
+        .expect(1)
+        .create_async()
+        .await;
+    let _m2 = server
+        .mock("POST", "/")
+        .match_body(mockito::Matcher::Regex(r#""id":2[,}]"#.into()))
+        .with_status(200)
+        .with_body(rpc_response(
+            2,
+            serde_json::json!({"chainId": 1099, "batchNumber": "9", "status": 1, "statusName": "Pending"}),
+        ))
+        .expect(1)
+        .create_async()
+        .await;
+    let _m3 = server
+        .mock("POST", "/")
+        .match_body(mockito::Matcher::Regex(r#""id":3[,}]"#.into()))
+        .with_status(200)
+        .with_body(rpc_response(
+            3,
+            serde_json::json!({"chainId": 1099, "batchNumber": "9", "status": 3, "statusName": "Finalized"}),
+        ))
+        .expect(1)
+        .create_async()
+        .await;
+
+    let client = L2RpcClient::with_timeout(server.url(), 1099, std::time::Duration::from_secs(5)).unwrap();
+    let cloned = client.clone();
+    assert_eq!(cloned.endpoint(), server.url());
+    assert_eq!(client.get_latest_batch_number().await.unwrap(), Some(9));
+    let final_status = cloned
+        .wait_for_batch_finality(
+            9,
+            std::time::Duration::from_secs(2),
+            std::time::Duration::from_millis(5),
+        )
+        .await
+        .unwrap();
+    assert_eq!(final_status.batch_number, 9);
+    assert_eq!(final_status.status_name, "Finalized");
 }

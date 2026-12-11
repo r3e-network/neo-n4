@@ -17,8 +17,8 @@ import sys
 import z3
 
 ROOT = Path(__file__).resolve().parents[2]
-CONTRACT = ROOT / "contracts/NeoHub.RollupHub/RollupHubContract.cs"
-REVIEWED_SOURCE_SHA256 = "7affa989e4663bc23c00366b4d1a66519e00981e463fd9a02a4b0b95f3561183"
+CONTRACT = ROOT / "contracts/NeoHub.RollupHub/RollupHubContract.ForcedInclusion.cs"
+REVIEWED_SOURCE_SHA256 = "cee69f0da29ec86de66cf5ceb0cc02b78fe0893680154aea1708916f7718d8ac"
 # ConsumeForcedTransactionsInternal asserts head + count <= tail; the loop is a simple
 # index advance with no wrap within the uint64 domain (GetForcedTail casts BigInteger -> ulong).
 MAX = 2**64 - 1

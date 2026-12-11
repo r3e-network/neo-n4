@@ -116,6 +116,7 @@ export interface SecurityLabelResponse {
   gatewayEnabled: boolean;
   sequencer: SequencerModel;
   exit: ExitModel;
+  executionProfile?: string;
 }
 
 /* ─────────────────────────── error taxonomy ────────────────────────────── */
@@ -170,6 +171,8 @@ export interface L2RpcClientOptions {
   fetch?: typeof fetch;
   /** Optional request timeout in ms (default 30000). */
   timeoutMs?: number;
+  /** Optional extra HTTP headers applied to every JSON-RPC POST request (e.g. Authorization). */
+  headers?: Record<string, string>;
 }
 
 /**
@@ -182,6 +185,7 @@ export class L2RpcClient {
   public readonly chainId: number;
   private readonly fetchImpl: typeof fetch;
   private readonly timeoutMs: number;
+  private readonly defaultHeaders: Record<string, string>;
   private nextId = 0;
 
   constructor(opts: L2RpcClientOptions) {
@@ -195,11 +199,22 @@ export class L2RpcClient {
     if (url.protocol !== "http:" && url.protocol !== "https:") {
       throw new Error(`endpoint scheme '${url.protocol}' must be http(s):`);
     }
+    if (!url.hostname) {
+      throw new Error("endpoint URL must contain a hostname");
+    }
+    if (url.username || url.password) {
+      throw new Error("endpoint URL must not contain userinfo credentials");
+    }
+    const timeoutMs = opts.timeoutMs ?? 30_000;
+    if (typeof timeoutMs !== "number" || !Number.isFinite(timeoutMs) || timeoutMs <= 0) {
+      throw new Error(`timeoutMs must be a positive finite number; got ${String(opts.timeoutMs)}`);
+    }
     requireU32(opts.chainId, "chainId", false);
     this.endpoint = url;
     this.chainId = opts.chainId;
     this.fetchImpl = opts.fetch ?? globalThis.fetch.bind(globalThis);
-    this.timeoutMs = opts.timeoutMs ?? 30_000;
+    this.timeoutMs = timeoutMs;
+    this.defaultHeaders = opts.headers ? { ...opts.headers } : {};
   }
 
   /** getl2batch — full batch commitment for batchNumber; null if not yet sealed. */
@@ -349,7 +364,7 @@ export class L2RpcClient {
       throw new L2RpcProtocolError("getsecuritylabel", "expected object response");
     this.assertChainId(result, "getsecuritylabel");
     const r = result as Record<string, unknown>;
-    return {
+    const response: SecurityLabelResponse = {
       chainId: requireU32Value(r.chainId, "getsecuritylabel", "chainId"),
       securityLevel: requireEnumValue(r.securityLevel, "getsecuritylabel", "securityLevel", ALLOWED_SECURITY_LEVELS) as SecurityLevel,
       daMode: requireEnumValue(r.daMode, "getsecuritylabel", "daMode", ALLOWED_DA_MODES) as DAMode,
@@ -357,6 +372,81 @@ export class L2RpcClient {
       sequencer: requireEnumValue(r.sequencer, "getsecuritylabel", "sequencer", ALLOWED_SEQUENCER_MODELS) as SequencerModel,
       exit: requireEnumValue(r.exit, "getsecuritylabel", "exit", ALLOWED_EXIT_MODELS) as ExitModel,
     };
+    if (r.executionProfile !== undefined && r.executionProfile !== null) {
+      response.executionProfile = requireString(r.executionProfile, "getsecuritylabel", "executionProfile");
+    }
+    return response;
+  }
+
+  /** getlatestbatchnumber — latest known batch number, or null if no batch is sealed yet. */
+  async getLatestBatchNumber(options?: { signal?: AbortSignal }): Promise<bigint | null> {
+    const result = await this.call("getlatestbatchnumber", [this.chainId], options?.signal);
+    if (typeof result !== "object" || result === null)
+      throw new L2RpcProtocolError("getlatestbatchnumber", "expected object response");
+    this.assertChainId(result, "getlatestbatchnumber");
+    const r = result as Record<string, unknown>;
+    if (r.latestBatchNumber === undefined || r.latestBatchNumber === null) return null;
+    return parseU64Wire(r.latestBatchNumber, "getlatestbatchnumber", "latestBatchNumber");
+  }
+
+  /**
+   * Polls `getl2batchstatus` until `batchNumber` reaches `BatchStatus.Finalized`,
+   * throwing on timeout, abort signal, or `BatchStatus.Reverted`.
+   */
+  async waitForBatchFinality(
+    batchNumber: bigint,
+    options?: { timeoutMs?: number; pollIntervalMs?: number; signal?: AbortSignal },
+  ): Promise<BatchStatusResponse> {
+    const timeoutMs = options?.timeoutMs ?? 120_000;
+    const pollIntervalMs = options?.pollIntervalMs ?? 500;
+    if (typeof timeoutMs !== "number" || !Number.isFinite(timeoutMs) || timeoutMs <= 0)
+      throw new Error(`timeoutMs must be a positive finite number; got ${String(options?.timeoutMs)}`);
+    if (typeof pollIntervalMs !== "number" || !Number.isFinite(pollIntervalMs) || pollIntervalMs <= 0)
+      throw new Error(`pollIntervalMs must be a positive finite number; got ${String(options?.pollIntervalMs)}`);
+
+    const deadline = Date.now() + timeoutMs;
+    while (true) {
+      if (options?.signal?.aborted) {
+        throw new L2RpcTransportError("getl2batchstatus", "aborted by caller");
+      }
+      const result = await this.call(
+        "getl2batchstatus",
+        [this.chainId, u64Wire(batchNumber, "batchNumber")],
+        options?.signal,
+      );
+      if (typeof result !== "object" || result === null)
+        throw new L2RpcProtocolError("getl2batchstatus", "expected object response");
+      this.assertChainId(result, "getl2batchstatus");
+      const r = result as Record<string, unknown>;
+      const status: BatchStatusResponse = {
+        chainId: requireU32Value(r.chainId, "getl2batchstatus", "chainId"),
+        batchNumber: parseU64Wire(r.batchNumber, "getl2batchstatus", "batchNumber"),
+        status: requireEnumValue(r.status, "getl2batchstatus", "status", ALLOWED_BATCH_STATUSES) as BatchStatus,
+        statusName: typeof r.statusName === "string" ? r.statusName : BatchStatus[r.status as BatchStatus],
+      };
+      if (status.batchNumber !== batchNumber) {
+        throw new L2RpcProtocolError(
+          "getl2batchstatus",
+          `response batchNumber ${status.batchNumber} does not match request ${batchNumber}`,
+        );
+      }
+      if (status.status === BatchStatus.Finalized) return status;
+      if (status.status === BatchStatus.Reverted) {
+        throw new L2RpcProtocolError(
+          "getl2batchstatus",
+          `batch ${batchNumber} reached status Reverted before finality`,
+        );
+      }
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) {
+        throw new L2RpcTransportError(
+          "getl2batchstatus",
+          `batch ${batchNumber} did not reach Finalized within ${timeoutMs}ms (last status ${status.statusName})`,
+        );
+      }
+      const waitMs = Math.min(pollIntervalMs, remaining);
+      await delayWithSignal(waitMs, options?.signal, "getl2batchstatus");
+    }
   }
 
   private assertChainId(obj: object, method: string): void {
@@ -366,25 +456,38 @@ export class L2RpcClient {
       throw new L2RpcMismatchedChainIdError(method, this.chainId, responseChainId);
   }
 
-  private async call(method: string, params: unknown[]): Promise<unknown> {
+  private async call(method: string, params: unknown[], callerSignal?: AbortSignal): Promise<unknown> {
+    if (callerSignal?.aborted) {
+      throw new L2RpcTransportError(method, "aborted by caller");
+    }
     const id = ++this.nextId;
     const body = JSON.stringify({ jsonrpc: "2.0", method, params, id });
 
     const controller = new AbortController();
-    const timeoutHandle = setTimeout(() => controller.abort(), this.timeoutMs);
+    let timedOut = false;
+    const timeoutHandle = setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+    }, this.timeoutMs);
+    const onCallerAbort = () => controller.abort();
+    callerSignal?.addEventListener("abort", onCallerAbort, { once: true });
 
     let parsed: unknown;
     try {
       const response = await this.fetchImpl(this.endpoint.toString(), {
         method: "POST",
-        headers: { "Content-Type": "application/json", Accept: "application/json" },
+        headers: {
+          ...this.defaultHeaders,
+          "Content-Type": "application/json",
+          Accept: "application/json",
+        },
         body,
+        redirect: "error",
         signal: controller.signal,
       });
 
       if (!response.ok) {
-        const text = await response.text();
-        const snippet = text.length <= 200 ? text : text.slice(0, 200);
+        const snippet = await readErrorSnippet(response, 4096, 200);
         throw new L2RpcTransportError(method, `http ${response.status}: ${snippet}`);
       }
 
@@ -393,24 +496,20 @@ export class L2RpcClient {
       // headers and then stalls (or never finishes the body) could hang the caller
       // forever, and the documented `timeoutMs` would silently not apply. The timer is
       // therefore cleared only after the body has been consumed.
-      try {
-        parsed = await response.json();
-      } catch (e) {
-        const err = e as Error;
-        if (err.name === "AbortError") {
-          throw new L2RpcTransportError(method, `timeout after ${this.timeoutMs}ms`);
-        }
-        throw new L2RpcProtocolError(method, `parse error: ${err.message}`);
-      }
+      parsed = await readBoundedJson(response, method, this.timeoutMs);
     } catch (e) {
       if (e instanceof L2RpcTransportError || e instanceof L2RpcProtocolError) throw e;
       const err = e as Error;
       if (err.name === "AbortError") {
+        if (callerSignal?.aborted && !timedOut) {
+          throw new L2RpcTransportError(method, "aborted by caller");
+        }
         throw new L2RpcTransportError(method, `timeout after ${this.timeoutMs}ms`);
       }
       throw new L2RpcTransportError(method, `fetch failed: ${err.message}`);
     } finally {
       clearTimeout(timeoutHandle);
+      callerSignal?.removeEventListener("abort", onCallerAbort);
     }
 
     if (typeof parsed !== "object" || parsed === null) {
@@ -430,7 +529,13 @@ export class L2RpcClient {
         throw new L2RpcServerError(method, -32603, String(env.error));
       }
       const err = env.error as Record<string, unknown>;
-      const code = typeof err.code === "number" ? err.code : -32603;
+      const code =
+        typeof err.code === "number" &&
+        Number.isSafeInteger(err.code) &&
+        err.code >= -2147483648 &&
+        err.code <= 2147483647
+          ? err.code
+          : -32603;
       const msg = typeof err.message === "string" ? err.message : "rpc error";
       // Neo's `RpcError.ToJson()` emits a `data` field carrying the error detail (for
       // instance the parameter-validation message). Dropping it loses the only actionable
@@ -523,6 +628,136 @@ const ALLOWED_SEQUENCER_MODELS = [0, 1, 2] as const;
 const ALLOWED_EXIT_MODELS = [0, 1, 2] as const;
 const ALLOWED_BATCH_STATUSES = [0, 1, 2, 3, 4] as const;
 const ALLOWED_PROOF_TYPES = [0, 1, 2, 3] as const;
+const MAX_RESPONSE_BYTES = 16 * 1024 * 1024;
+
+async function readErrorSnippet(
+  response: Response,
+  maxBytes: number,
+  maxChars: number,
+): Promise<string> {
+  if (response.body && typeof response.body.getReader === "function") {
+    const reader = response.body.getReader();
+    const chunks: Uint8Array[] = [];
+    let total = 0;
+    try {
+      while (total < maxBytes) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (value && value.byteLength > 0) {
+          const remaining = maxBytes - total;
+          const slice = value.byteLength <= remaining ? value : value.subarray(0, remaining);
+          chunks.push(slice);
+          total += slice.byteLength;
+          if (total >= maxBytes) {
+            await reader.cancel().catch(() => undefined);
+            break;
+          }
+        }
+      }
+    } finally {
+      reader.releaseLock();
+    }
+    const merged = new Uint8Array(total);
+    let offset = 0;
+    for (const chunk of chunks) {
+      merged.set(chunk, offset);
+      offset += chunk.byteLength;
+    }
+    const decoded = new TextDecoder().decode(merged);
+    return decoded.length <= maxChars ? decoded : decoded.slice(0, maxChars);
+  }
+  const text = typeof response.text === "function" ? await response.text() : "";
+  return text.length <= maxChars ? text : text.slice(0, maxChars);
+}
+
+async function readBoundedJson(
+  response: Response,
+  method: string,
+  timeoutMs: number,
+): Promise<unknown> {
+  const contentLengthRaw = response.headers?.get?.("content-length");
+  if (contentLengthRaw !== null && contentLengthRaw !== undefined) {
+    const declared = Number(contentLengthRaw);
+    if (Number.isFinite(declared) && declared > MAX_RESPONSE_BYTES) {
+      throw new L2RpcProtocolError(method, `response exceeds ${MAX_RESPONSE_BYTES} bytes`);
+    }
+  }
+
+  let text: string;
+  if (response.body && typeof response.body.getReader === "function") {
+    const reader = response.body.getReader();
+    const chunks: Uint8Array[] = [];
+    let total = 0;
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (value) {
+          total += value.byteLength;
+          if (total > MAX_RESPONSE_BYTES) {
+            await reader.cancel().catch(() => undefined);
+            throw new L2RpcProtocolError(method, `response exceeds ${MAX_RESPONSE_BYTES} bytes`);
+          }
+          chunks.push(value);
+        }
+      }
+    } catch (e) {
+      if (e instanceof L2RpcProtocolError) throw e;
+      const err = e as Error;
+      if (err.name === "AbortError") {
+        throw new L2RpcTransportError(method, `timeout after ${timeoutMs}ms`);
+      }
+      throw new L2RpcTransportError(method, `read failed: ${err.message}`);
+    }
+    const merged = new Uint8Array(total);
+    let offset = 0;
+    for (const chunk of chunks) {
+      merged.set(chunk, offset);
+      offset += chunk.byteLength;
+    }
+    text = new TextDecoder().decode(merged);
+  } else if (typeof response.text === "function") {
+    try {
+      text = await response.text();
+    } catch (e) {
+      const err = e as Error;
+      if (err.name === "AbortError") {
+        throw new L2RpcTransportError(method, `timeout after ${timeoutMs}ms`);
+      }
+      throw new L2RpcTransportError(method, `read failed: ${err.message}`);
+    }
+    if (text.length === 0 && typeof response.json === "function") {
+      try {
+        return await response.json();
+      } catch (e) {
+        const err = e as Error;
+        if (err.name === "AbortError") {
+          throw new L2RpcTransportError(method, `timeout after ${timeoutMs}ms`);
+        }
+        throw new L2RpcProtocolError(method, `parse error: ${err.message}`);
+      }
+    }
+    if (new TextEncoder().encode(text).byteLength > MAX_RESPONSE_BYTES) {
+      throw new L2RpcProtocolError(method, `response exceeds ${MAX_RESPONSE_BYTES} bytes`);
+    }
+  } else {
+    try {
+      return await response.json();
+    } catch (e) {
+      const err = e as Error;
+      if (err.name === "AbortError") {
+        throw new L2RpcTransportError(method, `timeout after ${timeoutMs}ms`);
+      }
+      throw new L2RpcProtocolError(method, `parse error: ${err.message}`);
+    }
+  }
+
+  try {
+    return JSON.parse(text);
+  } catch (e) {
+    throw new L2RpcProtocolError(method, `parse error: ${(e as Error).message}`);
+  }
+}
 
 function requireString(value: unknown, method: string, field: string): string {
   if (typeof value !== "string")
@@ -574,4 +809,21 @@ function u64Wire(value: unknown, name: string): string {
   if (value < 0n || value > 0xffff_ffff_ffff_ffffn)
     throw new L2RpcProtocolError("<arg>", `${name} must be a u64`);
   return value.toString();
+}
+
+function delayWithSignal(ms: number, signal: AbortSignal | undefined, method: string): Promise<void> {
+  if (signal?.aborted) {
+    return Promise.reject(new L2RpcTransportError(method, "aborted by caller"));
+  }
+  return new Promise((resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(handle);
+      reject(new L2RpcTransportError(method, "aborted by caller"));
+    };
+    const handle = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
 }

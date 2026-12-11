@@ -81,10 +81,8 @@ public sealed class PersistentDAWriter : IDAWriter, IDisposable
         ThrowIfDisposed();
 
         var commitment = new UInt256(Crypto.Hash256(request.Payload.Span));
-        // Defensive copy on the way in (the IL2KeyValueStore contract requires it but
-        // making it explicit at this layer matches the iter-167 pattern used by all
-        // other DA writers).
-        _store.Put(commitment.GetSpan(), request.Payload.ToArray());
+        // IL2KeyValueStore.Put copies internally — pass Span directly without intermediate .ToArray().
+        _store.Put(commitment.GetSpan(), request.Payload.Span);
 
         return new ValueTask<DAReceipt>(new DAReceipt
         {
@@ -144,7 +142,7 @@ public sealed class PersistentDAWriter : IDAWriter, IDisposable
                 return new ValueTask<ReadOnlyMemory<byte>?>((ReadOnlyMemory<byte>?)null);
             }
 
-            return new ValueTask<ReadOnlyMemory<byte>?>(payload.ToArray());
+            return new ValueTask<ReadOnlyMemory<byte>?>(payload);
         }
     }
 

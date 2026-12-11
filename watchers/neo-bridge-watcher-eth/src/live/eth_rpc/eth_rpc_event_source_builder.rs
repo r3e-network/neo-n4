@@ -71,18 +71,27 @@ impl EthRpcEventSourceBuilder {
     }
 
     pub fn build(self) -> Result<EthRpcEventSource, EthRpcError> {
+        if self.chunk_size == 0 {
+            return Err(EthRpcError::Http("chunk_size must be at least 1".into()));
+        }
         let client = reqwest::blocking::Client::builder()
             .timeout(self.request_timeout)
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|e| EthRpcError::Http(format!("client build: {e}")))?;
+        let router_address_hex = format!("0x{}", hex::encode(self.router_address));
+        let locked_topic_hex = format!("0x{}", hex::encode(super::locked_event_topic_hash()));
         Ok(EthRpcEventSource {
             client,
             rpc_url: self.rpc_url,
             router_address: self.router_address,
+            router_address_hex,
+            locked_topic_hex,
             chunk_size: self.chunk_size,
             min_confirmations: self.min_confirmations,
             queue: self.queue,
             next_block_to_poll: self.next_block_to_poll,
+            cached_effective_head: None,
             next_request_id: std::sync::atomic::AtomicU64::new(1),
         })
     }

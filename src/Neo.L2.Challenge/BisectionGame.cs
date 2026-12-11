@@ -162,7 +162,7 @@ public sealed class BisectionGame
         var rounds = 0;
         while (n > 1)
         {
-            n = (n + 1) / 2;
+            n = (int)(((uint)n + 1u) / 2u);
             rounds++;
         }
         return rounds;

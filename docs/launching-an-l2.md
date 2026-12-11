@@ -101,7 +101,7 @@ commands support two signing modes:
 
 #### 1. Chain Registration (`neo-stack register-chain --broadcast`)
 
-Register your L2 chain on L1 NeoHub.ChainRegistry:
+Register your L2 chain on L1 `NeoHub.RollupHub` (Lean NeoHub Pillar 1):
 
 ```bash
 # Step 1: Prepare the operator's private key
@@ -111,35 +111,36 @@ export NEO_N4_OPERATOR_WIF="<your WIF string>"
 neo-stack create-chain --chain-id 1099 --template rollup --output ./my-l2
 neo-stack bootstrap-genesis --chain-id 1099 --output ./my-l2
 
-# Step 3: Plan the registration (dry-run)
+# Step 3: Plan the registration (dry-run; --rollup-hub sets default RollupHub target)
 neo-stack register-chain \
     --chain-id 1099 \
     --output ./my-l2 \
-    --operator <operator-manager-hash> \
-    --verifier <verifier-registry-hash> \
+    --operator <sequencer-operator-hash> \
+    --verifier <zk-verifier-hash> \
     --bridge <shared-bridge-hash> \
-    --message <message-router-hash> \
-    --genesis-state-root <root-from-genesis-manifest>
+    --message <shared-bridge-hash> \
+    --genesis-state-root <root-from-genesis-manifest> \
+    --rollup-hub <rollup-hub-hash>
 
 # Step 4: Broadcast with wallet integration
 neo-stack register-chain \
     --chain-id 1099 \
     --output ./my-l2 \
-    --operator <operator-manager-hash> \
-    --verifier <verifier-registry-hash> \
+    --operator <sequencer-operator-hash> \
+    --verifier <zk-verifier-hash> \
     --bridge <shared-bridge-hash> \
-    --message <message-router-hash> \
+    --message <shared-bridge-hash> \
     --genesis-state-root <root-from-genesis-manifest> \
-    --rollup-hub <chain-registry-hash> \
+    --rollup-hub <rollup-hub-hash> \
     --broadcast \
     --rpc https://your-l1-rpc.example:10332 \
     --expected-network 894710606
 
 # Success output:
 # ✓ L2 chain 1099 registered successfully on L1
-#   Contract         : NeoHub.ChainRegistry @ 0x...
+#   Contract         : NeoHub.RollupHub @ 0x...
 #   Genesis state    : 0x...
-#   Verification     : ChainRegistry.isActive(1099) = true
+#   Verification     : RollupHub.isActive(1099) = true
 ```
 
 #### 2. Bridge Adapter Deployment (`neo-stack deploy-bridge-adapter --broadcast`)
@@ -184,7 +185,7 @@ neo-stack deploy-bridge-adapter \
 
 #### 3. Batch Submission (`neo-stack submit-batch --broadcast`)
 
-Submit batches to L1 SettlementManager with automatic atomic finalization:
+Submit batches to L1 `NeoHub.RollupHub` with automatic atomic finalization:
 
 ```bash
 # Validate the batch before broadcasting (dry-run)
@@ -196,13 +197,13 @@ neo-stack submit-batch \
     --broadcast \
     --rpc https://your-l1-rpc.example:10332 \
     --expected-network 894710606 \
-    --settlement-manager <settlement-manager-hash> \
+    --rollup-hub <rollup-hub-hash> \
     --l1-message-hash <l1-message-commitment> \
     --block-context-hash <block-context-commitment> \
     --forced-inclusion-count 0
 
 # Success output:
-# ✓ Batch 42 submitted to L1 SettlementManager:
+# ✓ Batch 42 submitted to L1 RollupHub:
 #   Method           : submitAndFinalizeBatchV2
 #   Chain ID         : 1099
 #   Block range      : 100-150
@@ -211,6 +212,8 @@ neo-stack submit-batch \
 #   Proof type       : Zk
 #   Atomic finalize  : true
 ```
+
+Note: `--settlement-manager` remains accepted as a CLI alias for `--rollup-hub`, and `--l1-message-hash` permits the zero hash (`0x00...00`) when no L1->L2 messages are swept into the batch. L2RPC nodes also expose `getlatestbatchnumber` (`get_latest_batch_number` / `getLatestBatchNumber` in all four SDKs) for O(1) head discovery without binary probing.
 
 `--forced-inclusion-count` defaults to `0` and accepts at most 256 entries. Production
 broadcasts use the four-argument `submitBatchV2` / `submitAndFinalizeBatchV2` ABI:

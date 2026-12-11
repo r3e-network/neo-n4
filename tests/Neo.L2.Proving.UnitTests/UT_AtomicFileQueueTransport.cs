@@ -213,6 +213,20 @@ public sealed class UT_AtomicFileQueueTransport
         }
     }
 
+    [TestMethod]
+    public async Task PublishRequestExact_IgnoresConcurrentTempFilesInCapacityScan()
+    {
+        using var dir = new TemporaryDirectory();
+        var transport = CreateTransport(dir.Path);
+        await WritePrivateAsync(
+            Path.Combine(dir.Path, "0001.req.tmp-" + Guid.NewGuid().ToString("N")),
+            new byte[64]);
+
+        await transport.PublishRequestExactAsync("0001" + Sp1BatchFileQueueProtocol.RequestSuffix, new byte[] { 1, 2, 3 });
+        var bytes = await transport.ReadExactAsync("0001" + Sp1BatchFileQueueProtocol.RequestSuffix, 3);
+        CollectionAssert.AreEqual(new byte[] { 1, 2, 3 }, bytes);
+    }
+
     private static AtomicFileQueueTransport CreateTransport(string directory) =>
         new(directory, TimeSpan.FromSeconds(1), TimeSpan.FromMilliseconds(5));
 

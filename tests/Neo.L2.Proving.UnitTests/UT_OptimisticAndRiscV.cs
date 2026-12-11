@@ -43,15 +43,20 @@ public class UT_OptimisticAndRiscV
         var pub = ECCurve.Secp256r1.G * priv;
 
         var inputs = SamplePublicInputs();
-        var canonical = BatchSerializer.EncodePublicInputs(inputs);
-        var sig = Crypto.Sign(canonical, new Neo.Wallets.KeyPair(priv));
+        var bondContract = UInt160.Parse("0x" + new string('b', 40));
+        var bondTxHash = UInt256.Parse("0x" + new string('c', 64));
+        const ulong submittedAt = 1_700_000_000_000;
+        var sequencer = SequencerAccount(pub);
+        var signingPayload = OptimisticProofPayload.ComputeSigningPayload(
+            inputs, bondContract, bondTxHash, submittedAt, sequencer);
+        var sig = Crypto.Sign(signingPayload, new Neo.Wallets.KeyPair(priv));
 
         var payload = new OptimisticProofPayload
         {
-            BondContract = UInt160.Parse("0x" + new string('b', 40)),
-            BondTxHash = UInt256.Parse("0x" + new string('c', 64)),
-            SubmittedAt = 1_700_000_000_000,
-            Sequencer = SequencerAccount(pub),
+            BondContract = bondContract,
+            BondTxHash = bondTxHash,
+            SubmittedAt = submittedAt,
+            Sequencer = sequencer,
             SequencerSignature = sig,
         };
 
@@ -148,15 +153,19 @@ public class UT_OptimisticAndRiscV
         var fakePriv = new byte[32]; fakePriv[0] = 2;
 
         var inputs = SamplePublicInputs();
-        var canonical = BatchSerializer.EncodePublicInputs(inputs);
-        var sig = Crypto.Sign(canonical, new Neo.Wallets.KeyPair(fakePriv)); // signed with the wrong key
+        var bondContract = UInt160.Parse("0x" + new string('b', 40));
+        var bondTxHash = UInt256.Parse("0x" + new string('c', 64));
+        var sequencer = SequencerAccount(realPub);
+        var signingPayload = OptimisticProofPayload.ComputeSigningPayload(
+            inputs, bondContract, bondTxHash, 0, sequencer);
+        var sig = Crypto.Sign(signingPayload, new Neo.Wallets.KeyPair(fakePriv)); // signed with the wrong key
 
         var payload = new OptimisticProofPayload
         {
-            BondContract = UInt160.Zero,
-            BondTxHash = UInt256.Zero,
+            BondContract = bondContract,
+            BondTxHash = bondTxHash,
             SubmittedAt = 0,
-            Sequencer = SequencerAccount(realPub),
+            Sequencer = sequencer,
             SequencerSignature = sig,
         };
 
@@ -239,8 +248,8 @@ public class UT_OptimisticAndRiscV
         {
             ChainId = inputs.ChainId,
             BatchNumber = inputs.BatchNumber,
-            FirstBlock = 100,
-            LastBlock = 200,
+            FirstBlock = inputs.FirstBlock,
+            LastBlock = inputs.LastBlock,
             PreStateRoot = inputs.PreStateRoot,
             PostStateRoot = inputs.PostStateRoot,
             TxRoot = inputs.TxRoot,
@@ -313,8 +322,8 @@ public class UT_OptimisticAndRiscV
         {
             ChainId = inputs.ChainId,
             BatchNumber = inputs.BatchNumber,
-            FirstBlock = 100,
-            LastBlock = 200,
+            FirstBlock = inputs.FirstBlock,
+            LastBlock = inputs.LastBlock,
             PreStateRoot = inputs.PreStateRoot,
             PostStateRoot = inputs.PostStateRoot,
             TxRoot = inputs.TxRoot,
@@ -331,6 +340,45 @@ public class UT_OptimisticAndRiscV
         var verify = await registry.VerifyAsync(forged, inputs);
         Assert.IsFalse(verify.Valid);
         StringAssert.Contains(verify.FailureReason ?? "", "PublicInputHash");
+    }
+
+    [TestMethod]
+    public async Task Registry_FailsWhenBlockRangeIsInvalidOrDisagrees()
+    {
+        var vkId = UInt256.Parse("0x" + new string('f', 64));
+        var registry = new VerifierRegistry();
+        registry.Register(new MockRiscVVerifier(vkId));
+
+        var prover = new MockRiscVProver(vkId);
+        var inputs = SamplePublicInputs();
+        var proof = await prover.ProveAsync(new ProofRequest { PublicInputs = inputs, Witness = ReadOnlyMemory<byte>.Empty, Kind = ProofType.Zk });
+
+        var invertedRange = new L2BatchCommitment
+        {
+            ChainId = inputs.ChainId,
+            BatchNumber = inputs.BatchNumber,
+            FirstBlock = 20,
+            LastBlock = 10,
+            PreStateRoot = inputs.PreStateRoot,
+            PostStateRoot = inputs.PostStateRoot,
+            TxRoot = inputs.TxRoot,
+            ReceiptRoot = inputs.ReceiptRoot,
+            WithdrawalRoot = inputs.WithdrawalRoot,
+            L2ToL1MessageRoot = inputs.L2ToL1MessageRoot,
+            L2ToL2MessageRoot = inputs.L2ToL2MessageRoot,
+            DACommitment = inputs.DACommitment,
+            PublicInputHash = proof.PublicInputHash,
+            ProofType = ProofType.Zk,
+            Proof = proof.Proof,
+        };
+        var r1 = await registry.VerifyAsync(invertedRange, inputs);
+        Assert.IsFalse(r1.Valid);
+        StringAssert.Contains(r1.FailureReason ?? "", "LastBlock");
+
+        var mismatchedBlock = invertedRange with { FirstBlock = inputs.FirstBlock + 1, LastBlock = inputs.LastBlock + 1 };
+        var r2 = await registry.VerifyAsync(mismatchedBlock, inputs);
+        Assert.IsFalse(r2.Valid);
+        StringAssert.Contains(r2.FailureReason ?? "", "disagree");
     }
 
     [TestMethod]
@@ -397,8 +445,8 @@ public class UT_OptimisticAndRiscV
 
         var wrongLength = new OptimisticProofPayload
         {
-            BondContract = UInt160.Zero,
-            BondTxHash = UInt256.Zero,
+            BondContract = UInt160.Parse("0x" + new string('b', 40)),
+            BondTxHash = UInt256.Parse("0x" + new string('c', 64)),
             SubmittedAt = 0,
             Sequencer = SequencerAccount(publicKey),
             SequencerSignature = new byte[] { 1 },
@@ -413,8 +461,8 @@ public class UT_OptimisticAndRiscV
     {
         var inner = new OptimisticProofPayload
         {
-            BondContract = UInt160.Zero,
-            BondTxHash = UInt256.Zero,
+            BondContract = UInt160.Parse("0x" + new string('b', 40)),
+            BondTxHash = UInt256.Parse("0x" + new string('c', 64)),
             SubmittedAt = 0,
             Sequencer = SampleSequencer(),
             SequencerSignature = new byte[64],
@@ -450,9 +498,17 @@ public class UT_OptimisticAndRiscV
     [TestMethod]
     public void RiscVProofPayload_Decode_AcceptsAllValidProofSystems()
     {
-        // Boundary partner: every defined enum byte (0..4) round-trips.
+        var unknown = new RiscVProofPayload
+        {
+            ProofSystem = ProofSystem.Unknown,
+            VerificationKeyId = UInt256.Zero,
+            ProofBytes = new byte[8],
+        };
+        Assert.ThrowsExactly<InvalidDataException>(() => unknown.Encode());
+
         foreach (ProofSystem ps in Enum.GetValues<ProofSystem>())
         {
+            if (ps == ProofSystem.Unknown) continue;
             var inner = new RiscVProofPayload
             {
                 ProofSystem = ps,
@@ -491,8 +547,8 @@ public class UT_OptimisticAndRiscV
         var sig = new byte[OptimisticProofPayload.MaxSignatureBytes];
         var inner = new OptimisticProofPayload
         {
-            BondContract = UInt160.Zero,
-            BondTxHash = UInt256.Zero,
+            BondContract = UInt160.Parse("0x" + new string('b', 40)),
+            BondTxHash = UInt256.Parse("0x" + new string('c', 64)),
             SubmittedAt = 0,
             Sequencer = SampleSequencer(),
             SequencerSignature = sig,
@@ -575,8 +631,8 @@ public class UT_OptimisticAndRiscV
         var oversized = new byte[OptimisticProofPayload.MaxSignatureBytes + 1];
         var payload = new OptimisticProofPayload
         {
-            BondContract = UInt160.Zero,
-            BondTxHash = UInt256.Zero,
+            BondContract = UInt160.Parse("0x" + new string('b', 40)),
+            BondTxHash = UInt256.Parse("0x" + new string('c', 64)),
             SubmittedAt = 0,
             Sequencer = SampleSequencer(),
             SequencerSignature = oversized,
@@ -838,5 +894,61 @@ public class UT_OptimisticAndRiscV
         var golden = Convert.FromHexString("4bba413276367d6d8ff3ea951f9e11d244f7b0afe1d72b8f624c670e3613b252");
         CollectionAssert.AreEqual(golden, StateRootCalculator.HashPublicInputs(inputs).GetSpan().ToArray(),
             "HashPublicInputs diverged from the pinned golden vector — re-verify on-chain ComputePublicInputHash parity");
+    }
+
+    [TestMethod]
+    public async Task Optimistic_VerifierRejectsTamperedBondOrSubmittedAtMetadata()
+    {
+        var priv = Enumerable.Range(1, 32).Select(i => (byte)i).ToArray();
+        var key = new Neo.Wallets.KeyPair(priv);
+        try
+        {
+            var bondContract = UInt160.Parse("0x" + new string('b', 40));
+            var bondTx = UInt256.Parse("0x" + new string('c', 64));
+            var prover = new OptimisticProver(key, bondContract, bondTx, submittedAtUnixMs: static () => 1_700_000_000_000UL);
+            var inputs = SamplePublicInputs();
+            var result = await prover.ProveAsync(new ProofRequest
+            {
+                PublicInputs = inputs,
+                Witness = Array.Empty<byte>(),
+                Kind = ProofType.Optimistic,
+            });
+            var payload = OptimisticProofPayload.Decode(result.Proof.Span);
+            var verifier = new OptimisticVerifier(key.PublicKey);
+
+            var tamperedBond = (payload with { BondContract = UInt160.Parse("0x" + new string('e', 40)) }).Encode();
+            var tamperedTx = (payload with { BondTxHash = UInt256.Parse("0x" + new string('f', 64)) }).Encode();
+            var tamperedTime = (payload with { SubmittedAt = payload.SubmittedAt + 1 }).Encode();
+
+            Assert.IsFalse((await verifier.VerifyAsync(inputs, tamperedBond)).Valid);
+            Assert.IsFalse((await verifier.VerifyAsync(inputs, tamperedTx)).Valid);
+            Assert.IsFalse((await verifier.VerifyAsync(inputs, tamperedTime)).Valid);
+        }
+        finally
+        {
+            key.PrivateKey.AsSpan().Clear();
+            priv.AsSpan().Clear();
+        }
+    }
+
+    [TestMethod]
+    public void OptimisticProofPayload_Encode_RejectsZeroBond()
+    {
+        var badContract = new OptimisticProofPayload
+        {
+            BondContract = UInt160.Zero,
+            BondTxHash = UInt256.Parse("0x" + new string('c', 64)),
+            SubmittedAt = 1,
+            Sequencer = SampleSequencer(),
+            SequencerSignature = new byte[64],
+        };
+        Assert.ThrowsExactly<InvalidOperationException>(() => badContract.Encode());
+
+        var badTx = badContract with
+        {
+            BondContract = UInt160.Parse("0x" + new string('b', 40)),
+            BondTxHash = UInt256.Zero,
+        };
+        Assert.ThrowsExactly<InvalidOperationException>(() => badTx.Encode());
     }
 }

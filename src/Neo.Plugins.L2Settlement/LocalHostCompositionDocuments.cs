@@ -16,7 +16,8 @@ public abstract partial class LocalHostCompositionBase
     /// </summary>
     public string FormatHealthProbeJson(uint? nowUnixSeconds = null)
     {
-        var document = GetHealthProbeAsync(CancellationToken.None, nowUnixSeconds)
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(2));
+        var document = GetHealthProbeAsync(cts.Token, nowUnixSeconds)
             .AsTask()
             .GetAwaiter()
             .GetResult();
@@ -71,22 +72,29 @@ public abstract partial class LocalHostCompositionBase
         CancellationToken cancellationToken = default,
         uint? nowUnixSeconds = null)
     {
-        var pipelineFailures = await GetPipelineHealthFailuresAsync(
-                cancellationToken, nowUnixSeconds)
+        var pending = await GetPendingCountAsync(cancellationToken).ConfigureAwait(false);
+        var recovery = await GetRecoveryStatusAsync(cancellationToken).ConfigureAwait(false);
+        var checkpoint = await GetLatestDurableCheckpointAsync(cancellationToken)
             .ConfigureAwait(false);
+        var now = nowUnixSeconds
+            ?? (uint)DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+        var pipelineFailures = LocalHostOperatorStatus.BuildPipelineHealthFailures(
+            IsOfflinePassportComplete,
+            IsPipelineEnabled,
+            HasPendingSealedBatch,
+            IsOpenBatchPastMaxAge,
+            LocalHostOperatorStatus.AreBatcherAndCheckpointAligned(
+                LastAcknowledgedBatchNumber, checkpoint?.BatchNumber),
+            HasOverdueForcedInclusionCached(now),
+            pending,
+            recovery);
         var metricsFailures = MetricsHttpHealthFailures;
         var localHostFailures = LocalHostOperatorStatus.BuildLocalHostHealthFailures(
             pipelineFailures, metricsFailures);
-        var pending = await GetPendingCountAsync(cancellationToken).ConfigureAwait(false);
-        var checkpoint = await GetLatestDurableCheckpointAsync(cancellationToken)
-            .ConfigureAwait(false);
-        var recovery = await GetRecoveryStatusAsync(cancellationToken).ConfigureAwait(false);
         var initialStateRoot = await GetInitialStateRootAsync(cancellationToken)
             .ConfigureAwait(false);
         var trackedForced = await GetTrackedForcedInclusionNoncesAsync(ChainId, cancellationToken)
             .ConfigureAwait(false);
-        var now = nowUnixSeconds
-            ?? (uint)DateTimeOffset.UtcNow.ToUnixTimeSeconds();
         return new LocalHostHealthProbeDocument
         {
             IsOfflinePassportComplete = IsOfflinePassportComplete,

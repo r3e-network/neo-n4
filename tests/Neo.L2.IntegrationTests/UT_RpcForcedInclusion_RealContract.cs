@@ -86,10 +86,7 @@ public sealed class UT_RpcForcedInclusion_RealContract
 #else
             const string configuration = "Release";
 #endif
-            var assembly = Path.GetFullPath(Path.Combine(
-                AppContext.BaseDirectory, "..", "..", "..", "..",
-                "NeoHub.Contracts.RpcTestHost", "bin", configuration, "net10.0",
-                "NeoHub.Contracts.RpcTestHost.dll"));
+            var assembly = ResolveRpcTestHostAssembly(configuration);
             if (!File.Exists(assembly)) throw new FileNotFoundException("RollupHub RPC test host is not built", assembly);
             var dotnet = Environment.GetEnvironmentVariable("DOTNET_HOST_PATH") ?? "dotnet";
             _process = new Process
@@ -157,6 +154,36 @@ public sealed class UT_RpcForcedInclusion_RealContract
             {
                 _process.Dispose();
             }
+        }
+
+        private static string ResolveRpcTestHostAssembly(string configuration)
+        {
+            var localCopy = Path.Combine(AppContext.BaseDirectory, "NeoHub.Contracts.RpcTestHost.dll");
+            if (File.Exists(localCopy)) return localCopy;
+
+            var dir = new DirectoryInfo(AppContext.BaseDirectory);
+            while (dir is not null)
+            {
+                var hostDir = Path.Combine(dir.FullName, "NeoHub.Contracts.RpcTestHost", "bin", configuration, "net10.0");
+                if (Directory.Exists(hostDir))
+                {
+                    var rid = System.Runtime.InteropServices.RuntimeInformation.RuntimeIdentifier;
+                    var ridCandidate = Path.Combine(hostDir, rid, "NeoHub.Contracts.RpcTestHost.dll");
+                    if (File.Exists(ridCandidate)) return ridCandidate;
+                    foreach (var fallbackRid in new[] { "win-x64", "linux-x64", "osx-arm64", "osx-x64" })
+                    {
+                        var candidate = Path.Combine(hostDir, fallbackRid, "NeoHub.Contracts.RpcTestHost.dll");
+                        if (File.Exists(candidate)) return candidate;
+                    }
+                    var plainCandidate = Path.Combine(hostDir, "NeoHub.Contracts.RpcTestHost.dll");
+                    if (File.Exists(plainCandidate)) return plainCandidate;
+                }
+                dir = dir.Parent;
+            }
+            return Path.GetFullPath(Path.Combine(
+                AppContext.BaseDirectory, "..", "..", "..", "..", "..",
+                "NeoHub.Contracts.RpcTestHost", "bin", configuration, "net10.0",
+                "NeoHub.Contracts.RpcTestHost.dll"));
         }
     }
 }

@@ -74,7 +74,8 @@ dotnet test tests/Neo.Plugins.L2Settlement.UnitTests/Neo.Plugins.L2Settlement.Un
 
 echo
 echo "Local RISC-V + neo-zkvm gates: OK"
+EXECUTOR_SHA=$(if command -v sha256sum >/dev/null 2>&1; then sha256sum "$EXECUTOR"; else shasum -a 256 "$EXECUTOR"; fi | awk '{print $1}')
 echo "  executor: $EXECUTOR"
-echo "  sha256:   $(shasum -a 256 "$EXECUTOR" | awk '{print $1}')"
+echo "  sha256:   $EXECUTOR_SHA"
 echo "  riscv:    $RISCV_LIB"
 echo "Still funded/env: SP1 Docker prove, real-CPU #[ignore] prove, gateway recursive proof."

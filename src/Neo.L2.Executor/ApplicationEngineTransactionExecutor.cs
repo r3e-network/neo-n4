@@ -53,11 +53,13 @@ namespace Neo.L2.Executor;
 /// </remarks>
 public sealed class ApplicationEngineTransactionExecutor : ITransactionExecutor
 {
+    private const int MaxTrackedNonces = 100_000;
     private readonly IL2KeyValueStore _state;
     private readonly INotificationCollector _collector;
     private readonly ProtocolSettings _settings;
     private readonly long _gasLimit;
     private readonly HashSet<(UInt160 Sender, uint Nonce)> _consumedNonces = new();
+    private readonly Queue<(UInt160 Sender, uint Nonce)> _nonceOrder = new();
     private readonly Lock _nonceGate = new();
 
     /// <inheritdoc />
@@ -147,6 +149,9 @@ public sealed class ApplicationEngineTransactionExecutor : ITransactionExecutor
             {
                 return Failed(tx.Hash, $"duplicate nonce: sender={tx.Sender}, nonce={tx.Nonce}");
             }
+            _nonceOrder.Enqueue(nonceKey);
+            while (_nonceOrder.Count > MaxTrackedNonces)
+                _consumedNonces.Remove(_nonceOrder.Dequeue());
         }
 
         // Both ApplicationEngine and RISC-V stage mutations in the same read-through
@@ -167,50 +172,77 @@ public sealed class ApplicationEngineTransactionExecutor : ITransactionExecutor
                 settings: _settings,
                 gas: _gasLimit);
         }
+        catch (OperationCanceledException)
+        {
+            ReleaseNonceReservation(nonceKey);
+            throw;
+        }
+        catch (Exception ex) when (ex is DllNotFoundException or EntryPointNotFoundException)
+        {
+            ReleaseNonceReservation(nonceKey);
+            throw;
+        }
         catch (Exception ex)
         {
             // Engine construction itself can throw on a malformed script; treat as FAULT.
             return Failed(tx.Hash, $"engine setup failed: {ex.Message}");
         }
 
-        if (engine.State != VMState.HALT)
+        using (engine)
         {
-            return Failed(tx.Hash, engine.FaultException?.Message ?? "VM fault", engine.FeeConsumed);
-        }
-
-        try
-        {
-            // DataCache.Commit only stages into stateTransaction. Nothing reaches the
-            // backing store until effects hashing and downstream collection succeed.
-            cache.Commit();
-            var effects = CanonicalExecutionEffects.Create(
-                stateTransaction.GetChanges(),
-                engine.Notifications.ToArray());
-            var (withdrawals, messages) = await _collector
-                .CollectAsync(tx, effects.Notifications)
-                .ConfigureAwait(false);
-            stateTransaction.Commit();
-
-            return new TransactionExecutionResult
+            if (engine.State != VMState.HALT)
             {
-                Receipt = new Receipt
+                return Failed(tx.Hash, engine.FaultException?.Message ?? "VM fault", engine.FeeConsumed);
+            }
+
+            try
+            {
+                // DataCache.Commit only stages into stateTransaction. Nothing reaches the
+                // backing store until effects hashing and downstream collection succeed.
+                cache.Commit();
+                var effects = CanonicalExecutionEffects.Create(
+                    stateTransaction.GetChanges(),
+                    engine.Notifications.ToArray());
+                var (withdrawals, messages) = await _collector
+                    .CollectAsync(tx, effects.Notifications)
+                    .ConfigureAwait(false);
+                stateTransaction.Commit();
+
+                return new TransactionExecutionResult
                 {
+                    Receipt = new Receipt
+                    {
+                        TxHash = tx.Hash,
+                        Success = true,
+                        GasConsumed = engine.FeeConsumed,
+                        StorageDeltaHash = effects.StorageHash,
+                        EventsHash = effects.EventsHash,
+                    },
                     TxHash = tx.Hash,
-                    Success = true,
-                    GasConsumed = engine.FeeConsumed,
-                    StorageDeltaHash = effects.StorageHash,
-                    EventsHash = effects.EventsHash,
-                },
-                TxHash = tx.Hash,
-                Withdrawals = withdrawals,
-                Messages = messages,
-                Effects = effects,
-            };
+                    Withdrawals = withdrawals,
+                    Messages = messages,
+                    Effects = effects,
+                };
+            }
+            catch (OperationCanceledException)
+            {
+                stateTransaction.Rollback();
+                ReleaseNonceReservation(nonceKey);
+                throw;
+            }
+            catch (Exception ex)
+            {
+                stateTransaction.Rollback();
+                return Failed(tx.Hash, $"effect commit failed: {ex.Message}", engine.FeeConsumed);
+            }
         }
-        catch (Exception ex)
+    }
+
+    private void ReleaseNonceReservation((UInt160 Sender, uint Nonce) nonceKey)
+    {
+        lock (_nonceGate)
         {
-            stateTransaction.Rollback();
-            return Failed(tx.Hash, $"effect commit failed: {ex.Message}", engine.FeeConsumed);
+            _consumedNonces.Remove(nonceKey);
         }
     }
 

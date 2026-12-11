@@ -31,6 +31,9 @@ internal static class InvocationBuilder
         ArgumentNullException.ThrowIfNull(bridge);
         ArgumentNullException.ThrowIfNull(asset);
         ArgumentNullException.ThrowIfNull(l2Recipient);
+        if (bridge.Equals(UInt160.Zero)) throw new ArgumentException("bridge must be non-zero", nameof(bridge));
+        if (asset.Equals(UInt160.Zero)) throw new ArgumentException("asset must be non-zero", nameof(asset));
+        if (l2Recipient.Equals(UInt160.Zero)) throw new ArgumentException("l2Recipient must be non-zero", nameof(l2Recipient));
         if (amount <= 0) throw new ArgumentException("amount must be positive", nameof(amount));
         if (targetChainId == 0) throw new ArgumentException("targetChainId must be non-zero (0 is reserved for L1)", nameof(targetChainId));
 
@@ -68,7 +71,14 @@ internal static class InvocationBuilder
         ArgumentNullException.ThrowIfNull(l2Asset);
         ArgumentNullException.ThrowIfNull(asset);
         ArgumentNullException.ThrowIfNull(recipient);
+        if (bridge.Equals(UInt160.Zero)) throw new ArgumentException("bridge must be non-zero", nameof(bridge));
+        if (emittingContract.Equals(UInt160.Zero)) throw new ArgumentException("emittingContract must be non-zero", nameof(emittingContract));
+        if (l2Sender.Equals(UInt160.Zero)) throw new ArgumentException("l2Sender must be non-zero", nameof(l2Sender));
+        if (l2Asset.Equals(UInt160.Zero)) throw new ArgumentException("l2Asset must be non-zero", nameof(l2Asset));
+        if (asset.Equals(UInt160.Zero)) throw new ArgumentException("asset must be non-zero", nameof(asset));
+        if (recipient.Equals(UInt160.Zero)) throw new ArgumentException("recipient must be non-zero", nameof(recipient));
         if (chainId == 0) throw new ArgumentException("chainId 0 is reserved for L1", nameof(chainId));
+        if (batchNumber == 0) throw new ArgumentException("batchNumber must be >= 1", nameof(batchNumber));
         if (amount <= 0) throw new ArgumentException("amount must be positive", nameof(amount));
         var expectedLeaf = MessageHasher.HashWithdrawal(new WithdrawalRequest
         {

@@ -12,6 +12,7 @@ namespace Neo.Plugins.L2;
 /// </summary>
 public sealed class L2DAPlugin : Plugin
 {
+    private readonly Lock _stateGate = new();
     private DAMode _mode = DAMode.Local;
     private IDAWriter _writer;
     private IDAReader? _reader;
@@ -20,6 +21,7 @@ public sealed class L2DAPlugin : Plugin
     private bool _writerOverridden;
     private bool _productionBackendOverridden;
     private bool _constructed;
+    private bool _disposed;
 
     /// <summary>
     /// Relative path of the DA plugin config under a chain working directory
@@ -76,8 +78,12 @@ public sealed class L2DAPlugin : Plugin
     public void WithMetrics(IL2Metrics metrics)
     {
         ArgumentNullException.ThrowIfNull(metrics);
-        _metrics = metrics;
-        _writer = WrapWithMetrics(Unwrap(_writer));
+        lock (_stateGate)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            _metrics = metrics;
+            _writer = WrapWithMetrics(Unwrap(_writer));
+        }
     }
 
     /// <inheritdoc />
@@ -93,28 +99,34 @@ public sealed class L2DAPlugin : Plugin
     /// </remarks>
     protected override void Configure()
     {
-        if (!_constructed) return;
-
-        var section = GetConfiguration();
-        var rawMode = section.GetValue<byte>("DAMode", (byte)DAMode.Local);
-        _mode = ResolveDAMode(rawMode);
-        _profile = ResolveProfile(section.GetValue<string?>("Profile"), _mode);
-        if (_writerOverridden)
+        lock (_stateGate)
         {
-            ValidateConfiguredBackend(
-                _profile,
-                _mode,
-                Unwrap(_writer),
-                Unwrap(_reader),
-                _productionBackendOverridden);
-            _writer = WrapWithMetrics(Unwrap(_writer));
-            return;
-        }
+            if (_disposed || !_constructed) return;
 
-        var dataDir = section.GetValue<string?>("DataDirectory");
-        var writer = BuildDefaultWriter(_mode, dataDir, _profile);
-        _reader = CreateDevelopmentReader(writer);
-        _writer = WrapWithMetrics(writer);
+            var section = GetConfiguration();
+            var rawMode = section.GetValue<byte>("DAMode", (byte)DAMode.Local);
+            _mode = ResolveDAMode(rawMode);
+            _profile = ResolveProfile(section.GetValue<string?>("Profile"), _mode);
+            if (_writerOverridden)
+            {
+                ValidateConfiguredBackend(
+                    _profile,
+                    _mode,
+                    Unwrap(_writer),
+                    Unwrap(_reader),
+                    _productionBackendOverridden);
+                _writer = WrapWithMetrics(Unwrap(_writer));
+                return;
+            }
+
+            var dataDir = section.GetValue<string?>("DataDirectory");
+            var writer = BuildDefaultWriter(_mode, dataDir, _profile);
+            var previousWriter = Unwrap(_writer);
+            var previousReader = Unwrap(_reader);
+            _reader = CreateDevelopmentReader(writer);
+            _writer = WrapWithMetrics(writer);
+            DisposeReplacedResources(previousWriter, writer, previousReader, Unwrap(_reader));
+        }
     }
 
     /// <summary>
@@ -174,15 +186,19 @@ public sealed class L2DAPlugin : Plugin
                 + "downgraded the deployment profile to Development — the independent-reader "
                 + "guarantee no longer applies; use WithProductionBackend in production",
                 writer.GetType().Name);
-        var previous = Unwrap(_writer);
-        if (!ReferenceEquals(previous, writer) && previous is IDisposable disposable)
-            disposable.Dispose();
-        _profile = DADeploymentProfile.Development;
-        _writer = WrapWithMetrics(writer);
-        _mode = writer.Mode;
-        _reader = CreateDevelopmentReader(writer);
-        _writerOverridden = true;
-        _productionBackendOverridden = false;
+        lock (_stateGate)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            var previousWriter = Unwrap(_writer);
+            var previousReader = Unwrap(_reader);
+            _profile = DADeploymentProfile.Development;
+            _writer = WrapWithMetrics(writer);
+            _mode = writer.Mode;
+            _reader = CreateDevelopmentReader(writer);
+            _writerOverridden = true;
+            _productionBackendOverridden = false;
+            DisposeReplacedResources(previousWriter, writer, previousReader, Unwrap(_reader));
+        }
     }
 
     /// <summary>
@@ -194,15 +210,19 @@ public sealed class L2DAPlugin : Plugin
         ArgumentNullException.ThrowIfNull(writer);
         ArgumentNullException.ThrowIfNull(reader);
         ValidateProductionBackend(writer.Mode, writer, reader);
-        var previous = Unwrap(_writer);
-        if (!ReferenceEquals(previous, writer) && previous is IDisposable disposable)
-            disposable.Dispose();
-        _profile = DADeploymentProfile.Production;
-        _writer = WrapWithMetrics(writer);
-        _reader = new ValidatingDAReader(reader);
-        _mode = writer.Mode;
-        _writerOverridden = true;
-        _productionBackendOverridden = true;
+        lock (_stateGate)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            var previousWriter = Unwrap(_writer);
+            var previousReader = Unwrap(_reader);
+            _profile = DADeploymentProfile.Production;
+            _writer = WrapWithMetrics(writer);
+            _reader = new ValidatingDAReader(reader);
+            _mode = writer.Mode;
+            _writerOverridden = true;
+            _productionBackendOverridden = true;
+            DisposeReplacedResources(previousWriter, writer, previousReader, reader);
+        }
     }
 
     /// <summary>
@@ -265,10 +285,21 @@ public sealed class L2DAPlugin : Plugin
 
     private IDAWriter WrapWithMetrics(IDAWriter raw)
     {
+        var metricsEnabled = !ReferenceEquals(_metrics, NoOpMetrics.Instance);
+        var isFailover = raw is FailoverDAWriter or ProductionFailoverDAWriter;
+        if (raw is IProductionDAWriter production)
+        {
+            IProductionDAWriter validated = _profile == DADeploymentProfile.Production
+                ? new ValidatingProductionDAWriter(production)
+                : production;
+            if (!metricsEnabled || isFailover) return validated;
+            return new MetricsEmittingProductionDAWriter(validated, _metrics);
+        }
+
         IDAWriter writer = _profile == DADeploymentProfile.Production
             ? new ValidatingDAWriter(raw)
             : raw;
-        if (ReferenceEquals(_metrics, NoOpMetrics.Instance)) return writer;
+        if (!metricsEnabled || isFailover) return writer;
         return new MetricsEmittingDAWriter(writer, _metrics);
     }
 
@@ -278,8 +309,14 @@ public sealed class L2DAPlugin : Plugin
         {
             switch (writer)
             {
+                case MetricsEmittingProductionDAWriter metricsProduction:
+                    writer = metricsProduction.Decorated;
+                    continue;
                 case MetricsEmittingDAWriter metrics:
                     writer = metrics.Inner;
+                    continue;
+                case ValidatingProductionDAWriter validatingProduction:
+                    writer = validatingProduction.Inner;
                     continue;
                 case ValidatingDAWriter validating:
                     writer = validating.Inner;
@@ -292,6 +329,23 @@ public sealed class L2DAPlugin : Plugin
 
     private static IDAReader? Unwrap(IDAReader? reader)
         => reader is ValidatingDAReader validating ? validating.Inner : reader;
+
+    private static void DisposeReplacedResources(
+        IDAWriter previousWriter,
+        IDAWriter nextWriter,
+        IDAReader? previousReader,
+        IDAReader? nextReader)
+    {
+        if (!ReferenceEquals(previousWriter, nextWriter) && previousWriter is IDisposable disposableWriter)
+            disposableWriter.Dispose();
+        if (previousReader is not null
+            && !ReferenceEquals(previousReader, nextReader)
+            && !ReferenceEquals(previousReader, previousWriter)
+            && previousReader is IDisposable disposableReader)
+        {
+            disposableReader.Dispose();
+        }
+    }
 
     private static IDAReader? CreateDevelopmentReader(IDAWriter writer)
         => writer switch
@@ -346,8 +400,25 @@ public sealed class L2DAPlugin : Plugin
     /// <inheritdoc />
     protected override void Dispose(bool disposing)
     {
-        if (disposing && Unwrap(_writer) is IDisposable d)
-            d.Dispose();
+        if (disposing)
+        {
+            IDisposable? disposableWriter = null;
+            IDisposable? disposableReader = null;
+            lock (_stateGate)
+            {
+                if (!_disposed)
+                {
+                    _disposed = true;
+                    var rawWriter = Unwrap(_writer);
+                    var rawReader = Unwrap(_reader);
+                    disposableWriter = rawWriter as IDisposable;
+                    if (rawReader is not null && !ReferenceEquals(rawReader, rawWriter))
+                        disposableReader = rawReader as IDisposable;
+                }
+            }
+            disposableWriter?.Dispose();
+            disposableReader?.Dispose();
+        }
         base.Dispose(disposing);
     }
 }

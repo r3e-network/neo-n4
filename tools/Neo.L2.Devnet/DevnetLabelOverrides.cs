@@ -25,7 +25,13 @@ public readonly record struct DevnetLabelOverrides(
     /// </summary>
     public static DevnetLabelOverrides Defaults { get; } = new(
         SecurityLevel.Optimistic, ProofType.Optimistic, DAMode.NeoFS, false,
-        SequencerModel.DbftCommittee, ExitModel.Permissionless);
+        SequencerModel.DbftCommittee, ExitModel.Permissionless)
+    {
+        ChainId = 1001,
+    };
+
+    /// <summary>L2 chainId from config (default 1001).</summary>
+    public uint ChainId { get; init; } = 1001;
 
     /// <summary>
     /// Read the §16.2 label overrides from <paramref name="configPath"/>. When
@@ -48,19 +54,37 @@ public readonly record struct DevnetLabelOverrides(
             var json = File.ReadAllText(configPath);
             using var doc = System.Text.Json.JsonDocument.Parse(json);
             var root = doc.RootElement;
+            if (root.ValueKind != System.Text.Json.JsonValueKind.Object)
+                throw new InvalidOperationException($"expected JSON object root, got {root.ValueKind}");
 
             // Each field is optional — missing or invalid → use the default for that
             // dimension. ParseEnumOrDefault is the per-field fallback; a missing or
             // malformed proofType falls back to the floor route the (possibly
             // overridden) security level accepts, never to a hardcoded kind.
+            var chainId = Defaults.ChainId;
+            if (root.TryGetProperty("chainId", out var cid))
+            {
+                if (cid.ValueKind != System.Text.Json.JsonValueKind.Number || !cid.TryGetUInt32(out chainId) || chainId == 0)
+                    throw new InvalidOperationException($"chainId must be a positive unsigned 32-bit integer, got {cid}");
+            }
             var securityLevel = ParseEnumOrDefault(root, "securityLevel", Defaults.SecurityLevel);
+            var gatewayEnabled = false;
+            if (root.TryGetProperty("gatewayEnabled", out var ge))
+            {
+                if (ge.ValueKind is not (System.Text.Json.JsonValueKind.True or System.Text.Json.JsonValueKind.False))
+                    throw new InvalidOperationException($"gatewayEnabled must be a JSON boolean, got {ge.ValueKind}");
+                gatewayEnabled = ge.GetBoolean();
+            }
             return new DevnetLabelOverrides(
                 securityLevel,
                 ParseEnumOrDefault(root, "proofType", FloorRoute(securityLevel)),
                 ParseEnumOrDefault(root, "daMode", Defaults.DAMode),
-                root.TryGetProperty("gatewayEnabled", out var ge) && ge.GetBoolean(),
+                gatewayEnabled,
                 ParseEnumOrDefault(root, "sequencerModel", Defaults.Sequencer),
-                ParseEnumOrDefault(root, "exitModel", Defaults.Exit));
+                ParseEnumOrDefault(root, "exitModel", Defaults.Exit))
+            {
+                ChainId = chainId,
+            };
         }
         catch (Exception ex)
         {
@@ -90,7 +114,10 @@ public readonly record struct DevnetLabelOverrides(
         where T : struct, Enum
     {
         if (!root.TryGetProperty(field, out var prop)) return fallback;
+        if (prop.ValueKind != System.Text.Json.JsonValueKind.String) return fallback;
         var name = prop.GetString();
-        return Enum.TryParse<T>(name, ignoreCase: false, out var value) ? value : fallback;
+        return Enum.TryParse<T>(name, ignoreCase: false, out var value) && Enum.IsDefined(value)
+            ? value
+            : fallback;
     }
 }

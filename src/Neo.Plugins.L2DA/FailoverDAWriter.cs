@@ -1,5 +1,6 @@
 using Neo.Cryptography;
 using Neo.L2;
+using Neo.L2.Settlement.Rpc;
 using Neo.L2.Telemetry;
 
 namespace Neo.Plugins.L2;
@@ -24,10 +25,11 @@ namespace Neo.Plugins.L2;
 /// </list>
 /// Failover policy:
 /// <list type="bullet">
-/// <item>Only transient <see cref="IOException"/> failures are retried on the next endpoint;
-/// <see cref="InvalidDataException"/> and <see cref="TimeoutException"/> are never treated as
-/// transient. Any other exception (including <see cref="OperationCanceledException"/>) exits
-/// immediately — cancellation always propagates and is never masked by a fallback.</item>
+/// <item>Transient <see cref="IOException"/> (excluding <see cref="InvalidDataException"/>),
+/// <see cref="HttpRequestException"/>, and non-caller <see cref="TaskCanceledException"/>
+/// timeouts are retried on the next endpoint; <see cref="InvalidDataException"/> and
+/// <see cref="TimeoutException"/> (bare) / caller <see cref="OperationCanceledException"/> are
+/// never treated as transient. Cancellation always propagates and is never masked by a fallback.</item>
 /// <item>A successful publish is validated before being returned: the receipt must be
 /// non-null, carry <see cref="DAReceipt.HasRequiredMetadata"/> for this profile, and bind the
 /// published payload via the canonical double-SHA256 commitment
@@ -46,17 +48,18 @@ namespace Neo.Plugins.L2;
 /// <see cref="IsAvailableAsync"/> answers <c>false</c> without probing when the receipt does
 /// not match this profile (unknown layer or receipt kind); for a matching receipt it probes
 /// every endpoint in order until one reports available, propagating cancellation and
-/// continuing past transient <see cref="IOException"/> probe failures only.
+/// continuing past transient transport/timeout probe failures only.
 ///
 /// This is the write-side failover seam only. Wiring a standby list into
 /// <see cref="L2DAPlugin"/> config and provisioning the matching standalone
 /// <see cref="IDAReader"/> path is a config/spec decision and is intentionally not done here.
 /// </remarks>
-public sealed class FailoverDAWriter : IDAWriter
+public sealed class FailoverDAWriter : IDAWriter, IDisposable
 {
     private readonly IReadOnlyList<IDAWriter> _tiers;
     private readonly IL2Metrics _metrics;
     private readonly (string Key, string Value) _modeTag;
+    private int _disposed;
 
     /// <summary>
     /// Wrap an ordered set of same-profile DA endpoints; the first is primary. All endpoints
@@ -101,6 +104,7 @@ public sealed class FailoverDAWriter : IDAWriter
     public async ValueTask<DAReceipt> PublishAsync(DAPublishRequest request, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(request);
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
         Exception? last = null;
         foreach (var tier in _tiers)
         {
@@ -119,7 +123,7 @@ public sealed class FailoverDAWriter : IDAWriter
                 _metrics.SafeIncrementCounter(MetricNames.DAPublished, 1, _modeTag);
                 return receipt;
             }
-            catch (IOException ex) when (IsTransient(ex))
+            catch (Exception ex) when (IsTransient(ex, cancellationToken))
             {
                 last = ex;
                 _metrics.SafeIncrementCounter(MetricNames.DAPublishFailures, 1, _modeTag);
@@ -133,6 +137,7 @@ public sealed class FailoverDAWriter : IDAWriter
     public async ValueTask<bool> IsAvailableAsync(DAReceipt receipt, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(receipt);
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
         // A receipt from a different layer or evidence format was not produced by this
         // failover set; no endpoint can vouch for it, and probing would be meaningless.
         if (receipt.Layer != Mode || receipt.Kind != ReceiptKind)
@@ -145,7 +150,7 @@ public sealed class FailoverDAWriter : IDAWriter
                 if (await tier.IsAvailableAsync(receipt, cancellationToken).ConfigureAwait(false))
                     return true;
             }
-            catch (IOException ex) when (IsTransient(ex))
+            catch (Exception ex) when (IsTransient(ex, cancellationToken))
             {
                 // Transient probe failure: this endpoint cannot answer right now; the next
                 // one shares the same profile and may still be reachable.
@@ -154,6 +159,64 @@ public sealed class FailoverDAWriter : IDAWriter
         return false;
     }
 
-    private static bool IsTransient(IOException ex)
-        => (Exception)ex is not InvalidDataException;
+    private static bool IsTransient(Exception ex, CancellationToken callerToken)
+    {
+        if (callerToken.IsCancellationRequested)
+            return false;
+        return (ex is IOException && ex is not InvalidDataException)
+            || ex is HttpRequestException
+            || ex is TaskCanceledException
+            || (ex is JsonRpcException rpcEx && IsTransientRpcException(rpcEx, callerToken));
+    }
+
+    private static bool IsTransientRpcException(JsonRpcException rpcEx, CancellationToken callerToken)
+        => (rpcEx.InnerException is not null && IsTransient(rpcEx.InnerException, callerToken))
+            || rpcEx.Code == -32603;
+
+    /// <inheritdoc />
+    public void Dispose()
+    {
+        if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
+        foreach (var tier in _tiers)
+        {
+            if (tier is IDisposable disposable)
+                disposable.Dispose();
+        }
+    }
+}
+
+/// <summary>
+/// Production-mode <see cref="IProductionDAWriter"/> failover wrapper over ordered
+/// production DA endpoints sharing a single profile.
+/// </summary>
+/// <remarks>See doc.md §12.</remarks>
+public sealed class ProductionFailoverDAWriter : IProductionDAWriter, IDisposable
+{
+    private readonly FailoverDAWriter _inner;
+
+    /// <summary>
+    /// Construct a production failover writer over ordered <paramref name="tiers"/>.
+    /// </summary>
+    public ProductionFailoverDAWriter(IEnumerable<IProductionDAWriter> tiers, IL2Metrics metrics)
+    {
+        ArgumentNullException.ThrowIfNull(tiers);
+        _inner = new FailoverDAWriter(tiers.Cast<IDAWriter>(), metrics);
+    }
+
+    /// <inheritdoc />
+    public DAMode Mode => _inner.Mode;
+
+    /// <inheritdoc />
+    public DAReceiptKind ReceiptKind => _inner.ReceiptKind;
+
+    /// <inheritdoc />
+    public ValueTask<DAReceipt> PublishAsync(DAPublishRequest request, CancellationToken cancellationToken = default)
+        => _inner.PublishAsync(request, cancellationToken);
+
+    /// <inheritdoc />
+    public ValueTask<bool> IsAvailableAsync(DAReceipt receipt, CancellationToken cancellationToken = default)
+        => _inner.IsAvailableAsync(receipt, cancellationToken);
+
+    /// <inheritdoc />
+    public void Dispose() => _inner.Dispose();
 }

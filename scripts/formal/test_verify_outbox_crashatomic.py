@@ -18,7 +18,7 @@ class OutboxCrashAtomicModelTests(unittest.TestCase):
 
     def test_changed_source_requires_review(self):
         source = verification.CONTRACT.read_text(encoding="utf-8-sig")
-        anchor = '_store.Put(PublicationKey, EncodeCheckpoint(checkpoint));'
+        anchor = 'if (!atomicStore.CompareExchangeBatch(expected, mutations))'
         self.assertIn(anchor, source)
         with tempfile.TemporaryDirectory() as directory:
             changed = Path(directory) / "GatewayOutbox.cs"

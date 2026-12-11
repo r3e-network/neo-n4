@@ -30,6 +30,7 @@ zeroize = { version = "1.8", features = ["derive"] }
 # Compact error types for the watcher's failure modes.
 thiserror = "2.0"
 hex = "0.4"
+base64 = { version = "0.22", optional = true }
 tracing = { version = "0.1", optional = true }
 tracing-subscriber = { version = "0.3", features = ["env-filter"], optional = true }
 
@@ -55,7 +56,7 @@ default = ["live-rpc"]
 # (for computing the Locked event topic) + TOML config parsing for the
 # daemon binary. Operators run `cargo build --features live-rpc` to
 # produce the runnable daemon.
-live-rpc = ["dep:reqwest", "dep:serde", "dep:serde_json", "dep:sha3", "dep:toml", "dep:libc", "dep:tracing", "dep:tracing-subscriber"]
+live-rpc = ["dep:reqwest", "dep:serde", "dep:serde_json", "dep:sha3", "dep:toml", "dep:libc", "dep:base64", "dep:tracing", "dep:tracing-subscriber"]
 
 [dev-dependencies]
 # Test-vector helpers.

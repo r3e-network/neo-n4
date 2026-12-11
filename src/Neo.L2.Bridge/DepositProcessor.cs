@@ -48,7 +48,7 @@ public sealed class DepositProcessor
     public void WithMetrics(IL2Metrics metrics)
     {
         ArgumentNullException.ThrowIfNull(metrics);
-        _metrics = metrics;
+        Volatile.Write(ref _metrics, metrics);
     }
 
     /// <summary>
@@ -66,23 +66,22 @@ public sealed class DepositProcessor
             if (message.TargetChainId != LocalChainId)
                 throw new ArgumentException($"Message targets chain {message.TargetChainId}, but local is {LocalChainId}", nameof(message));
 
-            // Decode + validate BEFORE marking the nonce consumed. Otherwise a transient
-            // validation failure (e.g. asset not yet registered, decode error) permanently
-            // locks the (source, nonce) pair — when the asset is later registered, a retry
-            // would fail with "already processed" instead of succeeding. Replay protection
-            // only needs to cover the success path.
+            // Decode + validate BEFORE marking the nonce consumed.
             var payload = DepositPayload.Decode(message.Payload.Span);
+            if (payload.L2Recipient.Equals(UInt160.Zero))
+                throw new ArgumentException("Deposit L2Recipient must be non-zero.", nameof(message));
+            if (payload.Amount <= 0)
+                throw new ArgumentException("Deposit amount must be positive.", nameof(message));
 
             if (!_registry.TryGetByL1(payload.L1Asset, LocalChainId, out var mapping) || mapping is null)
                 throw new InvalidOperationException($"No L2 asset mapping for L1 asset {payload.L1Asset}");
             if (!mapping.Active)
                 throw new InvalidOperationException($"Asset mapping for {payload.L1Asset} is inactive");
 
-            // Scale to the L2 amount as part of validation — BEFORE consuming the nonce. ToL2Amount
-            // throws when a down-scale leaves a non-zero remainder; doing it after the consume would
-            // permanently lock the (source, nonce) pair on a deterministic failure, violating the
-            // validate-before-consume invariant above.
+            // Scale to the L2 amount as part of validation — BEFORE consuming the nonce.
             var l2Amount = mapping.ToL2Amount(payload.Amount);
+            if (l2Amount <= 0)
+                throw new ArgumentException("Scaled L2 deposit amount must be positive.", nameof(message));
 
             // Atomic claim: if another thread already processed this nonce while we were
             // validating, lose the race and throw. The successful thread still emits the
@@ -108,15 +107,10 @@ public sealed class DepositProcessor
         }
         catch (Exception ex) when (ex is not OutOfMemoryException)
         {
-            try { _metrics.IncrementCounter(MetricNames.DepositsRejected); } catch { }
+            try { Volatile.Read(ref _metrics).IncrementCounter(MetricNames.DepositsRejected); } catch { }
             throw;
         }
-        // Success counter outside the try: a defective metrics sink would otherwise
-        // throw AFTER _consumed.Add committed, leaving the nonce permanently locked
-        // while the caller saw an exception and assumed the deposit failed. Worse,
-        // the catch block above would also fire (double-counting). Same iter-162
-        // pattern as WithdrawalProcessor.
-        try { _metrics.IncrementCounter(MetricNames.DepositsProcessed); } catch { }
+        try { Volatile.Read(ref _metrics).IncrementCounter(MetricNames.DepositsProcessed); } catch { }
         return instr;
     }
 

@@ -94,10 +94,6 @@ where
     }
 }
 
-fn decode_hex_bytes(s: &str) -> Result<Vec<u8>, String> {
-    crate::live::json_rpc_types::decode_hex_bytes(s)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -127,21 +123,21 @@ mod tests {
             4,
             "params: [contract, method, callargs, signers]"
         );
-        // Contract hash is LE-hex with 0x prefix (20 bytes = 40 hex chars).
+        // Contract hash is standard big-endian UInt160 display hex with 0x prefix (20 bytes = 40 hex chars).
         assert_eq!(
             arr[0].as_str().unwrap(),
             "0xabababababababababababababababababababab"
         );
         assert_eq!(arr[1].as_str().unwrap(), "receive");
-        // Three call args: Integer chainId, ByteArray message, ByteArray proof.
+        // Three call args: Integer chainId, ByteArray message (Base64), ByteArray proof (Base64).
         let call_args = arr[2].as_array().unwrap();
         assert_eq!(call_args.len(), 3);
         assert_eq!(call_args[0]["type"].as_str().unwrap(), "Integer");
         assert_eq!(call_args[0]["value"].as_str().unwrap(), "3758096385"); // 0xE0000001
         assert_eq!(call_args[1]["type"].as_str().unwrap(), "ByteArray");
-        assert_eq!(call_args[1]["value"].as_str().unwrap(), "aabbcc");
+        assert_eq!(call_args[1]["value"].as_str().unwrap(), "qrvM");
         assert_eq!(call_args[2]["type"].as_str().unwrap(), "ByteArray");
-        assert_eq!(call_args[2]["value"].as_str().unwrap(), "deadbeef");
+        assert_eq!(call_args[2]["value"].as_str().unwrap(), "3q2+7w==");
         // Signers list: one entry, CalledByEntry scope.
         let signers = arr[3].as_array().unwrap();
         assert_eq!(signers.len(), 1);
@@ -221,30 +217,45 @@ mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    /// Happy path: invokefunction returns HALT + a script hex; callback
-    /// receives the script bytes; callback's tx hash bubbles up to the
-    /// caller.
     #[test]
     fn live_submit_halt_invokes_callback_and_returns_tx_hash() {
-        // Server responds with HALT state + a known script hex.
-        let server = FakeRpcServer::spawn(|body: &str| {
+        use base64::Engine as _;
+        use base64::engine::general_purpose::STANDARD;
+
+        let submission = InboundSubmission {
+            external_chain_id: 0xE000_0001,
+            message_bytes: vec![0x11, 0x22],
+            proof_bytes: vec![0x33, 0x44],
+        };
+        let expected_script = NeoRpcSubmitter::builder(
+            "http://unused",
+            [0xCC; 20],
+            [0xDD; 20],
+            |_: &[u8]| Ok([0u8; 32]),
+        )
+        .build()
+        .unwrap()
+        .build_expected_receive_script(&submission);
+        let expected_b64 = STANDARD.encode(&expected_script);
+
+        // Server responds with HALT state + matching Base64 script.
+        let server = FakeRpcServer::spawn(move |body: &str| {
             assert!(
                 body.contains(r#""method":"invokefunction""#),
                 "unexpected method on first call: {body}"
             );
-            // Stub HALT result. `script` is the NeoVM bytecode the operator
-            // would wrap + sign + submit; we just want the bytes flowing.
-            r#"{
-                "jsonrpc": "2.0",
-                "id": 1,
-                "result": {
-                    "state": "HALT",
-                    "script": "0x0c0566656c6c6f1234abcd",
-                    "exception": null,
-                    "gasconsumed": "1000000"
-                }
-            }"#
-            .to_string()
+            format!(
+                r#"{{
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "result": {{
+                        "state": "HALT",
+                        "script": "{expected_b64}",
+                        "exception": null,
+                        "gasconsumed": "1000000"
+                    }}
+                }}"#
+            )
         });
 
         let received_script: Arc<std::sync::Mutex<Vec<u8>>> =
@@ -252,7 +263,6 @@ mod tests {
         let received_clone = received_script.clone();
         let callback = move |script: &[u8]| -> Result<[u8; 32], NeoRpcError> {
             received_clone.lock().unwrap().extend_from_slice(script);
-            // Synthetic tx hash to bubble back.
             Ok([0xAB; 32])
         };
 
@@ -267,11 +277,7 @@ mod tests {
         .unwrap();
 
         let tx_hash = submitter
-            .submit_inbound(InboundSubmission {
-                external_chain_id: 0xE000_0001,
-                message_bytes: vec![0x11, 0x22],
-                proof_bytes: vec![0x33, 0x44],
-            })
+            .submit_inbound(submission)
             .expect("submit succeeded");
         assert_eq!(
             tx_hash, [0xAB; 32],
@@ -280,10 +286,54 @@ mod tests {
 
         let received = received_script.lock().unwrap().clone();
         assert_eq!(
-            hex::encode(&received),
-            "0c0566656c6c6f1234abcd",
-            "callback received the script bytes from invokefunction.result.script"
+            received, expected_script,
+            "callback received the verified local DynamicCall script bytes"
         );
+    }
+
+    #[test]
+    fn live_submit_rejects_mismatched_script_before_signing() {
+        use base64::Engine as _;
+        use base64::engine::general_purpose::STANDARD;
+
+        let forged_b64 = STANDARD.encode([0xDE, 0xAD, 0xBE, 0xEF]);
+        let server = FakeRpcServer::spawn(move |_body: &str| {
+            format!(
+                r#"{{
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "result": {{
+                        "state": "HALT",
+                        "script": "{forged_b64}",
+                        "exception": null,
+                        "gasconsumed": "1000000"
+                    }}
+                }}"#
+            )
+        });
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_c = calls.clone();
+        let callback = move |_: &[u8]| -> Result<[u8; 32], NeoRpcError> {
+            calls_c.fetch_add(1, Ordering::Relaxed);
+            Ok([0u8; 32])
+        };
+
+        let mut submitter =
+            NeoRpcSubmitter::builder(server.url.clone(), [0xCC; 20], [0xDD; 20], callback)
+                .request_timeout(Duration::from_secs(5))
+                .build()
+                .unwrap();
+
+        let err = submitter
+            .submit_inbound(InboundSubmission {
+                external_chain_id: 0xE000_0001,
+                message_bytes: vec![0x11, 0x22],
+                proof_bytes: vec![0x33, 0x44],
+            })
+            .expect_err("forged script must be rejected");
+        assert!(matches!(err, SubmitterError::Rpc(_)));
+        assert_eq!(calls.load(Ordering::Relaxed), 0);
     }
 
     /// FAULT path: invokefunction returns FAULT; the SignAndSend
@@ -477,18 +527,35 @@ mod tests {
     /// so the journal cursor doesn't advance and the daemon retries.
     #[test]
     fn live_submit_propagates_callback_failure() {
-        let server = FakeRpcServer::spawn(|_body: &str| {
-            r#"{
-                "jsonrpc": "2.0",
-                "id": 1,
-                "result": {
-                    "state": "HALT",
-                    "script": "0xabcd",
-                    "exception": null,
-                    "gasconsumed": "1000"
-                }
-            }"#
-            .to_string()
+        use base64::Engine as _;
+        use base64::engine::general_purpose::STANDARD;
+
+        let submission = InboundSubmission {
+            external_chain_id: 0xE000_0001,
+            message_bytes: vec![0xAA],
+            proof_bytes: vec![0xBB],
+        };
+        let expected_b64 = STANDARD.encode(
+            NeoRpcSubmitter::builder("http://unused", [0xCC; 20], [0xDD; 20], |_: &[u8]| {
+                Ok([0u8; 32])
+            })
+            .build()
+            .unwrap()
+            .build_expected_receive_script(&submission),
+        );
+        let server = FakeRpcServer::spawn(move |_body: &str| {
+            format!(
+                r#"{{
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "result": {{
+                        "state": "HALT",
+                        "script": "{expected_b64}",
+                        "exception": null,
+                        "gasconsumed": "1000"
+                    }}
+                }}"#
+            )
         });
 
         let callback = |_: &[u8]| -> Result<[u8; 32], NeoRpcError> {

@@ -241,4 +241,27 @@ public class UT_MerkleTree
         Assert.ThrowsExactly<ArgumentNullException>(
             () => MerkleTree.Verify(bad, UInt256.Zero));
     }
+
+    [TestMethod]
+    public void Verify_RejectsNegativeLeafIndexWithMaxDepth()
+    {
+        var siblings = new UInt256[64];
+        Array.Fill(siblings, UInt256.Zero);
+        var current = UInt256.Zero;
+        Span<byte> buf = stackalloc byte[64];
+        foreach (var s in siblings)
+        {
+            s.GetSpan().CopyTo(buf);
+            current.GetSpan().CopyTo(buf[32..]);
+            current = new UInt256(Neo.Cryptography.Crypto.Hash256(buf));
+        }
+        var proof = new MerkleProof
+        {
+            Leaf = UInt256.Zero,
+            LeafIndex = -1,
+            Siblings = siblings,
+            PathBitmap = ulong.MaxValue,
+        };
+        Assert.IsFalse(MerkleTree.Verify(proof, current));
+    }
 }

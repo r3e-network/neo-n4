@@ -142,12 +142,12 @@ public class UT_E2E_L2MetricsPlugin_CompositionRoot
 
     private static WithdrawalRequest BuildWithdrawal(ulong nonce) => new()
     {
-        ChainId = 1U,
+        ChainId = 1001U,
         EmittingContract = UInt160.Zero,
         L2Sender = UInt160.Parse("0x" + new string('a', 40)),
         L1Recipient = UInt160.Parse("0x" + new string('b', 40)),
         L2Asset = UInt160.Parse("0x" + new string('2', 40)),
-        L1Asset = UInt160.Parse("0x" + new string('e', 40)),
+        L1Asset = UInt160.Parse("0x" + new string('1', 40)),
         Amount = 100,
         Nonce = nonce,
     };

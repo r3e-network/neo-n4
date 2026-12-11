@@ -109,10 +109,22 @@ spec:
       labels: {app: neo-bridge-watcher-eth, chain: bsc}
     spec:
       terminationGracePeriodSeconds: 30   # SIGTERM → ~100ms clean exit
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
       containers:
         - name: watcher
           image: neo-bridge-watcher-eth:latest
           imagePullPolicy: IfNotPresent
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
           command: ["/usr/local/bin/neo-bridge-watcher-eth"]
           args: ["--config", "/etc/watcher/watcher.toml"]
           ports:

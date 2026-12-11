@@ -22,7 +22,8 @@ public sealed class L2SettlementStoreLayout : IDisposable
         KeyValueProofWitnessStore proofWitness,
         RocksDbKeyValueStore forcedInclusionEvents,
         RocksDbKeyValueStore sharedBridgeDeposits,
-        RocksDbKeyValueStore messageRouterEvents)
+        RocksDbKeyValueStore messageRouterEvents,
+        RocksDbKeyValueStore messageRouterFinalizedProofs)
     {
         ChainDirectory = chainDirectory;
         ProofWitnessBackend = proofWitnessBackend;
@@ -30,6 +31,7 @@ public sealed class L2SettlementStoreLayout : IDisposable
         ForcedInclusionEvents = forcedInclusionEvents;
         SharedBridgeDeposits = sharedBridgeDeposits;
         MessageRouterEvents = messageRouterEvents;
+        MessageRouterFinalizedProofs = messageRouterFinalizedProofs;
     }
 
     /// <summary>Absolute chain working directory used for relative store paths.</summary>
@@ -50,6 +52,9 @@ public sealed class L2SettlementStoreLayout : IDisposable
     /// <summary>MessageRouter L1→L2 event scanner store.</summary>
     public RocksDbKeyValueStore MessageRouterEvents { get; }
 
+    /// <summary>MessageRouter finalized L1→L2 message proof store.</summary>
+    public RocksDbKeyValueStore MessageRouterFinalizedProofs { get; }
+
     /// <summary>
     /// Ensure canonical directories exist and open RocksDB stores for WireProduction.
     /// </summary>
@@ -68,18 +73,22 @@ public sealed class L2SettlementStoreLayout : IDisposable
         RocksDbKeyValueStore? forced = null;
         RocksDbKeyValueStore? deposits = null;
         RocksDbKeyValueStore? messages = null;
+        RocksDbKeyValueStore? finalizedProofs = null;
         try
         {
             proofBackend = OpenStore(root, NeoHubDeployReport.RelativeProofWitnessStoreDir);
             forced = OpenStore(root, NeoHubDeployReport.RelativeForcedInclusionEventStoreDir);
             deposits = OpenStore(root, NeoHubDeployReport.RelativeSharedBridgeDepositEventStoreDir);
             messages = OpenStore(root, NeoHubDeployReport.RelativeMessageRouterEventStoreDir);
-            // ownsStore: false — layout disposes the four RocksDB instances explicitly.
+            finalizedProofs = OpenStore(root, NeoHubDeployReport.RelativeMessageRouterProofStoreDir);
+            // ownsStore: false — layout disposes the RocksDB instances explicitly.
             var proofWitness = new KeyValueProofWitnessStore(proofBackend, ownsStore: false);
-            return new L2SettlementStoreLayout(root, proofBackend, proofWitness, forced, deposits, messages);
+            return new L2SettlementStoreLayout(
+                root, proofBackend, proofWitness, forced, deposits, messages, finalizedProofs);
         }
         catch
         {
+            finalizedProofs?.Dispose();
             messages?.Dispose();
             deposits?.Dispose();
             forced?.Dispose();
@@ -103,6 +112,7 @@ public sealed class L2SettlementStoreLayout : IDisposable
         if (_disposed) return;
         _disposed = true;
         ProofWitness.Dispose();
+        MessageRouterFinalizedProofs.Dispose();
         MessageRouterEvents.Dispose();
         SharedBridgeDeposits.Dispose();
         ForcedInclusionEvents.Dispose();

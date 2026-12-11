@@ -30,8 +30,8 @@ services:
       # Mount reviewed operator deployment
       - ${SEQUENCER_CLI:-./operator/sequencer}:/app/deployment:ro
     ports:
-      - "3303:3303"   # P2P port
-      - "3304:3304"   # RPC port
+      - "127.0.0.1:3303:3303"   # P2P port
+      - "127.0.0.1:3304:3304"   # RPC port
     environment:
       - DOTNET_RUNNING_IN_CONTAINER=true
       - DOTNET_ENVIRONMENT=Development
@@ -117,7 +117,7 @@ services:
       - ./contracts:/app/contracts:ro
       - ./deploy-plan.json:/app/deploy-plan.json:ro
     ports:
-      - "8080:8080"
+      - "127.0.0.1:8080:8080"
     environment:
       - DOTNET_RUNNING_IN_CONTAINER=true
       - ASPNETCORE_URLS=http://+:8080
@@ -143,7 +143,7 @@ services:
       - ./metrics/prometheus.yml:/etc/prometheus/prometheus.yml:ro
       - ./metrics/prometheus-alerts.yml:/etc/prometheus/prometheus-alerts.yml:ro
     ports:
-      - "9090:9090"
+      - "127.0.0.1:9090:9090"
     command:
       - "--config.file=/etc/prometheus/prometheus.yml"
       - "--storage.tsdb.path=/prometheus"
@@ -167,10 +167,9 @@ services:
       - ./metrics/grafana/provisioning:/etc/grafana/provisioning:ro
       - ./metrics/grafana/dashboards:/etc/grafana/dashboards:ro
     ports:
-      - "3000:3000"
+      - "127.0.0.1:3000:3000"
     environment:
-      - GF_SECURITY_ADMIN_PASSWORD=admin
-      - GF_INSTALL_PLUGINS=grafana-piechart-panel
+      - GF_SECURITY_ADMIN_PASSWORD=${GRAFANA_ADMIN_PASSWORD:?set GRAFANA_ADMIN_PASSWORD before starting compose}
     healthcheck:
       test: ["CMD", "wget", "--no-verbose", "--tries=1", "--spider", "http://localhost:3000/api/health"]
       interval: 10s
@@ -190,7 +189,7 @@ services:
       - ./metrics/alertmanager.yml:/etc/alertmanager/alertmanager.yml:ro
       - alertmanager-data:/alertmanager
     ports:
-      - "9093:9093"
+      - "127.0.0.1:9093:9093"
     command:
       - "--config.file=/etc/alertmanager/alertmanager.yml"
       - "--storage.path=/alertmanager"

@@ -206,6 +206,19 @@ public sealed class UT_ExternalBridgeCli
         StringAssert.Contains(r.Stderr, EthAddressHex(seed: 1));
     }
 
+    [TestMethod]
+    public void CommitteeBlob_AcceptsUppercasePrefixAndRejectsMissingPubsFile()
+    {
+        var upper = "0X" + PubHex(seed: 1)[2..];
+        var ok = Capture(() => CommitteeBlobCommand.Run(new[] { "--pubs", upper }));
+        Assert.AreEqual(0, ok.Code);
+        StringAssert.Contains(ok.Stdout, "# committee size = 1");
+
+        var missing = Capture(() => CommitteeBlobCommand.Run(new[] { "--pubs-file", Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString("N") + ".txt") }));
+        Assert.AreEqual(1, missing.Code);
+        StringAssert.Contains(missing.Stderr, "not found");
+    }
+
     private static string[] DeployArgs(
         string externalChainId = "0xE0000002",
         string verifier = "0x1111111111111111111111111111111111111111",

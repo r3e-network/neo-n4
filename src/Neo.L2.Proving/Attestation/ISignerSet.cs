@@ -53,7 +53,16 @@ public sealed class InMemorySignerSet : ISignerSet
         // adapter implementing ISignerSet instead.
         Debug.WriteLine("WARNING: InMemorySignerSet holds private keys in plain memory — NEVER use in production. Use an HSM/KMS-backed ISignerSet implementation.");
         _keys = keys
-            .OrderBy(k => k.PubKey)
+            .Select(k =>
+            {
+                if (k.PubKey is null || !AttestationMessage.IsValidSecp256r1(k.PubKey))
+                    throw new ArgumentException(
+                        "validator public key must be a non-null, non-infinity secp256r1 point", nameof(keys));
+                if (k.PrivateKey is null || k.PrivateKey.Length != 32)
+                    throw new ArgumentException("validator private key must be 32 bytes", nameof(keys));
+                return (k.PubKey, k.PrivateKey.ToArray());
+            })
+            .OrderBy(k => k.PubKey, Comparer<ECPoint>.Create(AttestationMessage.ComparePublicKeys))
             .ToArray();
         ValidatorKeys = _keys.Select(k => k.PubKey).ToArray();
     }

@@ -20,13 +20,17 @@ namespace Neo.L2.Executor.RiscV;
 /// <remarks>See <c>doc.md</c> §7.3, §8.1, and §8.4.</remarks>
 public sealed class RiscVHostExecutionContext : IDisposable
 {
+    private const int MaxHandles = 4096;
+    private const int MaxIterators = 256;
     private readonly HostApplicationEngine _engine;
     private readonly L2DataCacheAdapter _rootCache;
     private readonly ContractState? _contract;
     private readonly Dictionary<ulong, object> _handles = new();
     private readonly Dictionary<object, ulong> _reverseHandles = new(ReferenceEqualityComparer.Instance);
+    private readonly Dictionary<(int ContractId, bool IsReadOnly), StorageContext> _storageContexts = new();
     private readonly object _gate = new();
     private ulong _nextHandle = 1;
+    private int _iteratorCount;
     private bool _staged;
 
     internal RiscVHostExecutionContext(
@@ -157,6 +161,14 @@ public sealed class RiscVHostExecutionContext : IDisposable
         lock (_gate)
         {
             if (_reverseHandles.TryGetValue(value, out var existing)) return existing;
+            if (_handles.Count >= MaxHandles)
+                throw new InvalidOperationException($"RISC-V host handle table exceeded {MaxHandles} handles");
+            if (value is IIterator)
+            {
+                if (_iteratorCount >= MaxIterators)
+                    throw new InvalidOperationException($"RISC-V host iterator count exceeded {MaxIterators}");
+                _iteratorCount++;
+            }
             var handle = _nextHandle++;
             _handles.Add(handle, value);
             _reverseHandles.Add(value, handle);
@@ -343,22 +355,8 @@ public sealed class RiscVHostExecutionContext : IDisposable
         if (stack.Length < 2)
             throw new InvalidOperationException("Runtime.Notify requires event name and state");
 
-        ByteString eventName;
-        Array state;
-        if (stack[^1] is ByteString topName && stack[^2] is Array bottomState)
-        {
-            eventName = topName;
-            state = bottomState;
-        }
-        else if (stack[^2] is ByteString bottomName && stack[^1] is Array topState)
-        {
-            eventName = bottomName;
-            state = topState;
-        }
-        else
-        {
+        if (stack[^1] is not ByteString eventName || stack[^2] is not Array state)
             throw new InvalidOperationException("Runtime.Notify requires a byte-string name and array state");
-        }
 
         _engine.EmitNotification(eventName.GetSpan().ToArray(), state);
         return RemoveSuffix(stack, 2);
@@ -378,19 +376,30 @@ public sealed class RiscVHostExecutionContext : IDisposable
         return ReplaceSuffix(stack, 1, _engine.GetNotificationsItem(hash));
     }
 
+    private StorageContext GetCachedStorageContext(int contractId, bool isReadOnly)
+    {
+        var key = (contractId, isReadOnly);
+        if (!_storageContexts.TryGetValue(key, out var context))
+        {
+            context = new StorageContext { Id = contractId, IsReadOnly = isReadOnly };
+            _storageContexts.Add(key, context);
+        }
+        return context;
+    }
+
     private StackItem CreateStorageContext(bool isReadOnly)
     {
         if (_contract is null)
             throw new InvalidOperationException("storage contexts require an explicitly resolved deployed contract");
-        return StackItem.FromInterface(new StorageContext { Id = _contract.Id, IsReadOnly = isReadOnly });
+        return StackItem.FromInterface(GetCachedStorageContext(_contract.Id, isReadOnly));
     }
 
-    private static StackItem[] HandleStorageAsReadOnly(StackItem[] stack)
+    private StackItem[] HandleStorageAsReadOnly(StackItem[] stack)
     {
         if (stack.Length == 0)
             throw new InvalidOperationException("Storage.AsReadOnly requires one argument");
         var context = ParseStorageContext(stack[^1]);
-        var readOnly = new StorageContext { Id = context.Id, IsReadOnly = true };
+        var readOnly = GetCachedStorageContext(context.Id, isReadOnly: true);
         return ReplaceSuffix(stack, 1, StackItem.FromInterface(readOnly));
     }
 
@@ -406,24 +415,9 @@ public sealed class RiscVHostExecutionContext : IDisposable
         if (stack.Length < 3)
             throw new InvalidOperationException("Storage.Put requires context, key, and value");
 
-        StorageContext context;
-        byte[] key;
-        byte[] value;
-        if (TryParseStorageContext(stack[^3], out context) &&
-            TryGetBytes(stack[^2], out var forwardKey) &&
-            TryGetBytes(stack[^1], out var forwardValue))
-        {
-            key = forwardKey;
-            value = forwardValue;
-        }
-        else if (TryParseStorageContext(stack[^1], out context) &&
-                 TryGetBytes(stack[^2], out var reverseKey) &&
-                 TryGetBytes(stack[^3], out var reverseValue))
-        {
-            key = reverseKey;
-            value = reverseValue;
-        }
-        else
+        if (!TryParseStorageContext(stack[^1], out var context) ||
+            !TryGetBytes(stack[^2], out var key) ||
+            !TryGetBytes(stack[^3], out var value))
         {
             throw new InvalidOperationException("Storage.Put requires a context plus byte-like key and value");
         }
@@ -444,24 +438,9 @@ public sealed class RiscVHostExecutionContext : IDisposable
         if (stack.Length < 3)
             throw new InvalidOperationException("Storage.Find requires context, prefix, and options");
 
-        StorageContext context;
-        byte[] prefix;
-        Integer options;
-        if (TryParseStorageContext(stack[^3], out context) &&
-            TryGetBytes(stack[^2], out var forwardPrefix) &&
-            stack[^1] is Integer forwardOptions)
-        {
-            prefix = forwardPrefix;
-            options = forwardOptions;
-        }
-        else if (TryParseStorageContext(stack[^1], out context) &&
-                 TryGetBytes(stack[^2], out var reversePrefix) &&
-                 stack[^3] is Integer reverseOptions)
-        {
-            prefix = reversePrefix;
-            options = reverseOptions;
-        }
-        else
+        if (!TryParseStorageContext(stack[^1], out var context) ||
+            !TryGetBytes(stack[^2], out var prefix) ||
+            stack[^3] is not Integer options)
         {
             throw new InvalidOperationException("Storage.Find requires a context, byte-like prefix, and integer options");
         }
@@ -480,7 +459,7 @@ public sealed class RiscVHostExecutionContext : IDisposable
 
     private StackItem[] HandleStorageLocalPut(StackItem[] stack)
     {
-        if (stack.Length < 2 || !TryGetBytes(stack[^2], out var key) || !TryGetBytes(stack[^1], out var value))
+        if (stack.Length < 2 || !TryGetBytes(stack[^1], out var key) || !TryGetBytes(stack[^2], out var value))
             throw new InvalidOperationException("Storage.Local.Put requires byte-like key and value");
         _engine.StoragePut(ParseStorageContext(CreateStorageContext(false)), key, value);
         return RemoveSuffix(stack, 2);
@@ -496,7 +475,7 @@ public sealed class RiscVHostExecutionContext : IDisposable
 
     private StackItem[] HandleStorageLocalFind(StackItem[] stack)
     {
-        if (stack.Length < 2 || !TryGetBytes(stack[^2], out var prefix) || stack[^1] is not Integer options)
+        if (stack.Length < 2 || !TryGetBytes(stack[^1], out var prefix) || stack[^2] is not Integer options)
             throw new InvalidOperationException("Storage.Local.Find requires a byte-like prefix and integer options");
         var iterator = _engine.StorageFind(
             ParseStorageContext(CreateStorageContext(true)),
@@ -535,8 +514,6 @@ public sealed class RiscVHostExecutionContext : IDisposable
     {
         if (stack.Length < 2)
             throw new InvalidOperationException("storage syscall requires context and key");
-        if (TryParseStorageContext(stack[^2], out context) && TryGetBytes(stack[^1], out key))
-            return;
         if (TryParseStorageContext(stack[^1], out context) && TryGetBytes(stack[^2], out key))
             return;
         throw new InvalidOperationException("storage syscall requires a context and byte-like key");

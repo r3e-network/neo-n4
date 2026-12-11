@@ -127,7 +127,8 @@ public sealed class L2PayoutRelay : IDisposable
         }
         finally
         {
-            _runGate.Release();
+            try { _runGate.Release(); }
+            catch (ObjectDisposedException) { }
         }
     }
 

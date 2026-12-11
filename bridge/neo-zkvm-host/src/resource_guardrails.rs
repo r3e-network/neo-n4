@@ -18,10 +18,10 @@
 ///
 /// Matches the value CI already uses for `MEMORY_LIMIT`. Operators can raise or lower it
 /// with the `SP1_MEMORY_LIMIT` environment variable.
-pub const DEFAULT_MEMORY_LIMIT_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+pub const DEFAULT_MEMORY_LIMIT_BYTES: u64 = crate::sp1_runtime_support::DEFAULT_MEMORY_LIMIT_BYTES;
 
 /// Environment variable an operator can use to override [`DEFAULT_MEMORY_LIMIT_BYTES`].
-pub const MEMORY_LIMIT_ENV: &str = "SP1_MEMORY_LIMIT";
+pub const MEMORY_LIMIT_ENV: &str = crate::sp1_runtime_support::MEMORY_LIMIT_ENV;
 
 /// Environment variable an operator can use to override the batch GAS ceiling.
 pub const BATCH_GAS_LIMIT_ENV: &str = "SP1_BATCH_GAS_LIMIT";
@@ -34,16 +34,10 @@ pub const BATCH_GAS_LIMIT_ENV: &str = "SP1_BATCH_GAS_LIMIT";
 /// throughput knob.
 pub const DEFAULT_BATCH_GAS_LIMIT: u64 = 1_000_000_000_000;
 
-/// Resolve the effective memory ceiling, honouring the operator override.
+/// Resolve the effective memory ceiling (`SP1_MEMORY_LIMIT` -> `MEMORY_LIMIT` -> 4 GiB).
 #[must_use]
 pub fn memory_limit_bytes() -> u64 {
-    match std::env::var(MEMORY_LIMIT_ENV) {
-        Ok(raw) => match raw.trim().parse::<u64>() {
-            Ok(value) if value > 0 => value,
-            _ => DEFAULT_MEMORY_LIMIT_BYTES,
-        },
-        Err(_) => DEFAULT_MEMORY_LIMIT_BYTES,
-    }
+    crate::sp1_runtime_support::memory_limit_bytes()
 }
 
 /// Resolve the effective batch GAS ceiling, honouring the operator override.
@@ -64,13 +58,7 @@ pub fn batch_gas_limit() -> u64 {
 /// Setting it here — rather than relying on the deployment environment — guarantees the
 /// guardrail is present in every deployment, including one that forgets to export it.
 pub fn apply_memory_limit() -> u64 {
-    let limit = memory_limit_bytes();
-    // SAFETY: `set_var` is not async-signal-safe, but this runs on the daemon's startup
-    // thread before any prover work is scheduled.
-    unsafe {
-        std::env::set_var("MEMORY_LIMIT", limit.to_string());
-    }
-    limit
+    crate::sp1_runtime_support::apply_memory_limit()
 }
 
 /// Reject a batch whose aggregate GAS exceeds the configured ceiling.
@@ -111,8 +99,20 @@ mod tests {
         if std::env::var(BATCH_GAS_LIMIT_ENV).is_err() {
             assert_eq!(batch_gas_limit(), DEFAULT_BATCH_GAS_LIMIT);
         }
-        if std::env::var(MEMORY_LIMIT_ENV).is_err() {
+        if std::env::var(MEMORY_LIMIT_ENV).is_err() && std::env::var("MEMORY_LIMIT").is_err() {
             assert_eq!(memory_limit_bytes(), DEFAULT_MEMORY_LIMIT_BYTES);
         }
+        assert_eq!(
+            crate::sp1_runtime_support::resolve_memory_limit_bytes(None, Some("2147483648")),
+            2_147_483_648
+        );
+        assert_eq!(
+            crate::sp1_runtime_support::resolve_memory_limit_bytes(Some("1073741824"), Some("2147483648")),
+            1_073_741_824
+        );
+        assert_eq!(
+            crate::sp1_runtime_support::resolve_memory_limit_bytes(Some("0"), Some("bad")),
+            DEFAULT_MEMORY_LIMIT_BYTES
+        );
     }
 }

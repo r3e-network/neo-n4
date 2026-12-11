@@ -241,4 +241,35 @@ public class UT_MetricsHttpServer
                 client.Dispose();
         }
     }
+
+    [TestMethod]
+    public async Task Server_NonGetOrHeadMethod_Returns405()
+    {
+        var handler = new MetricsRequestHandler(new InMemoryMetrics());
+        using var server = new MetricsHttpServer(IPAddress.Loopback, port: 0, handler);
+        server.Start();
+
+        using var client = new HttpClient(new HttpClientHandler { UseProxy = false }) { Timeout = TimeSpan.FromSeconds(5) };
+        using var content = new StringContent("ignored");
+        var resp = await client.PostAsync($"http://127.0.0.1:{server.Endpoint.Port}/metrics", content);
+        Assert.AreEqual(405, (int)resp.StatusCode);
+    }
+
+    [TestMethod]
+    public async Task Server_HeadRequest_OmitsBodyWithContentLength()
+    {
+        var metrics = new InMemoryMetrics();
+        metrics.IncrementCounter(MetricNames.BatchesSealed, 1);
+        var handler = new MetricsRequestHandler(metrics);
+        using var server = new MetricsHttpServer(IPAddress.Loopback, port: 0, handler);
+        server.Start();
+
+        using var client = new HttpClient(new HttpClientHandler { UseProxy = false }) { Timeout = TimeSpan.FromSeconds(5) };
+        using var req = new HttpRequestMessage(HttpMethod.Head, $"http://127.0.0.1:{server.Endpoint.Port}/metrics");
+        var resp = await client.SendAsync(req);
+        Assert.AreEqual(200, (int)resp.StatusCode);
+        var body = await resp.Content.ReadAsStringAsync();
+        Assert.AreEqual(string.Empty, body);
+        Assert.IsTrue(resp.Content.Headers.ContentLength > 0);
+    }
 }

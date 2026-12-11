@@ -48,7 +48,8 @@ public static class PrometheusExporter
             {
                 var (_, labels) = SplitNameAndLabels(key);
                 var count = values.Count;
-                double sum = 0, max = 0;
+                double sum = 0;
+                var max = count > 0 ? double.NegativeInfinity : 0;
                 for (var i = 0; i < count; i++)
                 {
                     sum += values[i];
@@ -131,25 +132,85 @@ public static class PrometheusExporter
     private static void AppendLine(StringBuilder sb, string name, string labels, string value)
     {
         sb.Append(name);
-        if (labels.Length > 0)
+        if (labels.Length >= 2 && labels[0] == '{' && labels[^1] == '}')
         {
-            // Convert internal {k=v,k2=v2} → Prometheus {k="v",k2="v2"} with proper escaping.
-            sb.Append('{');
-            var inner = labels.AsSpan(1, labels.Length - 2); // strip { and }
-            var first = true;
-            foreach (var pair in SplitOnComma(inner))
+            var inner = labels.AsSpan(1, labels.Length - 2);
+            var pairs = ParseTagPairs(inner);
+            if (pairs.Count > 0)
             {
-                var eq = pair.IndexOf('=');
-                if (eq < 0) continue;
-                if (!first) sb.Append(',');
-                first = false;
-                sb.Append(pair[..eq]).Append("=\"");
-                AppendEscapedLabelValue(sb, pair.AsSpan(eq + 1));
-                sb.Append('"');
+                sb.Append('{');
+                for (var i = 0; i < pairs.Count; i++)
+                {
+                    if (i > 0) sb.Append(',');
+                    AppendSanitizedLabelName(sb, pairs[i].Key);
+                    sb.Append("=\"");
+                    AppendEscapedLabelValue(sb, pairs[i].Value.AsSpan());
+                    sb.Append('"');
+                }
+                sb.Append('}');
             }
-            sb.Append('}');
         }
         sb.Append(' ').Append(value).Append('\n');
+    }
+
+    private static void AppendSanitizedLabelName(StringBuilder sb, string rawName)
+    {
+        if (string.IsNullOrEmpty(rawName))
+        {
+            sb.Append('_');
+            return;
+        }
+        if (char.IsAsciiDigit(rawName[0])) sb.Append('_');
+        foreach (var c in rawName)
+            sb.Append(char.IsAsciiLetterOrDigit(c) || c == '_' ? c : '_');
+    }
+
+    private static List<(string Key, string Value)> ParseTagPairs(ReadOnlySpan<char> inner)
+    {
+        var pairs = new List<(string Key, string Value)>();
+        var keySb = new StringBuilder();
+        var valSb = new StringBuilder();
+        var readingKey = true;
+        var hasEquals = false;
+        var escaped = false;
+
+        for (var i = 0; i < inner.Length; i++)
+        {
+            var c = inner[i];
+            if (escaped)
+            {
+                (readingKey ? keySb : valSb).Append(c);
+                escaped = false;
+                continue;
+            }
+            if (c == '\\')
+            {
+                escaped = true;
+                continue;
+            }
+            if (c == ',' && !readingKey)
+            {
+                if (hasEquals && keySb.Length > 0)
+                    pairs.Add((keySb.ToString(), valSb.ToString()));
+                keySb.Clear();
+                valSb.Clear();
+                readingKey = true;
+                hasEquals = false;
+                continue;
+            }
+            if (c == '=' && readingKey)
+            {
+                readingKey = false;
+                hasEquals = true;
+                continue;
+            }
+            (readingKey ? keySb : valSb).Append(c);
+        }
+
+        if (escaped) (readingKey ? keySb : valSb).Append('\\');
+        if (hasEquals && keySb.Length > 0)
+            pairs.Add((keySb.ToString(), valSb.ToString()));
+        return pairs;
     }
 
     /// <summary>
@@ -168,16 +229,10 @@ public static class PrometheusExporter
             {
                 case '\\': sb.Append('\\').Append('\\'); break;
                 case '"': sb.Append('\\').Append('"'); break;
+                case '\r': sb.Append("\\r"); break;
                 case '\n': sb.Append('\\').Append('n'); break;
                 default: sb.Append(c); break;
             }
         }
-    }
-
-    private static IEnumerable<string> SplitOnComma(ReadOnlySpan<char> s)
-    {
-        // Cannot yield from a method with ROS<char> param; materialize.
-        var owned = s.ToString();
-        return owned.Split(',', StringSplitOptions.RemoveEmptyEntries);
     }
 }

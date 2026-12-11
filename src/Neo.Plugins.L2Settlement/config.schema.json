@@ -7,7 +7,6 @@
   "properties": {
     "PluginConfiguration": {
       "type": "object",
-      "required": ["ChainId", "L1RpcEndpoint", "ProofType", "Enabled"],
       "properties": {
         "ChainId": {
           "type": "integer",
@@ -17,44 +16,84 @@
         },
         "L1RpcEndpoint": {
           "type": "string",
-          "pattern": "^https?://[\\w\\.\\-]+(:\\d+)?$",
+          "pattern": "^(https?://.+)?$",
           "description": "HTTP/HTTPS endpoint URL for Neo N3/N4 full node RPC interface"
         },
         "ExpectedNetwork": {
-          "type": ["string", "null"],
-          "description": "Optional network name validation (e.g., 'MainNet', 'PrivateNet') for safety"
+          "type": ["integer", "null"],
+          "minimum": 0,
+          "maximum": 4294967295,
+          "description": "Optional L1 network magic validation (e.g., 860833102 for MainNet) for safety"
+        },
+        "RollupHubHash": {
+          "type": "string",
+          "pattern": "^((0x)?[0-9a-fA-F]{40})?$",
+          "description": "Neo script hash of unified NeoHub.RollupHub contract (20-byte hex, optional 0x prefix)"
         },
         "SettlementManagerHash": {
           "type": "string",
-          "pattern": "^[0-9a-fA-F]{40}$",
-          "description": "Neo address of SettlementManager contract in hex format (20 bytes)"
+          "pattern": "^((0x)?[0-9a-fA-F]{40})?$",
+          "description": "Legacy alias or Neo script hash of settlement target (defaults to RollupHubHash)"
         },
         "ForcedInclusionHash": {
           "type": "string",
-          "pattern": "^[0-9a-fA-F]{40}$",
-          "description": "Neo address of ForcedInclusion contract in hex format"
+          "pattern": "^((0x)?[0-9a-fA-F]{40})?$",
+          "description": "Legacy alias or Neo script hash of forced-inclusion target (defaults to RollupHubHash)"
+        },
+        "OptimisticChallengeHash": {
+          "type": "string",
+          "pattern": "^((0x)?[0-9a-fA-F]{40})?$",
+          "description": "Neo script hash of OptimisticChallenge handler (20-byte hex, optional 0x prefix)"
         },
         "SharedBridgeHash": {
           "type": "string",
-          "pattern": "^[0-9a-fA-F]{40}$",
-          "description": "Neo address of SharedBridge contract in hex format"
+          "pattern": "^((0x)?[0-9a-fA-F]{40})?$",
+          "description": "Neo script hash of NeoHub.SharedBridge contract (20-byte hex, optional 0x prefix)"
         },
         "L2BridgeHash": {
           "type": "string",
-          "pattern": "^[0-9a-fA-F]{40}$",
-          "description": "Neo address of L2 bridge adapter in hex format"
+          "pattern": "^((0x)?[0-9a-fA-F]{40})?$",
+          "description": "Neo script hash of L2 native bridge contract (empty defaults to L2Bridge.Hash)"
         },
         "MessageRouterHash": {
           "type": "string",
-          "pattern": "^[0-9a-fA-F]{40}$",
-          "description": "Neo address of MessageRouter contract in hex format"
+          "pattern": "^((0x)?[0-9a-fA-F]{40})?$",
+          "description": "Deprecated alias for SharedBridge messaging hash (20-byte hex, optional 0x prefix)"
+        },
+        "ForcedInclusionDeploymentHeight": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 4294967295,
+          "default": 0,
+          "description": "L1 block height at which ForcedInclusion/RollupHub was deployed"
+        },
+        "SharedBridgeDeploymentHeight": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 4294967295,
+          "default": 0,
+          "description": "L1 block height at which SharedBridge was deployed"
+        },
+        "MessageRouterDeploymentHeight": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 4294967295,
+          "default": 0,
+          "description": "L1 block height for SharedBridge L1->L2 message scan start"
+        },
+        "L1FinalityDepth": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 4294967295,
+          "default": 1,
+          "description": "L1 block confirmation depth for finality scanners"
         },
         "ProofType": {
           "type": "integer",
           "minimum": 0,
           "maximum": 3,
           "default": 1,
-          "description": "Proof system: 0=None/Multisig, 1=Optimistic, 2=RiscVZk, 3=Sp1Zk"
+          "description": "Proof system: 0=None, 1=Multisig, 2=Optimistic, 3=Zk"
         },
         "Enabled": {
           "type": "boolean",

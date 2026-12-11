@@ -35,28 +35,47 @@ public sealed class PassThroughAggregator : IGatewayAggregator
     public void Submit(L2BatchCommitment commitment)
     {
         ArgumentNullException.ThrowIfNull(commitment);
-        lock (_gate) _pending.Add(commitment);
+        lock (_gate)
+        {
+            foreach (var existing in _pending)
+            {
+                if (existing.ChainId == commitment.ChainId
+                    && existing.BatchNumber == commitment.BatchNumber)
+                {
+                    if (existing.Equals(commitment)) return;
+                    throw new InvalidOperationException(
+                        $"conflicting commitment submitted for chain {commitment.ChainId}, batch {commitment.BatchNumber}");
+                }
+            }
+            _pending.Add(commitment);
+        }
+    }
+
+    internal void RestorePending(IEnumerable<L2BatchCommitment> commitments)
+    {
+        ArgumentNullException.ThrowIfNull(commitments);
+        foreach (var c in commitments) Submit(c);
     }
 
     /// <inheritdoc />
     public AggregatedCommitment? Aggregate()
     {
-        L2BatchCommitment[] snapshot;
+        L2BatchCommitment[] ordered;
         lock (_gate)
         {
             if (_pending.Count == 0) return null;
             if (_aggregationInProgress)
                 throw new InvalidOperationException("an aggregation is already in progress");
-            snapshot = _pending.ToArray();
+            ordered = _pending
+                .OrderBy(static commitment => commitment.ChainId)
+                .ThenBy(static commitment => commitment.BatchNumber)
+                .Take(GatewayFinalityReferenceSerializer.MaxConstituents)
+                .ToArray();
             _aggregationInProgress = true;
         }
 
         try
         {
-            var ordered = snapshot
-                .OrderBy(static commitment => commitment.ChainId)
-                .ThenBy(static commitment => commitment.BatchNumber)
-                .ToArray();
             GatewayProofBindingSerializer.ValidateCanonicalConstituentOrder(ordered);
 
             var l2L2Roots = new UInt256[ordered.Length];
@@ -79,7 +98,9 @@ public sealed class PassThroughAggregator : IGatewayAggregator
 
             lock (_gate)
             {
-                _pending.RemoveRange(0, snapshot.Length);
+                var removedKeys = new HashSet<(uint ChainId, ulong BatchNumber)>(
+                    ordered.Select(static c => (c.ChainId, c.BatchNumber)));
+                _pending.RemoveAll(c => removedKeys.Contains((c.ChainId, c.BatchNumber)));
                 _aggregationInProgress = false;
             }
             return result;

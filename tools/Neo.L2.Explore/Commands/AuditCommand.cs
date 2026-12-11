@@ -33,7 +33,9 @@ internal static class AuditCommand
         if (parsed is null) return 1;
         var (endpoint, chainId) = parsed.Value;
 
-        var requested = CommonArgs.ParsePositionalUlong(args, "audit count") ?? 10UL;
+        var requestedResult = CommonArgs.ParsePositionalUlongResult(args, "audit count");
+        if (requestedResult.Kind == PositionalUlongKind.Invalid) return 1;
+        var requested = requestedResult.Kind == PositionalUlongKind.Present ? requestedResult.Value : 10UL;
         if (requested < 2)
         {
             Console.Error.WriteLine("❌ audit count must be at least 2 (need consecutive batches to compare)");
@@ -49,8 +51,11 @@ internal static class AuditCommand
             return 2;
         }
 
-        var startBatch = head.Value >= requested - 1 ? head.Value - (requested - 1) : 0UL;
-        Console.WriteLine($"audit chain {chainId} @ {endpoint}: batches {startBatch}..{head} ({head.Value - startBatch + 1} batches)");
+        var rawStart = head.Value >= requested - 1 ? head.Value - (requested - 1) : 0UL;
+        var startBatch = rawStart == 0UL && head.Value > 0UL && await client.GetBatchAsync(0) is null
+            ? 1UL
+            : rawStart;
+        Console.WriteLine($"audit chain {chainId} @ {CommonArgs.RedactEndpoint(endpoint)}: batches {startBatch}..{head} ({head.Value - startBatch + 1} batches)");
 
         L2BatchView? prev = null;
         ulong checkedPairs = 0;
@@ -76,6 +81,11 @@ internal static class AuditCommand
             }
             prev = batch;
         }
+        if (checkedPairs == 0)
+        {
+            Console.Error.WriteLine("❌ need at least 2 consecutive batches to verify state-root continuity (found 1)");
+            return 2;
+        }
         Console.WriteLine($"✅ {checkedPairs} consecutive pairs continuous; final postStateRoot = {prev!.PostStateRoot}");
         return 0;
     }
@@ -87,30 +97,55 @@ internal static class AuditCommand
 /// </summary>
 internal static class TailCommand_DiscoverHead
 {
+    public const ulong MaxDiscoverableHead = 1UL << 40;
+
     public static async Task<ulong?> DiscoverAsync(L2RpcClient client, ulong cap)
     {
-        ulong probe = 1;
-        ulong best = 0;
-        ulong absoluteCap = Math.Max(cap * 4, 16);
-        while (probe <= absoluteCap)
+        ArgumentNullException.ThrowIfNull(client);
+        _ = cap;
+
+        try
         {
-            var b = await client.GetBatchAsync(probe);
-            if (b is null) break;
-            best = probe;
-            probe *= 2;
+            return await client.GetLatestBatchNumberAsync().ConfigureAwait(false);
         }
-        if (best == 0)
+        catch (L2RpcServerException ex) when (ex.Code == -32601)
         {
-            var zero = await client.GetBatchAsync(0);
+            // Fall back to binary probing for legacy nodes that do not expose getlatestbatchnumber.
+        }
+
+        var zero = await client.GetBatchAsync(0);
+        var one = await client.GetBatchAsync(1);
+        if (one is null)
             return zero is null ? null : 0;
-        }
-        ulong cursor = best + 1;
-        while (true)
+
+        ulong best = 1;
+        ulong high = 2;
+        while (high <= MaxDiscoverableHead)
         {
-            var b = await client.GetBatchAsync(cursor);
-            if (b is null) break;
-            best = cursor;
-            cursor++;
+            if (await client.GetBatchAsync(high) is null)
+                break;
+            best = high;
+            if (best == MaxDiscoverableHead)
+                throw new InvalidOperationException(
+                    $"Chain head exceeds maximum discoverable batch {MaxDiscoverableHead}.");
+            high = high <= MaxDiscoverableHead / 2 ? high * 2 : MaxDiscoverableHead;
+        }
+
+        // Invariant: batch(best) exists, and batch(high) is missing (or high <= MaxDiscoverableHead).
+        ulong left = best + 1;
+        ulong right = high;
+        while (left < right)
+        {
+            var mid = left + (right - left) / 2;
+            if (await client.GetBatchAsync(mid) is not null)
+            {
+                best = mid;
+                left = mid + 1;
+            }
+            else
+            {
+                right = mid;
+            }
         }
         return best;
     }

@@ -29,6 +29,7 @@ fn main() {
     println!("cargo:rerun-if-changed=../../external/neo-vm-rs/Cargo.toml");
     println!("cargo:rerun-if-changed=../../external/neo-vm-rs/src");
     println!("cargo:rerun-if-changed=../sp1_build_support.rs");
+    println!("cargo:rerun-if-env-changed=CARGO_PROVE");
     println!("cargo:rerun-if-env-changed=NEO_ZKVM_ALLOW_CACHED_ELF");
     println!("cargo:rerun-if-env-changed=SP1_DOCKER_IMAGE");
 
@@ -53,7 +54,7 @@ fn main() {
     prove_build.current_dir(&guest_dir);
     sp1_build_support::sanitize_nested_build_environment(&mut prove_build);
     let workspace_target = manifest_dir.join("../../target");
-    let _build_lock = sp1_build_support::acquire_reproducible_build_lock()
+    let _build_lock = sp1_build_support::acquire_reproducible_build_lock(&workspace_target)
         .unwrap_or_else(|error| panic!("acquire SP1 Docker build lock: {error}"));
     sp1_build_support::isolate_loopback_docker_proxy(
         &mut prove_build,

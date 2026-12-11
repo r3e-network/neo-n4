@@ -772,5 +772,131 @@ public class UT_GovernanceController_Vm
         // (it must not consume a slot nor fault).
         gov.RegisterGovernanceTarget(new UInt160(first));
         Assert.AreEqual((BigInteger)256, gov.GovernanceTargetCount);
+
+        // M7: index >= 256 must not alias target 0.
+        Assert.AreEqual(UInt160.Zero, gov.GetGovernanceTarget(256));
+        Assert.ThrowsExactly<TestException>(() => gov.RelayGovernanceAction(256, new byte[] { 1 }, 1));
+    }
+
+    [TestMethod]
+    public void DepositBond_WithdrawBond_UnregisteredAndContractCouncilGuards_C1_C2_H8_M7()
+    {
+        var engine = new TestEngine(true);
+        var gov = Deploy(engine);
+        var seqKey = PointFromScalar(55);
+        var sequencer = engine.Sender;
+
+        // C2: DepositBond escrows real GAS via OnNEP17Payment, and unsolicited GAS is rejected.
+        Assert.ThrowsExactly<TestException>(() => engine.Native.GAS.Transfer(sequencer, gov.Hash, 1_000_000));
+        gov.MinBond = 500_000;
+        gov.RegisterSequencer(1001, seqKey, sequencer);
+        var before = engine.Native.GAS.BalanceOf(sequencer);
+        gov.DepositBond(1001, sequencer, 1_000_000);
+        Assert.AreEqual((BigInteger)1_000_000, gov.GetSequencerBond(1001, sequencer));
+        Assert.AreEqual(before - 1_000_000, engine.Native.GAS.BalanceOf(sequencer));
+
+        // Active sequencer cannot withdraw below minBond, but after unregistering can withdraw to 0.
+        Assert.ThrowsExactly<TestException>(() => gov.WithdrawBond(1001, sequencer, 600_000));
+        Assert.IsTrue(gov.WithdrawBond(1001, sequencer, 500_000));
+        gov.UnregisterSequencer(1001, seqKey);
+        Assert.IsTrue(gov.WithdrawBond(1001, sequencer, 500_000));
+        Assert.AreEqual((BigInteger)0, gov.GetSequencerBond(1001, sequencer));
+
+        // H8: SetEmergencyCouncil rejects deployed contract hashes (not just self).
+        Assert.ThrowsExactly<TestException>(() => gov.EmergencyCouncil = engine.Native.GAS.Hash);
+
+        // M7: Vetoed proposal reports StageVetoed (6) and cannot be approved further.
+        engine.SetTransactionSigners(Member1);
+        var pid = gov.CreateProposal(Member1, gov.BuildSetAdmissionModeAction((BigInteger)1)!)!.Value;
+        engine.SetTransactionSigners(sequencer);
+        gov.CancelProposal(pid);
+        Assert.AreEqual((BigInteger)6, gov.GetProposalStage(pid));
+        engine.SetTransactionSigners(Member1);
+        Assert.ThrowsExactly<TestException>(() => gov.Approve(pid, Member1));
+
+        // LockGovernance disables direct owner self-service.
+        engine.SetTransactionSigners(sequencer);
+        gov.LockGovernance();
+        Assert.IsTrue(gov.IsGovernanceLocked!.Value);
+        Assert.ThrowsExactly<TestException>(() => gov.Owner = Stranger);
+    }
+
+    [TestMethod]
+    public void PostLockGovernance_CancelByEmergencyCouncil_ViaProposalActions_AndBatchSequencerCheck()
+    {
+        var engine = new TestEngine(true);
+        var owner = engine.Sender;
+        var councilEmergency = UInt160.Parse("0x" + new string('a', 40));
+        var gov = Deploy(engine);
+        var seq1 = PointFromScalar(61);
+        var seq2 = PointFromScalar(62);
+        var targetVerifier = UInt160.Parse("0x" + new string('b', 40));
+
+        gov.EmergencyCouncil = councilEmergency;
+        gov.RegisterSequencer(1001, seq1, owner);
+        gov.RegisterSequencer(1001, seq2, owner);
+        Assert.IsTrue(gov.AreSequencersRegistered(1001, [seq1, seq2])!.Value);
+        Assert.IsFalse(gov.AreSequencersRegistered(1001, [seq1, PointFromScalar(63)])!.Value);
+
+        gov.LockGovernance();
+
+        // Owner can no longer cancel after lock, while EmergencyCouncil can still veto proposals.
+        engine.SetTransactionSigners(Member1);
+        var vetoPid = gov.CreateProposal(Member1, gov.BuildSetMinBondAction(123_456)!)!.Value;
+        engine.SetTransactionSigners(owner);
+        Assert.ThrowsExactly<TestException>(() => gov.CancelProposal(vetoPid));
+        engine.SetTransactionSigners(councilEmergency);
+        gov.CancelProposal(vetoPid);
+        Assert.IsTrue(gov.IsVetoed(vetoPid)!.Value);
+
+        // Post-lock governance actions execute cleanly via *ViaProposal.
+        var approveVerifierPid = ApproveToThreshold(engine, gov, gov.BuildApproveVerifierAction(targetVerifier)!, owner);
+        var minBondPid = ApproveToThreshold(engine, gov, gov.BuildSetMinBondAction(777_000)!, owner);
+        engine.PersistingBlock.Advance(TimeSpan.FromSeconds(Timelock + 1));
+
+        gov.ApproveVerifierViaProposal(targetVerifier, approveVerifierPid);
+        gov.SetMinBondViaProposal(777_000, minBondPid);
+        Assert.IsTrue(gov.IsApprovedVerifier(targetVerifier)!.Value);
+        Assert.AreEqual((BigInteger)777_000, gov.MinBond);
+    }
+
+    [TestMethod]
+    public void MarkProposalExecuted_DoesNotBlockCancel_AndUnregisterGovernanceTargetStopsRelay()
+    {
+        var engine = new TestEngine(true);
+        var owner = engine.Sender;
+        var gov = Deploy(engine, timelock: 10);
+        gov.SetUpgradeWindows(10, 600, 10);
+
+        // Create and approve proposal into its executable window, then call advisory MarkProposalExecuted.
+        var action = gov.BuildSetMinBondAction(999_000)!;
+        engine.SetTransactionSigners(Member1);
+        var pid = gov.CreateProposal(Member1, action)!.Value;
+        gov.Approve(pid, Member1);
+        engine.PersistingBlock.Advance(TimeSpan.FromSeconds(2));
+        engine.SetTransactionSigners(Member2);
+        gov.Approve(pid, Member2);
+        engine.PersistingBlock.Advance(TimeSpan.FromSeconds(11));
+
+        engine.SetTransactionSigners(owner);
+        gov.MarkProposalExecuted(pid);
+        Assert.AreEqual((BigInteger)3, gov.GetProposalStage(pid)); // StageCooldown for dashboards
+
+        // Emergency Council / pre-lock Owner can STILL veto because proposal wasn't executed on-chain yet.
+        gov.CancelProposal(pid);
+        Assert.IsTrue(gov.IsVetoed(pid)!.Value);
+        Assert.IsFalse(gov.IsApprovedAndTimelocked(pid)!.Value);
+
+        // UnregisterGovernanceTarget blocks subsequent RelayGovernanceAction while preserving target indices.
+        var target = UInt160.Parse("0x" + new string('b', 40));
+        gov.RegisterGovernanceTarget(target);
+        Assert.IsTrue(gov.IsGovernanceTargetEnabled(0)!.Value);
+        gov.UnregisterGovernanceTarget(0);
+        Assert.IsFalse(gov.IsGovernanceTargetEnabled(0)!.Value);
+        Assert.AreEqual(target, gov.GetGovernanceTarget(0));
+
+        var relayPid = ApproveToThreshold(engine, gov, action, owner);
+        engine.PersistingBlock.Advance(TimeSpan.FromSeconds(11));
+        Assert.ThrowsExactly<TestException>(() => gov.RelayGovernanceAction(0, action, relayPid));
     }
 }

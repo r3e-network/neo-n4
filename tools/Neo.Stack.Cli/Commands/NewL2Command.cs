@@ -57,6 +57,12 @@ internal static class NewL2Command
             Console.Error.WriteLine("--name is required (the chain's project + opcode name; emitted as <Name>Executor).");
             return 1;
         }
+        if (!ScaffoldExecutorCommand.IsValidIdentifier(name))
+        {
+            Console.Error.WriteLine(
+                $"--name must be a valid C# identifier (letters, digits, underscores; cannot start with a digit), got '{name}'");
+            return 1;
+        }
         var rawChainId = ArgUtil.Get(args, "--chain-id", "1001");
         if (!uint.TryParse(rawChainId, out var parsedChainId))
         {
@@ -69,7 +75,8 @@ internal static class NewL2Command
 
         var template = ArgUtil.Get(args, "--template", "rollup");
         var vm = ArgUtil.Get(args, "--vm", L2ExecutionVms.NeoVm2RiscV);
-        var da = ArgUtil.Get(args, "--da", "neofs");
+        var defaultDa = TemplateCatalog.Resolve(template).DaMode.ToLowerInvariant();
+        var da = ArgUtil.Get(args, "--da", defaultDa);
 
         var pathFlag = ArgUtil.Get(args, "--path", "");
         var output = pathFlag.Length > 0

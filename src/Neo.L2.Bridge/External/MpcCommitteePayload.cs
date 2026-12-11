@@ -114,6 +114,22 @@ public sealed record MpcCommitteePayload
         }
         return new MpcCommitteePayload { CurveTag = curveTag, Signatures = sigs };
     }
+
+    /// <inheritdoc />
+    public bool Equals(MpcCommitteePayload? other) => other is not null
+        && CurveTag == other.CurveTag
+        && (ReferenceEquals(Signatures, other.Signatures)
+            || (Signatures is not null && other.Signatures is not null && Signatures.SequenceEqual(other.Signatures)));
+
+    /// <inheritdoc />
+    public override int GetHashCode()
+    {
+        var hash = new HashCode();
+        hash.Add(CurveTag);
+        if (Signatures is not null)
+            foreach (var s in Signatures) hash.Add(s);
+        return hash.ToHashCode();
+    }
 }
 
 /// <summary>One (pubkey, signature) pair from a committee member.</summary>

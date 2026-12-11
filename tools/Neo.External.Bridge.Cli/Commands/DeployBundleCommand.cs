@@ -68,8 +68,19 @@ internal static class DeployBundleCommand
             || ethRouter is null || threshold is null
             || blobHex is null || ethAddrsRaw is null) return 1;
 
+        if (verifier.Equals(UInt160.Zero) || registry.Equals(UInt160.Zero) || escrow.Equals(UInt160.Zero))
+        {
+            Console.Error.WriteLine("❌ --verifier, --registry, and --escrow must be non-zero UInt160 values");
+            return 1;
+        }
+
         if (!TryDecodeHexBytes("--eth-router", ethRouter, "20-byte hex address", expectedBytes: 20, out var ethRouterBytes))
             return 1;
+        if (ethRouterBytes.All(static b => b == 0))
+        {
+            Console.Error.WriteLine("❌ --eth-router must not be the zero Eth address");
+            return 1;
+        }
         var normalizedEthRouter = "0x" + GenKeyCommand.HexLower(ethRouterBytes);
 
         if (!byte.TryParse(threshold, out var thresholdByte) || thresholdByte == 0)
@@ -111,6 +122,11 @@ internal static class DeployBundleCommand
             return 1;
         }
         var blobCount = blobBytes.Length / 33;
+        if (blobCount is 0 or > 64)
+        {
+            Console.Error.WriteLine($"❌ committee-blob pubkey count {blobCount} must be in [1, 64]");
+            return 1;
+        }
         if (blobCount != ethAddrs.Length)
         {
             Console.Error.WriteLine($"❌ committee-blob has {blobCount} pubkeys but --eth-addresses lists {ethAddrs.Length} — they must agree");
@@ -188,7 +204,12 @@ internal static class DeployBundleCommand
     private static bool TryParseHexU32(string s, out uint v)
     {
         var hex = s.StartsWith("0x") || s.StartsWith("0X") ? s.Substring(2) : s;
-        if (uint.TryParse(hex, System.Globalization.NumberStyles.HexNumber, null, out v)) return true;
+        if (hex.Length is >= 1 and <= 8
+            && hex.All(Uri.IsHexDigit)
+            && uint.TryParse(hex, System.Globalization.NumberStyles.AllowHexSpecifier, System.Globalization.CultureInfo.InvariantCulture, out v))
+        {
+            return true;
+        }
         v = 0;
         return false;
     }
@@ -213,16 +234,15 @@ internal static class DeployBundleCommand
             return false;
         }
 
-        bytes = new byte[hex.Length / 2];
-        for (var i = 0; i < bytes.Length; i++)
+        for (var i = 0; i < hex.Length; i++)
         {
-            if (!byte.TryParse(hex.AsSpan(2 * i, 2), System.Globalization.NumberStyles.HexNumber, null, out var v))
+            if (!Uri.IsHexDigit(hex[i]))
             {
-                Console.Error.WriteLine($"❌ {name} invalid hex byte at offset {2 * i}");
+                Console.Error.WriteLine($"❌ {name} contains invalid hex byte at offset {i}");
                 return false;
             }
-            bytes[i] = v;
         }
+        bytes = Convert.FromHexString(hex);
         return true;
     }
 

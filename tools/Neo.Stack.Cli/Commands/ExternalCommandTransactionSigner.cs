@@ -1,5 +1,7 @@
 using System.Diagnostics;
 using System.Globalization;
+using System.IO;
+using System.Text;
 using System.Text.Json;
 using Neo.Cryptography;
 using Neo.Extensions.IO;
@@ -67,7 +69,8 @@ internal sealed class ExternalCommandTransactionSigner : INeoTransactionSigner
         UInt160 account,
         ReadOnlyMemory<byte> verificationScript,
         ReadOnlyMemory<byte> placeholderInvocationScript,
-        IExternalSignerCommandRunner? runner = null)
+        IExternalSignerCommandRunner? runner = null,
+        WitnessScope scope = WitnessScope.CalledByEntry)
     {
         ArgumentNullException.ThrowIfNull(command);
         if (account == UInt160.Zero)
@@ -83,6 +86,7 @@ internal sealed class ExternalCommandTransactionSigner : INeoTransactionSigner
 
         _command = command;
         Account = account;
+        Scope = scope;
         _verificationScript = verificationScript.ToArray();
         _placeholderInvocationScript = placeholderInvocationScript.ToArray();
         _runner = runner ?? new SystemExternalSignerCommandRunner();
@@ -90,7 +94,7 @@ internal sealed class ExternalCommandTransactionSigner : INeoTransactionSigner
 
     public UInt160 Account { get; }
 
-    public WitnessScope Scope => WitnessScope.CalledByEntry;
+    public WitnessScope Scope { get; }
 
     public Witness CreatePlaceholderWitness()
     {
@@ -132,6 +136,8 @@ internal sealed class ExternalCommandTransactionSigner : INeoTransactionSigner
 
 internal sealed class SystemExternalSignerCommandRunner : IExternalSignerCommandRunner
 {
+    internal const int MaxOutputBytes = 64 * 1024;
+
     private static readonly JsonSerializerOptions RequestSerializerOptions = new()
     {
         PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
@@ -160,18 +166,20 @@ internal sealed class SystemExternalSignerCommandRunner : IExternalSignerCommand
         if (!process.Start())
             throw new InvalidOperationException($"Failed to start external signer {command.FileName}.");
 
-        var outputTask = process.StandardOutput.ReadToEndAsync();
-        var errorTask = process.StandardError.ReadToEndAsync();
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         timeout.CancelAfter(command.Timeout);
+        using var readerFaultCts = new CancellationTokenSource();
+        using var combinedCts = CancellationTokenSource.CreateLinkedTokenSource(timeout.Token, readerFaultCts.Token);
+        var outputTask = AbortOnFaultAsync(ReadBoundedAsync(process.StandardOutput, MaxOutputBytes, "stdout", combinedCts.Token), readerFaultCts);
+        var errorTask = AbortOnFaultAsync(ReadBoundedAsync(process.StandardError, MaxOutputBytes, "stderr", combinedCts.Token), readerFaultCts);
         try
         {
             var serializedRequest = SerializeRequest(request);
-            await process.StandardInput.WriteAsync(serializedRequest.AsMemory(), timeout.Token).ConfigureAwait(false);
-            await process.StandardInput.FlushAsync(timeout.Token).ConfigureAwait(false);
+            await process.StandardInput.WriteAsync(serializedRequest.AsMemory(), combinedCts.Token).ConfigureAwait(false);
+            await process.StandardInput.FlushAsync(combinedCts.Token).ConfigureAwait(false);
             process.StandardInput.Close();
 
-            await process.WaitForExitAsync(timeout.Token).ConfigureAwait(false);
+            await process.WaitForExitAsync(combinedCts.Token).ConfigureAwait(false);
 
             var output = await outputTask.ConfigureAwait(false);
             _ = await errorTask.ConfigureAwait(false);
@@ -179,16 +187,71 @@ internal sealed class SystemExternalSignerCommandRunner : IExternalSignerCommand
                 throw new InvalidOperationException($"External signer exited with code {process.ExitCode}.");
             return ParseInvocationScript(output);
         }
+        catch (OperationCanceledException) when (readerFaultCts.IsCancellationRequested && (outputTask.IsFaulted || errorTask.IsFaulted))
+        {
+            await StopAsync(process).ConfigureAwait(false);
+            await ObserveQuietlyAsync(outputTask).ConfigureAwait(false);
+            await ObserveQuietlyAsync(errorTask).ConfigureAwait(false);
+            if (outputTask.IsFaulted)
+                throw outputTask.Exception!.InnerException ?? outputTask.Exception!;
+            throw errorTask.Exception!.InnerException ?? errorTask.Exception!;
+        }
         catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
         {
             await StopAsync(process).ConfigureAwait(false);
+            await ObserveQuietlyAsync(outputTask).ConfigureAwait(false);
+            await ObserveQuietlyAsync(errorTask).ConfigureAwait(false);
             throw new TimeoutException($"External signer exceeded its {command.Timeout.TotalSeconds.ToString(CultureInfo.InvariantCulture)} second deadline.");
         }
         catch
         {
             await StopAsync(process).ConfigureAwait(false);
+            await ObserveQuietlyAsync(outputTask).ConfigureAwait(false);
+            await ObserveQuietlyAsync(errorTask).ConfigureAwait(false);
             throw;
         }
+    }
+
+    private static async Task<string> AbortOnFaultAsync(Task<string> task, CancellationTokenSource readerFaultCts)
+    {
+        try
+        {
+            return await task.ConfigureAwait(false);
+        }
+        catch
+        {
+            try { readerFaultCts.Cancel(); }
+            catch (ObjectDisposedException) { }
+            throw;
+        }
+    }
+
+    internal static async Task<string> ReadBoundedAsync(
+        StreamReader reader,
+        int maxBytes,
+        string streamName,
+        CancellationToken cancellationToken)
+    {
+        var sb = new StringBuilder();
+        var buffer = new char[4096];
+        var totalBytes = 0;
+        while (true)
+        {
+            var read = await reader.ReadAsync(buffer.AsMemory(), cancellationToken).ConfigureAwait(false);
+            if (read == 0) break;
+            totalBytes = checked(totalBytes + Encoding.UTF8.GetByteCount(buffer.AsSpan(0, read)));
+            if (totalBytes > maxBytes)
+                throw new InvalidOperationException(
+                    $"External signer {streamName} output exceeded {maxBytes} byte limit.");
+            sb.Append(buffer, 0, read);
+        }
+        return sb.ToString();
+    }
+
+    private static async Task ObserveQuietlyAsync(Task task)
+    {
+        try { await task.ConfigureAwait(false); }
+        catch { /* Suppress secondary fault on process cancellation/abort */ }
     }
 
     internal static string SerializeRequest(ExternalSignerCommandRequest request)
@@ -394,6 +457,9 @@ internal static class OperatorTransactionSignerFactory
             return false;
         }
 
+        if (!TryParseWitnessScope(args, optionPrefix, out var scope, out error))
+            return false;
+
         try
         {
             signer = new ExternalCommandTransactionSigner(
@@ -404,7 +470,8 @@ internal static class OperatorTransactionSignerFactory
                 account,
                 verificationScript,
                 placeholderInvocationScript,
-                externalSignerCommandRunner);
+                externalSignerCommandRunner,
+                scope);
             return true;
         }
         catch (ArgumentException exception)

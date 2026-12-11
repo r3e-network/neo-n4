@@ -1,6 +1,8 @@
 using System;
 using System.Buffers;
 using System.Collections.Generic;
+using System.Numerics;
+using System.Runtime.CompilerServices;
 
 namespace Neo.L2.Batch;
 
@@ -54,7 +56,7 @@ public static class PooledTransactionArrays
         }
         catch
         {
-            ArrayPool<ReadOnlyMemory<byte>>.Shared.Return(rental);
+            ArrayPool<ReadOnlyMemory<byte>>.Shared.Return(rental, clearArray: true);
             throw;
         }
     }
@@ -66,8 +68,12 @@ public static class PooledTransactionArrays
     /// <returns>Pooled ownership manager for lifecycle tracking.</returns>
     public static IMemoryOwner<byte> WrapTransactionInPool(ReadOnlyMemory<byte> transactionBytes)
     {
-        int poolSize = Math.Max(256, Math.Min(transactionBytes.Length, 64 * 1024));
-        poolSize = NextPowerOfTwo(poolSize);
+        if (transactionBytes.Length > TransactionHasher.MaxSerializedTransactionBytes)
+            throw new ArgumentOutOfRangeException(
+                nameof(transactionBytes),
+                $"Transaction size {transactionBytes.Length} exceeds max {TransactionHasher.MaxSerializedTransactionBytes} bytes");
+        int poolSize = Math.Max(256, transactionBytes.Length);
+        poolSize = (int)BitOperations.RoundUpToPowerOf2((uint)poolSize);
 
         var rented = ArrayPool<byte>.Shared.Rent(poolSize);
 
@@ -85,26 +91,11 @@ public static class PooledTransactionArrays
         }
     }
 
-    private static int NextPowerOfTwo(int value)
-    {
-        if (value <= 0) return 1;
-        if ((value & (value - 1)) == 0) return value;
-
-        int result = 1;
-        while (result > 0 && result < value)
-            result <<= 1;
-
-        return result;
-    }
-
-    /// <summary>
-    /// Simple owner wrapper for rented arrays that tracks size and returns to pool on disposal.
-    /// </summary>
     private sealed class ArrayPoolOwner<T> : IMemoryOwner<T> where T : struct
     {
         private readonly T[] _array;
         private readonly int _count;
-        private bool _disposed;
+        private int _disposed;
 
         public ArrayPoolOwner(T[] array, int count)
         {
@@ -112,14 +103,20 @@ public static class PooledTransactionArrays
             _count = count;
         }
 
-        public Memory<T> Memory => new(_array, 0, _count);
+        public Memory<T> Memory
+        {
+            get
+            {
+                ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+                return new(_array, 0, _count);
+            }
+        }
 
         public void Dispose()
         {
-            if (!_disposed)
+            if (Interlocked.Exchange(ref _disposed, 1) == 0 && _array.Length > 0)
             {
-                _disposed = true;
-                ArrayPool<T>.Shared.Return(_array);
+                ArrayPool<T>.Shared.Return(_array, clearArray: RuntimeHelpers.IsReferenceOrContainsReferences<T>());
             }
         }
     }

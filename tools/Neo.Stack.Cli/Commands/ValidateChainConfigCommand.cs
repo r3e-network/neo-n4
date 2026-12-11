@@ -211,7 +211,7 @@ internal static class ValidateChainConfigCommand
         if (!root.TryGetProperty(field, out var prop))
             throw new ArgumentException($"missing '{field}'");
         var name = prop.GetString();
-        if (!Enum.TryParse<T>(name, ignoreCase: false, out var value))
+        if (!Enum.TryParse<T>(name, ignoreCase: false, out var value) || !Enum.IsDefined(value))
         {
             var names = string.Join(", ", Enum.GetNames<T>());
             throw new ArgumentException(

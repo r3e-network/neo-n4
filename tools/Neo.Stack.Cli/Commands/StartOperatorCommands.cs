@@ -438,6 +438,13 @@ internal static class NodeOperatorCommand
                 "The desired validator set differs from genesis; --rpc is required to verify finalized native committee state.");
             return 4;
         }
+        if (!Uri.TryCreate(rpcEndpoint, UriKind.Absolute, out var rpcUri)
+            || !OperatorTransactionBroadcaster.IsAllowedRpcEndpoint(rpcUri, ArgUtil.HasFlag(args, "--allow-insecure-http")))
+        {
+            Console.Error.WriteLine(
+                "--rpc must use https:// (or http:// on loopback, or pass --allow-insecure-http for dev/test).");
+            return 4;
+        }
         try
         {
             var current = await (committeeReader ?? new RpcNativeSequencerCommitteeReader())
@@ -470,6 +477,13 @@ internal static class NodeOperatorCommand
         if (rpcEndpoint.Length == 0)
         {
             Console.Error.WriteLine("--rpc is required to wait for native committee activation.");
+            return 4;
+        }
+        if (!Uri.TryCreate(rpcEndpoint, UriKind.Absolute, out var rpcUri)
+            || !OperatorTransactionBroadcaster.IsAllowedRpcEndpoint(rpcUri, ArgUtil.HasFlag(args, "--allow-insecure-http")))
+        {
+            Console.Error.WriteLine(
+                "--rpc must use https:// (or http:// on loopback, or pass --allow-insecure-http for dev/test).");
             return 4;
         }
 

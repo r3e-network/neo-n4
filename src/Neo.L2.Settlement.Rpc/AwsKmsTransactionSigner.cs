@@ -1,177 +1,116 @@
+using System.Diagnostics;
+using System.Security.Cryptography;
 using Amazon;
-using Amazon.CloudWatch;
-using Amazon.CloudWatch.Model;
 using Amazon.KeyManagementService;
 using Amazon.KeyManagementService.Model;
-using Amazon.Runtime;
-using Neo.Network.P2P.Payloads;
-using Neo.VM;
-using System.Collections.Concurrent;
+using Neo.Cryptography;
+using Neo.Cryptography.ECC;
+using Neo.Extensions.VM;
 using Neo.L2.Telemetry;
+using Neo.Network.P2P;
+using Neo.Network.P2P.Payloads;
+using Neo.SmartContract;
+using Neo.VM;
+using ECCurve = Neo.Cryptography.ECC.ECCurve;
+using ECPoint = Neo.Cryptography.ECC.ECPoint;
 
 namespace Neo.L2.Settlement.Rpc;
 
 /// <summary>
-/// AWS Cloud KMS transaction signer for production custody workflows.
+/// AWS Cloud KMS transaction signer for production secp256r1 custody workflows.
 /// </summary>
 /// <remarks>
-/// See doc.md §14.2. Production custody systems should implement
-/// <see cref="INeoTransactionSigner"/> to keep private keys inside HSM or cloud KMS.
-/// This implementation uses AWS KMS for cryptographic operations while maintaining
-/// full compliance with the INeoTransactionSigner interface pattern established by
-/// LocalKeyTransactionSigner.
-///
-/// <para>Security considerations:</para>
-/// <list type="bullet">
-/// <item>AWS IAM roles control KMS access - use least-privilege policy</item>
-/// <item>Keys never leave KMS - signatures computed server-side</item>
-/// <item>CloudWatch metrics provide audit trail of all signing operations</item>
-/// <item>Automatic key rotation via KMS scheduled key rotation policies</item>
-/// </list>
+/// See doc.md §14.2. Uses <c>ECC_NIST_P256</c> (<c>secp256r1</c>) via AWS KMS
+/// <c>SigningAlgorithmSpec.ECDSA_SHA_256</c> over <c>SHA256(transaction.GetSignData(network))</c>,
+/// converts ASN.1 DER signatures to 64-byte IEEE P1363 <c>(r || s)</c>, verifies locally against the
+/// resolved KMS public key, and emits a standard single-sig Neo witness (<c>PUSHDATA1(sig64)</c>).
+/// Excluded from default offline builds until <c>AWSSDK.KeyManagementService</c> is provisioned.
 /// </remarks>
 public sealed class AwsKmsTransactionSigner : INeoTransactionSigner, IDisposable
 {
     private readonly IAmazonKeyManagementService _kmsClient;
+    private readonly string _keyId;
+    private readonly bool _ownsKmsClient;
     private readonly UInt160 _account;
-    private readonly byte[] _publicKeyHash;
+    private readonly ECPoint _publicKey;
     private readonly WitnessScope _scope;
-    private readonly ConcurrentDictionary<string, CachingResult> _signatureCache = new();
-    private readonly SemaphoreSlim _cacheLock = new(1, 1);
-    private readonly TimeSpan _signatureCacheDuration;
-    private readonly int _cacheExpirationThreshold;
-    private readonly ILogger<AwsKmsTransactionSigner>? _logger;
-    private readonly IL2Metrics? _metrics;
-    private volatile bool _disposed;
+    private readonly IL2Metrics _metrics;
+    private int _disposed;
 
     /// <summary>Environment variable for AWS region configuration.</summary>
     public const string DefaultRegionEnvironmentVariable = "AWS_REGION";
 
-    /// <summary>Environment variable for AWS credentials provider chain prefix.</summary>
-    public const string CredentialsProviderPrefix = "NEO_N4_AWS_";
-
-    /// <summary>Environment variable for signature cache TTL in seconds.</summary>
-    public const string SignatureCacheTtlEnvVar = "NEO_N4_AWS_SIG_CACHE_TTL";
-
-    /// <summary>Default signature cache duration (30 seconds).</summary>
-    public static readonly TimeSpan DefaultSignatureCacheDuration = TimeSpan.FromSeconds(30);
-
     /// <summary>Construct using default AWS credential chain.</summary>
-    /// <param name="keyId">AWS KMS key ID or ARN.</param>
-    /// <param name="region">AWS region (overrides environment variable).</param>
-    /// <param name="scope">Witness scope for the account.</param>
-    /// <param name="signatureCacheDuration">Optional custom cache TTL for signatures.</param>
-    /// <exception cref="ArgumentNullException">Thrown when keyId is null.</exception>
-    /// <exception cref="ArgumentException">Thrown when keyId is empty/whitespace.</exception>
-    /// <exception cref="AmazonKeyManagementServiceException">Thrown when KMS lookup fails.</exception>
     public AwsKmsTransactionSigner(
         string keyId,
         RegionEndpoint? region = null,
         WitnessScope scope = WitnessScope.CalledByEntry,
-        TimeSpan? signatureCacheDuration = null,
-        ILogger<AwsKmsTransactionSigner>? logger = null,
         IL2Metrics? metrics = null)
+        : this(
+            new AmazonKeyManagementServiceClient(region ?? ReadRegionFromEnvironment()),
+            keyId,
+            scope,
+            ownsKmsClient: true,
+            metrics)
     {
-        ArgumentNullException.ThrowIfNull(keyId);
-        ArgumentException.ThrowIfNullOrWhiteSpace(keyId);
-
-        var regionToUse = region ?? ReadRegionFromEnvironment();
-
-        _kmsClient = new AmazonKeyManagementServiceClient(regionToUse);
-        _scope = scope;
-        _signatureCacheDuration = signatureCacheDuration ?? DefaultSignatureCacheDuration;
-        _signatureCacheExpirationThreshold = 3;
-        _logger = logger;
-        _metrics = metrics;
-
-        // Resolve public key from KMS
-        var publicKeyBytes = ResolvePublicKeyAsync(keyId, CancellationToken.None).GetAwaiter().GetResult();
-        _publicKeyHash = publicKeyBytes;
-
-        // Create Neo account from public key hash
-        _account = Contract.CreateSignatureContract(publicKeyBytes).ScriptHash;
     }
 
-    /// <summary>
-    /// Construct with custom KMS client instance.
-    /// </summary>
-    /// <param name="kmsClient">Pre-configured KMS client instance.</param>
-    /// <param name="keyId">AWS KMS key ID or ARN.</param>
-    /// <param name="scope">Witness scope.</param>
-    /// <param name="signatureCacheDuration">Optional custom cache TTL.</param>
-    /// <param name="logger">Optional logging instance.</param>
-    /// <param name="metrics">Optional metrics instance.</param>
+    /// <summary>Construct with a caller-provided KMS client instance.</summary>
     public AwsKmsTransactionSigner(
         IAmazonKeyManagementService kmsClient,
         string keyId,
         WitnessScope scope = WitnessScope.CalledByEntry,
-        TimeSpan? signatureCacheDuration = null,
-        ILogger<AwsKmsTransactionSigner>? logger = null,
+        bool ownsKmsClient = false,
         IL2Metrics? metrics = null)
     {
         ArgumentNullException.ThrowIfNull(kmsClient);
-        ArgumentNullException.ThrowIfNull(keyId);
         ArgumentException.ThrowIfNullOrWhiteSpace(keyId);
 
         _kmsClient = kmsClient;
+        _keyId = keyId;
+        _ownsKmsClient = ownsKmsClient;
         _scope = scope;
-        _signatureCacheDuration = signatureCacheDuration ?? DefaultSignatureDuration;
-        _logger = logger;
-        _metrics = metrics;
+        _metrics = metrics ?? NoOpMetrics.Instance;
 
-        var publicKeyBytes = ResolvePublicKeyAsync(keyId, CancellationToken.None).GetAwaiter().GetResult();
-        _publicKeyHash = publicKeyBytes;
-        _account = Contract.CreateSignatureContract(publicKeyBytes).ScriptHash;
+        _publicKey = ResolvePublicKeyAsync(CancellationToken.None).GetAwaiter().GetResult();
+        _account = Contract.CreateSignatureRedeemScript(_publicKey).ToScriptHash();
     }
 
-    /// <summary>Read region from environment variable (defaults to us-east-1).</summary>
     private static RegionEndpoint ReadRegionFromEnvironment()
     {
         var region = Environment.GetEnvironmentVariable(DefaultRegionEnvironmentVariable);
         if (!string.IsNullOrWhiteSpace(region))
         {
-            try
-            {
-                return RegionEndpoint.GetBySystemName(region);
-            }
-            catch (ArgumentException)
-            {
-                // Fall through to default
-            }
+            try { return RegionEndpoint.GetBySystemName(region); }
+            catch (ArgumentException) { }
         }
-
         return RegionEndpoint.USEast1;
     }
 
-    /// <summary>Resolve public key from AWS KMS asynchronously.</summary>
-    private async ValueTask<byte[]> ResolvePublicKeyAsync(string keyId, CancellationToken cancellationToken)
+    private async ValueTask<ECPoint> ResolvePublicKeyAsync(CancellationToken cancellationToken)
     {
-        var startTime = DateTime.UtcNow;
-        try
-        {
-            var request = new GetPublicKeyRequest { KeyId = keyId };
-            var response = await _kmsClient.GetPublicKeyAsync(request, cancellationToken).ConfigureAwait(false);
+        var request = new GetPublicKeyRequest { KeyId = _keyId };
+        var response = await _kmsClient.GetPublicKeyAsync(request, cancellationToken).ConfigureAwait(false);
+        var spki = response.PublicKey?.ToArray()
+            ?? throw new InvalidOperationException("AWS KMS returned an empty public key");
 
-            var publicKeyBytes = response.PublicKey;
-            _logger?.LogInformation(
-                "Resolved public key from AWS KMS for key {KeyId} ({Duration}ms)",
-                keyId,
-                (DateTime.UtcNow - startTime).TotalMilliseconds);
+        using var ecdsa = ECDsa.Create();
+        ecdsa.ImportSubjectPublicKeyInfo(spki, out _);
+        var parameters = ecdsa.ExportParameters(includePrivateParameters: false);
+        var x = parameters.Q.X ?? throw new InvalidOperationException("Missing EC X coordinate");
+        var y = parameters.Q.Y ?? throw new InvalidOperationException("Missing EC Y coordinate");
+        if (x.Length != 32 || y.Length != 32)
+            throw new InvalidOperationException("AWS KMS key is not a 256-bit NIST P-256 key");
 
-            _metrics?.IncrementCounter(MetricNames.KeyResolutionCount, 1, ("signer_type", "aws_kms"));
-
-            return publicKeyBytes.ToArray();
-        }
-        catch (Exception ex)
-        {
-            _logger?.LogError(
-                ex,
-                "Failed to resolve public key from AWS KMS for key {KeyId}",
-                keyId);
-
-            _metrics?.IncrementCounter(MetricNames.SignFailures, 1, ("signer_type", "aws_kms"), ("error_type", ex.GetType().Name));
-
-            throw;
-        }
+        var uncompressed = new byte[65];
+        uncompressed[0] = 0x04;
+        x.CopyTo(uncompressed, 1);
+        y.CopyTo(uncompressed, 33);
+        var point = ECPoint.DecodePoint(uncompressed, ECCurve.Secp256r1);
+        if (point.IsInfinity)
+            throw new InvalidOperationException("AWS KMS resolved an infinity EC point");
+        _metrics.SafeIncrementCounter(MetricNames.KeyResolutionCount, 1, ("signer_type", "aws_kms"));
+        return point;
     }
 
     /// <inheritdoc />
@@ -187,7 +126,7 @@ public sealed class AwsKmsTransactionSigner : INeoTransactionSigner, IDisposable
         return new Witness
         {
             InvocationScript = Array.Empty<byte>(),
-            VerificationScript = Contract.CreateSignatureRedeemScript(_publicKeyHash),
+            VerificationScript = Contract.CreateSignatureRedeemScript(_publicKey),
         };
     }
 
@@ -201,193 +140,80 @@ public sealed class AwsKmsTransactionSigner : INeoTransactionSigner, IDisposable
         ArgumentNullException.ThrowIfNull(transaction);
         cancellationToken.ThrowIfCancellationRequested();
 
-        var startTime = DateTime.UtcNow;
-        var txHash = transaction.Hash.ToByteArray();
-        var cacheKey = $"{Convert.ToBase64String(txHash)}:{network}";
-
-        // Check cache first (read-only path, minimal locking)
-        if (_signatureCache.TryGetValue(cacheKey, out var cached))
-        {
-            if ((DateTime.UtcNow - cached.Timestamp) < _signatureCacheDuration)
-            {
-                _logger?.LogDebug(
-                    "Signature cache hit for {CacheKey}, skipping KMS call",
-                    cacheKey);
-
-                _metrics?.IncrementCounter(MetricNames.SignatureCacheHits, 1, ("signer_type", "aws_kms"));
-
-                return new Witness
-                {
-                    InvocationScript = cached.Signature,
-                    VerificationScript = Contract.CreateSignatureRedeemScript(_publicKeyHash),
-                };
-            }
-            else
-            {
-                // Remove stale cache entry
-                _signatureCache.TryRemove(cacheKey, out _);
-            }
-        }
-
-        lock (_cacheLock)
-        {
-            // Double-check after acquiring lock
-            if (_signatureCache.TryGetValue(cacheKey, out var cached))
-            {
-                if ((DateTime.UtcNow - cached.Timestamp) < _signatureCacheDuration)
-                {
-                    _logger?.LogDebug(
-                        "Double-checked cache hit for {CacheKey}",
-                        cacheKey);
-
-                    _metrics?.IncrementCounter(MetricNames.SignatureCacheHits, 1, ("signer_type", "aws_kms"));
-
-                    return new Witness
-                    {
-                        InvocationScript = cached.Signature,
-                        VerificationScript = Contract.CreateSignatureRedeemScript(_publicKeyHash),
-                    };
-                }
-
-                _signatureCache.TryRemove(cacheKey, out _);
-            }
-        }
-
-        // Perform actual signing with KMS
-        byte[] signature;
+        var sw = Stopwatch.StartNew();
         try
         {
-            signature = await SignWithKmsAsync(txHash, cancellationToken).ConfigureAwait(false);
+            var signData = transaction.GetSignData(network);
+            var digest = SHA256.HashData(signData);
+            using var digestStream = new MemoryStream(digest, writable: false);
+            var request = new SignRequest
+            {
+                KeyId = _keyId,
+                MessageType = MessageType.DIGEST,
+                Message = digestStream,
+                SigningAlgorithm = SigningAlgorithmSpec.ECDSA_SHA_256,
+            };
+
+            var response = await _kmsClient.SignAsync(request, cancellationToken).ConfigureAwait(false);
+            var derSig = response.Signature?.ToArray()
+                ?? throw new InvalidOperationException("AWS KMS returned null signature");
+            var p1363Sig = DerToP1363(derSig);
+
+            if (!Crypto.VerifySignature(signData, p1363Sig, _publicKey))
+                throw new InvalidOperationException(
+                    "AWS KMS signature failed local verification against resolved public key");
+
+            using var builder = new ScriptBuilder();
+            builder.EmitPush(p1363Sig);
+            _metrics.SafeIncrementCounter(MetricNames.SignSuccess, 1, ("signer_type", "aws_kms"));
+            _metrics.SafeRecordHistogram(MetricNames.SignLatencyMs, sw.Elapsed.TotalMilliseconds, ("signer_type", "aws_kms"));
+
+            return new Witness
+            {
+                InvocationScript = builder.ToArray(),
+                VerificationScript = Contract.CreateSignatureRedeemScript(_publicKey),
+            };
         }
-        catch (Exception ex)
+        catch (Exception ex) when (ex is not OperationCanceledException)
         {
-            _logger?.LogError(
-                ex,
-                "Failed to sign transaction with AWS KMS for key {KeyId}",
-                GetKeyIdFromPublicHash());
-
-            _metrics?.IncrementCounter(MetricNames.SignFailures, 1, ("signer_type", "aws_kms"), ("error_type", ex.GetType().Name));
-            _metrics?.RecordHistogram(MetricNames.SignLatencyMs, (DateTime.UtcNow - startTime).TotalMilliseconds, ("signer_type", "aws_kms"));
-
-            throw;
-        }
-
-        // Cache successful signature
-        var witness = new Witness
-        {
-            InvocationScript = signature,
-            VerificationScript = Contract.CreateSignatureRedeemScript(_publicKeyHash),
-        };
-
-        _signatureCache[cacheKey] = new CachingResult(signature, DateTime.UtcNow);
-        _metrics?.SetGauge(MetricNames.SignatureCacheSize, _signatureCache.Count, ("signer_type", "aws_kms"));
-
-        _metrics?.IncrementCounter(MetricNames.SignSuccess, 1, ("signer_type", "aws_kms"));
-        _metrics?.RecordHistogram(MetricNames.SignLatencyMs, (DateTime.UtcNow - startTime).TotalMilliseconds, ("signer_type", "aws_kms"));
-
-        _logger?.LogDebug(
-            "Successfully signed transaction with AWS KMS ({KeyId}) in {Duration}ms",
-            GetKeyIdFromPublicHash(),
-            (DateTime.UtcNow - startTime).TotalMilliseconds);
-
-        return witness;
-    }
-
-    /// <summary>Sign transaction hash with AWS KMS asynchronously.</summary>
-    private async ValueTask<byte[]> SignWithKmsAsync(byte[] txHash, CancellationToken cancellationToken)
-    {
-        var request = new SignRequest
-        {
-            KeyId = ExtractKeyId(),
-            MessageType = SigningAlgorithm.SHA256withRSA,
-            Message = txHash,
-            SigningAlgorithm = SigningAlgorithm.SHA256withRSA
-        };
-
-        var response = await _kmsClient.SignAsync(request, cancellationToken).ConfigureAwait(false);
-        return response.Signature.ToArray();
-    }
-
-    /// <summary>Extract KMS key ID from account.</summary>
-    private string ExtractKeyId()
-    {
-        // In a real scenario, you would maintain a mapping of account -> keyId
-        // For simplicity, this assumes the key ID was set during construction
-        // In practice, you'd need a proper key ID cache or configuration
-        throw new NotImplementedException("Key ID resolution must be configured separately");
-    }
-
-    /// <summary>Get key ID associated with public hash (for logging).</summary>
-    private string GetKeyIdFromPublicHash()
-    {
-        // Placeholder - in production would have proper key registry
-        return "configured_key";
-    }
-
-    /// <summary>Invalidate cached signatures (useful for key rotation).</summary>
-    public void InvalidateSignatureCache()
-    {
-        lock (_cacheLock)
-        {
-            _signatureCache.Clear();
-            _logger?.LogWarning("Invalidated all cached signatures");
-            _metrics?.SetGauge(MetricNames.SignatureCacheSize, _signatureCache.Count, ("signer_type", "aws_kms"));
-        }
-    }
-
-    /// <summary>Check key status in KMS.</summary>
-    public async Task<KeyState> CheckKeyStatusAsync(CancellationToken cancellationToken = default)
-    {
-        ThrowIfDisposed();
-
-        try
-        {
-            var keyId = ExtractKeyId();
-            var request = new GetPublicKeyRequest { KeyId = keyId };
-            var response = await _kmsClient.GetPublicKeyAsync(request, cancellationToken).ConfigureAwait(false);
-
-            var state = ParseKeyState(response.KeyMetadata.State);
-            _logger?.LogInformation("Key status: {State}", state);
-
-            return state;
-        }
-        catch (Exception ex)
-        {
-            _logger?.LogError(ex, "Failed to check key status");
-            _metrics?.IncrementCounter(MetricNames.SignFailures, 1, ("signer_type", "aws_kms"), ("error_type", ex.GetType().Name));
+            _metrics.SafeIncrementCounter(MetricNames.SignFailures, 1, ("signer_type", "aws_kms"), ("error_type", ex.GetType().Name));
+            Log.Error("AWS KMS signing failed", ex, ("keyId", _keyId));
             throw;
         }
     }
 
-    /// <summary>Parse KMS key state enum.</summary>
-    private static KeyState ParseKeyState(Model.KeyState kmsState)
-        => kmsState switch
-        {
-            Model.KeyState.Enabled => KeyState.Enabled,
-            KeyState.Disabled => KeyState.Disabled,
-            KeyState.PendingImport => KeyState.PendingImport,
-            KeyState.PendingDeletion => KeyState.PendingDeletion,
-            KeyState.Deprecated => KeyState.Deprecated,
-            _ => KeyState.Unknown
-        };
+    private static byte[] DerToP1363(ReadOnlySpan<byte> der)
+    {
+        var reader = new System.Formats.Asn1.AsnReader(der.ToArray(), System.Formats.Asn1.AsnEncodingRules.DER);
+        var seq = reader.ReadSequence();
+        reader.ThrowIfNotEmpty();
+        var r = seq.ReadIntegerBytes().Span;
+        var s = seq.ReadIntegerBytes().Span;
+        seq.ThrowIfNotEmpty();
 
-    /// <summary>Cached signature result.</summary>
-    private record struct CachingResult(byte[] Signature, DateTime Timestamp);
+        var sig64 = new byte[64];
+        CopyPositiveInt256(r, sig64.AsSpan(0, 32));
+        CopyPositiveInt256(s, sig64.AsSpan(32, 32));
+        return sig64;
+    }
 
-    /// <summary>Dispose resources.</summary>
+    private static void CopyPositiveInt256(ReadOnlySpan<byte> bigEndian, Span<byte> dst32)
+    {
+        if (bigEndian.Length > 0 && bigEndian[0] == 0x00)
+            bigEndian = bigEndian[1..];
+        if (bigEndian.Length == 0 || bigEndian.Length > 32)
+            throw new InvalidOperationException("Invalid ECDSA scalar length in DER signature");
+        bigEndian.CopyTo(dst32[(32 - bigEndian.Length)..]);
+    }
+
+    private void ThrowIfDisposed()
+        => ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+
+    /// <inheritdoc />
     public void Dispose()
     {
         if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
-
-        InvalidateSignatureCache();
-        _cacheLock.Dispose();
-
-        if (_kmsClient is IDisposable disposableKms)
-        {
-            disposableKms.Dispose();
-        }
+        if (_ownsKmsClient && _kmsClient is IDisposable disposable)
+            disposable.Dispose();
     }
-
-    /// <summary>Current cache size.</summary>
-    public int CacheSize => _signatureCache.Count;
 }

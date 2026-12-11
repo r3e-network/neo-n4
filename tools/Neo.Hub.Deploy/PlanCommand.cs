@@ -56,7 +56,7 @@ public static class PlanCommand
 
         try
         {
-            File.WriteAllText(output, bundle.ToJson());
+            DeployPlan.WriteAtomicText(output, bundle.ToJson());
         }
         catch (Exception ex)
         {
@@ -86,9 +86,8 @@ public static class PlanCommand
 
     private static UInt160 DeterministicStubHash(string stepName)
     {
-        var bytes = new byte[20];
-        var nameBytes = System.Text.Encoding.UTF8.GetBytes(stepName);
-        Array.Copy(nameBytes, bytes, Math.Min(nameBytes.Length, 20));
-        return new UInt160(bytes);
+        var digest = Neo.Cryptography.Crypto.Hash160(
+            System.Text.Encoding.UTF8.GetBytes("neo-hub-deploy:" + stepName));
+        return new UInt160(digest);
     }
 }

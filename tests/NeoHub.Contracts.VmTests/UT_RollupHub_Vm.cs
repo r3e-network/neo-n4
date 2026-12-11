@@ -437,7 +437,10 @@ public class UT_RollupHub_Vm
         StringAssert.Contains(nonGas.Message, "only native GAS fees accepted");
         var incorrectFee = Assert.ThrowsExactly<TestException>(() =>
             engine.Native.GAS.Transfer(owner, hub.Hash, fee - 1));
-        StringAssert.Contains(incorrectFee.Message, "incorrect forced-inclusion fee");
+        StringAssert.Contains(incorrectFee.Message, "unsolicited GAS transfer rejected");
+        var unsolicitedExactFee = Assert.ThrowsExactly<TestException>(() =>
+            engine.Native.GAS.Transfer(owner, hub.Hash, fee));
+        StringAssert.Contains(unsolicitedExactFee.Message, "unsolicited GAS transfer rejected");
         Assert.AreEqual(gasBefore, engine.Native.GAS.BalanceOf(owner));
         Assert.AreEqual(neoBefore, engine.Native.NEO.BalanceOf(owner));
         Assert.AreEqual((BigInteger)0, engine.Native.GAS.BalanceOf(hub.Hash));
@@ -1367,6 +1370,288 @@ public class UT_RollupHub_Vm
         hub.RevertBatch(ChainId, 1);
         Assert.IsFalse(hub.IsConsumed(ChainId, 0));
         Assert.AreEqual((BigInteger)0, hub.GetNextForcedNonce(ChainId));
+    }
+
+    [TestMethod]
+    public void SubmitAndFinalizeBatchV2_FinalizesIdenticalPendingZkFrontRun_H1_AndRejectsTrailingBytes_H2()
+    {
+        var (_, hub, _) = Deploy();
+        hub.RegisterChain(ChainId, BuildChainConfig(ChainId), GenesisStateRoot);
+        var postState = R(0x20);
+        var (c, l1msg, blkctx) = BuildCommitment(
+            1, GenesisState, postState, proofType: 3, forcedQueueBinding: QueueBinding(ChainId, 0));
+
+        // H2: trailing byte on commitment must be rejected.
+        var padded = c.Concat(new byte[] { 0xFF }).ToArray();
+        Assert.ThrowsExactly<TestException>(() => hub.SubmitAndFinalizeBatchV2(padded, l1msg, blkctx, 0u));
+
+        // H1: unprivileged front-runner parks the identical ZK commitment in StatusPending.
+        hub.SubmitBatchV2(c, l1msg, blkctx, 0u);
+        Assert.AreEqual((BigInteger)1, hub.GetBatchStatus(ChainId, 1));
+
+        // Sequencer's SubmitAndFinalizeBatchV2 still succeeds atomically without owner intervention.
+        hub.SubmitAndFinalizeBatchV2(c, l1msg, blkctx, 0u);
+        Assert.AreEqual((BigInteger)3, hub.GetBatchStatus(ChainId, 1));
+        Assert.AreEqual(new UInt256(postState), hub.GetCanonicalStateRoot(ChainId));
+    }
+
+    [TestMethod]
+    public void PublishGatewayGlobalRoot_EnforcesContiguity_AndIdempotentRetry_H5()
+    {
+        var sharedBridgeHash = UInt160.Parse("0x" + new string('7', 40));
+        var engine = new TestEngine(true);
+        engine.Fee = 100_000_000_000L;
+        engine.FromHash<StubVerifier>(VerifierHash, mock =>
+        {
+            mock.Setup(v => v.VerifyProof(It.IsAny<byte[]>())).Returns(true);
+            mock.Setup(v => v.VerifyZkProof(
+                It.IsAny<BigInteger?>(), It.IsAny<byte[]?>(), It.IsAny<byte[]?>(), It.IsAny<byte[]?>()))
+                .Returns(true);
+        }, checkExistence: false);
+        engine.FromHash<StubSharedBridge>(sharedBridgeHash, mock =>
+            mock.Setup(b => b.PublishMessageRoots(
+                It.IsAny<BigInteger?>(), It.IsAny<BigInteger?>(), It.IsAny<UInt256?>(), It.IsAny<UInt256?>())),
+            checkExistence: false);
+
+        var hub = engine.Deploy<NeoHubRollupHub>(NeoHubRollupHub.Nef, NeoHubRollupHub.Manifest,
+            new object[] { engine.Sender, VerifierHash });
+        hub.RegisterChain(ChainId, BuildChainConfig(ChainId), GenesisStateRoot);
+        hub.SharedBridge = sharedBridgeHash;
+
+        var (c1, m1, b1) = BuildCommitment(1, GenesisState, R(0x20), proofType: 3);
+        hub.SubmitAndFinalizeBatch(c1, m1, b1, 0u);
+        var (c2, m2, b2) = BuildCommitment(2, R(0x20), R(0x30), proofType: 3);
+        hub.SubmitAndFinalizeBatch(c2, m2, b2, 0u);
+
+        // Skipping batch 1 by trying to publish batch 2 directly must fault.
+        var skipRefs = new byte[12];
+        BinaryPrimitives.WriteUInt32LittleEndian(skipRefs.AsSpan(0, 4), ChainId);
+        BinaryPrimitives.WriteUInt64LittleEndian(skipRefs.AsSpan(4, 8), 2);
+        var vk = new UInt256(R(0xA1));
+        var replay = new UInt256(R(0xD1));
+        Assert.ThrowsExactly<TestException>(() => hub.PublishGatewayGlobalRoot(
+            10, skipRefs, new UInt256(R(0xEE)), new UInt256(Hash256(c2)), 1, 2, 1, vk, replay, [0xCA, 0xFE]));
+
+        // Publishing batch 1 succeeds, and exact epoch replay returns false (idempotent) instead of faulting.
+        var okRefs = new byte[12];
+        BinaryPrimitives.WriteUInt32LittleEndian(okRefs.AsSpan(0, 4), ChainId);
+        BinaryPrimitives.WriteUInt64LittleEndian(okRefs.AsSpan(4, 8), 1);
+        Assert.IsTrue(hub.PublishGatewayGlobalRoot(
+            10, okRefs, new UInt256(R(0xEE)), new UInt256(Hash256(c1)), 1, 2, 1, vk, replay, [0xCA, 0xFE]));
+        Assert.IsFalse(hub.PublishGatewayGlobalRoot(
+            10, okRefs, new UInt256(R(0xEE)), new UInt256(Hash256(c1)), 1, 2, 1, vk, replay, [0xCA, 0xFE]));
+    }
+
+    [TestMethod]
+    public void LockGovernance_BlocksDirectOwnerAdminMutations_C5()
+    {
+        var (_, hub, _) = Deploy();
+        var config = BuildChainConfig(ChainId);
+        hub.RegisterChain(ChainId, config, GenesisStateRoot);
+        hub.GovernanceController = VerifierHash;
+        hub.SharedBridge = VerifierHash;
+        hub.LockGovernance();
+
+        Assert.ThrowsExactly<TestException>(() => hub.RegisterChain(ChainId, config, GenesisStateRoot));
+        Assert.ThrowsExactly<TestException>(() => hub.UpdateChain(config));
+        Assert.ThrowsExactly<TestException>(() => hub.PauseChain(ChainId));
+        Assert.ThrowsExactly<TestException>(() => hub.ResumeChain(ChainId));
+        Assert.ThrowsExactly<TestException>(() => hub.Fee = 100);
+        Assert.ThrowsExactly<TestException>(() => hub.DeadlineSeconds = 3600);
+        Assert.ThrowsExactly<TestException>(() => hub.RecordBatchDA(ChainId, 1, new UInt256(R(0xDA)), 1, 10));
+        Assert.ThrowsExactly<TestException>(() => hub.FinalizeBatch(ChainId, 1));
+    }
+
+    [TestMethod]
+    public void SubmitBatch_RejectsNonAdvancingBlockRange_AndVerifyEmergencyWithdrawalCombinesChecks()
+    {
+        var sharedBridgeHash = UInt160.Parse("0x" + new string('7', 40));
+        var engine = new TestEngine(true);
+        engine.Fee = 100_000_000_000L;
+        var owner = engine.Sender;
+        engine.FromHash<StubVerifier>(VerifierHash, mock =>
+        {
+            mock.Setup(v => v.VerifyProof(It.IsAny<byte[]>())).Returns(true);
+            mock.Setup(v => v.VerifyZkProof(
+                It.IsAny<BigInteger?>(),
+                It.IsAny<byte[]?>(),
+                It.IsAny<byte[]?>(),
+                It.IsAny<byte[]?>())).Returns(true);
+        }, checkExistence: false);
+        engine.FromHash<StubSharedBridge>(sharedBridgeHash, mock =>
+            mock.Setup(b => b.PublishMessageRoots(
+                It.IsAny<BigInteger?>(),
+                It.IsAny<BigInteger?>(),
+                It.IsAny<UInt256?>(),
+                It.IsAny<UInt256?>())),
+            checkExistence: false);
+        var hub = engine.Deploy<NeoHubRollupHub>(NeoHubRollupHub.Nef, NeoHubRollupHub.Manifest,
+            new object[] { owner, VerifierHash });
+        hub.RegisterChain(ChainId, BuildChainConfig(ChainId), GenesisStateRoot);
+        hub.SharedBridge = sharedBridgeHash;
+
+        // Batch 1 covers blocks 1..10.
+        var leaf = new UInt256(R(0x55));
+        var (c1, m1, b1) = BuildCommitment(1, GenesisState, R(0x20), proofType: 3);
+        hub.SubmitAndFinalizeBatch(c1, m1, b1, 0u);
+
+        // Batch 2 attempting to reuse block 10 (firstBlock <= prevLastBlock) must fail.
+        var (cOverlap, mOverlap, bOverlap) = BuildCommitment(2, R(0x20), R(0x30), proofType: 3);
+        BinaryPrimitives.WriteUInt64LittleEndian(cOverlap.AsSpan(OffFirstBlock, 8), 10);
+        BinaryPrimitives.WriteUInt64LittleEndian(cOverlap.AsSpan(OffLastBlock, 8), 20);
+        var pubOverlap = Hash256(BuildPublicInputsBuffer(cOverlap, mOverlap, bOverlap, 0, null));
+        pubOverlap.CopyTo(cOverlap.AsSpan(OffPublicInputHash, 32));
+        Assert.ThrowsExactly<TestException>(() => hub.SubmitAndFinalizeBatch(cOverlap, mOverlap, bOverlap, 0u));
+
+        // VerifyEmergencyWithdrawalLeafWithProof stays false until gateway-finalized.
+        Assert.IsFalse(hub.VerifyEmergencyWithdrawalLeafWithProof(ChainId, 1, leaf, new List<object>(), 0)!.Value);
+
+        var references = new byte[12];
+        BinaryPrimitives.WriteUInt32LittleEndian(references.AsSpan(0, 4), ChainId);
+        BinaryPrimitives.WriteUInt64LittleEndian(references.AsSpan(4, 8), 1);
+        Assert.IsTrue(hub.PublishGatewayGlobalRoot(
+            1, references, new UInt256(R(0xEE)), new UInt256(Hash256(c1)), 1, 2, 1,
+            new UInt256(R(0xA1)), new UInt256(R(0xD1)), [0xCA, 0xFE]));
+
+        // Single-leaf withdrawal root R(0xCC) from BuildCommitment now verifies via combined emergency check.
+        Assert.IsTrue(hub.VerifyEmergencyWithdrawalLeafWithProof(
+            ChainId, 1, new UInt256(R(0xCC)), new List<object>(), 0)!.Value);
+    }
+
+    [TestMethod]
+    public void RecordBatchDA_MatchingPreRecordAllowsSettlement_AndPostLockRegisterChainViaGovernance()
+    {
+        var sharedBridgeHash = UInt160.Parse("0x" + new string('7', 40));
+        var engine = new TestEngine(true);
+        engine.Fee = 100_000_000_000L;
+        var owner = engine.Sender;
+        engine.FromHash<StubVerifier>(VerifierHash, mock =>
+            mock.Setup(v => v.VerifyProof(It.IsAny<byte[]>())).Returns(true),
+            checkExistence: false);
+        var hub = engine.Deploy<NeoHubRollupHub>(NeoHubRollupHub.Nef, NeoHubRollupHub.Manifest,
+            new object[] { owner, VerifierHash });
+        var gc = engine.Deploy<NeoHubGovernanceController>(NeoHubGovernanceController.Nef, NeoHubGovernanceController.Manifest,
+            new object[] { owner, new Neo.Cryptography.ECC.ECPoint[] { Secp256r1Key(1) }, (BigInteger)1, (BigInteger)1 });
+        hub.RegisterChain(ChainId, BuildChainConfig(ChainId), GenesisStateRoot);
+        hub.SharedBridge = sharedBridgeHash;
+        hub.GovernanceController = gc.Hash;
+
+        // H5: pre-recording matching DA no longer bricks SubmitBatch/SubmitAndFinalizeBatch; mismatch still fails.
+        var (c1, m1, b1) = BuildCommitment(1, GenesisState, R(0x20), proofType: 3);
+        var da1 = new UInt256(c1.AsSpan(OffDaCommitment, 32).ToArray());
+        hub.RecordBatchDA(ChainId, 1, da1, 1, 10);
+        hub.SubmitAndFinalizeBatch(c1, m1, b1, 0u);
+        Assert.AreEqual((BigInteger)3, hub.GetBatchStatus(ChainId, 1));
+
+        // Wrong pre-recorded DA on batch 2 must reject mismatched settlement.
+        var (c2, m2, b2) = BuildCommitment(2, R(0x20), R(0x30), proofType: 3);
+        hub.RecordBatchDA(ChainId, 2, new UInt256(R(0x99)), 11, 20);
+        Assert.ThrowsExactly<TestException>(() => hub.SubmitAndFinalizeBatch(c2, m2, b2, 0u));
+
+        // H4: post-lock RegisterChain executes via GovernanceController relay.
+        hub.LockGovernance();
+        gc.RegisterGovernanceTarget(hub.Hash);
+        const uint newChainId = ChainId + 55;
+        var newCfg = BuildChainConfig(newChainId);
+        var newRoot = new UInt256(R(0x5A));
+        var action = hub.BuildRegisterChainAction(newChainId, newCfg, newRoot)!;
+        var mKey = Secp256r1Key(1);
+        engine.SetTransactionSigners(mKey);
+        var pid = gc.CreateProposal(mKey, action)!.Value;
+        gc.Approve(pid, mKey);
+        engine.PersistingBlock.Advance(TimeSpan.FromSeconds(2));
+        engine.SetTransactionSigners(owner);
+        gc.RelayGovernanceAction(0, action, pid);
+        Assert.AreEqual(newRoot, hub.GetGenesisStateRoot(newChainId));
+        Assert.IsTrue(hub.IsActive(newChainId)!.Value);
+    }
+
+    [TestMethod]
+    public void VerifyEmergencyWithdrawal_NonGatewayChainUsesLatestFinalizedBatch_AndGatewayEpochIsMonotonic()
+    {
+        var sharedBridgeHash = UInt160.Parse("0x" + new string('7', 40));
+        var engine = new TestEngine(true);
+        engine.Fee = 100_000_000_000L;
+        engine.FromHash<StubVerifier>(VerifierHash, mock =>
+        {
+            mock.Setup(v => v.VerifyProof(It.IsAny<byte[]>())).Returns(true);
+            mock.Setup(v => v.VerifyZkProof(
+                It.IsAny<BigInteger?>(), It.IsAny<byte[]?>(), It.IsAny<byte[]?>(), It.IsAny<byte[]?>()))
+                .Returns(true);
+        }, checkExistence: false);
+        engine.FromHash<StubSharedBridge>(sharedBridgeHash, mock =>
+            mock.Setup(b => b.PublishMessageRoots(
+                It.IsAny<BigInteger?>(), It.IsAny<BigInteger?>(), It.IsAny<UInt256?>(), It.IsAny<UInt256?>())),
+            checkExistence: false);
+
+        var hub = engine.Deploy<NeoHubRollupHub>(NeoHubRollupHub.Nef, NeoHubRollupHub.Manifest,
+            new object[] { engine.Sender, VerifierHash });
+        hub.SharedBridge = sharedBridgeHash;
+
+        // Register a non-Gateway chain with permissionless exit enabled (e.g. default rollup).
+        var nonGwConfig = BuildChainConfig(ChainId);
+        nonGwConfig[86] = 0; // gatewayEnabled = false
+        nonGwConfig[87] = 1; // permissionlessExit = true
+        hub.RegisterChain(ChainId, nonGwConfig, GenesisStateRoot);
+        var (c1, m1, b1) = BuildCommitment(1, GenesisState, R(0x20), proofType: 3);
+        hub.SubmitAndFinalizeBatch(c1, m1, b1, 0u);
+
+        Assert.IsTrue(hub.VerifyEmergencyWithdrawalLeafWithProof(
+            ChainId, 1, new UInt256(R(0xCC)), new List<object>(), 0)!.Value);
+
+        // Deploy a fresh engine/hub instance for a Gateway-enabled chain and verify monotonic batchEpoch checks.
+        var engine2 = new TestEngine(true);
+        engine2.Fee = 100_000_000_000L;
+        engine2.FromHash<StubVerifier>(VerifierHash, mock =>
+        {
+            mock.Setup(v => v.VerifyProof(It.IsAny<byte[]>())).Returns(true);
+            mock.Setup(v => v.VerifyZkProof(
+                It.IsAny<BigInteger?>(), It.IsAny<byte[]?>(), It.IsAny<byte[]?>(), It.IsAny<byte[]?>()))
+                .Returns(true);
+        }, checkExistence: false);
+        engine2.FromHash<StubSharedBridge>(sharedBridgeHash, mock =>
+            mock.Setup(b => b.PublishMessageRoots(
+                It.IsAny<BigInteger?>(), It.IsAny<BigInteger?>(), It.IsAny<UInt256?>(), It.IsAny<UInt256?>())),
+            checkExistence: false);
+        var hub2 = engine2.Deploy<NeoHubRollupHub>(NeoHubRollupHub.Nef, NeoHubRollupHub.Manifest,
+            new object[] { engine2.Sender, VerifierHash });
+        hub2.SharedBridge = sharedBridgeHash;
+        hub2.RegisterChain(ChainId, BuildChainConfig(ChainId), GenesisStateRoot);
+        hub2.SubmitAndFinalizeBatch(c1, m1, b1, 0u);
+        var (c2, m2, b2) = BuildCommitment(2, R(0x20), R(0x30), proofType: 3);
+        hub2.SubmitAndFinalizeBatch(c2, m2, b2, 0u);
+
+        var r1 = new byte[12];
+        BinaryPrimitives.WriteUInt32LittleEndian(r1.AsSpan(0, 4), ChainId);
+        BinaryPrimitives.WriteUInt64LittleEndian(r1.AsSpan(4, 8), 1);
+        var r2 = new byte[12];
+        BinaryPrimitives.WriteUInt32LittleEndian(r2.AsSpan(0, 4), ChainId);
+        BinaryPrimitives.WriteUInt64LittleEndian(r2.AsSpan(4, 8), 2);
+        var vk = new UInt256(R(0xA1));
+        var replay = new UInt256(R(0xD1));
+
+        // Epoch 0 is rejected.
+        Assert.ThrowsExactly<TestException>(() => hub2.PublishGatewayGlobalRoot(
+            0, r1, new UInt256(R(0xEE)), new UInt256(Hash256(c1)), 1, 2, 1, vk, replay, [0xCA, 0xFE]));
+
+        Assert.IsTrue(hub2.PublishGatewayGlobalRoot(
+            5, r1, new UInt256(R(0xEE)), new UInt256(Hash256(c1)), 1, 2, 1, vk, replay, [0xCA, 0xFE])!.Value);
+        Assert.AreEqual((BigInteger)5, hub2.LatestGlobalEpoch);
+
+        // Skipping an epoch (5 -> 7) or regressing (5 -> 4) must fault; sequential 6 succeeds.
+        Assert.ThrowsExactly<TestException>(() => hub2.PublishGatewayGlobalRoot(
+            7, r2, new UInt256(R(0xEE)), new UInt256(Hash256(c2)), 1, 2, 1, vk, replay, [0xCA, 0xFE]));
+        Assert.ThrowsExactly<TestException>(() => hub2.PublishGatewayGlobalRoot(
+            4, r2, new UInt256(R(0xEE)), new UInt256(Hash256(c2)), 1, 2, 1, vk, replay, [0xCA, 0xFE]));
+        Assert.IsTrue(hub2.PublishGatewayGlobalRoot(
+            6, r2, new UInt256(R(0xEE)), new UInt256(Hash256(c2)), 1, 2, 1, vk, replay, [0xCA, 0xFE])!.Value);
+    }
+
+    private static Neo.Cryptography.ECC.ECPoint Secp256r1Key(byte scalarSeed)
+    {
+        var priv = new byte[32];
+        priv[31] = scalarSeed;
+        return new Neo.Wallets.KeyPair(priv).PublicKey;
     }
 
     private static byte[] Hex(string value)

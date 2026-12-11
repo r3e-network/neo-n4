@@ -45,6 +45,12 @@
       "expected": true,
       "actual": true,
       "passed": true
+    },
+    {
+      "name": "negative_control_silent_drop_violates_drain",
+      "expected": true,
+      "actual": true,
+      "passed": true
     }
   ],
   "status": "passed",
@@ -57,6 +63,7 @@
     "enqueue only while collecting (single batch in flight)",
     "this models the composition, not RocksDB internals or L1 RPC"
   ],
-  "source": "D:\\Git\\neo-n4\\scripts\\formal\\verify_pipeline_liveness.py",
+  "source": "D:\\Git\\neo-n4\\src\\Neo.L2.ForcedInclusion\\InMemoryForcedInclusionSource.cs",
+  "sourceSha256": "1ba37e98d45334f5d2bd3d3cc8acefe91af0e553eb958708471a2bf63250c5c9",
   "exitCode": 0
 }

@@ -35,11 +35,15 @@ public sealed class L2RpcServerException : L2RpcException
     /// <summary>JSON-RPC 2.0 error code.</summary>
     public int Code { get; }
 
+    /// <summary>Optional JSON-RPC 2.0 error data payload serialized as text.</summary>
+    public string? ErrorData { get; }
+
     /// <summary>Construct.</summary>
-    public L2RpcServerException(string method, int code, string message)
-        : base(method, $"server error {code}: {message}")
+    public L2RpcServerException(string method, int code, string message, string? errorData = null)
+        : base(method, errorData is null ? $"server error {code}: {message}" : $"server error {code}: {message} - {errorData}")
     {
         Code = code;
+        ErrorData = errorData;
     }
 }
 

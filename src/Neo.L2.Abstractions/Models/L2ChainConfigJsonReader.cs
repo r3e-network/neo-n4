@@ -62,7 +62,7 @@ public static class L2ChainConfigJsonReader
         if (!root.TryGetProperty(field, out var prop))
             throw new ArgumentException($"chain.config.json missing '{field}'");
         var name = prop.GetString();
-        if (!Enum.TryParse<T>(name, ignoreCase: false, out var value))
+        if (!Enum.TryParse<T>(name, ignoreCase: false, out var value) || !Enum.IsDefined(value))
             throw new ArgumentException($"chain.config.json '{field}'='{name}' is not a valid {typeof(T).Name}");
         return value;
     }

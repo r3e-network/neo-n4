@@ -59,6 +59,7 @@ public class UT_L2RpcClient_ContractWithServer
                     "getbridgedasset" => _methods.GetBridgedAsset(@params),
                     "getsecuritylevel" => _methods.GetSecurityLevel(@params),
                     "getsecuritylabel" => _methods.GetSecurityLabel(@params),
+                    "getlatestbatchnumber" => _methods.GetLatestBatchNumber(@params),
                     _ => throw new ArgumentException($"unknown method '{method}'"),
                 };
             }
@@ -174,5 +175,33 @@ public class UT_L2RpcClient_ContractWithServer
         var ex = await Assert.ThrowsExactlyAsync<L2RpcServerException>(
             () => wrongClient.GetSecurityLevelAsync());
         StringAssert.Contains(ex.Message, "differs from local");
+    }
+
+    [TestMethod]
+    public async Task GetLatestBatchNumber_RoundTripsThroughActualServer()
+    {
+        var (client, store) = NewWiredClient();
+        Assert.IsNull(await client.GetLatestBatchNumberAsync());
+
+        var b = new L2BatchCommitment
+        {
+            ChainId = TestChainId,
+            BatchNumber = 3,
+            FirstBlock = 10,
+            LastBlock = 20,
+            PreStateRoot = UInt256.Parse("0x" + new string('1', 64)),
+            PostStateRoot = UInt256.Parse("0x" + new string('2', 64)),
+            TxRoot = UInt256.Zero,
+            ReceiptRoot = UInt256.Zero,
+            WithdrawalRoot = UInt256.Zero,
+            L2ToL1MessageRoot = UInt256.Zero,
+            L2ToL2MessageRoot = UInt256.Zero,
+            DACommitment = UInt256.Zero,
+            PublicInputHash = UInt256.Zero,
+            ProofType = ProofType.Multisig,
+            Proof = new byte[] { 0xAA },
+        };
+        store.AddBatch(b, BatchStatus.Pending);
+        Assert.AreEqual(3UL, await client.GetLatestBatchNumberAsync());
     }
 }

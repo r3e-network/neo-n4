@@ -569,7 +569,8 @@ def rust_suite(mode: str, live_requested: bool, environment: Mapping[str, str], 
 
 def typescript_suite(mode: str, environment: Mapping[str, str], temporary: Path) -> SuiteSummary:
     report = temporary / "typescript.json"
-    vitest = REPOSITORY_ROOT / "sdk" / "typescript" / "node_modules" / ".bin" / "vitest"
+    bin_dir = REPOSITORY_ROOT / "sdk" / "typescript" / "node_modules" / ".bin"
+    vitest = bin_dir / "vitest.cmd" if os.name == "nt" and (bin_dir / "vitest.cmd").exists() else bin_dir / "vitest"
     command = [
         str(vitest),
         "run",

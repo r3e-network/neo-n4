@@ -205,4 +205,161 @@ public class UT_L2RpcStore_Persistence
         store.RecordWithdrawalProof(leaf, new byte[] { 0x01 });
         Assert.IsNotNull(store.GetWithdrawalProof(leaf));
     }
+
+    [TestMethod]
+    public void AddBatch_FinalizedUpdatesLatestStateRoot_AndCoherenceCheckRejectsMismatch()
+    {
+        using var store = new InMemoryL2RpcStore(1001, SecurityLevel.Validity);
+        var root1 = UInt256.Parse("0x" + new string('1', 64));
+        var commitment = new L2BatchCommitment
+        {
+            ChainId = 1001,
+            BatchNumber = 1,
+            FirstBlock = 1,
+            LastBlock = 1,
+            PreStateRoot = UInt256.Zero,
+            PostStateRoot = root1,
+            TxRoot = UInt256.Zero,
+            ReceiptRoot = UInt256.Zero,
+            WithdrawalRoot = UInt256.Zero,
+            L2ToL1MessageRoot = UInt256.Zero,
+            L2ToL2MessageRoot = UInt256.Zero,
+            DACommitment = UInt256.Zero,
+            PublicInputHash = UInt256.Zero,
+            ProofType = ProofType.Zk,
+            Proof = new byte[] { 0x01 },
+        };
+        store.AddBatch(commitment, BatchStatus.Finalized);
+        Assert.AreEqual(root1, store.GetLatestStateRoot());
+
+        var chainDir = Path.Combine(Path.GetTempPath(), "neo-n4-rpc-coherence-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(chainDir);
+        try
+        {
+            File.WriteAllText(Path.Combine(chainDir, "chain.config.json"), """
+                {
+                  "chainId": 1001,
+                  "securityLevel": "Validity",
+                  "daMode": "L1",
+                  "sequencerModel": "DbftCommittee",
+                  "exitModel": "Permissionless",
+                  "gatewayEnabled": true,
+                  "permissionlessExit": false
+                }
+                """);
+            Assert.ThrowsExactly<InvalidDataException>(
+                () => InMemoryL2RpcStore.OpenFromChainDirectory(chainDir));
+
+            // Delayed + permissionlessExit=true (default rollup/gaming/social/nft template) must open cleanly.
+            File.WriteAllText(Path.Combine(chainDir, "chain.config.json"), """
+                {
+                  "chainId": 1001,
+                  "securityLevel": "Validity",
+                  "daMode": "L1",
+                  "sequencerModel": "DbftCommittee",
+                  "exitModel": "Delayed",
+                  "gatewayEnabled": true,
+                  "permissionlessExit": true
+                }
+                """);
+            using (var delayedStore = InMemoryL2RpcStore.OpenFromChainDirectory(chainDir))
+            {
+                Assert.IsNotNull(delayedStore);
+            }
+
+            // OperatorAssisted + permissionlessExit=true contradicts ValidateChainConfigCommand and must fail.
+            File.WriteAllText(Path.Combine(chainDir, "chain.config.json"), """
+                {
+                  "chainId": 1001,
+                  "securityLevel": "Validity",
+                  "daMode": "L1",
+                  "sequencerModel": "DbftCommittee",
+                  "exitModel": "OperatorAssisted",
+                  "gatewayEnabled": false,
+                  "permissionlessExit": true
+                }
+                """);
+            Assert.ThrowsExactly<InvalidDataException>(
+                () => InMemoryL2RpcStore.OpenFromChainDirectory(chainDir));
+        }
+        finally
+        {
+            if (Directory.Exists(chainDir))
+                try { Directory.Delete(chainDir, recursive: true); } catch { }
+        }
+    }
+
+    [TestMethod]
+    public void RocksDb_Backed_BatchesDepositsAndAssetsSurviveReopen()
+    {
+        var dir = Path.Combine(Path.GetTempPath(), "neo-l2-rpc-rocks-full-" + Guid.NewGuid().ToString("N"));
+        var root1 = UInt256.Parse("0x" + new string('1', 64));
+        var root2 = UInt256.Parse("0x" + new string('2', 64));
+        var l1Old = UInt160.Parse("0x" + new string('a', 40));
+        var l1New = UInt160.Parse("0x" + new string('b', 40));
+        var l2Asset = UInt160.Parse("0x" + new string('c', 40));
+        try
+        {
+            var batch1 = new L2BatchCommitment
+            {
+                ChainId = 1001,
+                BatchNumber = 1,
+                FirstBlock = 1,
+                LastBlock = 5,
+                PreStateRoot = UInt256.Zero,
+                PostStateRoot = root1,
+                TxRoot = UInt256.Zero,
+                ReceiptRoot = UInt256.Zero,
+                WithdrawalRoot = UInt256.Zero,
+                L2ToL1MessageRoot = UInt256.Zero,
+                L2ToL2MessageRoot = UInt256.Zero,
+                DACommitment = UInt256.Zero,
+                PublicInputHash = UInt256.Zero,
+                ProofType = ProofType.Zk,
+                Proof = new byte[] { 0x01 },
+            };
+            var batch2 = batch1 with
+            {
+                BatchNumber = 2,
+                FirstBlock = 6,
+                LastBlock = 10,
+                PreStateRoot = root1,
+                PostStateRoot = root2,
+            };
+
+            using (var rocks = new RocksDbKeyValueStore(dir))
+            using (var store = new InMemoryL2RpcStore(1001, SecurityLevel.Validity, rocks))
+            {
+                store.AddBatch(batch1, BatchStatus.Pending);
+                store.AddBatch(batch2, BatchStatus.Pending);
+                store.Finalize(1);
+                store.RecordDeposit(new DepositStatus(894710606, 42, ConsumedOnL2: true, IncludedInBatch: 1));
+                store.RegisterAsset(l1Old, l2Asset);
+                store.RegisterAsset(l1New, l2Asset);
+            }
+
+            using (var rocks = new RocksDbKeyValueStore(dir))
+            using (var reopened = new InMemoryL2RpcStore(1001, SecurityLevel.Validity, rocks))
+            {
+                Assert.AreEqual(BatchStatus.Finalized, reopened.GetBatchStatus(1));
+                Assert.AreEqual(BatchStatus.Pending, reopened.GetBatchStatus(2));
+                Assert.AreEqual(root1, reopened.GetLatestStateRoot());
+                Assert.AreEqual(root2, reopened.GetStateRootAtBatch(2));
+                Assert.IsNotNull(reopened.GetBatch(2));
+
+                var deposit = reopened.GetL1DepositStatus(894710606, 42);
+                Assert.IsNotNull(deposit);
+                Assert.IsTrue(deposit.Value.ConsumedOnL2);
+                Assert.AreEqual(1UL, deposit.Value.IncludedInBatch);
+
+                Assert.IsNull(reopened.GetBridgedAsset(l1Old));
+                Assert.AreEqual(l2Asset, reopened.GetBridgedAsset(l1New));
+                Assert.AreEqual(l1New, reopened.GetCanonicalAsset(l2Asset));
+            }
+        }
+        finally
+        {
+            if (Directory.Exists(dir)) try { Directory.Delete(dir, recursive: true); } catch { }
+        }
+    }
 }

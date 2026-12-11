@@ -20,10 +20,15 @@ public static class SequencerCommitteeHasher
     public static UInt256 Compute(IEnumerable<NeoECPoint> publicKeys)
     {
         ArgumentNullException.ThrowIfNull(publicKeys);
+        var seen = new HashSet<NeoECPoint>();
         var encoded = publicKeys
             .Select(key =>
             {
                 ArgumentNullException.ThrowIfNull(key);
+                if (key.IsInfinity)
+                    throw new ArgumentException("committee public key cannot be point at infinity", nameof(publicKeys));
+                if (!seen.Add(key))
+                    throw new ArgumentException("committee contains duplicate public keys", nameof(publicKeys));
                 return key.EncodePoint(true);
             })
             .OrderBy(bytes => bytes, ByteArrayComparer.Instance)
@@ -51,7 +56,11 @@ public static class SequencerCommitteeHasher
     public static UInt256 Compute(IReadOnlyList<CommitteeMember> members)
     {
         ArgumentNullException.ThrowIfNull(members);
-        return Compute(members.Select(member => member.PublicKey));
+        return Compute(members.Select(member =>
+        {
+            ArgumentNullException.ThrowIfNull(member);
+            return member.PublicKey;
+        }));
     }
 
     /// <summary>

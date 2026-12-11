@@ -74,7 +74,23 @@ internal static class WithdrawCommand
                 Console.Error.WriteLine($"   (the leaf may not be in a finalized batch yet, or the L2 endpoint isn't tracking proofs)");
                 return 2;
             }
-            siblings = MerkleProofDecoder.Decode(proofBytes);
+            var decoded = MerkleProofDecoder.DecodeWithHeader(proofBytes);
+            if (!decoded.Leaf.Equals(leaf))
+            {
+                Console.Error.WriteLine($"ERROR: returned proof header leaf {decoded.Leaf} does not match expected leaf {leaf}");
+                return 2;
+            }
+            if ((ulong)decoded.LeafIndex != leafIndex.Value)
+            {
+                Console.Error.WriteLine($"ERROR: returned proof leafIndex {decoded.LeafIndex} does not match --leaf-index {leafIndex.Value}");
+                return 2;
+            }
+            siblings = decoded.Siblings;
+        }
+        catch (InvalidDataException ex)
+        {
+            Console.Error.WriteLine($"ERROR: malformed withdrawal proof: {ex.Message}");
+            return 2;
         }
         catch (L2RpcException ex)
         {

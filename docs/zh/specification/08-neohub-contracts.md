@@ -173,3 +173,7 @@ $$e(A, B) \cdot e(-C, \delta) \cdot e(-\sum_{i} x_i \cdot IC_i, \gamma) \cdot e(
 2. **资金守恒性**：跨链铸币量与 L1 锁定资产严格 1:1 锚定。
 3. **治理最小化**：生产环境调用 `lockGovernance()` 后锁定核心参数，杜绝特权后门。
 4. **零跳步高性能**：通过 4 核心支柱整合，彻底消除无谓的微合约跨调用，保障系统高吞吐与经济性。
+5. **升级与域绑定防护（2026-12-11 安全加固）**：
+   - `GovernanceController`、`RollupHub`、`SharedBridge`、`ZkVerifier` 及 `MultisigVerifier` 严格校验 `Update` 权限并在升级后保持状态机锁定不变；
+   - `ZkVerifier` 校验 `ProofSystem`、已锁定 Verification Key 与非零域名/Verifier 配置绑定；
+   - 配套多签证明域与 L1 测试网部署脚本均强制外部环境变量凭据注入，不内置硬编码私钥。

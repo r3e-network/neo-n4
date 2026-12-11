@@ -1,5 +1,6 @@
 using System;
 using System.IO;
+using System.Text.Json;
 using Neo.L2;
 
 namespace Neo.Stack.Cli.Commands;
@@ -16,7 +17,18 @@ internal static class CreateChainCommand
     public static int Run(string[] args)
     {
         var templateName = ArgUtil.Get(args, "--template", "rollup");
+        if (!TemplateCatalog.IsKnown(templateName))
+        {
+            Console.Error.WriteLine($"Unknown --template '{templateName}'. Valid templates: {TemplateCatalog.ValidNames}");
+            return 1;
+        }
         var vm = ArgUtil.Get(args, "--vm", L2ExecutionVms.NeoVm2RiscV);
+        if (!L2ExecutionVms.IsKnown(vm))
+        {
+            Console.Error.WriteLine(
+                $"Unknown --vm '{vm}'. Valid VMs: {L2ExecutionVms.NeoVm2RiscV}, {L2ExecutionVms.RiscV2}, {L2ExecutionVms.LegacyNeoVm}");
+            return 1;
+        }
         var rawChainId = ArgUtil.Get(args, "--chain-id", "1001");
         if (!uint.TryParse(rawChainId, out var parsedChainId))
         {
@@ -37,23 +49,34 @@ internal static class CreateChainCommand
         var t = TemplateCatalog.Resolve(templateName);
         Directory.CreateDirectory(output);
         var configPath = Path.Combine(output, "chain.config.json");
-        File.WriteAllText(configPath, $$"""
-            {
-              "chainId": {{chainId}},
-              "template": "{{templateName}}",
-              "vm": "{{vm}}",
-              "chainMode": "{{t.ChainMode}}",
-              "daMode": "{{t.DaMode}}",
-              "proofType": "{{t.ProofType}}",
-              "securityLevel": "{{t.SecurityLevel}}",
-              "sequencerModel": "{{t.SequencerModel}}",
-              "exitModel": "{{t.ExitModel}}",
-              "gatewayEnabled": {{(t.GatewayEnabled ? "true" : "false")}},
-              "permissionlessExit": {{(t.PermissionlessExit ? "true" : "false")}},
-              "milestonePerBlockMs": 5000,
-              "validators": []
-            }
-            """);
+        var payload = new
+        {
+            chainId,
+            template = templateName,
+            vm,
+            chainMode = t.ChainMode,
+            daMode = t.DaMode,
+            proofType = t.ProofType,
+            securityLevel = t.SecurityLevel,
+            sequencerModel = t.SequencerModel,
+            exitModel = t.ExitModel,
+            gatewayEnabled = t.GatewayEnabled,
+            permissionlessExit = t.PermissionlessExit,
+            milestonePerBlockMs = 5000,
+            validators = Array.Empty<string>(),
+        };
+        var json = JsonSerializer.Serialize(payload, new JsonSerializerOptions { WriteIndented = true })
+            + Environment.NewLine;
+        var tmpConfigPath = configPath + $".tmp-{Guid.NewGuid():N}";
+        try
+        {
+            File.WriteAllText(tmpConfigPath, json);
+            File.Move(tmpConfigPath, configPath, overwrite: true);
+        }
+        finally
+        {
+            try { if (File.Exists(tmpConfigPath)) File.Delete(tmpConfigPath); } catch { }
+        }
 
         Console.WriteLine($"Created {output}");
         Console.WriteLine($"  template       = {templateName}");

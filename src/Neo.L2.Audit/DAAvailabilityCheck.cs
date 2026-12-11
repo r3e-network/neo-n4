@@ -82,7 +82,9 @@ public sealed class DAAvailabilityCheck : IAuditCheck
                 Layer = _da.Mode,
             };
 
-            if (!receipt.Commitment.Equals(batch.DACommitment))
+            if (receipt.Commitment is null
+                || !receipt.Commitment.Equals(batch.DACommitment)
+                || receipt.Layer != _da.Mode)
             {
                 findings.Add(new AuditFinding
                 {

@@ -276,4 +276,68 @@ public class UT_GatewayOutbox
         Assert.AreEqual(0, metrics.GetGauge("l2.gateway.outbox.poisoned"));
         Assert.AreEqual(1, metrics.GetHistogram("l2.gateway.outbox.confirmation_lag_ms").Count);
     }
+
+    [TestMethod]
+    public async Task SaveAndConfirm_CommitAtomicallyViaCompareExchangeBatch_AndStatusSkipsFullDecode()
+    {
+        using var inner = new InMemoryKeyValueStore();
+        var countingStore = new CountingAtomicStore(inner);
+        using var outbox = new PersistentGatewayOutbox(countingStore);
+        var prover = new Prover();
+        var publisher = new Publisher();
+        using var plugin = Create(outbox, prover, publisher);
+
+        plugin.ReceiveBatch(Batch(1001, 1));
+        await plugin.PublishAggregateAsync(99);
+
+        Assert.IsTrue(countingStore.CompareExchangeBatchCalls >= 2,
+            "SavePublication and MarkConfirmed must commit atomically when IAtomicL2KeyValueStore is available");
+        Assert.AreEqual(0, outbox.GetStatus().QueueDepth);
+
+        countingStore.ResetEnumerateCalls();
+        outbox.Enqueue(Batch(1001, 2));
+        outbox.Enqueue(Batch(1001, 3));
+        Assert.AreEqual(2, outbox.GetStatus().QueueDepth);
+        Assert.AreEqual(2, outbox.GetStatus().QueueDepth);
+        Assert.AreEqual(0, countingStore.EnumeratePrefixCalls,
+            "repeated GetStatus calls must serve cached active item count in O(1)");
+    }
+
+    private sealed class CountingAtomicStore(InMemoryKeyValueStore inner) : IAtomicL2KeyValueStore
+    {
+        public int CompareExchangeBatchCalls { get; private set; }
+        public int EnumeratePrefixCalls { get; private set; }
+        public void ResetEnumerateCalls() => EnumeratePrefixCalls = 0;
+        public long Count => inner.Count;
+        public bool Contains(ReadOnlySpan<byte> key) => inner.Contains(key);
+        public byte[]? Get(ReadOnlySpan<byte> key) => inner.Get(key);
+        public void Put(ReadOnlySpan<byte> key, ReadOnlySpan<byte> value) => inner.Put(key, value);
+        public bool TryPut(ReadOnlySpan<byte> key, ReadOnlySpan<byte> value) => inner.TryPut(key, value);
+        public bool CompareExchange(ReadOnlySpan<byte> key, ReadOnlySpan<byte> expectedValue, ReadOnlySpan<byte> newValue)
+            => inner.CompareExchange(key, expectedValue, newValue);
+        public bool CompareExchangeBatch(
+            IEnumerable<(ReadOnlyMemory<byte> Key, ReadOnlyMemory<byte>? ExpectedValue)> conditions,
+            IEnumerable<(ReadOnlyMemory<byte> Key, ReadOnlyMemory<byte>? Value)> mutations)
+        {
+            CompareExchangeBatchCalls++;
+            return inner.CompareExchangeBatch(conditions, mutations);
+        }
+        public bool CompareExchangeAll(
+            IEnumerable<(ReadOnlyMemory<byte> Key, ReadOnlyMemory<byte> Value)> expected,
+            IEnumerable<(ReadOnlyMemory<byte> Key, ReadOnlyMemory<byte> Value)> replacement)
+            => inner.CompareExchangeAll(expected, replacement);
+        public void ReplaceAll(IEnumerable<(ReadOnlyMemory<byte> Key, ReadOnlyMemory<byte> Value)> entries)
+            => inner.ReplaceAll(entries);
+        public bool Delete(ReadOnlySpan<byte> key) => inner.Delete(key);
+        public IEnumerable<(byte[] Key, byte[] Value)> EnumeratePrefix(ReadOnlySpan<byte> prefix)
+        {
+            EnumeratePrefixCalls++;
+            return inner.EnumeratePrefix(prefix);
+        }
+        public IEnumerable<(byte[] Key, byte[] Value)> EnumerateRange(
+            ReadOnlySpan<byte> startInclusive,
+            ReadOnlySpan<byte> endExclusive)
+            => inner.EnumerateRange(startInclusive, endExclusive);
+        public void Dispose() { }
+    }
 }

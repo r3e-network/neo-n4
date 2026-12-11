@@ -207,14 +207,14 @@ public class UT_L2BridgePlugin
         // The plugin's _chainId is 0 outside a real Plugin host (Configure runs against
         // an empty config), so we exercise the WithdrawalProcessor path which doesn't
         // depend on per-chain message routing — only on AssetRegistry lookup by L2 asset.
-        using var plugin = new L2BridgePlugin();
+        using var plugin = new L2BridgePlugin(new L2BridgeSettings { ChainId = 1u });
         var l1Asset = UInt160.Parse("0x" + new string('1', 40));
         var l2Asset = UInt160.Parse("0x" + new string('2', 40));
         plugin.Registry.Register(new Neo.L2.AssetMapping
         {
             L1Asset = l1Asset,
             L2Asset = l2Asset,
-            L2ChainId = 0u,
+            L2ChainId = 1u,
             AssetType = Neo.L2.AssetType.Gas,
             L1Decimals = 8,
             L2Decimals = 8,
@@ -252,14 +252,14 @@ public class UT_L2BridgePlugin
         // Without this counterpart, a refactor that drops `_depositProcessor?.WithMetrics(metrics)`
         // would silently lose every l2.bridge.deposits/deposits_rejected signal — same
         // operator pain as the withdrawal-side regression but invisible until production.
-        using var plugin = new L2BridgePlugin();
+        using var plugin = new L2BridgePlugin(new L2BridgeSettings { ChainId = 1u });
         var l1Asset = UInt160.Parse("0x" + new string('3', 40));
         var l2Asset = UInt160.Parse("0x" + new string('4', 40));
         plugin.Registry.Register(new Neo.L2.AssetMapping
         {
             L1Asset = l1Asset,
             L2Asset = l2Asset,
-            L2ChainId = 0u,
+            L2ChainId = 1u,
             AssetType = Neo.L2.AssetType.Gas,
             L1Decimals = 8,
             L2Decimals = 8,
@@ -284,7 +284,7 @@ public class UT_L2BridgePlugin
         var message = new Neo.L2.CrossChainMessage
         {
             SourceChainId = 1u,
-            TargetChainId = 0u,  // matches plugin._chainId in the no-config host
+            TargetChainId = 1u,
             Nonce = 7UL,
             MessageType = Neo.L2.MessageType.Deposit,
             Sender = UInt160.Parse("0x" + new string('a', 40)),

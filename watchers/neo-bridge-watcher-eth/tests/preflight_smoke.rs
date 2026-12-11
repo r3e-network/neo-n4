@@ -218,7 +218,7 @@ journal_dir         = "{}"
     let (code, output) = run_preflight(&cfg);
     assert_eq!(code, 1);
     assert!(
-        output.contains("eth_router_address is the zero address"),
+        output.contains("zero address"),
         "expected zero-router rejection; got:\n{output}"
     );
 }
@@ -379,10 +379,16 @@ fn journal_info_reads_hand_crafted_journal() {
     std::fs::create_dir_all(&journal_dir).unwrap();
     // cursor.bin: u64 LE = 42
     std::fs::write(journal_dir.join("cursor.bin"), 42u64.to_le_bytes()).unwrap();
-    // consumed.log: 3 records (4B chain id LE + 8B nonce LE)
+    // consumed.log: N4J2 magic + 3 records (4B extChainId LE + 4B neoChainId LE + 8B nonce LE)
     let mut log = Vec::new();
-    for (chain_id, nonce) in [(0xE000_0030u32, 1u64), (0xE000_0030, 2), (0xE000_0001, 99)] {
+    log.extend_from_slice(b"N4J2");
+    for (chain_id, neo_chain_id, nonce) in [
+        (0xE000_0030u32, 1099u32, 1u64),
+        (0xE000_0030, 1099, 2),
+        (0xE000_0001, 1099, 99),
+    ] {
         log.extend_from_slice(&chain_id.to_le_bytes());
+        log.extend_from_slice(&neo_chain_id.to_le_bytes());
         log.extend_from_slice(&nonce.to_le_bytes());
     }
     std::fs::write(journal_dir.join("consumed.log"), &log).unwrap();

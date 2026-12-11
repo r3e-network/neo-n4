@@ -1,4 +1,5 @@
 using System;
+using System.Globalization;
 using System.Numerics;
 using System.Threading;
 using System.Threading.Tasks;
@@ -23,20 +24,23 @@ public static class RpcContractReader
     /// </remarks>
     public static JArray BuildParamsArray(object[] args)
     {
+        ArgumentNullException.ThrowIfNull(args);
         var arr = new JArray();
         foreach (var a in args)
         {
+            if (a is null)
+                throw new ArgumentException("RPC parameter cannot be null", nameof(args));
             var entry = new JObject();
             switch (a)
             {
-                case uint u: entry["type"] = "Integer"; entry["value"] = u.ToString(); break;
-                case ulong ul: entry["type"] = "Integer"; entry["value"] = ul.ToString(); break;
-                case int i: entry["type"] = "Integer"; entry["value"] = i.ToString(); break;
+                case uint u: entry["type"] = "Integer"; entry["value"] = u.ToString(CultureInfo.InvariantCulture); break;
+                case ulong ul: entry["type"] = "Integer"; entry["value"] = ul.ToString(CultureInfo.InvariantCulture); break;
+                case int i: entry["type"] = "Integer"; entry["value"] = i.ToString(CultureInfo.InvariantCulture); break;
                 case string s: entry["type"] = "String"; entry["value"] = s; break;
                 case UInt160 h160: entry["type"] = "Hash160"; entry["value"] = h160.ToString(); break;
                 case UInt256 h256: entry["type"] = "Hash256"; entry["value"] = h256.ToString(); break;
                 case byte[] b: entry["type"] = "ByteArray"; entry["value"] = Convert.ToBase64String(b); break;
-                default: throw new ArgumentException($"Unsupported RPC param type {a?.GetType()}");
+                default: throw new ArgumentException($"Unsupported RPC param type {a.GetType()}");
             }
             arr.Add(entry);
         }
@@ -61,6 +65,10 @@ public static class RpcContractReader
         object[] args,
         CancellationToken ct)
     {
+        ArgumentNullException.ThrowIfNull(rpc);
+        ArgumentNullException.ThrowIfNull(contractHash);
+        ArgumentException.ThrowIfNullOrWhiteSpace(method);
+        ArgumentNullException.ThrowIfNull(args);
         var paramsArray = new JArray
         {
             contractHash.ToString(),
@@ -100,7 +108,9 @@ public static class RpcContractReader
         {
             if (obj["value"] is JBoolean jb)
                 return jb.AsBoolean();
-            return string.Equals(value, "true", StringComparison.OrdinalIgnoreCase);
+            if (string.Equals(value, "true", StringComparison.OrdinalIgnoreCase)) return true;
+            if (string.Equals(value, "false", StringComparison.OrdinalIgnoreCase)) return false;
+            throw new InvalidOperationException($"invalid Boolean stack value '{value ?? "<null>"}'");
         }
         return ParseInteger(token) != 0;
     }
@@ -114,7 +124,11 @@ public static class RpcContractReader
         if (token is not JObject obj) throw new InvalidOperationException("expected JObject");
         var value = obj["value"]?.AsString();
         if (string.IsNullOrEmpty(value)) return Array.Empty<byte>();
-        return Convert.FromBase64String(value);
+        try { return Convert.FromBase64String(value); }
+        catch (FormatException ex)
+        {
+            throw new InvalidOperationException("stack item ByteArray value is not valid Base64", ex);
+        }
     }
 
     /// <summary>
@@ -134,10 +148,16 @@ public static class RpcContractReader
     {
         if (token is not JObject obj) throw new InvalidOperationException("expected JObject");
         var value = obj["value"]?.AsString() ?? "0";
-        if (BigInteger.TryParse(value, out var number)) return number;
+        if (BigInteger.TryParse(value, NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out var number))
+            return number;
         // Neo encodes integers in ByteString form as little-endian two's complement; decode the
         // full value rather than reading only bytes[0].
-        var bytes = Convert.FromBase64String(value);
+        byte[] bytes;
+        try { bytes = Convert.FromBase64String(value); }
+        catch (FormatException ex)
+        {
+            throw new InvalidOperationException("stack item Integer value is neither integer nor valid Base64", ex);
+        }
         return bytes.Length == 0
             ? BigInteger.Zero
             : new BigInteger(bytes, isUnsigned: false, isBigEndian: false);
@@ -153,7 +173,12 @@ public static class RpcContractReader
     {
         if (token is not JObject obj) throw new InvalidOperationException("expected JObject");
         var value = obj["value"]?.AsString() ?? throw new InvalidOperationException("missing value");
-        var bytes = Convert.FromBase64String(value);
+        byte[] bytes;
+        try { bytes = Convert.FromBase64String(value); }
+        catch (FormatException ex)
+        {
+            throw new InvalidOperationException("stack item UInt160 value is not valid Base64", ex);
+        }
         if (bytes.Length != 20)
             throw new InvalidOperationException($"expected 20 bytes for UInt160, got {bytes.Length}");
         return new UInt160(bytes);
@@ -166,7 +191,12 @@ public static class RpcContractReader
     {
         if (token is not JObject obj) throw new InvalidOperationException("expected JObject for stack item");
         var value = obj["value"]?.AsString() ?? throw new InvalidOperationException("missing 'value'");
-        var bytes = Convert.FromBase64String(value);
+        byte[] bytes;
+        try { bytes = Convert.FromBase64String(value); }
+        catch (FormatException ex)
+        {
+            throw new InvalidOperationException("stack item UInt256 value is not valid Base64", ex);
+        }
         if (bytes.Length != 32) throw new InvalidOperationException($"expected 32 bytes, got {bytes.Length}");
         return new UInt256(bytes);
     }

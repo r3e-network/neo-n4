@@ -16,16 +16,16 @@
         },
         "BindAddress": {
           "type": "string",
-          "pattern": "^127\\.0\\.0\\.1|^0\\.0\\.0\\.0|[\\w\\-\\.]+$",
+          "pattern": "^[0-9a-zA-Z.:_-]+$",
           "default": "127.0.0.1",
-          "description": "IP address to bind metrics HTTP server to (localhost recommended for production)"
+          "description": "IP address (IPv4 or IPv6) or host interface to bind metrics HTTP server to"
         },
         "Port": {
           "type": "integer",
-          "minimum": 1,
+          "minimum": 0,
           "maximum": 65535,
           "default": 9090,
-          "description": "TCP port for metrics HTTP server (1024+ required on most systems)"
+          "description": "TCP port for metrics HTTP server (0 selects an ephemeral port)"
         },
         "MaxConcurrentConnections": {
           "type": "integer",

@@ -1,6 +1,6 @@
 {
   "name": "@neo-n4/sdk",
-  "version": "0.1.0",
+  "version": "1.1.0",
   "description": "Typed TypeScript SDK for the Neo Elastic Network L2 RPC surface (doc.md \u00a714.1).",
   "type": "module",
   "main": "./dist/index.js",

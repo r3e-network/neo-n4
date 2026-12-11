@@ -105,16 +105,22 @@ impl HealthState {
     }
 
     /// Record a tick error. The error message is stable (truncated
-    /// to ~256 chars) — a frequent error like a chain reorg wouldn't
-    /// rotate the field every tick.
+    /// to at most 256 UTF-8 bytes on a char boundary) — a frequent error
+    /// like a chain reorg wouldn't rotate the field every tick.
     pub fn record_error(&self, msg: impl Into<String>) {
         let mut s = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let mut m = msg.into();
         if m.len() > 256 {
-            m.truncate(256);
+            let mut end = 256;
+            while !m.is_char_boundary(end) {
+                end -= 1;
+            }
+            m.truncate(end);
         }
+        let now = unix_now();
+        s.last_tick_at_unix = Some(now);
         s.last_error = Some(m);
-        s.last_error_unix = Some(unix_now());
+        s.last_error_unix = Some(now);
     }
 
     /// Build a JSON snapshot + freshness verdict.
@@ -219,9 +225,13 @@ impl Default for HealthState {
 fn handle_request(stream: &mut TcpStream, state: &HealthState, threshold: u64) {
     let mut buf = vec![0u8; 4096];
     let n = stream.read(&mut buf).unwrap_or(0);
+    if n == 0 {
+        return;
+    }
     let req = String::from_utf8_lossy(&buf[..n]);
     // Request line: "GET /path HTTP/1.1"
-    let path = req.split_whitespace().nth(1).unwrap_or("/");
+    let raw_target = req.split_whitespace().nth(1).unwrap_or("/");
+    let path = raw_target.split('?').next().unwrap_or("/");
 
     let (status_code, status_text, content_type, body) = match path {
         "/healthz" => {
@@ -573,5 +583,17 @@ mod tests {
         // Don't assert success on every CI runner (port may be reclaimed
         // by another test); just assert it didn't panic.
         let _ = new_server;
+    }
+
+    #[test]
+    fn record_error_truncates_multibyte_utf8_without_panic() {
+        let state = HealthState::new();
+        // 4-byte emoji repeated 100 times (400 bytes) — naive truncate(256)
+        // would land mid-codepoint if unaligned, or use a 3-byte char * 100
+        // (256 % 3 == 1).
+        let msg = "€".repeat(100);
+        state.record_error(msg);
+        let (_, json) = state.snapshot(60);
+        assert!(json.contains("€"));
     }
 }

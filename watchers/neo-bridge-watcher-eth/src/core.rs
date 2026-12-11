@@ -78,6 +78,10 @@ where
     last_event_nonce: u64,
     /// Block number of the event currently being processed.
     last_event_block: u64,
+    /// Event popped from `event_source` that has not yet been durably settled
+    /// or confirmed as already submitted. Retained across transient tick
+    /// failures so multi-event batch queues never drop an event on retry.
+    in_flight: Option<LockedEvent>,
 }
 
 impl<S: Signer, ES: EventSource, NS: NeoSubmitter, J: Journal> WatcherCore<S, ES, NS, J> {
@@ -102,6 +106,7 @@ impl<S: Signer, ES: EventSource, NS: NeoSubmitter, J: Journal> WatcherCore<S, ES
             journal,
             last_event_nonce: 0,
             last_event_block: 0,
+            in_flight: None,
         }
     }
 
@@ -109,33 +114,56 @@ impl<S: Signer, ES: EventSource, NS: NeoSubmitter, J: Journal> WatcherCore<S, ES
     /// state on Neo. The FAULT string itself is not enough to mutate the
     /// local journal: a faulty RPC endpoint could otherwise cause a skip.
     pub fn recover_already_consumed(&mut self) -> Result<(), CoreError> {
-        let chain = self.external_chain_id;
-        let nonce = self.last_event_nonce;
-        let block = self.last_event_block;
+        let Some(pending) = self.in_flight.clone() else {
+            return Err(CoreError::AlreadyConsumedNotConfirmed {
+                chain: self.external_chain_id,
+                nonce: self.last_event_nonce,
+            });
+        };
+        let chain = pending.external_chain_id;
+        let neo_chain_id = pending.neo_chain_id;
+        let nonce = pending.nonce;
+        let block = pending.block_number;
         if !self.submitter.is_inbound_consumed(chain, nonce)? {
             return Err(CoreError::AlreadyConsumedNotConfirmed { chain, nonce });
         }
-        self.journal.mark_submitted(chain, nonce)?;
-        // Advance to the event's block (NOT block + 1) for the same
-        // reason as the happy path in `process_event`: a block can hold
-        // multiple Locked events and advancing past it would strand any
-        // remaining same-block events that only exist in the source's
-        // in-memory queue. Re-fetching `block` on restart is deduped by
-        // the (chain, nonce) submitted-set.
+        self.journal.mark_submitted(chain, neo_chain_id, nonce)?;
         self.journal.set_cursor(block)?;
+        self.in_flight = None;
         Ok(())
     }
 
-    /// Run one tick: pull the next event, process if any, advance the
-    /// cursor. Returns `Ok(true)` if an event was processed,
-    /// `Ok(false)` if the source had nothing new.
+    /// Run one tick: pull the next event (or retry the in-flight event),
+    /// process if any, advance the cursor. Returns `Ok(true)` if an event was
+    /// processed, `Ok(false)` if the source had nothing new.
     pub fn tick(&mut self) -> Result<bool, CoreError> {
-        let cursor = self.journal.cursor()?;
-        let Some(event) = self.event_source.next_event(cursor)? else {
-            return Ok(false);
+        let event = if let Some(pending) = self.in_flight.clone() {
+            pending
+        } else {
+            let cursor = self.journal.cursor()?;
+            let Some(fetched) = self.event_source.next_event(cursor)? else {
+                return Ok(false);
+            };
+            self.in_flight = Some(fetched.clone());
+            fetched
         };
-        self.process_event(event)?;
-        Ok(true)
+
+        match self.process_event(event) {
+            Ok(_) => {
+                self.in_flight = None;
+                Ok(true)
+            }
+            Err(CoreError::AlreadySubmitted(nonce)) => {
+                self.in_flight = None;
+                Err(CoreError::AlreadySubmitted(nonce))
+            }
+            Err(err @ (CoreError::ChainIdMismatch { .. } | CoreError::Build(_))) => {
+                // Deterministic permanent poison events must not wedge in_flight forever.
+                self.in_flight = None;
+                Err(err)
+            }
+            Err(err) => Err(err),
+        }
     }
 
     /// Run `tick` until the event source has nothing more to emit.
@@ -166,7 +194,7 @@ impl<S: Signer, ES: EventSource, NS: NeoSubmitter, J: Journal> WatcherCore<S, ES
         }
         if self
             .journal
-            .is_submitted(event.external_chain_id, event.nonce)?
+            .is_submitted(event.external_chain_id, event.neo_chain_id, event.nonce)?
         {
             return Err(CoreError::AlreadySubmitted(event.nonce));
         }
@@ -250,7 +278,7 @@ impl<S: Signer, ES: EventSource, NS: NeoSubmitter, J: Journal> WatcherCore<S, ES
         // daemon loop as a no-op advance) while the unprocessed ones get
         // their turn.
         self.journal
-            .mark_submitted(event.external_chain_id, event.nonce)?;
+            .mark_submitted(event.external_chain_id, event.neo_chain_id, event.nonce)?;
         self.journal.set_cursor(event.block_number)?;
         Ok(tx_hash)
     }
@@ -353,7 +381,7 @@ mod tests {
         // restart re-fetches the block and the (chain, nonce) dedup
         // suppresses already-processed same-block events).
         assert_eq!(core.journal.cursor().unwrap(), 1234);
-        assert!(core.journal.is_submitted(0xE000_0001, 7).unwrap());
+        assert!(core.journal.is_submitted(0xE000_0001, 1099, 7).unwrap());
     }
 
     #[test]
@@ -394,7 +422,7 @@ mod tests {
         ));
         assert!(core.submitter.submissions().is_empty());
         assert_eq!(core.journal.cursor().unwrap(), 0);
-        assert!(!core.journal.is_submitted(0xE000_0001, 9).unwrap());
+        assert!(!core.journal.is_submitted(0xE000_0001, 1099, 9).unwrap());
     }
 
     #[test]
@@ -451,7 +479,7 @@ mod tests {
         // submitted on RPC failure — otherwise a transient error becomes
         // a permanent skip + lost message.
         assert_eq!(core.journal.cursor().unwrap(), 0);
-        assert!(!core.journal.is_submitted(0xE000_0001, 7).unwrap());
+        assert!(!core.journal.is_submitted(0xE000_0001, 1099, 7).unwrap());
         // Retry: clear the error, same event succeeds.
         let tx_hash = core.process_event(evt).unwrap();
         assert_eq!(tx_hash[0], 1);
@@ -484,7 +512,7 @@ mod tests {
         // All three nonces marked.
         for nonce in [1u64, 2, 3] {
             assert!(
-                core.journal.is_submitted(0xE000_0001, nonce).unwrap(),
+                core.journal.is_submitted(0xE000_0001, 1099, nonce).unwrap(),
                 "nonce {nonce} should be marked submitted"
             );
         }
@@ -510,8 +538,8 @@ mod tests {
         assert_eq!(core.submitter.submissions().len(), 2);
         // Cursor is the block, not block + 1 — this is the crux of the fix.
         assert_eq!(core.journal.cursor().unwrap(), 100);
-        assert!(core.journal.is_submitted(0xE000_0001, 1).unwrap());
-        assert!(core.journal.is_submitted(0xE000_0001, 2).unwrap());
+        assert!(core.journal.is_submitted(0xE000_0001, 1099, 1).unwrap());
+        assert!(core.journal.is_submitted(0xE000_0001, 1099, 2).unwrap());
     }
 
     #[test]
@@ -527,7 +555,7 @@ mod tests {
             InMemoryJournal::new(),
         );
         core.process_event(sample_event(1, 100)).unwrap();
-        assert!(core.journal.is_submitted(0xE000_0001, 1).unwrap());
+        assert!(core.journal.is_submitted(0xE000_0001, 1099, 1).unwrap());
 
         // Re-delivery of the already-submitted nonce 1 is rejected, not silently swallowed.
         let err = core.process_event(sample_event(1, 100)).unwrap_err();
@@ -535,7 +563,7 @@ mod tests {
 
         // The other same-block event (nonce 2) still processes successfully.
         core.process_event(sample_event(2, 100)).unwrap();
-        assert!(core.journal.is_submitted(0xE000_0001, 2).unwrap());
+        assert!(core.journal.is_submitted(0xE000_0001, 1099, 2).unwrap());
     }
 
     #[test]
@@ -576,7 +604,7 @@ mod tests {
         // (replay from cursor on restart). Pin that the journal cursor
         // is unchanged so a restart with the real persistent source
         // would correctly re-emit nonce 2.
-        assert!(!core.journal.is_submitted(0xE000_0001, 2).unwrap());
+        assert!(!core.journal.is_submitted(0xE000_0001, 1099, 2).unwrap());
     }
 
     #[test]
@@ -588,18 +616,22 @@ mod tests {
         let signer = make_signer();
         let mut submitter = MockSubmitter::default();
         submitter.mark_consumed_on_chain(0xE000_0001, 7);
+        submitter.next_error = Some(SubmitterError::AlreadyConsumed);
         let event = sample_event(7, 100);
         let mut event_source = MockEventSource::new();
         event_source.push(event.clone());
         let journal = InMemoryJournal::default();
         let mut core = WatcherCore::new(0xE000_0001, signer, event_source, submitter, journal);
 
-        // process_event captures the nonce
-        let _ = core.tick();
+        // process_event fails with AlreadyConsumed, keeping event in_flight
+        assert!(matches!(
+            core.tick(),
+            Err(CoreError::Submit(SubmitterError::AlreadyConsumed))
+        ));
 
         // Recovery: mark nonce submitted, advance cursor to the event's block
         core.recover_already_consumed().unwrap();
-        assert!(core.journal.is_submitted(0xE000_0001, 7).unwrap());
+        assert!(core.journal.is_submitted(0xE000_0001, 1099, 7).unwrap());
         assert_eq!(core.journal.cursor().unwrap(), 100);
     }
 
@@ -621,7 +653,7 @@ mod tests {
         let signer = make_signer();
         let submitter = MockSubmitter::default();
         let mut journal = InMemoryJournal::default();
-        journal.mark_submitted(0xE000_0001, 1).unwrap();
+        journal.mark_submitted(0xE000_0001, 1099, 1).unwrap();
         let mut event_source = MockEventSource::new();
         event_source.push(sample_event(1, 100));
         let mut core = WatcherCore::new(0xE000_0001, signer, event_source, submitter, journal);
@@ -635,15 +667,19 @@ mod tests {
         let signer = make_signer();
         let mut submitter = MockSubmitter::default();
         submitter.mark_consumed_on_chain(0xE000_0001, 42);
+        submitter.next_error = Some(SubmitterError::AlreadyConsumed);
         let journal = InMemoryJournal::default();
         let mut event_source = MockEventSource::new();
         event_source.push(sample_event(42, 200));
         let mut core = WatcherCore::new(0xE000_0001, signer, event_source, submitter, journal);
 
-        let _ = core.tick(); // captures nonce 42
+        assert!(matches!(
+            core.tick(),
+            Err(CoreError::Submit(SubmitterError::AlreadyConsumed))
+        ));
 
         core.recover_already_consumed().unwrap();
-        assert!(core.journal.is_submitted(0xE000_0001, 42).unwrap());
+        assert!(core.journal.is_submitted(0xE000_0001, 1099, 42).unwrap());
         assert_eq!(core.journal.cursor().unwrap(), 200); // event's block
     }
 
@@ -671,7 +707,82 @@ mod tests {
                 nonce: 42
             }
         ));
-        assert!(!core.journal.is_submitted(0xE000_0001, 42).unwrap());
+        assert!(!core.journal.is_submitted(0xE000_0001, 1099, 42).unwrap());
         assert_eq!(core.journal.cursor().unwrap(), 0);
+    }
+
+    #[test]
+    fn tick_retries_in_flight_event_without_dropping_multi_event_queue() {
+        let signer = make_signer();
+        let mut submitter = MockSubmitter::default();
+        submitter.next_error = Some(SubmitterError::Rpc("transient 502".into()));
+
+        let mut event_source = MockEventSource::new();
+        event_source.push(sample_event(10, 500));
+        event_source.push(sample_event(11, 500));
+
+        let journal = InMemoryJournal::default();
+        let mut core = WatcherCore::new(0xE000_0001, signer, event_source, submitter, journal);
+
+        // First tick pops event 10 from the source and hits a transient submit error.
+        let err = core.tick().unwrap_err();
+        assert!(matches!(err, CoreError::Submit(SubmitterError::Rpc(_))));
+        assert!(!core.journal.is_submitted(0xE000_0001, 1099, 10).unwrap());
+
+        // Second tick retries event 10 (not skipped to event 11).
+        assert!(core.tick().unwrap());
+        assert!(core.journal.is_submitted(0xE000_0001, 1099, 10).unwrap());
+        assert!(!core.journal.is_submitted(0xE000_0001, 1099, 11).unwrap());
+
+        // Third tick drains event 11, fourth tick sees queue empty.
+        assert!(core.tick().unwrap());
+        assert!(core.journal.is_submitted(0xE000_0001, 1099, 11).unwrap());
+        assert!(!core.tick().unwrap());
+    }
+
+    #[test]
+    fn multi_l2_same_nonce_is_isolated_and_poison_event_does_not_deadlock_queue() {
+        let mut core = WatcherCore::new(
+            0xE000_0001,
+            make_signer(),
+            MockEventSource::new(),
+            MockSubmitter::new(),
+            InMemoryJournal::new(),
+        );
+        let e1 = sample_event(1, 10);
+        let mut e2 = sample_event(1, 11);
+        e2.neo_chain_id = 2002;
+        let mut poison = sample_event(2, 12);
+        poison.payload = vec![0xCA, 0xFE];
+        let after_poison = sample_event(3, 13);
+
+        core.event_source.push(e1);
+        core.event_source.push(e2);
+        core.event_source.push(poison);
+        core.event_source.push(after_poison);
+
+        assert!(core.tick().unwrap());
+        assert!(core.tick().unwrap());
+        assert!(matches!(core.tick().unwrap_err(), CoreError::Build(_)));
+        assert!(core.tick().unwrap());
+        assert!(core.journal.is_submitted(0xE000_0001, 1099, 1).unwrap());
+        assert!(core.journal.is_submitted(0xE000_0001, 2002, 1).unwrap());
+        assert!(core.journal.is_submitted(0xE000_0001, 1099, 3).unwrap());
+    }
+
+    #[test]
+    fn recover_already_consumed_requires_in_flight_event() {
+        let mut core = WatcherCore::new(
+            0xE000_0001,
+            make_signer(),
+            MockEventSource::new(),
+            MockSubmitter::new(),
+            InMemoryJournal::new(),
+        );
+        core.submitter.mark_consumed_on_chain(0xE000_0001, 0);
+        assert!(matches!(
+            core.recover_already_consumed(),
+            Err(CoreError::AlreadyConsumedNotConfirmed { .. })
+        ));
     }
 }

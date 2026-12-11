@@ -860,6 +860,7 @@ dependencies = [
  "rand_core 0.10.1",
  "rustc_version",
  "subtle",
+ "zeroize",
 ]
 
 [[package]]
@@ -1153,6 +1154,7 @@ dependencies = [
  "sha2 0.11.0",
  "signature 3.0.0",
  "subtle",
+ "zeroize",
 ]
 
 [[package]]
@@ -2317,6 +2319,7 @@ checksum = "1d87ecb2933e8aeadb3e3a02b828fed80a7528047e68b4f424523a0981a3a084"
 name = "neo-bridge-watcher-eth"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
  "hex",
  "k256",
  "libc",
@@ -2364,7 +2367,7 @@ dependencies = [
 
 [[package]]
 name = "neo-n4-sdk"
-version = "0.1.0"
+version = "1.1.0"
 dependencies = [
  "hex",
  "mockito",

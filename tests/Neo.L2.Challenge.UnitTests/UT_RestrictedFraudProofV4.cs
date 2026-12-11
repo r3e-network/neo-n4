@@ -69,6 +69,82 @@ public class UT_RestrictedFraudProofV4
     }
 
     [TestMethod]
+    public void Verify_HonestTrailingOddLeafTransitionInThreeLeafTree_ReturnsNoFraud()
+    {
+        var transaction = new byte[29];
+        transaction[0] = 0x01;
+        Sender.GetSpan().CopyTo(transaction.AsSpan(1, 20));
+        BinaryPrimitives.WriteUInt64LittleEndian(transaction.AsSpan(21, 8), 5);
+
+        var stateKey = new byte[28];
+        "counter:"u8.CopyTo(stateKey);
+        Sender.GetSpan().CopyTo(stateKey.AsSpan(8, 20));
+        var preValue = new byte[8];
+        var expectedPostValue = new byte[8];
+        BinaryPrimitives.WriteUInt64LittleEndian(preValue, 10);
+        BinaryPrimitives.WriteUInt64LittleEndian(expectedPostValue, 15);
+
+        var other1 = KeyedStateMerkleTree.HashLeaf(new byte[] { 0x01 }, new byte[] { 0x10 });
+        var other2 = KeyedStateMerkleTree.HashLeaf(new byte[] { 0x02 }, new byte[] { 0x20 });
+        var preLeaf = KeyedStateMerkleTree.HashLeaf(stateKey, preValue);
+        var postLeaf = KeyedStateMerkleTree.HashLeaf(stateKey, expectedPostValue);
+
+        var preTree = new Neo.L2.State.MerkleTree(new[] { other1, other2, preLeaf });
+        var postTree = new Neo.L2.State.MerkleTree(new[] { other1, other2, postLeaf });
+        var preProof = preTree.GetProof(2);
+        var postProof = postTree.GetProof(2);
+
+        var transactionHash = new UInt256(Crypto.Hash256(transaction));
+        var transactionProof = new MerkleProof
+        {
+            Leaf = transactionHash,
+            LeafIndex = 0,
+            PathBitmap = 0,
+            Siblings = Array.Empty<UInt256>(),
+        };
+        var stateProof = new StorageProof
+        {
+            Key = stateKey,
+            PreValue = preValue,
+            PostValue = expectedPostValue,
+            LeafIndex = 2,
+            PreSiblings = preProof.Siblings,
+            PostSiblings = postProof.Siblings,
+        };
+        var commitment = new L2BatchCommitment
+        {
+            ChainId = ChainId,
+            BatchNumber = BatchNumber,
+            FirstBlock = 100,
+            LastBlock = 100,
+            PreStateRoot = preTree.Root,
+            PostStateRoot = postTree.Root,
+            TxRoot = transactionHash,
+            ReceiptRoot = UInt256.Zero,
+            WithdrawalRoot = UInt256.Zero,
+            L2ToL1MessageRoot = UInt256.Zero,
+            L2ToL2MessageRoot = UInt256.Zero,
+            DACommitment = UInt256.Zero,
+            PublicInputHash = UInt256.Zero,
+            ProofType = ProofType.Optimistic,
+            Proof = ReadOnlyMemory<byte>.Empty,
+        };
+        var payload = RestrictedFraudProofV4.Create(
+            commitment,
+            SettlementManager,
+            FraudVerifier,
+            ReplayDomain,
+            transaction,
+            transactionProof,
+            stateProof);
+        var canonicalHeader = BatchSerializer.Encode(commitment)
+            .AsSpan(0, BatchSerializer.CommitmentFixedSize)
+            .ToArray();
+
+        Assert.AreEqual(RestrictedFraudProofV4Verdict.NoFraud, Verify(payload, canonicalHeader));
+    }
+
+    [TestMethod]
     public void Verify_CommittedHeaderOrRootSubstitution_ReturnsInvalid()
     {
         var fixture = BuildFixture(committedFraud: true);

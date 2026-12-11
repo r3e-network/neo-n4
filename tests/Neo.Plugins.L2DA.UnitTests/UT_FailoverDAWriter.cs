@@ -129,6 +129,61 @@ public class UT_FailoverDAWriter
         Assert.AreEqual(0, standby.Calls);
     }
 
+    [TestMethod]
+    public async Task Publish_HttpAndTimeoutErrors_FailOverToStandby()
+    {
+        var standby = new Endpoint();
+        var httpPrimary = new Endpoint { Error = new System.Net.Http.HttpRequestException("502 bad gateway") };
+        var receipt1 = await Wrap(httpPrimary, standby).PublishAsync(Request());
+        Assert.IsTrue(await standby.IsAvailableAsync(receipt1));
+
+        var standby2 = new Endpoint();
+        var timeoutPrimary = new Endpoint { Error = new TaskCanceledException("http timeout") };
+        var receipt2 = await Wrap(timeoutPrimary, standby2).PublishAsync(Request());
+        Assert.IsTrue(await standby2.IsAvailableAsync(receipt2));
+    }
+
+    [TestMethod]
+    public async Task ProductionFailoverDAWriter_DelegatesAndPublishes()
+    {
+        var primary = new ProductionEndpoint { Error = new System.Net.Http.HttpRequestException("reset") };
+        var standby = new ProductionEndpoint();
+        var writer = new ProductionFailoverDAWriter([primary, standby], new InMemoryMetrics());
+        Assert.AreEqual(DAMode.NeoFS, writer.Mode);
+        Assert.AreEqual(DAReceiptKind.NeoFSObject, writer.ReceiptKind);
+
+        var receipt = await writer.PublishAsync(Request());
+        Assert.IsTrue(await writer.IsAvailableAsync(receipt));
+        Assert.AreEqual(1, primary.Calls);
+        Assert.AreEqual(1, standby.Calls);
+    }
+
+    private sealed class ProductionEndpoint : IProductionDAWriter
+    {
+        private readonly HashSet<UInt256> _stored = new();
+        public Exception? Error { get; init; }
+        public int Calls { get; private set; }
+        public DAMode Mode => DAMode.NeoFS;
+        public DAReceiptKind ReceiptKind => DAReceiptKind.NeoFSObject;
+        public ValueTask<DAReceipt> PublishAsync(DAPublishRequest request, CancellationToken cancellationToken = default)
+        {
+            Calls++;
+            if (Error is not null) throw Error;
+            var commitment = new UInt256(Neo.Cryptography.Crypto.Hash256(request.Payload.Span));
+            _stored.Add(commitment);
+            return ValueTask.FromResult(new DAReceipt
+            {
+                Layer = DAMode.NeoFS,
+                Kind = DAReceiptKind.NeoFSObject,
+                Pointer = new byte[] { 0x01, 0x02 },
+                Commitment = commitment,
+                Evidence = new byte[] { 0x03, 0x04 },
+            });
+        }
+        public ValueTask<bool> IsAvailableAsync(DAReceipt receipt, CancellationToken cancellationToken = default)
+            => ValueTask.FromResult(_stored.Contains(receipt.Commitment));
+    }
+
     private sealed class Endpoint : IDAWriter
     {
         private readonly InMemoryDAWriter _inner = new();

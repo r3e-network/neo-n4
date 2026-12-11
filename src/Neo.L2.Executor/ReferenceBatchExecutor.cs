@@ -100,6 +100,9 @@ public sealed class ReferenceBatchExecutor : IL2BatchExecutor
         var txHashes = new List<UInt256>(request.Transactions.Count);
         var withdrawalTree = new WithdrawalTree();
         var outbox = new L2Outbox();
+        var withdrawalNonces = new HashSet<(UInt160 Sender, ulong Nonce)>();
+        var messageNonces = new HashSet<(UInt160 Sender, ulong Nonce)>();
+        var messageHashes = new HashSet<UInt256>();
         long totalGas = 0;
 
         // Per-block attribution: fail closed on a timeline that does not describe the sealed
@@ -124,9 +127,18 @@ public sealed class ReferenceBatchExecutor : IL2BatchExecutor
             // iter-171/172 callee-contract pattern.
             ArgumentNullException.ThrowIfNull(result.Receipt);
             ArgumentNullException.ThrowIfNull(result.TxHash);
+            if (result.Receipt.GasConsumed < 0)
+                throw new InvalidDataException("Receipt gas consumed cannot be negative");
             receipts.Add(result.Receipt);
             txHashes.Add(result.TxHash);
-            totalGas += result.Receipt.GasConsumed;
+            try
+            {
+                totalGas = checked(totalGas + result.Receipt.GasConsumed);
+            }
+            catch (OverflowException exception)
+            {
+                throw new InvalidDataException("Batch gas total overflows Int64", exception);
+            }
 
             // Advance the per-block cursor unconditionally — a failed transaction still executed
             // under its block's header, and the effect paths below `continue` past this point.
@@ -149,8 +161,21 @@ public sealed class ReferenceBatchExecutor : IL2BatchExecutor
             if (_effectsProfile == TransactionEffectsProfile.CanonicalNativeV1)
             {
                 var canonical = CanonicalNativeEffectsAdapter.Derive(request.ChainId, result.Effects);
-                foreach (var withdrawal in canonical.Withdrawals) withdrawalTree.Add(withdrawal);
-                foreach (var message in canonical.Messages) outbox.Add(message);
+                foreach (var withdrawal in canonical.Withdrawals)
+                {
+                    if (!withdrawalNonces.Add((withdrawal.L2Sender, withdrawal.Nonce)))
+                        throw new InvalidDataException(
+                            $"Duplicate withdrawal nonce {withdrawal.Nonce} for sender {withdrawal.L2Sender} in batch");
+                    withdrawalTree.Add(withdrawal);
+                }
+                foreach (var message in canonical.Messages)
+                {
+                    if (!messageNonces.Add((message.Sender, message.Nonce))
+                        || !messageHashes.Add(message.MessageHash))
+                        throw new InvalidDataException(
+                            $"Duplicate outbound message nonce {message.Nonce} for sender {message.Sender} in batch");
+                    outbox.Add(message);
+                }
                 continue;
             }
 

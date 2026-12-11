@@ -44,8 +44,8 @@ internal static class DepositCommand
         Console.WriteLine();
         Console.WriteLine("Next steps:");
         Console.WriteLine("  1. Decode this script in your wallet (Neo-Express / Neon Wallet / etc.).");
-        Console.WriteLine("  2. The wallet will request approval for the embedded transfer call —");
-        Console.WriteLine($"     you must have approved the bridge ({bridge}) to spend {amount} of {asset}.");
+        Console.WriteLine("  2. Authorize the signer with WitnessScope.Global (or CustomContracts covering");
+        Console.WriteLine($"     both {bridge} and {asset}) so the nested NEP-17 transfer succeeds.");
         Console.WriteLine("  3. Sign + broadcast on L1.");
         Console.WriteLine("  4. The deposit nonce returned by the contract is what the L2 will use to");
         Console.WriteLine("     match this deposit when scanning the queue (see `neo-bridge query-deposit`).");

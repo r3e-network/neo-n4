@@ -60,7 +60,14 @@ public sealed class InMemoryForcedInclusionSource : IForcedInclusionSource, IDis
     /// <summary>Number of entries that have not yet been drained or consumed.</summary>
     public int PendingCount
     {
-        get { lock (_gate) return _pending.Count; }
+        get
+        {
+            lock (_gate)
+            {
+                ObjectDisposedException.ThrowIf(_disposed, this);
+                return _pending.Count;
+            }
+        }
     }
 
     /// <summary>Add an entry to the queue (simulates an L1-side enqueue).</summary>
@@ -69,6 +76,7 @@ public sealed class InMemoryForcedInclusionSource : IForcedInclusionSource, IDis
         ArgumentNullException.ThrowIfNull(entry);
         lock (_gate)
         {
+            ObjectDisposedException.ThrowIf(_disposed, this);
             if (_consumed.Contains(NonceKey(entry.Nonce)))
                 throw new InvalidOperationException($"nonce {entry.Nonce} already consumed");
             if (!_pending.TryAdd(entry.Nonce, entry))
@@ -84,9 +92,11 @@ public sealed class InMemoryForcedInclusionSource : IForcedInclusionSource, IDis
     public ValueTask<IReadOnlyList<ForcedInclusionEntry>> DrainAsync(int max, CancellationToken cancellationToken = default)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        if (max <= 0) return new ValueTask<IReadOnlyList<ForcedInclusionEntry>>(Array.Empty<ForcedInclusionEntry>());
+        ArgumentOutOfRangeException.ThrowIfNegative(max);
         lock (_gate)
         {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            if (max == 0) return new ValueTask<IReadOnlyList<ForcedInclusionEntry>>(Array.Empty<ForcedInclusionEntry>());
             var n = Math.Min(max, _pending.Count);
             if (n == 0) return new ValueTask<IReadOnlyList<ForcedInclusionEntry>>(Array.Empty<ForcedInclusionEntry>());
             var result = new ForcedInclusionEntry[n];
@@ -106,11 +116,13 @@ public sealed class InMemoryForcedInclusionSource : IForcedInclusionSource, IDis
         cancellationToken.ThrowIfCancellationRequested();
         lock (_gate)
         {
-            if (!_pending.Remove(nonce))
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            if (!_pending.ContainsKey(nonce))
                 throw new InvalidOperationException($"nonce {nonce} not pending");
-            // Persist the consumed-nonce marker. Value byte is irrelevant — presence is
-            // the signal. Replay protection across restarts depends on this Put landing.
+            // Persist the consumed-nonce marker BEFORE mutating in-memory state so a
+            // storage failure cannot leave memory and disk out of sync.
             _consumed.Put(NonceKey(nonce), new byte[] { 0x01 });
+            _pending.Remove(nonce);
         }
         return ValueTask.CompletedTask;
     }
@@ -121,6 +133,7 @@ public sealed class InMemoryForcedInclusionSource : IForcedInclusionSource, IDis
         cancellationToken.ThrowIfCancellationRequested();
         lock (_gate)
         {
+            ObjectDisposedException.ThrowIf(_disposed, this);
             foreach (var entry in _pending.Values)
             {
                 if (nowUnixSeconds >= entry.DeadlineUnixSeconds) return new ValueTask<bool>(true);
@@ -132,8 +145,11 @@ public sealed class InMemoryForcedInclusionSource : IForcedInclusionSource, IDis
     /// <inheritdoc />
     public void Dispose()
     {
-        if (_disposed) return;
-        _disposed = true;
-        if (_ownsConsumed) _consumed.Dispose();
+        lock (_gate)
+        {
+            if (_disposed) return;
+            _disposed = true;
+            if (_ownsConsumed) _consumed.Dispose();
+        }
     }
 }

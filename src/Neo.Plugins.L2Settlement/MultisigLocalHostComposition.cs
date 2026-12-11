@@ -144,7 +144,8 @@ public sealed class MultisigLocalHostComposition : LocalHostCompositionBase
                 prover.Prover
                     ?? throw new InvalidOperationException("Multisig prover Wire did not install IL2Prover"),
                 signer,
-                rpcHttpClient: rpcHttpClient);
+                rpcHttpClient: rpcHttpClient,
+                finalizedBatchSink: rpcStore);
 
             bridge = L2BridgePlugin.CreateFromChainDirectory(root);
             bridge.WithMetrics(metrics.Metrics);

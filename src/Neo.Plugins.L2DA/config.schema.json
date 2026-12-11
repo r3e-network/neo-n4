@@ -7,7 +7,6 @@
   "properties": {
     "PluginConfiguration": {
       "type": "object",
-      "required": ["Profile", "DAMode"],
       "properties": {
         "Profile": {
           "type": "string",
@@ -17,10 +16,13 @@
         },
         "DAMode": {
           "type": "integer",
-          "minimum": 0,
-          "maximum": 3,
-          "default": 1,
-          "description": "Data availability tier: 0=NoDA, 1=NeoFS, 2=L1Override, 3=DAC (defined in DAMode enum)"
+          "enum": [0, 1, 2, 3, 255],
+          "default": 255,
+          "description": "Data availability tier: 0=L1, 1=NeoFS, 2=External, 3=DAC, 255=Local (DAMode enum)"
+        },
+        "DataDirectory": {
+          "type": ["string", "null"],
+          "description": "Optional directory path for PersistentDAWriter when using Local DA"
         }
       },
       "additionalProperties": false

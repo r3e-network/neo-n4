@@ -144,4 +144,97 @@ public class UT_L2RpcClient_ErrorPaths
             () => client.GetLatestStateRootAsync());
         StringAssert.Contains(ex.Message, "does not match request id");
     }
+
+    [TestMethod]
+    public async Task GetSecurityLabel_AcceptsLocalDaAndRejectsInvalidGatewayEnabledType()
+    {
+        var stub = new StubHttpHandler();
+        using var http = new HttpClient(stub);
+        using var client = new L2RpcClient(Endpoint, TestChainId, http);
+        stub.EnqueueResult(() =>
+        {
+            var obj = new JObject();
+            obj["chainId"] = TestChainId;
+            obj["securityLevel"] = (byte)SecurityLevel.Sidechain;
+            obj["daMode"] = (byte)DAMode.Local;
+            obj["gatewayEnabled"] = false;
+            obj["sequencer"] = (byte)SequencerModel.Centralized;
+            obj["exit"] = (byte)ExitModel.Permissionless;
+            obj["executionProfile"] = "neovm2-riscv";
+            return obj;
+        });
+
+        var label = await client.GetSecurityLabelAsync();
+        Assert.AreEqual(DAMode.Local, label.DAMode);
+        Assert.AreEqual("neovm2-riscv", label.ExecutionProfile);
+
+        stub.EnqueueResult(() =>
+        {
+            var obj = new JObject();
+            obj["chainId"] = TestChainId;
+            obj["securityLevel"] = (byte)SecurityLevel.Sidechain;
+            obj["daMode"] = (byte)DAMode.Local;
+            obj["gatewayEnabled"] = "not-a-bool";
+            obj["sequencer"] = (byte)SequencerModel.Centralized;
+            obj["exit"] = (byte)ExitModel.Permissionless;
+            return obj;
+        });
+
+        var ex = await Assert.ThrowsExactlyAsync<L2RpcProtocolException>(
+            () => client.GetSecurityLabelAsync());
+        StringAssert.Contains(ex.Message, "gatewayEnabled");
+    }
+
+    [TestMethod]
+    public void Ctor_UserInfoInUrl_RejectedAtConstruction()
+    {
+        Assert.ThrowsExactly<ArgumentException>(() => new L2RpcClient("https://user:secret@node.example:30332", TestChainId));
+    }
+
+    [TestMethod]
+    public async Task ServerError_NonObjectOrWithData_DoesNotFailOpenAndSurfacesData()
+    {
+        var stub = new StubHttpHandler
+        {
+            RawResponder = () => new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent(
+                    """{"jsonrpc":"2.0","id":1,"error":"upstream failed","result":null}""",
+                    System.Text.Encoding.UTF8,
+                    "application/json"),
+            },
+        };
+        using var http = new HttpClient(stub);
+        using var client = new L2RpcClient(Endpoint, TestChainId, http);
+
+        var scalarEx = await Assert.ThrowsExactlyAsync<L2RpcServerException>(() => client.GetLatestStateRootAsync());
+        StringAssert.Contains(scalarEx.Message, "upstream failed");
+
+        var stub2 = new StubHttpHandler
+        {
+            RawResponder = () => new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent(
+                    """{"jsonrpc":"2.0","id":1,"error":{"code":-32602,"message":"bad params","data":"batchNumber invalid"}}""",
+                    System.Text.Encoding.UTF8,
+                    "application/json"),
+            },
+        };
+        using var http2 = new HttpClient(stub2);
+        using var client2 = new L2RpcClient(Endpoint, TestChainId, http2);
+        var dataEx = await Assert.ThrowsExactlyAsync<L2RpcServerException>(() => client2.GetLatestStateRootAsync());
+        Assert.AreEqual("batchNumber invalid", dataEx.ErrorData);
+        StringAssert.Contains(dataEx.Message, "batchNumber invalid");
+    }
+
+    [TestMethod]
+    public async Task AssetLookup_MalformedUInt160_ThrowsL2RpcProtocolException()
+    {
+        var stub = new StubHttpHandler();
+        using var http = new HttpClient(stub);
+        using var client = new L2RpcClient(Endpoint, TestChainId, http);
+        stub.EnqueueResult(() => new JString("not-a-uint160"));
+
+        await Assert.ThrowsExactlyAsync<L2RpcProtocolException>(() => client.GetCanonicalAssetAsync(UInt160.Zero));
+    }
 }

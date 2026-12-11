@@ -164,7 +164,7 @@ public class UT_CensorshipDetector
         var detector = new CensorshipDetector(src, committee, clock);
 
         var reports = await detector.DetectOverdueAsync();
-        Assert.AreEqual(new System.Numerics.BigInteger(1_000_000), reports[0].SlashAmount);
+        Assert.AreEqual(new System.Numerics.BigInteger(100_000_000), reports[0].SlashAmount);
     }
 
     [TestMethod]

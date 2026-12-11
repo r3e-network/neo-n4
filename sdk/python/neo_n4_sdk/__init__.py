@@ -11,7 +11,12 @@ from __future__ import annotations
 from dataclasses import dataclass
 from enum import IntEnum
 from importlib.metadata import PackageNotFoundError, version
+import itertools
 import json
+import math
+import re
+import threading
+import time
 from typing import Any, Callable, Mapping
 import urllib.error
 import urllib.parse
@@ -20,9 +25,12 @@ import urllib.request
 JsonObject = dict[str, Any]
 Transport = Callable[[JsonObject], Mapping[str, Any]]
 
+_U8_MAX = 0xFF
 _U32_MAX = (1 << 32) - 1
 _U64_MAX = (1 << 64) - 1
-_SOURCE_VERSION = "0.1.0"
+_HEX_RE = re.compile(r"^[0-9a-fA-F]*$")
+_MAX_RESPONSE_BYTES = 16 * 1024 * 1024
+_SOURCE_VERSION = "1.1.0"
 
 try:
     __version__ = version("neo-n4-sdk")
@@ -47,6 +55,7 @@ class DAMode(IntEnum):
     NEOFS = 1
     EXTERNAL = 2
     DAC = 3
+    LOCAL = 255
 
 
 class SequencerModel(IntEnum):
@@ -54,7 +63,7 @@ class SequencerModel(IntEnum):
 
     CENTRALIZED = 0
     DBFT_COMMITTEE = 1
-    POS_ROTATION = 2
+    DECENTRALIZED = 2
 
 
 class ExitModel(IntEnum):
@@ -134,6 +143,7 @@ class SecurityLabelResponse:
     gateway_enabled: bool
     sequencer: SequencerModel | int
     exit: ExitModel | int
+    execution_profile: str | None = None
 
 
 class L2RpcError(Exception):
@@ -152,12 +162,30 @@ class L2RpcProtocolError(L2RpcError):
     """JSON-RPC envelope, parse, or response-shape failure."""
 
 
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(
+        self,
+        req: urllib.request.Request,
+        fp: Any,
+        code: int,
+        msg: str,
+        headers: Any,
+        newurl: str,
+    ) -> None:
+        return None
+
+
+_NO_REDIRECT_OPENER = urllib.request.build_opener(_NoRedirectHandler())
+
+
 class L2RpcServerError(L2RpcError):
     """JSON-RPC server-side error carrying the integer error code."""
 
-    def __init__(self, method: str, code: int, message: str) -> None:
+    def __init__(self, method: str, code: int, message: str, data: Any = None) -> None:
         self.code = code
-        super().__init__(method, f"server error {code}: {message}")
+        self.data = data
+        detail = f"{message} - {data}" if data is not None else message
+        super().__init__(method, f"server error {code}: {detail}")
 
 
 class L2RpcMismatchedChainIdError(L2RpcError):
@@ -179,17 +207,29 @@ class L2RpcClient:
         *,
         transport: Transport | None = None,
         timeout: float = 30.0,
+        headers: Mapping[str, str] | None = None,
     ) -> None:
         parsed = urllib.parse.urlparse(endpoint)
-        if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+        if parsed.scheme not in {"http", "https"} or not parsed.netloc or not parsed.hostname:
             raise L2RpcProtocolError("<ctor>", "endpoint URL must be absolute http(s)")
+        if parsed.username is not None or parsed.password is not None:
+            raise L2RpcProtocolError("<ctor>", "endpoint URL must not contain userinfo credentials")
+        if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not math.isfinite(timeout) or timeout <= 0:
+            raise L2RpcProtocolError("<ctor>", "timeout must be a positive finite number")
         self.chain_id = _require_uint(chain_id, "chain_id", _U32_MAX)
         if self.chain_id == 0:
             raise L2RpcProtocolError("<ctor>", "chainId 0 is reserved for L1")
         self.endpoint = endpoint
         self._transport = transport
         self._timeout = timeout
-        self._next_id = 0
+        self._headers: dict[str, str] = {}
+        if headers is not None:
+            for k, v in headers.items():
+                if not isinstance(k, str) or not k.strip() or not isinstance(v, str):
+                    raise L2RpcProtocolError("<ctor>", "headers must map non-empty string keys to string values")
+                self._headers[k] = v
+        self._id_lock = threading.Lock()
+        self._id_counter = itertools.count(1)
 
     def get_batch(self, batch_number: int) -> L2BatchView | None:
         result = self._call("getl2batch", [self.chain_id, _u64_wire(batch_number, "batch_number")])
@@ -210,9 +250,9 @@ class L2RpcClient:
         obj = _require_mapping(result, "getl2batchstatus")
         self._assert_chain_id(obj, "getl2batchstatus")
         response = BatchStatusResponse(
-            chain_id=_int_field(obj, "chainId"),
+            chain_id=_int_field(obj, "chainId", "getl2batchstatus"),
             batch_number=_u64_field(obj, "batchNumber", "getl2batchstatus"),
-            status=_enum_field(BatchStatus, obj, "status"),
+            status=_enum_field(BatchStatus, obj, "status", "getl2batchstatus"),
             status_name=str(obj.get("statusName", "")),
         )
         if response.batch_number != batch_number:
@@ -222,14 +262,65 @@ class L2RpcClient:
             )
         return response
 
+    def get_latest_batch_number(self) -> int | None:
+        result = self._call("getlatestbatchnumber", [self.chain_id])
+        obj = _require_mapping(result, "getlatestbatchnumber")
+        self._assert_chain_id(obj, "getlatestbatchnumber")
+        raw = obj.get("latestBatchNumber")
+        if raw is None:
+            return None
+        return _parse_u64(raw, "getlatestbatchnumber", "latestBatchNumber")
+
+    def wait_for_batch_finality(
+        self,
+        batch_number: int,
+        *,
+        timeout_seconds: float = 120.0,
+        poll_interval_seconds: float = 0.5,
+    ) -> BatchStatusResponse:
+        if (
+            isinstance(timeout_seconds, bool)
+            or not isinstance(timeout_seconds, (int, float))
+            or not math.isfinite(timeout_seconds)
+            or timeout_seconds <= 0
+        ):
+            raise ValueError("timeout_seconds must be a positive finite number")
+        if (
+            isinstance(poll_interval_seconds, bool)
+            or not isinstance(poll_interval_seconds, (int, float))
+            or not math.isfinite(poll_interval_seconds)
+            or poll_interval_seconds <= 0
+        ):
+            raise ValueError("poll_interval_seconds must be a positive finite number")
+
+        deadline = time.monotonic() + float(timeout_seconds)
+        while True:
+            status = self.get_batch_status(batch_number)
+            if status.status == BatchStatus.FINALIZED:
+                return status
+            if status.status == BatchStatus.REVERTED:
+                raise L2RpcProtocolError(
+                    "getl2batchstatus",
+                    f"batch {batch_number} reached status Reverted before finality",
+                )
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError(
+                    f"batch {batch_number} did not reach Finalized within {timeout_seconds}s "
+                    f"(last status {status.status_name})"
+                )
+            time.sleep(min(float(poll_interval_seconds), remaining))
+
     def get_latest_state_root(self) -> str:
         result = self._call("getl2stateroot", [self.chain_id])
         if not isinstance(result, str):
             raise L2RpcProtocolError("getl2stateroot", "expected string")
         return result
 
-    def get_state_root_at(self, batch_number: int) -> str:
+    def get_state_root_at(self, batch_number: int) -> str | None:
         result = self._call("getl2stateroot", [self.chain_id, _u64_wire(batch_number, "batch_number")])
+        if result is None:
+            return None
         if not isinstance(result, str):
             raise L2RpcProtocolError("getl2stateroot", "expected string")
         return result
@@ -246,7 +337,7 @@ class L2RpcClient:
         if result is None:
             return None
         obj = _require_mapping(result, "getl1depositstatus")
-        got = _int_field(obj, "sourceChainId")
+        got = _int_field(obj, "sourceChainId", "getl1depositstatus")
         if got != source:
             raise L2RpcMismatchedChainIdError("getl1depositstatus", source, got)
         included = obj.get("includedInBatch")
@@ -267,6 +358,55 @@ class L2RpcClient:
             )
         return response
 
+    def get_latest_batch_number(self) -> int | None:
+        result = self._call("getlatestbatchnumber", [self.chain_id])
+        obj = _require_mapping(result, "getlatestbatchnumber")
+        self._assert_chain_id(obj, "getlatestbatchnumber")
+        raw = obj.get("latestBatchNumber")
+        if raw is None:
+            return None
+        return _parse_u64(raw, "getlatestbatchnumber", "latestBatchNumber")
+
+    def wait_for_batch_finality(
+        self,
+        batch_number: int,
+        *,
+        timeout_seconds: float = 120.0,
+        poll_interval_seconds: float = 0.5,
+    ) -> BatchStatusResponse:
+        if (
+            isinstance(timeout_seconds, bool)
+            or not isinstance(timeout_seconds, (int, float))
+            or not math.isfinite(timeout_seconds)
+            or timeout_seconds <= 0
+        ):
+            raise ValueError("timeout_seconds must be a positive finite number")
+        if (
+            isinstance(poll_interval_seconds, bool)
+            or not isinstance(poll_interval_seconds, (int, float))
+            or not math.isfinite(poll_interval_seconds)
+            or poll_interval_seconds <= 0
+        ):
+            raise ValueError("poll_interval_seconds must be a positive finite number")
+
+        deadline = time.monotonic() + float(timeout_seconds)
+        while True:
+            status = self.get_batch_status(batch_number)
+            if status.status == BatchStatus.FINALIZED:
+                return status
+            if status.status == BatchStatus.REVERTED:
+                raise L2RpcProtocolError(
+                    "getl2batchstatus",
+                    f"batch {batch_number} reached status Reverted before finality",
+                )
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError(
+                    f"batch {batch_number} did not reach Finalized within {timeout_seconds}s "
+                    f"(last status {status.status_name})"
+                )
+            time.sleep(min(float(poll_interval_seconds), remaining))
+
     def get_canonical_asset(self, l2_asset: str) -> str | None:
         return self._get_optional_string("getcanonicalasset", [l2_asset])
 
@@ -278,21 +418,28 @@ class L2RpcClient:
         obj = _require_mapping(result, "getsecuritylevel")
         self._assert_chain_id(obj, "getsecuritylevel")
         return SecurityLevelResponse(
-            chain_id=_int_field(obj, "chainId"),
-            level=_enum_field(SecurityLevel, obj, "level"),
+            chain_id=_int_field(obj, "chainId", "getsecuritylevel"),
+            level=_enum_field(SecurityLevel, obj, "level", "getsecuritylevel"),
         )
 
     def get_security_label(self) -> SecurityLabelResponse:
         result = self._call("getsecuritylabel", [self.chain_id])
         obj = _require_mapping(result, "getsecuritylabel")
         self._assert_chain_id(obj, "getsecuritylabel")
+        raw_profile = obj.get("executionProfile")
+        execution_profile = (
+            None
+            if raw_profile is None
+            else _string_field(obj, "executionProfile", "getsecuritylabel")
+        )
         return SecurityLabelResponse(
-            chain_id=_int_field(obj, "chainId"),
-            security_level=_enum_field(SecurityLevel, obj, "securityLevel"),
-            da_mode=_enum_field(DAMode, obj, "daMode"),
+            chain_id=_int_field(obj, "chainId", "getsecuritylabel"),
+            security_level=_enum_field(SecurityLevel, obj, "securityLevel", "getsecuritylabel"),
+            da_mode=_enum_field(DAMode, obj, "daMode", "getsecuritylabel"),
             gateway_enabled=_bool_field(obj, "gatewayEnabled", "getsecuritylabel"),
-            sequencer=_enum_field(SequencerModel, obj, "sequencer"),
-            exit=_enum_field(ExitModel, obj, "exit"),
+            sequencer=_enum_field(SequencerModel, obj, "sequencer", "getsecuritylabel"),
+            exit=_enum_field(ExitModel, obj, "exit", "getsecuritylabel"),
+            execution_profile=execution_profile,
         )
 
     def _get_optional_hex(self, method: str, params: list[Any]) -> bytes | None:
@@ -302,12 +449,9 @@ class L2RpcClient:
         if not isinstance(result, str):
             raise L2RpcProtocolError(method, "expected hex string")
         clean = result[2:] if result.startswith(("0x", "0X")) else result
-        if len(clean) % 2:
-            raise L2RpcProtocolError(method, f"invalid hex string length: {len(clean)}")
-        try:
-            return bytes.fromhex(clean)
-        except ValueError as exc:
-            raise L2RpcProtocolError(method, f"invalid hex: {exc}") from exc
+        if len(clean) % 2 or not _HEX_RE.fullmatch(clean):
+            raise L2RpcProtocolError(method, "invalid hex string")
+        return bytes.fromhex(clean)
 
     def _get_optional_string(self, method: str, params: list[Any]) -> str | None:
         result = self._call(method, params)
@@ -320,17 +464,18 @@ class L2RpcClient:
     def _assert_chain_id(self, obj: Mapping[str, Any], method: str) -> None:
         if "chainId" not in obj:
             raise L2RpcProtocolError(method, "response chainId is missing")
-        got = _int_field(obj, "chainId")
+        got = _int_field(obj, "chainId", method)
         if got != self.chain_id:
             raise L2RpcMismatchedChainIdError(method, self.chain_id, got)
 
     def _call(self, method: str, params: list[Any]) -> Any:
-        self._next_id += 1
+        with self._id_lock:
+            request_id = next(self._id_counter)
         request: JsonObject = {
             "jsonrpc": "2.0",
             "method": method,
             "params": params,
-            "id": self._next_id,
+            "id": request_id,
         }
 
         try:
@@ -351,10 +496,19 @@ class L2RpcClient:
 
         error = envelope.get("error")
         if error is not None:
-            err = _require_mapping(error, method)
-            code = int(err.get("code", -32603))
-            message = str(err.get("message", "rpc error"))
-            raise L2RpcServerError(method, code, message)
+            if not isinstance(error, Mapping):
+                raise L2RpcServerError(method, -32603, str(error))
+            raw_code = error.get("code", -32603)
+            code = (
+                raw_code
+                if not isinstance(raw_code, bool)
+                and isinstance(raw_code, int)
+                and -2147483648 <= raw_code <= 2147483647
+                else -32603
+            )
+            raw_msg = error.get("message")
+            message = raw_msg if isinstance(raw_msg, str) else "rpc error"
+            raise L2RpcServerError(method, code, message, error.get("data"))
 
         if "result" not in envelope:
             raise L2RpcProtocolError(method, "response is missing result")
@@ -362,18 +516,33 @@ class L2RpcClient:
 
     def _http_call(self, request: JsonObject, method: str) -> Mapping[str, Any]:
         body = json.dumps(request, separators=(",", ":")).encode("utf-8")
+        req_headers = {**self._headers, "Content-Type": "application/json", "Accept": "application/json"}
         http_request = urllib.request.Request(
             self.endpoint,
             data=body,
-            headers={"Content-Type": "application/json", "Accept": "application/json"},
+            headers=req_headers,
             method="POST",
         )
         try:
-            with urllib.request.urlopen(http_request, timeout=self._timeout) as response:
+            with _NO_REDIRECT_OPENER.open(http_request, timeout=self._timeout) as response:
                 status = response.status
-                raw = response.read()
+                content_length = response.headers.get("Content-Length") if response.headers else None
+                if content_length is not None:
+                    try:
+                        if int(content_length) > _MAX_RESPONSE_BYTES:
+                            raise L2RpcProtocolError(
+                                method, f"response exceeds {_MAX_RESPONSE_BYTES} bytes"
+                            )
+                    except ValueError:
+                        pass
+                raw = response.read(_MAX_RESPONSE_BYTES + 1)
+                if len(raw) > _MAX_RESPONSE_BYTES:
+                    raise L2RpcProtocolError(method, f"response exceeds {_MAX_RESPONSE_BYTES} bytes")
         except urllib.error.HTTPError as exc:
-            snippet = exc.read(200).decode("utf-8", errors="replace")
+            try:
+                snippet = exc.read(200).decode("utf-8", errors="replace")
+            finally:
+                exc.close()
             raise L2RpcTransportError(method, f"http {exc.code}: {snippet}") from exc
         except urllib.error.URLError as exc:
             raise L2RpcTransportError(method, f"http request failed: {exc.reason}") from exc
@@ -383,14 +552,14 @@ class L2RpcClient:
             raise L2RpcTransportError(method, f"http {status}: {snippet}")
         try:
             parsed = json.loads(raw.decode("utf-8"))
-        except json.JSONDecodeError as exc:
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
             raise L2RpcProtocolError(method, f"parse error: {exc}") from exc
         return _require_mapping(parsed, method)
 
 
 def _parse_batch_view(obj: Mapping[str, Any], method: str) -> L2BatchView:
     return L2BatchView(
-        chain_id=_int_field(obj, "chainId"),
+        chain_id=_int_field(obj, "chainId", method),
         batch_number=_u64_field(obj, "batchNumber", method),
         first_block=_u64_field(obj, "firstBlock", method),
         last_block=_u64_field(obj, "lastBlock", method),
@@ -403,7 +572,7 @@ def _parse_batch_view(obj: Mapping[str, Any], method: str) -> L2BatchView:
         l2_to_l2_message_root=_string_field(obj, "l2ToL2MessageRoot", method),
         da_commitment=_string_field(obj, "daCommitment", method),
         public_input_hash=_string_field(obj, "publicInputHash", method),
-        proof_type=_enum_field(ProofType, obj, "proofType"),
+        proof_type=_enum_field(ProofType, obj, "proofType", method),
         proof=_hex_field(obj, "proof", method),
         encoded=_hex_field(obj, "encoded", method),
     )
@@ -415,18 +584,20 @@ def _require_mapping(value: Any, method: str) -> Mapping[str, Any]:
     return value
 
 
-def _int_field(obj: Mapping[str, Any], key: str) -> int:
+def _int_field(obj: Mapping[str, Any], key: str, method: str = "<decode>", max_value: int = _U32_MAX) -> int:
     try:
         value = obj[key]
-        if isinstance(value, bool) or not isinstance(value, int):
-            raise ValueError("boolean is not an integer")
+        if isinstance(value, bool) or not isinstance(value, int) or value < 0 or value > max_value:
+            raise ValueError("integer out of range")
         return value
     except (KeyError, TypeError, ValueError) as exc:
-        raise L2RpcProtocolError("<decode>", f"field {key} must be an integer") from exc
+        raise L2RpcProtocolError(method, f"field {key} must be an unsigned integer in 0..{max_value}") from exc
 
 
 def _parse_u64(value: Any, method: str, key: str) -> int:
-    if isinstance(value, str) and (value == "0" or value.isdigit() and not value.startswith("0")):
+    if isinstance(value, str) and (
+        value == "0" or (value.isascii() and value.isdigit() and not value.startswith("0"))
+    ):
         parsed = int(value)
     else:
         raise L2RpcProtocolError(method, f"field {key} must be a canonical decimal u64 string")
@@ -451,12 +622,8 @@ def _string_field(obj: Mapping[str, Any], key: str, method: str) -> str:
 def _hex_field(obj: Mapping[str, Any], key: str, method: str) -> str:
     value = _string_field(obj, key, method)
     clean = value[2:] if value.startswith(("0x", "0X")) else value
-    if len(clean) % 2:
+    if len(clean) % 2 or not _HEX_RE.fullmatch(clean):
         raise L2RpcProtocolError(method, f"field {key} must be an even-length hex string")
-    try:
-        bytes.fromhex(clean)
-    except ValueError as exc:
-        raise L2RpcProtocolError(method, f"field {key} must be a hex string") from exc
     return value
 
 
@@ -467,12 +634,12 @@ def _bool_field(obj: Mapping[str, Any], key: str, method: str) -> bool:
     return value
 
 
-def _enum_field(enum_type: type[IntEnum], obj: Mapping[str, Any], key: str) -> IntEnum | int:
-    value = _int_field(obj, key)
+def _enum_field(enum_type: type[IntEnum], obj: Mapping[str, Any], key: str, method: str = "<decode>") -> IntEnum:
+    value = _int_field(obj, key, method, _U8_MAX)
     try:
         return enum_type(value)
-    except ValueError:
-        return value
+    except ValueError as exc:
+        raise L2RpcProtocolError(method, f"unknown {enum_type.__name__} value {value}") from exc
 
 
 def _u64_wire(value: int, name: str) -> str:

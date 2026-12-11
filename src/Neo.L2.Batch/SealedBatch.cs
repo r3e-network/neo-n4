@@ -226,6 +226,11 @@ public sealed class SealedBatch
             var withdrawal = withdrawals[index]
                 ?? throw new ArgumentException(
                     $"withdrawals[{index}] is null", nameof(withdrawals));
+            ArgumentNullException.ThrowIfNull(withdrawal.EmittingContract, nameof(withdrawals));
+            ArgumentNullException.ThrowIfNull(withdrawal.L2Sender, nameof(withdrawals));
+            ArgumentNullException.ThrowIfNull(withdrawal.L1Recipient, nameof(withdrawals));
+            ArgumentNullException.ThrowIfNull(withdrawal.L2Asset, nameof(withdrawals));
+            ArgumentNullException.ThrowIfNull(withdrawal.L1Asset, nameof(withdrawals));
             withdrawalCopies[index] = withdrawal with
             {
                 EmittingContract = new UInt160(withdrawal.EmittingContract.GetSpan()),

@@ -4,66 +4,79 @@
   "scope": "Z3 batch arithmetic invariants: monotonicity, non-overlap, revert constraints",
   "obligations": [
     {
-      "name": "batch_number_increments_by_one",
+      "name": "submit_premise_feasible",
       "expected": "sat",
       "actual": "sat",
+      "passed": true
+    },
+    {
+      "name": "batch_number_increments_by_one",
+      "expected": "unsat",
+      "actual": "unsat",
       "passed": true
     },
     {
       "name": "first_block_after_previous_last",
-      "expected": "sat",
-      "actual": "sat",
+      "expected": "unsat",
+      "actual": "unsat",
       "passed": true
     },
     {
       "name": "block_interval_valid",
-      "expected": "sat",
-      "actual": "sat",
+      "expected": "unsat",
+      "actual": "unsat",
       "passed": true
     },
     {
       "name": "finalized_batch_monotonic",
+      "expected": "unsat",
+      "actual": "unsat",
+      "passed": true
+    },
+    {
+      "name": "revert_premise_feasible",
       "expected": "sat",
       "actual": "sat",
       "passed": true
     },
     {
       "name": "revert_only_pending_or_latest",
-      "expected": "sat",
-      "actual": "sat",
+      "expected": "unsat",
+      "actual": "unsat",
       "passed": true
     },
     {
       "name": "revert_latest_rewinds_watermark",
+      "expected": "unsat",
+      "actual": "unsat",
+      "passed": true
+    },
+    {
+      "name": "negative_control_batch_gap",
       "expected": "sat",
       "actual": "sat",
       "passed": true
     },
     {
-      "name": "negative_control_batch_gap",
-      "expected": "unsat",
-      "actual": "unsat",
-      "passed": true
-    },
-    {
       "name": "negative_control_block_overlap",
-      "expected": "unsat",
-      "actual": "unsat",
+      "expected": "sat",
+      "actual": "sat",
       "passed": true
     },
     {
       "name": "negative_control_revert_earlier",
-      "expected": "unsat",
-      "actual": "unsat",
+      "expected": "sat",
+      "actual": "sat",
       "passed": true
     }
   ],
   "status": "passed",
   "trustedAssumptions": [
     "handwritten Z3 abstraction of batch/block number arithmetic and revert constraints",
-    "bounded-model-check over submit/finalize/revert transitions",
+    "refutation proofs (And(premise, Not(property)) -> unsat) over submit/finalize/revert transitions",
     "this models the arithmetic layer, not full execution semantics or cryptographic identity"
   ],
-  "source": "D:\\Git\\neo-n4\\scripts\\formal\\verify_batch_arithmetic.py",
+  "source": "D:\\Git\\neo-n4\\contracts\\NeoHub.RollupHub\\RollupHubContract.cs",
+  "sourceSha256": "1b2d2f6babebc94d41b5fb2badeb253e1770a248bb1b6aae334f42d7c6d81859",
   "exitCode": 0
 }

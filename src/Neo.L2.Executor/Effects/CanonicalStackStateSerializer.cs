@@ -22,19 +22,17 @@ public static class CanonicalStackStateSerializer
     {
         ArgumentNullException.ThrowIfNull(value);
 
-        var writer = new ArrayBufferWriter<byte>();
+        var writer = new ArrayBufferWriter<byte>(MaximumEncodedBytes);
         WriteBytes(writer, Magic);
         WriteUInt16(writer, 1);
         WriteUInt16(writer, 0);
         var nodes = 0;
         WriteStackItem(writer, value, 0, ref nodes);
-        if (writer.WrittenCount > MaximumEncodedBytes)
-            throw new InvalidOperationException("canonical event state exceeds 1024 bytes");
         return writer.WrittenSpan.ToArray();
     }
 
     private static void WriteStackItem(
-        IBufferWriter<byte> writer,
+        ArrayBufferWriter<byte> writer,
         StackItem value,
         int depth,
         ref int nodes)
@@ -83,7 +81,7 @@ public static class CanonicalStackStateSerializer
     }
 
     private static void WriteSequence(
-        IBufferWriter<byte> writer,
+        ArrayBufferWriter<byte> writer,
         byte tag,
         Array sequence,
         int depth,
@@ -96,7 +94,7 @@ public static class CanonicalStackStateSerializer
     }
 
     private static void WriteMap(
-        IBufferWriter<byte> writer,
+        ArrayBufferWriter<byte> writer,
         Map map,
         int depth,
         ref int nodes)
@@ -127,32 +125,42 @@ public static class CanonicalStackStateSerializer
         return bytes.AsSpan(0, length);
     }
 
-    private static void WriteLengthPrefixedBytes(IBufferWriter<byte> writer, ReadOnlySpan<byte> value)
+    private static void EnsureCapacity(ArrayBufferWriter<byte> writer, int additionalBytes)
+    {
+        if (additionalBytes < 0 || writer.WrittenCount > MaximumEncodedBytes - additionalBytes)
+            throw new InvalidOperationException("canonical event state exceeds 1024 bytes");
+    }
+
+    private static void WriteLengthPrefixedBytes(ArrayBufferWriter<byte> writer, ReadOnlySpan<byte> value)
     {
         WriteUInt32(writer, checked((uint)value.Length));
         WriteBytes(writer, value);
     }
 
-    private static void WriteUInt16(IBufferWriter<byte> writer, ushort value)
+    private static void WriteUInt16(ArrayBufferWriter<byte> writer, ushort value)
     {
+        EnsureCapacity(writer, sizeof(ushort));
         BinaryPrimitives.WriteUInt16LittleEndian(writer.GetSpan(sizeof(ushort)), value);
         writer.Advance(sizeof(ushort));
     }
 
-    private static void WriteUInt32(IBufferWriter<byte> writer, uint value)
+    private static void WriteUInt32(ArrayBufferWriter<byte> writer, uint value)
     {
+        EnsureCapacity(writer, sizeof(uint));
         BinaryPrimitives.WriteUInt32LittleEndian(writer.GetSpan(sizeof(uint)), value);
         writer.Advance(sizeof(uint));
     }
 
-    private static void WriteByte(IBufferWriter<byte> writer, byte value)
+    private static void WriteByte(ArrayBufferWriter<byte> writer, byte value)
     {
+        EnsureCapacity(writer, 1);
         writer.GetSpan(1)[0] = value;
         writer.Advance(1);
     }
 
-    private static void WriteBytes(IBufferWriter<byte> writer, ReadOnlySpan<byte> value)
+    private static void WriteBytes(ArrayBufferWriter<byte> writer, ReadOnlySpan<byte> value)
     {
+        EnsureCapacity(writer, value.Length);
         value.CopyTo(writer.GetSpan(value.Length));
         writer.Advance(value.Length);
     }

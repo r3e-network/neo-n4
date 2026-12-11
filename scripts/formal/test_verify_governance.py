@@ -14,7 +14,7 @@ class GovernanceModelTests(unittest.TestCase):
         self.assertEqual("passed", report["status"])
         self.assertEqual(0, report["exitCode"])
         self.assertFalse(report["wholeSystemVerified"])
-        self.assertEqual(26, len(report["obligations"]))
+        self.assertEqual(27, len(report["obligations"]))
         negative = [item for item in report["obligations"]
                     if item["name"].startswith("negative_control_")]
         self.assertEqual(4, len(negative))

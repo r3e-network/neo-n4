@@ -389,7 +389,7 @@ public class UT_L2SettlementSettings
             Assert.IsTrue(Directory.Exists(Path.Combine(
                 dir, NeoHubDeployReport.RelativeMessageRouterEventStoreDir)));
             Assert.IsTrue(Directory.Exists(Path.Combine(
-                dir, NeoHubDeployReport.RelativeRpcProofStoreDir)));
+                dir, NeoHubDeployReport.RelativeMessageRouterProofStoreDir)));
         }
         finally
         {

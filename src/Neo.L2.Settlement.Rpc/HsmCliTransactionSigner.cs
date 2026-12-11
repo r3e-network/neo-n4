@@ -1,9 +1,19 @@
-using Neo.Network.P2P.Payloads;
+using System.Buffers;
 using System.Diagnostics;
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
-using Microsoft.Extensions.Logging;
+using Neo.Cryptography;
+using Neo.Cryptography.ECC;
+using Neo.Extensions.VM;
 using Neo.L2.Telemetry;
+using Neo.Network.P2P;
+using Neo.Network.P2P.Payloads;
+using Neo.SmartContract;
+using Neo.VM;
+using ECCurve = Neo.Cryptography.ECC.ECCurve;
+using ECPoint = Neo.Cryptography.ECC.ECPoint;
+using JsonSerializer = System.Text.Json.JsonSerializer;
 
 namespace Neo.L2.Settlement.Rpc;
 
@@ -11,112 +21,113 @@ namespace Neo.L2.Settlement.Rpc;
 /// Command-line HSM transaction signer for external hardware security modules.
 /// </summary>
 /// <remarks>
-/// See doc.md §14.2. Production custody systems can integrate custom HSM devices via
-/// command-line interface. This implementation uses stdin/stdout JSON protocol for
-/// secure communication with external signing devices.
-///
-/// <para>Protocol specification:</para>
-/// <list type="bullet">
-/// <item>Input: JSON object with fields: "tx" (base64 hex), "network" (int)</item>
-/// <item>Output: JSON object with fields: "success", "signature" (base64 hex), "error"</item>
-/// <item>Exit codes: 0 = success, 1 = failure, 2 = timeout/error</item>
-/// </list>
-///
-/// <para>Example external HSM client script:</para>
-/// <code language="bash">
-/// #!/bin/bash
-/// read json_input
-/// echo "{\"result\": \"$(sign_internal \"$json_input\")\"}" | jq .
-/// </code>
+/// See doc.md §14.2. Communicates over stdin/stdout JSON without a shell, using
+/// explicit <see cref="ProcessStartInfo.ArgumentList"/> entries, bounded concurrent stdout/stderr
+/// reads, whole-process-tree timeout termination, Neo <c>GetSignData</c> payload signing, and
+/// pre-return ECDSA signature verification against the configured secp256r1 public key.
 /// </remarks>
 public sealed class HsmCliTransactionSigner : INeoTransactionSigner, IDisposable
 {
-    private readonly ProcessStartInfo _processStartInfo;
-    private readonly UInt160 _account;
-    private readonly byte[] _publicKeyBytes;
-    private readonly WitnessScope _scope;
-    private readonly TimeSpan _commandTimeout;
-    private readonly ILogger<HsmCliTransactionSigner>? _logger;
-    private readonly IL2Metrics? _metrics;
-    private volatile bool _disposed;
-
     /// <summary>Environment variable for HSM command path.</summary>
     public const string HsmCommandEnvVar = "NEO_N4_HSM_COMMAND";
 
     /// <summary>Environment variable for HSM output directory.</summary>
     public const string HsmOutputDirEnvVar = "NEO_N4_HSM_OUTPUT_DIR";
 
-    /// <summary>Default command timeout (5 seconds).</summary>
+    /// <summary>Default command execution timeout (5 seconds).</summary>
     public static readonly TimeSpan DefaultCommandTimeout = TimeSpan.FromSeconds(5);
 
-    /// <summary>Construct with specified HSM command.</summary>
-    /// <param name="hsmCommand">Path to HSM signing executable.</param>
-    /// <param name="args">Optional arguments to pass to HSM command.</param>
-    /// <param name="publicKeyBytes">Public key bytes from the HSM.</param>
-    /// <param name="scope">Witness scope for the account.</param>
-    /// <param name="commandTimeout">Command execution timeout.</param>
-    /// <exception cref="ArgumentNullException">Thrown when hsmCommand is null.</exception>
-    /// <exception cref="ArgumentException">Thrown when hsmCommand is empty/whitespace.</exception>
+    /// <summary>Maximum allowed stdout/stderr bytes read from the child HSM process.</summary>
+    public const int MaxOutputBytes = 64 * 1024;
+
+    private static readonly JsonSerializerOptions JsonOptions = new()
+    {
+        PropertyNameCaseInsensitive = true,
+        PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
+    };
+
+    private readonly ProcessStartInfo? _processStartInfo;
+    private readonly Func<Process>? _processFactory;
+    private readonly byte[]? _expectedCommandSha256;
+    private readonly UInt160 _account;
+    private readonly byte[] _publicKeyBytes;
+    private readonly ECPoint _publicKey;
+    private readonly WitnessScope _scope;
+    private readonly TimeSpan _commandTimeout;
+    private readonly IL2Metrics _metrics;
+    private int _disposed;
+
+    /// <summary>Construct with an HSM executable path and discrete argument list.</summary>
     public HsmCliTransactionSigner(
         string hsmCommand,
-        string? args = null,
+        IReadOnlyList<string>? args,
         byte[] publicKeyBytes,
         WitnessScope scope = WitnessScope.CalledByEntry,
-        TimeSpan? commandTimeout = null)
+        TimeSpan? commandTimeout = null,
+        ReadOnlyMemory<byte> expectedCommandSha256 = default,
+        IL2Metrics? metrics = null)
     {
-        ArgumentNullException.ThrowIfNull(hsmCommand);
         ArgumentException.ThrowIfNullOrWhiteSpace(hsmCommand);
-        ArgumentNullException.ThrowIfNull(publicKeyBytes);
-        ArgumentException.ThrowIfFalse(publicKeyBytes.Length > 0, nameof(publicKeyBytes));
+        ValidatePublicKey(publicKeyBytes, out _publicKeyBytes, out _publicKey);
+        var timeout = ValidateTimeout(commandTimeout);
 
-        _processStartInfo = new ProcessStartInfo
+        if (!expectedCommandSha256.IsEmpty)
+        {
+            if (expectedCommandSha256.Length != SHA256.HashSizeInBytes
+                || expectedCommandSha256.Span.SequenceEqual(stackalloc byte[SHA256.HashSizeInBytes]))
+            {
+                throw new ArgumentException(
+                    "expectedCommandSha256 must be a non-zero 32-byte SHA-256 digest",
+                    nameof(expectedCommandSha256));
+            }
+            _expectedCommandSha256 = expectedCommandSha256.ToArray();
+        }
+
+        var psi = new ProcessStartInfo
         {
             FileName = hsmCommand,
-            Arguments = args ?? string.Empty,
             UseShellExecute = false,
             RedirectStandardInput = true,
             RedirectStandardOutput = true,
             RedirectStandardError = true,
             CreateNoWindow = true,
+            StandardInputEncoding = new UTF8Encoding(false),
             StandardOutputEncoding = Encoding.UTF8,
             StandardErrorEncoding = Encoding.UTF8,
-            Timeout = (int)commandTimeout.TotalMilliseconds,
-            WorkingDirectory = Environment.CurrentDirectory
+            WorkingDirectory = Environment.CurrentDirectory,
         };
+        if (args is not null)
+        {
+            foreach (var arg in args)
+            {
+                if (arg is null)
+                    throw new ArgumentException("HSM arguments must not contain null elements", nameof(args));
+                psi.ArgumentList.Add(arg);
+            }
+        }
 
-        _publicKeyBytes = publicKeyBytes;
-        _account = Contract.CreateSignatureContract(_publicKeyBytes).ScriptHash;
+        _processStartInfo = psi;
+        _account = Contract.CreateSignatureRedeemScript(_publicKey).ToScriptHash();
         _scope = scope;
-        _commandTimeout = commandTimeout ?? DefaultCommandTimeout;
-        _logger = null;
-        _metrics = null;
+        _commandTimeout = timeout;
+        _metrics = metrics ?? NoOpMetrics.Instance;
     }
 
-    /// <summary>Construct with process factory delegate.</summary>
-    /// <param name="processFactory">Function to create new HSM process instances.</param>
-    /// <param name="publicKeyBytes">Public key bytes from HSM.</param>
-    /// <param name="scope">Witness scope.</param>
-    /// <param name="commandTimeout">Command timeout.</param>
-    /// <param name="logger">Optional logging instance.</param>
-    /// <param name="metrics">Optional metrics instance.</param>
+    /// <summary>Construct with a custom process factory (primarily for tests/custom hosts).</summary>
     public HsmCliTransactionSigner(
         Func<Process> processFactory,
         byte[] publicKeyBytes,
         WitnessScope scope = WitnessScope.CalledByEntry,
         TimeSpan? commandTimeout = null,
-        ILogger<HsmCliTransactionSigner>? logger = null,
         IL2Metrics? metrics = null)
     {
         ArgumentNullException.ThrowIfNull(processFactory);
-        ArgumentNullException.ThrowIfNull(publicKeyBytes);
-
-        _processStartInfo = null!; // Override not needed - use factory directly
-        _publicKeyBytes = publicKeyBytes;
-        _account = Contract.CreateSignatureContract(_publicKeyBytes).ScriptHash;
+        ValidatePublicKey(publicKeyBytes, out _publicKeyBytes, out _publicKey);
+        _processFactory = processFactory;
+        _account = Contract.CreateSignatureRedeemScript(_publicKey).ToScriptHash();
         _scope = scope;
-        _commandTimeout = commandTimeout ?? DefaultCommandTimeout;
-        _logger = logger;
-        _metrics = metrics;
+        _commandTimeout = ValidateTimeout(commandTimeout);
+        _metrics = metrics ?? NoOpMetrics.Instance;
     }
 
     /// <inheritdoc />
@@ -132,7 +143,7 @@ public sealed class HsmCliTransactionSigner : INeoTransactionSigner, IDisposable
         return new Witness
         {
             InvocationScript = Array.Empty<byte>(),
-            VerificationScript = Contract.CreateSignatureRedeemScript(_publicKeyBytes),
+            VerificationScript = Contract.CreateSignatureRedeemScript(_publicKey),
         };
     }
 
@@ -146,115 +157,105 @@ public sealed class HsmCliTransactionSigner : INeoTransactionSigner, IDisposable
         ArgumentNullException.ThrowIfNull(transaction);
         cancellationToken.ThrowIfCancellationRequested();
 
-        var startTime = DateTime.UtcNow;
+        var sw = Stopwatch.StartNew();
+        using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        timeoutCts.CancelAfter(_commandTimeout);
 
         try
         {
-            using var process = await SpawnHsmProcessAsync(cancellationToken).ConfigureAwait(false);
+            var signData = transaction.GetSignData(network);
+            var requestJson = BuildSigningRequest(signData, network);
+            using var process = StartProcess();
 
-            if (process == null)
+            try
             {
-                throw new InvalidOperationException("Failed to spawn HSM signing process");
+                var stdoutTask = ReadBoundedAsync(process.StandardOutput, MaxOutputBytes, timeoutCts.Token);
+                var stderrTask = ReadBoundedAsync(process.StandardError, MaxOutputBytes, timeoutCts.Token);
+
+                await process.StandardInput.WriteLineAsync(requestJson.AsMemory(), timeoutCts.Token)
+                    .ConfigureAwait(false);
+                await process.StandardInput.FlushAsync(timeoutCts.Token).ConfigureAwait(false);
+                process.StandardInput.Close();
+
+                await process.WaitForExitAsync(timeoutCts.Token).ConfigureAwait(false);
+                var stdout = await stdoutTask.ConfigureAwait(false);
+                var stderr = await stderrTask.ConfigureAwait(false);
+
+                if (process.ExitCode != 0)
+                    throw new InvalidOperationException(
+                        $"HSM process exited with code {process.ExitCode}: {stderr.Trim()}");
+
+                var response = ParseSigningResponse(stdout);
+                if (!response.Success)
+                    throw new InvalidOperationException(
+                        string.IsNullOrWhiteSpace(response.Error) ? "HSM signing failed" : response.Error);
+                if (string.IsNullOrWhiteSpace(response.Signature))
+                    throw new InvalidOperationException("HSM response omitted signature");
+
+                byte[] sig64;
+                try
+                {
+                    sig64 = Convert.FromBase64String(response.Signature);
+                }
+                catch (FormatException ex)
+                {
+                    throw new InvalidOperationException("HSM signature is not valid base64", ex);
+                }
+                if (sig64.Length != 64)
+                    throw new InvalidOperationException(
+                        $"HSM signature length {sig64.Length} != 64");
+                if (!Crypto.VerifySignature(signData, sig64, _publicKey))
+                    throw new InvalidOperationException(
+                        "HSM returned signature failed local verification against configured public key");
+
+                using var builder = new ScriptBuilder();
+                builder.EmitPush(sig64);
+                var witness = new Witness
+                {
+                    InvocationScript = builder.ToArray(),
+                    VerificationScript = Contract.CreateSignatureRedeemScript(_publicKey),
+                };
+
+                _metrics.SafeIncrementCounter(MetricNames.SignSuccess, 1, ("signer_type", "hsm_cli"));
+                _metrics.SafeRecordHistogram(MetricNames.SignLatencyMs, sw.Elapsed.TotalMilliseconds, ("signer_type", "hsm_cli"));
+                return witness;
             }
-
-            var txHash = transaction.Hash.ToByteArray();
-            var request = BuildSigningRequest(txHash, network);
-
-            await SendRequestAsync(process, request, cancellationToken).ConfigureAwait(false);
-            var response = await ReadResponseAsync(process, cancellationToken).ConfigureAwait(false);
-
-            if (!response.Success)
+            catch
             {
-                throw new InvalidOperationException(response.Error);
+                TryKillProcessTree(process);
+                throw;
             }
-
-            var witness = new Witness
-            {
-                InvocationScript = Convert.FromBase64String(response.Signature!),
-                VerificationScript = Contract.CreateSignatureRedeemScript(_publicKeyBytes),
-            };
-
-            var durationMs = (DateTime.UtcNow - startTime).TotalMilliseconds;
-            _metrics?.IncrementCounter(MetricNames.SignSuccess, 1, ("signer_type", "hsm_cli"));
-            _metrics?.RecordHistogram(MetricNames.SignLatencyMs, durationMs, ("signer_type", "hsm_cli"));
-
-            _logger?.LogDebug(
-                "Successfully signed transaction with HSM CLI in {Duration}ms",
-                durationMs);
-
-            return witness;
         }
-        catch (Exception ex)
+        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
         {
-            _logger?.LogError(ex, "HSM CLI signing failed for account {Account}", _account);
-            _metrics?.IncrementCounter(MetricNames.SignFailures, 1, ("signer_type", "hsm_cli"), ("error_type", ex.GetType().Name));
-            _metrics?.RecordHistogram(MetricNames.SignLatencyMs, (DateTime.UtcNow - startTime).TotalMilliseconds, ("signer_type", "hsm_cli"));
-
+            _metrics.SafeIncrementCounter(MetricNames.SignFailures, 1, ("signer_type", "hsm_cli"), ("error_type", nameof(TimeoutException)));
+            throw new TimeoutException($"HSM signing timed out after {_commandTimeout.TotalMilliseconds}ms");
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            _metrics.SafeIncrementCounter(MetricNames.SignFailures, 1, ("signer_type", "hsm_cli"), ("error_type", ex.GetType().Name));
+            Log.Error("HSM CLI signing failed", ex, ("account", _account.ToString()));
             throw;
         }
     }
 
-    /// <summary>Spawn HSM signing process asynchronously.</summary>
-    private Task<Process?> SpawnHsmProcessAsync(CancellationToken cancellationToken)
+    internal static string BuildSigningRequest(byte[] signData, uint network)
     {
-        cancellationToken.ThrowIfCancellationRequested();
-
-        try
-        {
-            var process = new Process
-            {
-                StartInfo = _processStartInfo ?? throw new InvalidOperationException("Process factory not configured")
-            };
-
-            process.Start();
-            return Task.FromResult<Process?>(process);
-        }
-        catch (Exception ex)
-        {
-            _logger?.LogError(ex, "Failed to spawn HSM process");
-            return Task.FromResult<Process?>(null);
-        }
-    }
-
-    /// <summary>Build JSON signing request.</summary>
-    private static string BuildSigningRequest(byte[] txHash, uint network)
-    {
+        ArgumentNullException.ThrowIfNull(signData);
         var request = new SigningRequest
         {
-            TxHash = Convert.ToBase64String(txHash),
-            Network = (int)network,
-            Timestamp = DateTime.UtcNow.ToUnixTimeSeconds()
+            SignData = Convert.ToBase64String(signData),
+            Network = network,
+            Timestamp = DateTimeOffset.UtcNow.ToUnixTimeSeconds(),
         };
-
-        return JsonSerializer.Serialize(request, GetJsonOptions());
+        return JsonSerializer.Serialize(request, JsonOptions);
     }
 
-    /// <summary>Send signing request to HSM process.</summary>
-    private static async Task SendRequestAsync(Process process, string request, CancellationToken cancellationToken)
+    internal static SigningResponse ParseSigningResponse(string json)
     {
-        using var writer = new StreamWriter(process.StandardInput!) { AutoFlush = true };
-        await writer.WriteAsync(request, cancellationToken).ConfigureAwait(false);
-        await writer.WriteLineAsync(string.Empty, cancellationToken).ConfigureAwait(false);
-    }
-
-    /// <summary>Read signing response from HSM process.</summary>
-    private static async Task<SigningResponse> ReadResponseAsync(Process process, CancellationToken cancellationToken)
-    {
-        using var reader = new StreamReader(process.StandardOutput!);
-        var responseText = await reader.ReadToEndAsync(cancellationToken).ConfigureAwait(false);
-
-        process.WaitForExit((int)_commandTimeout.TotalMilliseconds);
-        var exitCode = process.ExitCode;
-
-        if (exitCode != 0)
-        {
-            var errorStream = await process.StandardError!.ReadToEndAsync(cancellationToken).ConfigureAwait(false);
-            throw new InvalidOperationException($"HSM process exited with code {exitCode}: {errorStream}");
-        }
-
         try
         {
-            return JsonSerializer.Deserialize<SigningResponse>(responseText, GetJsonOptions())
+            return JsonSerializer.Deserialize<SigningResponse>(json, JsonOptions)
                 ?? throw new JsonException("Failed to deserialize HSM response");
         }
         catch (JsonException ex)
@@ -263,37 +264,141 @@ public sealed class HsmCliTransactionSigner : INeoTransactionSigner, IDisposable
         }
     }
 
-    /// <summary>Get shared JSON serialization options.</summary>
-    private static JsonSerializerOptions GetJsonOptions()
+    private Process StartProcess()
     {
-        return new JsonSerializerOptions
+        if (_processFactory is not null)
         {
-            PropertyNameCaseInsensitive = true,
-            PropertyNamingPolicy = JsonNamingPolicy.CamelCase
-        };
+            var created = _processFactory()
+                ?? throw new InvalidOperationException("HSM process factory returned null");
+            if (!created.StartInfo.RedirectStandardInput
+                || !created.StartInfo.RedirectStandardOutput
+                || !created.StartInfo.RedirectStandardError)
+            {
+                try { created.Dispose(); } catch { }
+                throw new InvalidOperationException("HSM factory process must redirect stdio");
+            }
+            if (!created.Start())
+            {
+                created.Dispose();
+                throw new InvalidOperationException("Failed to start factory HSM process");
+            }
+            return created;
+        }
+
+        if (_expectedCommandSha256 is not null)
+            VerifyCommandPin(_processStartInfo!.FileName, _expectedCommandSha256);
+
+        var process = new Process { StartInfo = _processStartInfo! };
+        if (!process.Start())
+        {
+            process.Dispose();
+            throw new InvalidOperationException($"Failed to start HSM process '{_processStartInfo!.FileName}'");
+        }
+        return process;
     }
 
-    /// <summary>Dispose resources.</summary>
+    private static void VerifyCommandPin(string path, byte[] expectedSha256)
+    {
+        var full = Path.GetFullPath(path);
+        if (!File.Exists(full))
+            throw new FileNotFoundException("Pinned HSM executable does not exist", full);
+        if ((File.GetAttributes(full) & FileAttributes.ReparsePoint) != 0)
+            throw new InvalidDataException("Pinned HSM executable must not be a symlink or reparse point");
+        using var fs = new FileStream(full, FileMode.Open, FileAccess.Read, FileShare.Read);
+        var actual = SHA256.HashData(fs);
+        if (!actual.AsSpan().SequenceEqual(expectedSha256))
+            throw new InvalidDataException("HSM executable SHA-256 does not match pinned digest");
+    }
+
+    private static async Task<string> ReadBoundedAsync(
+        StreamReader reader,
+        int maxBytes,
+        CancellationToken cancellationToken)
+    {
+        var sb = new StringBuilder();
+        var charBuf = ArrayPool<char>.Shared.Rent(4096);
+        var totalBytes = 0;
+        try
+        {
+            while (true)
+            {
+                var read = await reader.ReadAsync(charBuf.AsMemory(), cancellationToken).ConfigureAwait(false);
+                if (read == 0) break;
+                totalBytes += Encoding.UTF8.GetByteCount(charBuf.AsSpan(0, read));
+                if (totalBytes > maxBytes)
+                    throw new InvalidOperationException($"HSM process output exceeded {maxBytes} bytes");
+                sb.Append(charBuf, 0, read);
+            }
+            return sb.ToString();
+        }
+        finally
+        {
+            ArrayPool<char>.Shared.Return(charBuf);
+        }
+    }
+
+    private static void TryKillProcessTree(Process process)
+    {
+        try
+        {
+            if (!process.HasExited)
+                process.Kill(entireProcessTree: true);
+        }
+        catch { }
+    }
+
+    private static void ValidatePublicKey(
+        byte[] publicKeyBytes,
+        out byte[] copy,
+        out ECPoint point)
+    {
+        ArgumentNullException.ThrowIfNull(publicKeyBytes);
+        if (publicKeyBytes.Length == 0)
+            throw new ArgumentException("publicKeyBytes must not be empty", nameof(publicKeyBytes));
+        try
+        {
+            point = ECPoint.DecodePoint(publicKeyBytes, ECCurve.Secp256r1);
+        }
+        catch (Exception ex)
+        {
+            throw new ArgumentException($"Invalid secp256r1 public key: {ex.Message}", nameof(publicKeyBytes), ex);
+        }
+        if (point.IsInfinity)
+            throw new ArgumentException("HSM public key must not be infinity", nameof(publicKeyBytes));
+        copy = point.EncodePoint(true);
+    }
+
+    private static TimeSpan ValidateTimeout(TimeSpan? timeout)
+    {
+        var resolved = timeout ?? DefaultCommandTimeout;
+        if (resolved <= TimeSpan.Zero || resolved > TimeSpan.FromMinutes(10))
+            throw new ArgumentOutOfRangeException(
+                nameof(timeout), "commandTimeout must be in (0, 10 minutes]");
+        return resolved;
+    }
+
+    private void ThrowIfDisposed()
+        => ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+
+    /// <inheritdoc />
     public void Dispose()
     {
-        if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
-
-        // Process disposal happens automatically via 'using' statement
+        Interlocked.Exchange(ref _disposed, 1);
     }
 
-    /// <summary>HSM signing request format.</summary>
-    internal record SigningRequest
+    /// <summary>HSM signing request format written as a single JSON line to stdin.</summary>
+    internal sealed record SigningRequest
     {
-        public string TxHash { get; set; } = string.Empty;
-        public int Network { get; set; }
-        public long Timestamp { get; set; }
+        public string SignData { get; init; } = string.Empty;
+        public uint Network { get; init; }
+        public long Timestamp { get; init; }
     }
 
-    /// <summary>HSM signing response format.</summary>
-    internal record SigningResponse
+    /// <summary>HSM signing response format read as JSON from stdout.</summary>
+    internal sealed record SigningResponse
     {
-        public bool Success { get; set; }
-        public string? Signature { get; set; }
-        public string? Error { get; set; }
+        public bool Success { get; init; }
+        public string? Signature { get; init; }
+        public string? Error { get; init; }
     }
 }

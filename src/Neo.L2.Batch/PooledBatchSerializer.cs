@@ -43,25 +43,19 @@ public static class PooledBatchSerializer
         // object with different validation strength is exactly the shape of bug that
         // survives review; there is now one source of truth.
         BatchSerializer.Validate(commitment);
+        if (poolSize < 0)
+            throw new ArgumentOutOfRangeException(nameof(poolSize), "poolSize must be non-negative");
 
         // Calculate required size
-        var bufferSize = poolSize ?? EstimateSerializedSize(commitment);
-        bufferSize = Math.Min(bufferSize, MaxRentSize);
+        var requiredSize = EstimateSerializedSize(commitment);
+        if (requiredSize > MaxRentSize)
+            throw new ArgumentException($"Commitment size {requiredSize} exceeds max pooled size {MaxRentSize}", nameof(commitment));
 
-        var rented = ArrayPool<byte>.Shared.Rent(bufferSize);
-        try
-        {
-            Span<byte> span = rented;
-            var written = WriteCommitmentToSpan(commitment, span);
-
-            // Return only the portion actually used
-            return span.Slice(0, written).ToArray();
-        }
-        finally
-        {
-            // Note: We return immediately but copy the data first to avoid holding references
-            ArrayPool<byte>.Shared.Return(rented);
-        }
+        var output = new byte[requiredSize];
+        var written = WriteCommitmentToSpan(commitment, output);
+        if (written != requiredSize)
+            throw new InvalidOperationException("PooledBatchSerializer internal length mismatch");
+        return output;
     }
 
     /// <summary>
@@ -73,23 +67,14 @@ public static class PooledBatchSerializer
     public static byte[] Serialize(PublicInputs inputs, int? poolSize = null)
     {
         ArgumentNullException.ThrowIfNull(inputs);
+        if (poolSize < 0)
+            throw new ArgumentOutOfRangeException(nameof(poolSize), "poolSize must be non-negative");
 
         // The shared canonical encoder owns validation and the complete V2 layout.
         var encoded = PublicInputsSerializer.Encode(inputs);
-        var bufferSize = poolSize ?? BatchSerializer.PublicInputsSize;
-        bufferSize = Math.Min(bufferSize, MaxRentSize);
-
-        var rented = ArrayPool<byte>.Shared.Rent(bufferSize);
-        try
-        {
-            Span<byte> span = rented;
-            encoded.CopyTo(span);
-            return span.Slice(0, BatchSerializer.PublicInputsSize).ToArray();
-        }
-        finally
-        {
-            ArrayPool<byte>.Shared.Return(rented);
-        }
+        if (encoded.Length > MaxRentSize)
+            throw new ArgumentException($"PublicInputs size {encoded.Length} exceeds max pooled size {MaxRentSize}", nameof(inputs));
+        return encoded;
     }
 
     #region Private Write Methods

@@ -65,10 +65,12 @@ SKIP_TESTS=false
 while [[ $# -gt 0 ]]; do
     case $1 in
         --environment|-e)
+            [[ $# -ge 2 ]] || error_exit "--environment requires a value"
             ENVIRONMENT="$2"
             shift 2
             ;;
         --components|-c)
+            [[ $# -ge 2 ]] || error_exit "--components requires a value"
             COMPONENTS="$2"
             shift 2
             ;;
@@ -145,25 +147,44 @@ echo ""
 log_info "Running pre-flight checks..."
 
 # Check required tools
-check_tool() {
+require_tool() {
     if ! command -v "$1" &> /dev/null; then
         error_exit "$1 is not installed or not in PATH"
     fi
 }
 
-check_tool "docker"
-check_tool "git"
-check_tool "neo-cli" || log_warning "neo-cli not found (may be optional)"
-check_tool "aws" || log_warning "AWS CLI not found (may be optional)"
+check_optional_tool() {
+    if ! command -v "$1" &> /dev/null; then
+        log_warning "$1 not found (optional unless required for selected components)"
+        return 1
+    fi
+}
+
+require_tool "git"
+if [[ "$DRY_RUN" == false ]]; then
+    require_tool "docker"
+else
+    check_optional_tool "docker" || true
+fi
+check_optional_tool "neo-cli" || true
+check_optional_tool "aws" || true
 
 # Check environment variables
-if [[ "$ENVIRONMENT" == "mainnet" ]]; then
-    required_vars=(
-        "NEO_MAINNET_RPC"
-        "DEPLOYER_PRIVATE_KEY"
-        "MULTISIG_ADDRESSES"
-    )
-    
+if [[ "$DRY_RUN" == false ]]; then
+    if [[ "$ENVIRONMENT" == "mainnet" ]]; then
+        required_vars=(
+            "NEO_MAINNET_RPC"
+            "DEPLOYER_WALLET"
+            "DEPLOYER_PRIVATE_KEY"
+            "MULTISIG_ADDRESSES"
+        )
+    else
+        required_vars=(
+            "NEO_TESTNET_RPC"
+            "DEPLOYER_WALLET"
+        )
+    fi
+
     for var in "${required_vars[@]}"; do
         if [[ -z "${!var:-}" ]]; then
             error_exit "Required environment variable $var is not set"
@@ -189,19 +210,15 @@ build_components() {
     if [[ "$SKIP_TESTS" == false ]]; then
         log_info "Running tests..."
         cd "$PROJECT_ROOT"
-        dotnet test --configuration Release --no-build || error_exit "Tests failed"
+        dotnet test Neo.L2.sln --configuration Release /p:NuGetAudit=false || error_exit "Tests failed"
         log_success "All tests passed"
     else
         log_warning "Skipping tests (--skip-tests flag used)"
     fi
     
-    log_info "Building contracts..."
-    cd "$PROJECT_ROOT/contracts"
-    dotnet build --configuration Release || error_exit "Contract build failed"
-    
-    log_info "Building services..."
-    cd "$PROJECT_ROOT/src"
-    dotnet build --configuration Release || error_exit "Service build failed"
+    log_info "Building solution..."
+    cd "$PROJECT_ROOT"
+    dotnet build Neo.L2.sln --configuration Release /p:NuGetAudit=false || error_exit "Solution build failed"
     
     log_success "Build completed"
 }
@@ -215,17 +232,27 @@ deploy_contracts() {
         return
     fi
     
-    # Deploy each contract
-    local contracts=("RollupHub" "SharedBridge" "GovernanceController" "SettlementManager")
+    require_tool "neo-cli"
+    local target_rpc="${NEO_TESTNET_RPC:-}"
+    if [[ "$ENVIRONMENT" == "mainnet" ]]; then
+        target_rpc="${NEO_MAINNET_RPC:-}"
+    fi
+    [[ -n "$target_rpc" ]] || error_exit "Target RPC endpoint is not configured for $ENVIRONMENT"
+    [[ -n "${DEPLOYER_WALLET:-}" ]] || error_exit "DEPLOYER_WALLET is not set"
+
+    # Deploy each Pillar contract (compiled to bin/sc via Neo.Compiler.CSharp)
+    local contracts=("RollupHub" "SharedBridge" "ZkVerifier" "GovernanceController")
     
     for contract in "${contracts[@]}"; do
+        local nef_path="$PROJECT_ROOT/contracts/NeoHub.$contract/bin/sc/NeoHub.$contract.nef"
+        local manifest_path="$PROJECT_ROOT/contracts/NeoHub.$contract/bin/sc/NeoHub.$contract.manifest.json"
+        [[ -f "$nef_path" && -f "$manifest_path" ]] || error_exit "Compiled contract artifacts missing for NeoHub.$contract ($nef_path); compile with nccs first"
+
         log_info "Deploying $contract..."
-        
-        # Build deployment transaction
         neo-cli contract deploy \
-            --contract "$PROJECT_ROOT/contracts/NeoHub.$contract/bin/Release/net8.0/$contract.nef" \
-            --manifest "$PROJECT_ROOT/contracts/NeoHub.$contract/bin/Release/net8.0/$contract.manifest.json" \
-            --rpc "$NEO_MAINNET_RPC" \
+            --contract "$nef_path" \
+            --manifest "$manifest_path" \
+            --rpc "$target_rpc" \
             --wallet "$DEPLOYER_WALLET" \
             || error_exit "Failed to deploy $contract"
         
@@ -244,10 +271,15 @@ deploy_sequencer() {
         return
     fi
     
+    local dockerfile="$PROJECT_ROOT/src/Neo.Plugins.L2Batch/Dockerfile"
+    local manifest="$PROJECT_ROOT/scripts/deploy/k8s/sequencer.yaml"
+    [[ -f "$dockerfile" ]] || error_exit "Missing Dockerfile: $dockerfile"
+    [[ -f "$manifest" ]] || error_exit "Missing Kubernetes manifest: $manifest"
+
     # Build Docker image
     log_info "Building sequencer Docker image..."
     cd "$PROJECT_ROOT"
-    docker build -t neo-n4-sequencer:latest -f src/Neo.Plugins.L2Batch/Dockerfile . \
+    docker build -t neo-n4-sequencer:latest -f "$dockerfile" . \
         || error_exit "Failed to build sequencer image"
     
     # Push to registry (if configured)
@@ -259,7 +291,7 @@ deploy_sequencer() {
     
     # Deploy to infrastructure
     log_info "Deploying sequencer service..."
-    kubectl apply -f "$PROJECT_ROOT/scripts/deploy/k8s/sequencer.yaml" \
+    kubectl apply -f "$manifest" \
         || error_exit "Failed to deploy sequencer to Kubernetes"
     
     log_success "Sequencer deployed"
@@ -274,9 +306,14 @@ deploy_prover() {
         return
     fi
     
+    local dockerfile="$PROJECT_ROOT/src/Neo.Plugins.L2Prover/Dockerfile"
+    local manifest="$PROJECT_ROOT/scripts/deploy/k8s/prover.yaml"
+    [[ -f "$dockerfile" ]] || error_exit "Missing Dockerfile: $dockerfile"
+    [[ -f "$manifest" ]] || error_exit "Missing Kubernetes manifest: $manifest"
+
     log_info "Building prover Docker image..."
     cd "$PROJECT_ROOT"
-    docker build -t neo-n4-prover:latest -f src/Neo.Prover/Dockerfile . \
+    docker build -t neo-n4-prover:latest -f "$dockerfile" . \
         || error_exit "Failed to build prover image"
     
     if [[ -n "${DOCKER_REGISTRY:-}" ]]; then
@@ -285,7 +322,7 @@ deploy_prover() {
     fi
     
     log_info "Deploying prover service..."
-    kubectl apply -f "$PROJECT_ROOT/scripts/deploy/k8s/prover.yaml" \
+    kubectl apply -f "$manifest" \
         || error_exit "Failed to deploy prover"
     
     log_success "Prover deployed"

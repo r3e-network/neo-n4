@@ -77,7 +77,14 @@ public sealed class L2MetricsPlugin : Plugin
     public int MaxConcurrentConnections => _settings.MaxConcurrentConnections;
 
     /// <summary>The configured port the HTTP server is bound to (after <see cref="Start"/>). 0 before Start.</summary>
-    public int BoundPort => _server?.Endpoint.Port ?? 0;
+    public int BoundPort
+    {
+        get
+        {
+            lock (_startGate)
+                return _server?.Endpoint.Port ?? 0;
+        }
+    }
 
     /// <inheritdoc />
     public override string Name => "L2MetricsPlugin";
@@ -113,7 +120,12 @@ public sealed class L2MetricsPlugin : Plugin
     public void WithReadinessCheck(Func<bool> check)
     {
         ArgumentNullException.ThrowIfNull(check);
-        _readinessCheck = check;
+        lock (_startGate)
+        {
+            if (_server is not null)
+                throw new InvalidOperationException("Cannot configure readiness check while metrics HTTP server is running.");
+            _readinessCheck = check;
+        }
     }
 
     /// <summary>
@@ -126,7 +138,12 @@ public sealed class L2MetricsPlugin : Plugin
     public void WithHealthProbe(Func<string> body)
     {
         ArgumentNullException.ThrowIfNull(body);
-        _healthProbeBody = body;
+        lock (_startGate)
+        {
+            if (_server is not null)
+                throw new InvalidOperationException("Cannot configure health probe while metrics HTTP server is running.");
+            _healthProbeBody = body;
+        }
     }
 
     /// <summary>
@@ -139,7 +156,12 @@ public sealed class L2MetricsPlugin : Plugin
     public void WithOperatorStatus(Func<string> body)
     {
         ArgumentNullException.ThrowIfNull(body);
-        _operatorStatusBody = body;
+        lock (_startGate)
+        {
+            if (_server is not null)
+                throw new InvalidOperationException("Cannot configure operator status while metrics HTTP server is running.");
+            _operatorStatusBody = body;
+        }
     }
 
     /// <inheritdoc />
@@ -172,7 +194,15 @@ public sealed class L2MetricsPlugin : Plugin
                 port,
                 handler,
                 maxConcurrentConnections: _settings.MaxConcurrentConnections);
-            server.Start();
+            try
+            {
+                server.Start();
+            }
+            catch
+            {
+                server.Dispose();
+                throw;
+            }
             _server = server;
         }
     }
@@ -223,8 +253,11 @@ public sealed class L2MetricsPlugin : Plugin
     {
         if (disposing)
         {
-            _server?.Dispose();
-            _server = null;
+            lock (_startGate)
+            {
+                _server?.Dispose();
+                _server = null;
+            }
         }
         base.Dispose(disposing);
     }

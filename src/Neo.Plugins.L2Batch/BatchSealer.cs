@@ -33,6 +33,7 @@ public sealed class BatchSealer
     public const int MaxL1MessagesPerBatch = 1024;
 
     private BatchBuilder? _builder;
+    private readonly Action<IReadOnlyList<CrossChainMessage>>? _onFreshBatchRollback;
     private long _batchStartedAtUtcMillis;
     private ulong _firstBlockTimestamp;
     private ulong _nextBatchNumber = 1;
@@ -67,7 +68,8 @@ public sealed class BatchSealer
         Func<int, IReadOnlyList<CrossChainMessage>>? l1MessageDrain = null,
         Func<uint>? l1FinalizedHeight = null,
         Func<UInt256>? sequencerCommitteeHash = null,
-        UInt256? initialStateRoot = null)
+        UInt256? initialStateRoot = null,
+        Action<IReadOnlyList<CrossChainMessage>>? onFreshBatchRollback = null)
     {
         ArgumentNullException.ThrowIfNull(settings);
         ArgumentNullException.ThrowIfNull(metrics);
@@ -87,6 +89,7 @@ public sealed class BatchSealer
         _l1MessageDrain = l1MessageDrain;
         _l1FinalizedHeight = l1FinalizedHeight;
         _sequencerCommitteeHash = sequencerCommitteeHash;
+        _onFreshBatchRollback = onFreshBatchRollback;
         _lastPostStateRoot = initialStateRoot is null
             ? UInt256.Zero
             : new UInt256(initialStateRoot.GetSpan());
@@ -230,41 +233,81 @@ public sealed class BatchSealer
 
         ValidateNextBlock(blockIndex);
 
-        var isFreshBatch = _builder is null;
-        var builder = _builder ??= StartFreshBatch(blockIndex, blockTimestamp);
-        // Prepend pending L1 forced-inclusion transactions at the START of each batch (before any
-        // block txs) so a censoring sequencer cannot exclude them. Done once per batch, oldest-first.
-        if (isFreshBatch)
-        {
-            DrainL1Messages(builder);
-            DrainForcedTransactions(builder);
-        }
-        builder.AddBlock(blockIndex, blockTimestamp);
-        var txIndex = 0;
-        foreach (var tx in rawTransactions)
+        var transactions = rawTransactions as IReadOnlyList<byte[]> ?? rawTransactions.ToArray();
+        for (var i = 0; i < transactions.Count; i++)
         {
             // The implicit byte[] → ReadOnlyMemory<byte> conversion silently turns null
             // into Empty, so a null entry would be folded into the batch's tx tree as an
             // empty leaf — a deterministic-replay nightmare since the commitment would
             // not match what re-execution produces. Surface the null at the source.
-            if (tx is null)
-                throw new ArgumentException($"rawTransactions[{txIndex}] is null", nameof(rawTransactions));
-            builder.AddTransaction(tx);
-            txIndex++;
+            if (transactions[i] is null)
+                throw new ArgumentException($"rawTransactions[{i}] is null", nameof(rawTransactions));
         }
 
-        if (!ShouldSeal(builder)) return null;
+        var isFreshBatch = _builder is null;
+        BatchBuilder builder;
+        long candidateStartedAt;
+        ulong candidateFirstTimestamp;
+        SealedBatch? artifact = null;
+        var sw = isFreshBatch ? null : System.Diagnostics.Stopwatch.StartNew();
+
+        if (isFreshBatch)
+        {
+            candidateStartedAt = _nowUtcMillis();
+            candidateFirstTimestamp = blockTimestamp;
+            var candidate = new BatchBuilder(_settings.ChainId, _nextBatchNumber, blockIndex, _lastPostStateRoot);
+            try
+            {
+                // Prepend pending L1 forced-inclusion transactions at the START of each batch (before any
+                // block txs) so a censoring sequencer cannot exclude them. Done once per batch, oldest-first.
+                DrainL1Messages(candidate);
+                DrainForcedTransactions(candidate);
+                candidate.AddBlock(blockIndex, blockTimestamp);
+                for (var i = 0; i < transactions.Count; i++)
+                    candidate.AddTransaction(transactions[i]);
+
+                if (ShouldSeal(candidate, candidateStartedAt))
+                {
+                    sw = System.Diagnostics.Stopwatch.StartNew();
+                    artifact = SealBatch(candidate, candidateFirstTimestamp, blockTimestamp, network);
+                }
+            }
+            catch
+            {
+                if (_onFreshBatchRollback is not null && candidate.Batch.L1MessagesConsumed.Count > 0)
+                {
+                    try { _onFreshBatchRollback(candidate.Batch.L1MessagesConsumed); }
+                    catch { }
+                }
+                throw;
+            }
+
+            _batchStartedAtUtcMillis = candidateStartedAt;
+            _firstBlockTimestamp = candidateFirstTimestamp;
+            _builder = candidate;
+            builder = candidate;
+        }
+        else
+        {
+            builder = _builder!;
+            builder.AddBlock(blockIndex, blockTimestamp);
+            for (var i = 0; i < transactions.Count; i++)
+                builder.AddTransaction(transactions[i]);
+
+            if (ShouldSeal(builder, _batchStartedAtUtcMillis))
+                artifact = SealBatch(builder, _firstBlockTimestamp, blockTimestamp, network);
+        }
+
+        if (artifact is null) return null;
 
         var txCount = builder.Batch.TransactionCount;
-        var sw = System.Diagnostics.Stopwatch.StartNew();
-        var artifact = SealBatch(builder, blockTimestamp, network);
         _pendingBatch = artifact;
-        sw.Stop();
+        sw?.Stop();
 
         // Safe* wrappers cannot interfere with the pending hand-off state. The sealed builder
         // remains owned until durable persistence is acknowledged.
         _metrics.SafeIncrementCounter(MetricNames.BatchesSealed);
-        _metrics.SafeRecordHistogram(MetricNames.BatchSealLatencyMs, sw.Elapsed.TotalMilliseconds);
+        _metrics.SafeRecordHistogram(MetricNames.BatchSealLatencyMs, sw?.Elapsed.TotalMilliseconds ?? 0d);
         _metrics.SafeSetGauge(MetricNames.BatchTxCount, txCount);
 
         return artifact;
@@ -358,7 +401,7 @@ public sealed class BatchSealer
         }
     }
 
-    private bool ShouldSeal(BatchBuilder builder)
+    private bool ShouldSeal(BatchBuilder builder, long batchStartedAtUtcMillis)
     {
         // Compare in ulong space to avoid the int-cast wrap. The previous (int)cast
         // wrapped when blocksInBatch > int.MaxValue (~2.1B), making the seal-by-blocks
@@ -368,27 +411,24 @@ public sealed class BatchSealer
         var blocksInBatch = builder.Batch.LastBlock - builder.Batch.FirstBlock + 1;
         if (blocksInBatch >= (ulong)_settings.MaxBlocksPerBatch) return true;
         if (builder.Batch.TransactionCount >= _settings.MaxTransactionsPerBatch) return true;
-        var ageMs = _nowUtcMillis() - _batchStartedAtUtcMillis;
+        var ageMs = _nowUtcMillis() - batchStartedAtUtcMillis;
         if (ageMs >= _settings.MaxBatchAgeMillis) return true;
         return false;
     }
 
-    private BatchBuilder StartFreshBatch(uint firstBlockIndex, ulong firstBlockTimestamp)
+    private SealedBatch SealBatch(
+        BatchBuilder builder,
+        ulong firstBlockTimestamp,
+        ulong lastBlockTimestamp,
+        uint network)
     {
-        _batchStartedAtUtcMillis = _nowUtcMillis();
-        _firstBlockTimestamp = firstBlockTimestamp;
-        return new BatchBuilder(_settings.ChainId, _nextBatchNumber, firstBlockIndex, _lastPostStateRoot);
-    }
-
-    private SealedBatch SealBatch(BatchBuilder builder, ulong lastBlockTimestamp, uint network)
-    {
-        if (lastBlockTimestamp < _firstBlockTimestamp)
+        if (lastBlockTimestamp < firstBlockTimestamp)
             throw new InvalidOperationException(
                 "last block timestamp precedes the first block timestamp");
         builder.WithBlockContext(new BatchBlockContext
         {
             L1FinalizedHeight = _l1FinalizedHeight?.Invoke() ?? 0,
-            FirstBlockTimestamp = _firstBlockTimestamp,
+            FirstBlockTimestamp = firstBlockTimestamp,
             LastBlockTimestamp = lastBlockTimestamp,
             SequencerCommitteeHash = _sequencerCommitteeHash?.Invoke() ?? UInt256.Zero,
             Network = network,

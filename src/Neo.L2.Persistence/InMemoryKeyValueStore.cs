@@ -161,12 +161,67 @@ public sealed class InMemoryKeyValueStore : IAtomicL2KeyValueStore
         // ReadOnlySpan<byte> can't cross a yield boundary.
         => EnumerateSnapshot(prefix.ToArray());
 
+    /// <inheritdoc />
+    public IEnumerable<(byte[] Key, byte[] Value)> EnumerateRange(
+        ReadOnlySpan<byte> startInclusive,
+        ReadOnlySpan<byte> endExclusive)
+        => EnumerateRangeSnapshot(startInclusive.ToArray(), endExclusive.ToArray());
+
+    /// <inheritdoc />
+    public IEnumerable<(byte[] Key, byte[] Value)> EnumerateReverse(ReadOnlySpan<byte> startInclusive)
+        => EnumerateReverseSnapshot(startInclusive.ToArray());
+
+    private IEnumerable<(byte[] Key, byte[] Value)> EnumerateReverseSnapshot(byte[] startInclusive)
+    {
+        List<KeyValuePair<byte[], byte[]>> snapshot = [];
+        lock (_gate)
+        {
+            foreach (var kv in _data)
+            {
+                if (startInclusive.Length > 0
+                    && kv.Key.AsSpan().SequenceCompareTo(startInclusive) > 0)
+                {
+                    break;
+                }
+                snapshot.Add(kv);
+            }
+        }
+        for (var i = snapshot.Count - 1; i >= 0; i--)
+            yield return ((byte[])snapshot[i].Key.Clone(), (byte[])snapshot[i].Value.Clone());
+    }
+
     private IEnumerable<(byte[] Key, byte[] Value)> EnumerateSnapshot(byte[] prefix)
     {
         // Snapshot under the lock to avoid holding it across the yield boundary; defensive
         // copies on every yielded entry so caller mutations can't reach the store.
         List<KeyValuePair<byte[], byte[]>> snapshot;
         lock (_gate) snapshot = _data.Where(kv => StartsWith(kv.Key, prefix)).ToList();
+        foreach (var kv in snapshot)
+            yield return ((byte[])kv.Key.Clone(), (byte[])kv.Value.Clone());
+    }
+
+    private IEnumerable<(byte[] Key, byte[] Value)> EnumerateRangeSnapshot(
+        byte[] startInclusive,
+        byte[] endExclusive)
+    {
+        List<KeyValuePair<byte[], byte[]>> snapshot = [];
+        lock (_gate)
+        {
+            foreach (var kv in _data)
+            {
+                if (startInclusive.Length > 0
+                    && kv.Key.AsSpan().SequenceCompareTo(startInclusive) < 0)
+                {
+                    continue;
+                }
+                if (endExclusive.Length > 0
+                    && kv.Key.AsSpan().SequenceCompareTo(endExclusive) >= 0)
+                {
+                    break;
+                }
+                snapshot.Add(kv);
+            }
+        }
         foreach (var kv in snapshot)
             yield return ((byte[])kv.Key.Clone(), (byte[])kv.Value.Clone());
     }

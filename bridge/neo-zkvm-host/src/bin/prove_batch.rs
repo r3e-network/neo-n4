@@ -19,6 +19,7 @@
 
 use serde::Serialize;
 use sha2::{Digest, Sha256};
+use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::fs::OpenOptions;
 use std::io::{Read, Write};
@@ -43,6 +44,27 @@ const SUCCEEDED_STATUS: &str = "succeeded";
 const DEFAULT_MAX_QUEUE_BYTES: u64 = 16 * 1024 * 1024 * 1024;
 const DEFAULT_MAX_QUEUE_TASKS: usize = 64;
 const PROOF_ARTIFACT_RESERVE_BYTES: u64 = 64 * 1024;
+const MAX_CONSECUTIVE_BATCH_FAILURES: u32 = 3;
+
+#[derive(Default)]
+struct DaemonState {
+    consecutive_failures: HashMap<PathBuf, u32>,
+}
+
+struct ParsedBatchArtifact {
+    request_id: String,
+    expected_public_input_hash: [u8; 32],
+    chain_id: u32,
+    batch_number: u64,
+    gas_consumed: i64,
+    proof_system: u8,
+    execution_semantic_id: [u8; 32],
+    verification_key_id: [u8; 32],
+    l1_message_hash: [u8; 32],
+    block_context_hash: [u8; 32],
+    forced_inclusion_count: u32,
+    forced_queue_binding: [u8; 32],
+}
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -124,6 +146,7 @@ fn main() {
 // ────────────── one-shot path ──────────────
 
 fn run_oneshot(args: &[String]) {
+    let _ = neo_zkvm_host::apply_memory_limit();
     let mut prove_mode = false;
     let mut out_path: Option<String> = None;
     let mut positional: Option<String> = None;
@@ -164,6 +187,25 @@ fn run_oneshot(args: &[String]) {
             std::process::exit(1);
         }
     };
+    if bytes.len() > neo_execution_core::MAX_PROOF_WITNESS_ARTIFACT_BYTES {
+        error!(
+            "proof witness exceeds {} bytes ({} bytes)",
+            neo_execution_core::MAX_PROOF_WITNESS_ARTIFACT_BYTES,
+            bytes.len()
+        );
+        std::process::exit(1);
+    }
+    let parsed = match parse_batch_artifact_once(&bytes) {
+        Ok(p) => p,
+        Err(e) => {
+            error!("validate witness: {}", e);
+            std::process::exit(1);
+        }
+    };
+    if let Err(e) = enforce_artifact_gas_limit(parsed.gas_consumed) {
+        error!("gas limit exceeded: {}", e);
+        std::process::exit(1);
+    }
 
     if prove_mode {
         let path = out_path.unwrap_or_else(|| "proof.bin".to_string());
@@ -217,6 +259,7 @@ struct DaemonConfig {
 }
 
 fn run_daemon(args: &[String]) {
+    let _ = neo_zkvm_host::apply_memory_limit();
     let cfg = parse_daemon_args(args).unwrap_or_else(|e| {
         error!("{}", e);
         print_usage();
@@ -276,12 +319,13 @@ fn run_daemon(args: &[String]) {
         }
     };
 
+    let mut state = DaemonState::default();
     loop {
         if SHUTDOWN_REQUESTED.load(Ordering::Acquire) {
             info!("prove-batch daemon: shutdown signal received — exiting cleanly");
             return;
         }
-        match scan_once(&cfg) {
+        match scan_once_with_state(&cfg, &mut state) {
             Ok(processed) => {
                 if processed > 0 {
                     info!("processed {} batch(es) this tick", processed);
@@ -434,7 +478,13 @@ fn parse_daemon_args(args: &[String]) -> Result<DaemonConfig, String> {
 
 /// One pass over the watch dir: prove every `*.batch.bin` we find and
 /// atomically rename it so we don't re-pick it up next tick.
+#[allow(dead_code)]
 fn scan_once(cfg: &DaemonConfig) -> Result<usize, String> {
+    let mut state = DaemonState::default();
+    scan_once_with_state(cfg, &mut state)
+}
+
+fn scan_once_with_state(cfg: &DaemonConfig, state: &mut DaemonState) -> Result<usize, String> {
     validate_non_symlink_directory(&cfg.watch, "watch directory")?;
     if let Some(archive) = &cfg.archive {
         validate_non_symlink_directory(archive, "archive directory")?;
@@ -455,12 +505,16 @@ fn scan_once(cfg: &DaemonConfig) -> Result<usize, String> {
         .map_err(|e| format!("read_dir {}: {}", cfg.watch.display(), e))?;
     let mut batches = Vec::new();
     for entry in entries {
-        let entry = entry.map_err(|error| format!("read_dir entry: {error}"))?;
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(format!("read_dir entry: {error}")),
+        };
         let path = entry.path();
         if path
             .file_name()
             .and_then(OsStr::to_str)
-            .is_some_and(|name| name.ends_with(".batch.bin"))
+            .is_some_and(|name| !name.contains(".tmp-") && name.ends_with(".batch.bin"))
         {
             batches.push(path);
         }
@@ -469,42 +523,58 @@ fn scan_once(cfg: &DaemonConfig) -> Result<usize, String> {
     // order if the sequencer names files like 00000042.batch.bin).
     batches.sort();
     for path in batches {
+        if SHUTDOWN_REQUESTED.load(Ordering::Acquire) {
+            info!("prove-batch daemon: shutdown signal received mid-scan — stopping batch loop");
+            break;
+        }
         ensure_queue_capacity(cfg)?;
         let name = path
             .file_name()
             .and_then(OsStr::to_str)
             .unwrap_or("<unnamed>")
             .to_string();
-        validate_private_regular_file(&path, "batch proof request")?;
-        let bytes =
-            match read_regular_bounded(&path, neo_execution_core::MAX_PROOF_WITNESS_ARTIFACT_BYTES)
-            {
-                Ok(b) => b,
-                Err(e) => {
-                    error!("read {}: {}", path.display(), e);
-                    continue;
-                }
-            };
-        let request_id = match canonical_request_id(&bytes) {
-            Ok(value) => value,
-            Err(error) => {
-                error!("validate {}: {}", path.display(), error);
+        let bytes = match read_private_regular_bounded(
+            &path,
+            neo_execution_core::MAX_PROOF_WITNESS_ARTIFACT_BYTES,
+            "batch proof request",
+        ) {
+            Ok(b) => b,
+            Err(e) => {
+                error!("read {}: {}", path.display(), e);
+                record_batch_failure(&path, state);
                 continue;
             }
         };
-        let expected_name = format!("{request_id}.batch.bin");
+        let parsed = match parse_batch_artifact_once(&bytes) {
+            Ok(value) => value,
+            Err(error) => {
+                error!("validate {}: {}", path.display(), error);
+                record_batch_failure(&path, state);
+                continue;
+            }
+        };
+        let expected_name = format!("{}.batch.bin", parsed.request_id);
         if name != expected_name {
             error!(
                 "rejecting non-canonical batch filename {}: expected {}",
                 name, expected_name
             );
+            record_batch_failure(&path, state);
             continue;
         }
-        let stem = request_id.as_str();
+        if let Err(error) = enforce_artifact_gas_limit(parsed.gas_consumed) {
+            error!("rejecting {} due to gas limit: {}", name, error);
+            record_batch_failure(&path, state);
+            continue;
+        }
+        let stem = parsed.request_id.as_str();
         let proof_path = path.with_file_name(format!("{stem}.proof.bin"));
         info!("proving {} ({} bytes)...", name, bytes.len());
         let t0 = std::time::Instant::now();
-        let proof_result = match recover_or_clean_existing_proof(&bytes, &proof_path) {
+        let proof_result = match recover_or_clean_existing_proof_with_hash(
+            parsed.expected_public_input_hash,
+            &proof_path,
+        ) {
             Ok(Some(written)) => {
                 info!("  recovering verified proof artifacts for {}", name);
                 Ok(written)
@@ -515,15 +585,18 @@ fn scan_once(cfg: &DaemonConfig) -> Result<usize, String> {
         match proof_result {
             Ok(written) => {
                 if let Some(directory) = &cfg.gateway_sidecars
-                    && let Err(error) = publish_gateway_sidecar(&bytes, &written, directory)
+                    && let Err(error) = publish_gateway_sidecar(&bytes, &parsed, &written, directory)
                 {
                     error!("  ✗ {} Gateway sidecar failed: {}", name, error);
+                    record_batch_failure(&path, state);
                     continue;
                 }
-                if let Err(error) = publish_batch_result_manifest(&bytes, &written) {
+                if let Err(error) = publish_batch_result_manifest_with_parsed(&bytes, &parsed, &written) {
                     error!("  ✗ {} result manifest failed: {}", name, error);
+                    record_batch_failure(&path, state);
                     continue;
                 }
+                state.consecutive_failures.remove(&path);
                 info!(
                     "  ✓ {} → public_input_hash=0x{} proof={}B vk={}B public-values={}B in {:?}",
                     name,
@@ -540,16 +613,127 @@ fn scan_once(cfg: &DaemonConfig) -> Result<usize, String> {
             }
             Err(e) => {
                 error!("  ✗ {} failed: {}", name, e);
-                // Leave the input in place so an operator can retry / inspect.
-                // A poison-pill batch would otherwise loop the daemon forever — log it
-                // loudly so monitoring catches the repeated failure rather than
-                // silently moving past it.
+                record_batch_failure(&path, state);
             }
         }
     }
     Ok(processed)
 }
 
+fn enforce_artifact_gas_limit(gas_consumed: i64) -> Result<(), String> {
+    let gas_u64 = u64::try_from(gas_consumed)
+        .map_err(|_| format!("negative batch gas_consumed: {gas_consumed}"))?;
+    neo_zkvm_host::enforce_batch_gas_limit(gas_u64)
+}
+
+fn record_batch_failure(path: &Path, state: &mut DaemonState) {
+    let failures = state
+        .consecutive_failures
+        .entry(path.to_path_buf())
+        .and_modify(|count| *count = count.saturating_add(1))
+        .or_insert(1);
+    if *failures < MAX_CONSECUTIVE_BATCH_FAILURES {
+        return;
+    }
+    state.consecutive_failures.remove(path);
+    let Some(file_name) = path.file_name().and_then(OsStr::to_str) else {
+        return;
+    };
+    let quarantined = path.with_file_name(format!("{file_name}.quarantined"));
+    match std::fs::rename(path, &quarantined) {
+        Ok(()) => {
+            if let Some(stem) = file_name.strip_suffix(".batch.bin") {
+                for suffix in [
+                    ".proof.bin",
+                    ".proof.vk",
+                    ".proof.public-values.bin",
+                    RESULT_MANIFEST_SUFFIX,
+                ] {
+                    let _ = remove_private_regular_if_exists(
+                        &path.with_file_name(format!("{stem}{suffix}")),
+                        "quarantined batch partial artifact",
+                    );
+                }
+            }
+            let _ = sync_parent_directory(path);
+            error!(
+                "quarantined poison-pill batch after {} consecutive failures: {}",
+                MAX_CONSECUTIVE_BATCH_FAILURES,
+                quarantined.display()
+            );
+        }
+        Err(error) => {
+            error!(
+                "failed to quarantine poison-pill batch {}: {}",
+                path.display(),
+                error
+            );
+        }
+    }
+}
+
+fn parse_batch_artifact_once(request_bytes: &[u8]) -> Result<ParsedBatchArtifact, String> {
+    let artifact = neo_execution_core::parse_proof_witness_artifact(request_bytes)
+        .map_err(|error| format!("parse proof witness artifact: {error}"))?;
+    let content_hash = request_bytes
+        .get(request_bytes.len().saturating_sub(32)..)
+        .filter(|bytes| bytes.len() == 32)
+        .ok_or_else(|| "proof witness artifact has no content hash".to_string())?;
+    let expected_public_input_hash = neo_execution_core::hash_public_inputs_v2(
+        artifact.public_inputs.chain_id,
+        artifact.public_inputs.batch_number,
+        artifact.public_inputs.first_block,
+        artifact.public_inputs.last_block,
+        &artifact.public_inputs.pre_state_root,
+        &artifact.public_inputs.post_state_root,
+        &artifact.public_inputs.tx_root,
+        &artifact.public_inputs.receipt_root,
+        &artifact.public_inputs.withdrawal_root,
+        &artifact.public_inputs.l2_to_l1_message_root,
+        &artifact.public_inputs.l2_to_l2_message_root,
+        &artifact.public_inputs.l1_message_hash,
+        &artifact.public_inputs.da_commitment,
+        &artifact.public_inputs.block_context_hash,
+        artifact.public_inputs.forced_inclusion_count,
+        &artifact.public_inputs.forced_queue_binding,
+    );
+    if artifact.proof_system != 1 {
+        return Err(format!(
+            "unsupported proof_system {} (expected 1 / SP1)",
+            artifact.proof_system
+        ));
+    }
+    if artifact.execution_semantic_id != neo_execution_core::SP1_STATEFUL_NEO_VM_V1_EXECUTION_SEMANTIC_ID
+    {
+        return Err(format!(
+            "unexpected execution semantic id 0x{}",
+            hex_encode(&artifact.execution_semantic_id)
+        ));
+    }
+    if artifact.verification_key_id != neo_zkvm_host::NEO_ZKVM_GUEST_VK_BYTES32 {
+        return Err(format!(
+            "artifact verification_key_id 0x{} differs from pinned guest VK 0x{}",
+            hex_encode(&artifact.verification_key_id),
+            hex_encode(&neo_zkvm_host::NEO_ZKVM_GUEST_VK_BYTES32)
+        ));
+    }
+    Ok(ParsedBatchArtifact {
+        request_id: hex_encode(content_hash),
+        expected_public_input_hash,
+        chain_id: artifact.chain_id,
+        batch_number: artifact.batch_number,
+        gas_consumed: artifact.execution_result.gas_consumed,
+        proof_system: artifact.proof_system,
+        execution_semantic_id: artifact.execution_semantic_id,
+        verification_key_id: artifact.verification_key_id,
+        l1_message_hash: artifact.public_inputs.l1_message_hash,
+        block_context_hash: artifact.public_inputs.block_context_hash,
+        forced_inclusion_count: artifact.public_inputs.forced_inclusion_count,
+        forced_queue_binding: artifact.public_inputs.forced_queue_binding,
+    })
+}
+
+#[cfg(test)]
 fn canonical_request_id(request_bytes: &[u8]) -> Result<String, String> {
     neo_execution_core::parse_proof_witness_artifact(request_bytes)
         .map_err(|error| format!("parse proof witness artifact: {error}"))?;
@@ -560,13 +744,12 @@ fn canonical_request_id(request_bytes: &[u8]) -> Result<String, String> {
     Ok(hex_encode(content_hash))
 }
 
-fn publish_batch_result_manifest(
+fn publish_batch_result_manifest_with_parsed(
     request_bytes: &[u8],
+    parsed: &ParsedBatchArtifact,
     terminal: &WrittenProof,
 ) -> Result<(), String> {
-    let artifact = neo_execution_core::parse_proof_witness_artifact(request_bytes)
-        .map_err(|error| format!("parse proof witness artifact: {error}"))?;
-    let request_id = canonical_request_id(request_bytes)?;
+    let request_id = &parsed.request_id;
     let request_file = format!("{request_id}.batch.bin");
     let proof_file = format!("{request_id}.proof.bin");
     let verification_key_file = format!("{request_id}.proof.vk");
@@ -587,14 +770,14 @@ fn publish_batch_result_manifest(
     {
         return Err("proof result artifacts have non-canonical lengths".into());
     }
-    let expected_public_input_hash = expected_public_input_hash(request_bytes)?;
+    let expected_public_input_hash = parsed.expected_public_input_hash;
     if terminal.public_input_hash != expected_public_input_hash
         || public_values[0] != 0
         || public_values[1..] != expected_public_input_hash
     {
         return Err("proof result public values do not bind the canonical artifact".into());
     }
-    if verification_key != artifact.verification_key_id {
+    if verification_key != parsed.verification_key_id {
         return Err("proof result verification key differs from the witness artifact".into());
     }
 
@@ -605,8 +788,8 @@ fn publish_batch_result_manifest(
         request_sha256: sha256_hex(request_bytes),
         artifact_content_hash: request_id.clone(),
         public_input_hash: hex_encode(&expected_public_input_hash),
-        proof_system: artifact.proof_system,
-        execution_semantic_id: hex_encode(&artifact.execution_semantic_id),
+        proof_system: parsed.proof_system,
+        execution_semantic_id: hex_encode(&parsed.execution_semantic_id),
         verification_key: hex_encode(&verification_key),
         request_file,
         proof_file,
@@ -646,10 +829,51 @@ fn sha256_hex(bytes: &[u8]) -> String {
 
 fn publish_gateway_sidecar(
     request_bytes: &[u8],
+    parsed: &ParsedBatchArtifact,
     terminal: &WrittenProof,
     directory: &Path,
 ) -> Result<(), String> {
     validate_non_symlink_directory(directory, "Gateway sidecar directory")?;
+    let expected_filename = neo_zkvm_gateway_guest::canonical_child_sidecar_filename(
+        parsed.chain_id,
+        parsed.batch_number,
+        &parsed.expected_public_input_hash,
+    );
+    let sidecar_path = directory.join(&expected_filename);
+    let existing_valid = (|| -> Result<bool, String> {
+        let existing_bytes = read_private_regular_bounded(
+            &sidecar_path,
+            neo_zkvm_gateway_guest::MAX_CHILD_SIDECAR_BYTES,
+            "existing Gateway sidecar",
+        )?;
+        let existing_sidecar = neo_zkvm_gateway_guest::parse_child_sidecar(&existing_bytes)
+            .map_err(|e| format!("parse existing Gateway sidecar: {e}"))?;
+        if existing_sidecar.chain_id != parsed.chain_id
+            || existing_sidecar.batch_number != parsed.batch_number
+            || existing_sidecar.public_input_hash != parsed.expected_public_input_hash
+            || existing_sidecar.l1_message_hash != parsed.l1_message_hash
+            || existing_sidecar.block_context_hash != parsed.block_context_hash
+            || existing_sidecar.forced_inclusion_count != parsed.forced_inclusion_count
+            || existing_sidecar.forced_queue_binding != parsed.forced_queue_binding
+        {
+            return Err("existing Gateway sidecar metadata differs".into());
+        }
+        neo_zkvm_host::verify_compressed_proof(
+            &existing_sidecar.proof_bytes,
+            &parsed.expected_public_input_hash,
+        )?;
+        Ok(true)
+    })();
+    if matches!(existing_valid, Ok(true)) {
+        return Ok(());
+    }
+    // Remove any stale/corrupt regular non-symlink existing sidecar before regenerating.
+    if let Ok(meta) = std::fs::symlink_metadata(&sidecar_path)
+        && !meta.file_type().is_symlink()
+        && meta.file_type().is_file()
+    {
+        let _ = std::fs::remove_file(&sidecar_path);
+    }
     let recursive = neo_zkvm_host::prove_compressed(request_bytes)?;
     if recursive.public_input_hash != terminal.public_input_hash {
         return Err(
@@ -758,33 +982,40 @@ fn prune_acknowledged(cfg: &DaemonConfig) -> Result<usize, String> {
     acknowledgements.sort();
     let mut pruned = 0usize;
     for acknowledgement in acknowledgements {
-        validate_private_regular_file(&acknowledgement, "settlement acknowledgement")?;
-        let name = acknowledgement
-            .file_name()
-            .and_then(OsStr::to_str)
-            .ok_or_else(|| "settlement acknowledgement filename is not UTF-8".to_string())?;
-        let request_id = name
-            .strip_suffix(SETTLEMENT_ACK_SUFFIX)
-            .ok_or_else(|| "settlement acknowledgement suffix mismatch".to_string())?;
+        let Some(name) = acknowledgement.file_name().and_then(OsStr::to_str).map(str::to_owned) else {
+            warn!("quarantining non-UTF8 settlement acknowledgement: {}", acknowledgement.display());
+            quarantine_bad_ack(&acknowledgement);
+            continue;
+        };
+        let Some(request_id) = name.strip_suffix(SETTLEMENT_ACK_SUFFIX) else {
+            quarantine_bad_ack(&acknowledgement);
+            continue;
+        };
         if request_id.len() != 64
             || !request_id
                 .bytes()
                 .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
         {
-            return Err(format!(
-                "invalid settlement acknowledgement filename: {}",
-                acknowledgement.display()
-            ));
+            warn!("quarantining invalid settlement acknowledgement filename: {}", acknowledgement.display());
+            quarantine_bad_ack(&acknowledgement);
+            continue;
         }
-        let expected = hex::decode(request_id)
-            .map_err(|error| format!("decode acknowledgement request id: {error}"))?;
-        let actual = read_regular_bounded(&acknowledgement, 32)
-            .map_err(|error| format!("read {}: {error}", acknowledgement.display()))?;
+        let Ok(expected) = hex::decode(request_id) else {
+            quarantine_bad_ack(&acknowledgement);
+            continue;
+        };
+        let actual = match read_private_regular_bounded(&acknowledgement, 32, "settlement acknowledgement") {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                warn!("quarantining unreadable acknowledgement {}: {error}", acknowledgement.display());
+                quarantine_bad_ack(&acknowledgement);
+                continue;
+            }
+        };
         if actual != expected {
-            return Err(format!(
-                "settlement acknowledgement bytes do not match filename: {}",
-                acknowledgement.display()
-            ));
+            warn!("quarantining mismatched acknowledgement bytes: {}", acknowledgement.display());
+            quarantine_bad_ack(&acknowledgement);
+            continue;
         }
 
         for suffix in [
@@ -838,25 +1069,38 @@ fn queue_usage(cfg: &DaemonConfig) -> Result<(u64, usize), String> {
         for entry in std::fs::read_dir(directory)
             .map_err(|error| format!("read_dir {}: {error}", directory.display()))?
         {
-            let path = entry
-                .map_err(|error| format!("read_dir entry: {error}"))?
-                .path();
-            let metadata = std::fs::symlink_metadata(&path)
-                .map_err(|error| format!("inspect {}: {error}", path.display()))?;
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(format!("read_dir entry: {error}")),
+            };
+            let path = entry.path();
+            if let Some(file_name) = path.file_name().and_then(OsStr::to_str)
+                && (file_name.contains(".tmp-") || file_name.ends_with(".quarantined"))
+            {
+                continue;
+            }
+            let metadata = match std::fs::symlink_metadata(&path) {
+                Ok(metadata) => metadata,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(format!("inspect {}: {error}", path.display())),
+            };
             if metadata.file_type().is_symlink() || !metadata.file_type().is_file() {
                 return Err(format!(
                     "SP1 queue entries must be regular non-symlink files: {}",
                     path.display()
                 ));
             }
-            validate_private_regular_file_metadata(&metadata, &path, "SP1 queue artifact")?;
-            bytes = bytes
-                .checked_add(metadata.len())
-                .ok_or_else(|| "SP1 queue byte count overflow".to_string())?;
             if let Some(name) = path.file_name().and_then(OsStr::to_str)
                 && let Some(request_id) = canonical_artifact_request_id(name)
             {
+                validate_private_regular_file_metadata(&metadata, &path, "SP1 queue artifact")?;
+                bytes = bytes
+                    .checked_add(metadata.len())
+                    .ok_or_else(|| "SP1 queue byte count overflow".to_string())?;
                 request_ids.insert(request_id.to_owned());
+            } else {
+                warn!("ignoring unrecognized queue file: {}", path.display());
             }
         }
     }
@@ -940,12 +1184,36 @@ fn validate_non_symlink_directory(path: &Path, description: &str) -> Result<(), 
     Ok(())
 }
 
+fn quarantine_bad_ack(acknowledgement: &Path) {
+    let Some(name) = acknowledgement.file_name().and_then(OsStr::to_str) else {
+        return;
+    };
+    let quarantined = acknowledgement.with_file_name(format!("{name}.quarantined"));
+    let _ = std::fs::rename(acknowledgement, &quarantined);
+}
+
 fn prepare_private_directory(path: &Path, description: &str) -> Result<(), String> {
     std::fs::create_dir_all(path)
         .map_err(|error| format!("create {description} {}: {error}", path.display()))?;
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+        let dir_meta = std::fs::symlink_metadata(path)
+            .map_err(|error| format!("inspect {description} {}: {error}", path.display()))?;
+        if dir_meta.file_type().is_symlink() || !dir_meta.file_type().is_dir() {
+            return Err(format!(
+                "{description} must be a non-symlink directory: {}",
+                path.display()
+            ));
+        }
+        // SAFETY: geteuid has no preconditions.
+        let effective_uid = unsafe { libc::geteuid() };
+        if dir_meta.uid() != effective_uid {
+            return Err(format!(
+                "{description} must be owned by daemon user: {}",
+                path.display()
+            ));
+        }
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
             .map_err(|error| format!("secure {description} {}: {error}", path.display()))?;
         for entry in std::fs::read_dir(path)
@@ -961,7 +1229,12 @@ fn prepare_private_directory(path: &Path, description: &str) -> Result<(), Strin
                     entry.path().display()
                 ));
             }
-            std::fs::set_permissions(entry.path(), std::fs::Permissions::from_mode(0o600))
+            let file = OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW)
+                .open(entry.path())
+                .map_err(|error| format!("open {}: {error}", entry.path().display()))?;
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))
                 .map_err(|error| format!("secure {}: {error}", entry.path().display()))?;
         }
     }
@@ -1034,6 +1307,49 @@ fn validate_private_directory_metadata(
     Ok(())
 }
 
+fn read_private_regular_bounded(
+    path: &Path,
+    max_bytes: usize,
+    description: &str,
+) -> Result<Vec<u8>, String> {
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW);
+    }
+    let mut file = options
+        .open(path)
+        .map_err(|error| format!("open {description} {}: {error}", path.display()))?;
+    let metadata = file
+        .metadata()
+        .map_err(|error| format!("inspect {description} {}: {error}", path.display()))?;
+    if !metadata.file_type().is_file() {
+        return Err(format!(
+            "{description} must be a regular non-symlink file: {}",
+            path.display()
+        ));
+    }
+    validate_private_regular_file_metadata(&metadata, path, description)?;
+    if metadata.len() > max_bytes as u64 {
+        return Err(format!("{description} exceeds {max_bytes} bytes: {}", path.display()));
+    }
+    let read_limit = u64::try_from(max_bytes)
+        .ok()
+        .and_then(|limit| limit.checked_add(1))
+        .ok_or_else(|| "artifact size limit overflow".to_string())?;
+    let mut bytes = Vec::with_capacity(metadata.len() as usize);
+    (&mut file)
+        .take(read_limit)
+        .read_to_end(&mut bytes)
+        .map_err(|error| format!("read {description} {}: {error}", path.display()))?;
+    if bytes.len() > max_bytes || bytes.len() as u64 != metadata.len() {
+        return Err(format!("{description} changed while reading: {}", path.display()));
+    }
+    Ok(bytes)
+}
+
 fn read_regular_bounded(path: &Path, max_bytes: usize) -> std::io::Result<Vec<u8>> {
     let mut options = OpenOptions::new();
     options.read(true);
@@ -1098,6 +1414,14 @@ fn finalize_exact_no_replace(source: &Path, destination: &Path) -> Result<(), St
                 ));
             }
         }
+        Err(error) if is_cross_device_error(&error) => {
+            let source_bytes = read_regular_bounded(
+                source,
+                neo_execution_core::MAX_PROOF_WITNESS_ARTIFACT_BYTES,
+            )
+            .map_err(|read_error| format!("read {} for archive copy: {read_error}", source.display()))?;
+            publish_exact_atomic(destination, &source_bytes)?;
+        }
         Err(error) => {
             return Err(format!(
                 "link {} to {}: {error}",
@@ -1109,6 +1433,17 @@ fn finalize_exact_no_replace(source: &Path, destination: &Path) -> Result<(), St
     std::fs::remove_file(source)
         .map_err(|error| format!("remove finalized input {}: {error}", source.display()))?;
     sync_parent_directory(source)
+}
+
+fn is_cross_device_error(error: &std::io::Error) -> bool {
+    if error.kind() == std::io::ErrorKind::CrossesDevices {
+        return true;
+    }
+    #[cfg(unix)]
+    if error.raw_os_error() == Some(libc::EXDEV) {
+        return true;
+    }
+    false
 }
 
 #[cfg(unix)]
@@ -1125,8 +1460,19 @@ fn same_file(left: &Path, right: &Path) -> Result<bool, String> {
 }
 
 #[cfg(not(unix))]
-fn same_file(_: &Path, _: &Path) -> Result<bool, String> {
-    Ok(false)
+fn same_file(left: &Path, right: &Path) -> Result<bool, String> {
+    let left_meta = std::fs::symlink_metadata(left)
+        .map_err(|error| format!("inspect {}: {error}", left.display()))?;
+    let right_meta = std::fs::symlink_metadata(right)
+        .map_err(|error| format!("inspect {}: {error}", right.display()))?;
+    if !left_meta.file_type().is_file() || !right_meta.file_type().is_file() {
+        return Ok(false);
+    }
+    let left_canon = std::fs::canonicalize(left)
+        .map_err(|error| format!("canonicalize {}: {error}", left.display()))?;
+    let right_canon = std::fs::canonicalize(right)
+        .map_err(|error| format!("canonicalize {}: {error}", right.display()))?;
+    Ok(left_canon == right_canon)
 }
 
 // ────────────── shared ──────────────
@@ -1153,10 +1499,28 @@ fn proof_artifact_paths(proof_path: &Path) -> Result<(PathBuf, PathBuf), String>
     ))
 }
 
+#[cfg(test)]
 fn recover_or_clean_existing_proof(
     request_bytes: &[u8],
     proof_path: &Path,
 ) -> Result<Option<WrittenProof>, String> {
+    recover_or_clean_existing_proof_inner(proof_path, || expected_public_input_hash(request_bytes))
+}
+
+fn recover_or_clean_existing_proof_with_hash(
+    public_input_hash: [u8; 32],
+    proof_path: &Path,
+) -> Result<Option<WrittenProof>, String> {
+    recover_or_clean_existing_proof_inner(proof_path, || Ok(public_input_hash))
+}
+
+fn recover_or_clean_existing_proof_inner<F>(
+    proof_path: &Path,
+    get_public_input_hash: F,
+) -> Result<Option<WrittenProof>, String>
+where
+    F: FnOnce() -> Result<[u8; 32], String>,
+{
     let (vk_path, public_values_path) = proof_artifact_paths(proof_path)?;
     let paths = [proof_path, vk_path.as_path(), public_values_path.as_path()];
     let existing = paths
@@ -1185,7 +1549,7 @@ fn recover_or_clean_existing_proof(
             {
                 return Err("existing proof artifact set has non-canonical lengths".to_string());
             }
-            let public_input_hash = expected_public_input_hash(request_bytes)?;
+            let public_input_hash = get_public_input_hash()?;
             let mut expected_public_values = [0u8; PUBLIC_VALUES_BYTES];
             expected_public_values[1..].copy_from_slice(&public_input_hash);
             if public_values != expected_public_values {
@@ -1215,6 +1579,7 @@ fn recover_or_clean_existing_proof(
     Ok(None)
 }
 
+#[cfg(test)]
 fn expected_public_input_hash(request_bytes: &[u8]) -> Result<[u8; 32], String> {
     let artifact = neo_execution_core::parse_proof_witness_artifact(request_bytes)
         .map_err(|error| format!("parse proof witness artifact: {error}"))?;
@@ -1519,6 +1884,55 @@ mod tests {
         finalize_exact_no_replace(&source, &destination).unwrap();
         assert!(!source.exists());
         assert_eq!(std::fs::read(&destination).unwrap(), b"payload");
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn queue_usage_ignores_tmp_files() {
+        let watch = test_directory("usage-tmp");
+        let first = "44".repeat(32);
+        write_private(&watch.join(format!("{first}.batch.bin")), b"witness");
+        write_private(&watch.join(format!(".{first}.batch.bin.tmp-1-0")), b"partial-tmp");
+        let config = DaemonConfig {
+            watch: watch.clone(),
+            archive: None,
+            gateway_sidecars: None,
+            poll_secs: 1,
+            max_queue_bytes: DEFAULT_MAX_QUEUE_BYTES,
+            max_queue_tasks: DEFAULT_MAX_QUEUE_TASKS,
+        };
+        assert_eq!(queue_usage(&config).unwrap(), (7, 1));
+        std::fs::remove_dir_all(watch).unwrap();
+    }
+
+    #[test]
+    fn scan_once_quarantines_poison_pill_batch_after_cap() {
+        let watch = test_directory("poison");
+        let bad = watch.join(format!("{}.batch.bin", "55".repeat(32)));
+        write_private(&bad, b"corrupt-witness");
+        let config = DaemonConfig {
+            watch: watch.clone(),
+            archive: None,
+            gateway_sidecars: None,
+            poll_secs: 1,
+            max_queue_bytes: DEFAULT_MAX_QUEUE_BYTES,
+            max_queue_tasks: DEFAULT_MAX_QUEUE_TASKS,
+        };
+        let mut state = DaemonState::default();
+        for _ in 0..MAX_CONSECUTIVE_BATCH_FAILURES {
+            assert_eq!(scan_once_with_state(&config, &mut state).unwrap(), 0);
+        }
+        assert!(!bad.exists());
+        assert!(watch.join(format!("{}.batch.bin.quarantined", "55".repeat(32))).exists());
+        std::fs::remove_dir_all(watch).unwrap();
+    }
+
+    #[test]
+    fn same_file_identifies_identical_regular_file() {
+        let directory = test_directory("same-file");
+        let file = directory.join("item.bin");
+        write_private(&file, b"ok");
+        assert!(same_file(&file, &file).unwrap());
         std::fs::remove_dir_all(directory).unwrap();
     }
 }

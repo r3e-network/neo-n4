@@ -35,19 +35,23 @@ public sealed class RpcSettlementClient
     private readonly JsonRpcClient _rpc;
     private readonly UInt160 _rollupHubHash;
     private readonly SignAndSendAsync _signAndSend;
+    private readonly bool _ownsRpc;
     private int _disposed;
 
     /// <summary>Construct.</summary>
     public RpcSettlementClient(
         JsonRpcClient rpc,
         UInt160 rollupHubHash,
-        SignAndSendAsync signAndSend)
+        SignAndSendAsync signAndSend,
+        bool ownsRpc = true)
     {
         ArgumentNullException.ThrowIfNull(rpc);
+        ArgumentNullException.ThrowIfNull(rollupHubHash);
         ArgumentNullException.ThrowIfNull(signAndSend);
         _rpc = rpc;
         _rollupHubHash = rollupHubHash;
         _signAndSend = signAndSend;
+        _ownsRpc = ownsRpc;
     }
 
     /// <inheritdoc />
@@ -74,6 +78,7 @@ public sealed class RpcSettlementClient
         ArgumentNullException.ThrowIfNull(commitment);
         ArgumentNullException.ThrowIfNull(publicInputs);
         ArgumentException.ThrowIfNullOrWhiteSpace(method);
+        EnsureNonZeroRollupHub();
         var bytes = BatchSerializer.Encode(commitment);
         var l1MessageHash = publicInputs.L1MessageHash.GetSpan().ToArray();
         var blockContextHash = publicInputs.BlockContextHash.GetSpan().ToArray();
@@ -94,6 +99,7 @@ public sealed class RpcSettlementClient
     public async ValueTask<UInt256> GetCanonicalStateRootAsync(uint chainId, CancellationToken cancellationToken = default)
     {
         ThrowIfDisposed();
+        EnsureNonZeroRollupHub();
         var result = await RpcContractReader.InvokeReadAsync(_rpc, _rollupHubHash, "getCanonicalStateRoot", new object[] { chainId }, cancellationToken).ConfigureAwait(false);
         return RpcContractReader.ParseUInt256(result);
     }
@@ -102,6 +108,7 @@ public sealed class RpcSettlementClient
     public async ValueTask<BatchStatus> GetBatchStatusAsync(uint chainId, ulong batchNumber, CancellationToken cancellationToken = default)
     {
         ThrowIfDisposed();
+        EnsureNonZeroRollupHub();
         var result = await RpcContractReader.InvokeReadAsync(_rpc, _rollupHubHash, "getBatchStatus", new object[] { chainId, batchNumber }, cancellationToken).ConfigureAwait(false);
         var byteValue = RpcContractReader.ParseInteger(result);
         if (byteValue < 0 || byteValue > 4)
@@ -116,6 +123,7 @@ public sealed class RpcSettlementClient
         CancellationToken cancellationToken = default)
     {
         ThrowIfDisposed();
+        EnsureNonZeroRollupHub();
         var result = await RpcContractReader.InvokeReadAsync(
             _rpc,
             _rollupHubHash,
@@ -151,10 +159,46 @@ public sealed class RpcSettlementClient
             if (result is not JObject transaction)
                 throw new InvalidOperationException(
                     "getrawtransaction returned a non-object verbose result");
-            return transaction["blockhash"] is JString blockHash
-                && !string.IsNullOrWhiteSpace(blockHash.AsString())
-                    ? SettlementTransactionStatus.Confirmed
-                    : SettlementTransactionStatus.Pending;
+            if (transaction["blockhash"] is not JString blockHash
+                || string.IsNullOrWhiteSpace(blockHash.AsString()))
+            {
+                return SettlementTransactionStatus.Pending;
+            }
+
+            try
+            {
+                var appLog = await _rpc.CallAsync(
+                    "getapplicationlog",
+                    new JArray { transactionHash.ToString() },
+                    cancellationToken).ConfigureAwait(false);
+                if (appLog is JObject logObject && logObject["executions"] is JArray executions)
+                {
+                    foreach (var entry in executions)
+                    {
+                        if (entry is JObject execution && execution["vmstate"] is JString vmState)
+                        {
+                            var state = vmState.AsString();
+                            if (!string.IsNullOrWhiteSpace(state)
+                                && !string.Equals(state, "HALT", StringComparison.OrdinalIgnoreCase))
+                            {
+                                return SettlementTransactionStatus.Reverted;
+                            }
+                        }
+                    }
+                }
+            }
+            catch (JsonRpcException exception) when (exception.Code == -32601)
+            {
+                // ApplicationLogs plugin not enabled; mined blockhash confirms inclusion.
+            }
+            catch (JsonRpcException exception) when (IsUnknownTransaction(exception))
+            {
+                // Transaction already has a mined blockhash, so ApplicationLogs is lagging behind
+                // block indexing; report Pending rather than falsely claiming Unknown.
+                return SettlementTransactionStatus.Pending;
+            }
+
+            return SettlementTransactionStatus.Confirmed;
         }
         catch (JsonRpcException exception) when (IsUnknownTransaction(exception))
         {
@@ -166,7 +210,7 @@ public sealed class RpcSettlementClient
     public void Dispose()
     {
         if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
-        _rpc.Dispose();
+        if (_ownsRpc) _rpc.Dispose();
     }
 
     private static bool IsUnknownTransaction(JsonRpcException exception)
@@ -177,4 +221,10 @@ public sealed class RpcSettlementClient
 
     private void ThrowIfDisposed()
         => ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+
+    private void EnsureNonZeroRollupHub()
+    {
+        if (_rollupHubHash.Equals(UInt160.Zero))
+            throw new InvalidOperationException("RollupHub contract hash must not be zero");
+    }
 }

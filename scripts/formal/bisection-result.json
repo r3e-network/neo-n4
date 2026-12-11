@@ -116,8 +116,8 @@
     "each round is atomic and non-interactive; deadlines/on-chain recording is out of scope"
   ],
   "source": "D:\\Git\\neo-n4\\src\\Neo.L2.Challenge\\BisectionGame.cs",
-  "scriptSha256": "8421135d1fea57330bb381928f21b2d767a2494a9924ce040cf43e2ea728b743",
-  "specSha256": "1419cc700489674bfed61c7333f17c482463ddc6ab695a10c2dbc27732afc03c",
-  "sourceSha256": "a88fd260611445297932915ca5dca9f445112f06670e4791c6a275acf2a700c8",
+  "scriptSha256": "3122b283e90256a5baca09add2d9b548e7203c6ebb4ffcf310a15683b57676fa",
+  "specSha256": "ecc3b9a0842efe179f1b3890e5f9c535d85a26ece1bdf5edf5a0db301234a9b9",
+  "sourceSha256": "472ad38b8eb9c48b860568fa5510a9dcb219291013803b6d3f23dc346946d36e",
   "exitCode": 0
 }

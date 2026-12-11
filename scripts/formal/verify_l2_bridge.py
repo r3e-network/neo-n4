@@ -29,7 +29,7 @@ def source_digest(path):
     return hashlib.sha256(text.encode()).hexdigest()
 
 
-REVIEWED_SOURCE_SHA256 = "ddfc198710ec15342232b5b856e469fed90234a4b28fbc6cff61b3cfc97baa99"
+REVIEWED_SOURCE_SHA256 = "f31875f8e94b8be65642108afc26267176646be0781971223333d6a6fe83ca2e"
 
 
 def check_source(path):

@@ -37,7 +37,8 @@ and every open release gate still apply:
 
 - **All 6 NeoHub L1 contract projects** type-check via
   `Neo.SmartContract.Framework`; CI compiles each with `nccs` and verifies
-  the `.nef` + `.manifest.json` artifacts. The 6-contract production bundle
+  the `.nef` + `.manifest.json` artifacts. See [`docs/audit/deep-audit-optimization-2026-12-11.md`](docs/audit/deep-audit-optimization-2026-12-11.md)
+  for the latest 2026-12-11 deep audit and hardening pass (L1 contracts, off-chain runtime/persistence, Rust host daemons, and CLI/secret hygiene). The 6-contract production bundle
   implements the 4-Pillar Lean Architecture (`NeoHub.RollupHub`, `NeoHub.SharedBridge`, `NeoHub.ZkVerifier`, `NeoHub.GovernanceController`)
   plus the dedicated `NeoHub.Sp1Groth16Verifier` and `NeoHub.MultisigVerifier`.
   NeoHub is intentionally shipped as deployed contracts plus plugin/service integration, not as L1 Neo core native

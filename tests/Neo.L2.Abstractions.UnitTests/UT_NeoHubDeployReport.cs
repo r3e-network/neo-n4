@@ -576,9 +576,10 @@ public class UT_NeoHubDeployReport
         {
             var first = NeoHubDeployReport.EnsureSettlementStoreDirectories(dir);
             var second = NeoHubDeployReport.EnsureSettlementStoreDirectories(dir);
-            Assert.AreEqual(9, first.Count);
-            Assert.AreEqual(9, second.Count);
+            Assert.AreEqual(10, first.Count);
+            Assert.AreEqual(10, second.Count);
             CollectionAssert.Contains(first.ToList(), NeoHubDeployReport.RelativeLocalDaStoreDir);
+            CollectionAssert.Contains(first.ToList(), NeoHubDeployReport.RelativeMessageRouterProofStoreDir);
             CollectionAssert.Contains(first.ToList(), NeoHubDeployReport.RelativeRpcProofStoreDir);
             CollectionAssert.Contains(first.ToList(), NeoHubDeployReport.RelativeGatewayOutboxStoreDir);
             CollectionAssert.Contains(first.ToList(), NeoHubDeployReport.RelativeGatewayProverQueueDir);
@@ -750,5 +751,45 @@ public class UT_NeoHubDeployReport
         Assert.AreEqual(
             UInt160.Parse("0x65201c5415f6fc13093ad7169c556351c2392d23"),
             report.ChainRegistry);
+    }
+
+    [TestMethod]
+    public void WriteOperatorArtifacts_FourPillarHeights_FallBackToRollupHubAndSharedBridge()
+    {
+        var dir = Path.Combine(Path.GetTempPath(), "neo-n4-4p-heights-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            Directory.CreateDirectory(dir);
+            var reportJson = """
+                {
+                  "rpc": "https://n3seed1.ngd.network:20332/",
+                  "network": 894710606,
+                  "ownerAddress": "NLtL2v28d7TyMEaXcPqtekunkFRksJ7wxu",
+                  "ownerScriptHash": "0x13ef519c362973f9a34648a9eac5b71250b2a80a",
+                  "l2ChainId": 20260716,
+                  "dryRun": false,
+                  "records": [
+                    { "category": "deploy", "name": "RollupHub", "status": "deployed", "contractHash": "0x1111111111111111111111111111111111111111", "blockIndex": 12345 },
+                    { "category": "deploy", "name": "SharedBridge", "status": "deployed", "contractHash": "0x2222222222222222222222222222222222222222", "blockIndex": 23456 },
+                    { "category": "deploy", "name": "ZkVerifier", "status": "deployed", "contractHash": "0x3333333333333333333333333333333333333333", "blockIndex": 34567 },
+                    { "category": "deploy", "name": "GovernanceController", "status": "deployed", "contractHash": "0x4444444444444444444444444444444444444444", "blockIndex": 45678 }
+                  ]
+                }
+                """;
+            var report = NeoHubDeployReport.Parse(reportJson);
+            report.WriteOperatorArtifacts(dir);
+
+            var settlementCfg = JsonDocument.Parse(File.ReadAllText(Path.Combine(
+                dir, "Plugins", "Neo.Plugins.L2Settlement", "config.json")))
+                .RootElement.GetProperty("PluginConfiguration");
+            Assert.AreEqual(12345u, settlementCfg.GetProperty("ForcedInclusionDeploymentHeight").GetUInt32());
+            Assert.AreEqual(23456u, settlementCfg.GetProperty("SharedBridgeDeploymentHeight").GetUInt32());
+            Assert.AreEqual(23456u, settlementCfg.GetProperty("MessageRouterDeploymentHeight").GetUInt32());
+        }
+        finally
+        {
+            if (Directory.Exists(dir))
+                Directory.Delete(dir, recursive: true);
+        }
     }
 }

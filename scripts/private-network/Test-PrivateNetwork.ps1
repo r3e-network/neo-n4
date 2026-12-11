@@ -281,11 +281,19 @@ cd $(Quote-Bash $WslRepoRoot)
 }
 
 function Ensure-Nccs {
-    if (-not (Get-Command nccs -ErrorAction SilentlyContinue)) {
-        Invoke-LoggedNative -Name "install Neo.Compiler.CSharp" -FilePath "dotnet" -Arguments @(
-            "tool", "install", "-g", "Neo.Compiler.CSharp"
+    $devpackProject = Join-Path $RepoRoot "external\neo-devpack-dotnet\src\Neo.Compiler.CSharp\Neo.Compiler.CSharp.csproj"
+    if (Test-Path -LiteralPath $devpackProject) {
+        $script:NccsMode = "devpack"
+        $script:NccsDevpackProject = $devpackProject
+        Invoke-LoggedNative -Name "build Neo.Compiler.CSharp from submodule" -FilePath "dotnet" -Arguments @(
+            "build", $devpackProject, "--configuration", "Release", "/p:NuGetAudit=false", "--nologo", "--verbosity", "quiet"
         )
+        return
     }
+    if (-not (Get-Command nccs -ErrorAction SilentlyContinue)) {
+        throw "nccs is not installed and vendored submodule devpack was not found at $devpackProject"
+    }
+    $script:NccsMode = "global"
     Invoke-LoggedNative -Name "nccs version" -FilePath "nccs" -Arguments @("--version")
 }
 
@@ -306,7 +314,12 @@ function Invoke-ContractCompilation {
             if ($LASTEXITCODE -ne 0) { throw "dotnet build failed: $project" }
 
             $output = Join-Path $dir.FullName "bin\sc"
-            & nccs $project --output $output
+            if ($script:NccsMode -eq "devpack") {
+                & dotnet run --project $script:NccsDevpackProject --configuration Release --no-build -- $project --output $output
+            }
+            else {
+                & nccs $project --output $output
+            }
             if ($LASTEXITCODE -ne 0) { throw "nccs failed: $project" }
 
             foreach ($ext in @("nef", "manifest.json")) {
@@ -467,6 +480,7 @@ function Ensure-RustSecDb {
     New-Item -ItemType Directory -Path $ArtifactsRoot -Force | Out-Null
     $zip = Join-Path $ArtifactsRoot "rustsec-advisory-db.zip"
     Invoke-LoggedNative -Name "download RustSec advisory DB" -FilePath "curl.exe" -Arguments @(
+        "--fail", "--proto", "=https", "--tlsv1.2",
         "-L", "--retry", "5", "--retry-delay", "5", "--connect-timeout", "30", "--max-time", "300",
         "-o", $zip,
         "https://codeload.github.com/RustSec/advisory-db/zip/refs/heads/main"
@@ -564,40 +578,40 @@ try {
         Invoke-WslBash -Name "cargo check neo-riscv-host" -Command @"
 $stablePrefix
 cd $(Quote-Bash (Join-WslPath $wslRepo "external" "neo-riscv-vm"))
-"`$TOOLBIN/cargo" check -p neo-riscv-host
+"`$TOOLBIN/cargo" check --locked -p neo-riscv-host
 "@
 
         Invoke-WslBash -Name "cargo build test neo-zkvm-guest" -Command @"
 $stablePrefix
 cd $(Quote-Bash (Join-WslPath $wslRepo "bridge" "neo-zkvm-guest"))
-"`$TOOLBIN/cargo" build
-"`$TOOLBIN/cargo" test
+"`$TOOLBIN/cargo" build --locked
+"`$TOOLBIN/cargo" test --locked
 "@
 
         Invoke-WslBash -Name "cargo build test rust sdk" -Command @"
 $stablePrefix
 cd $(Quote-Bash (Join-WslPath $wslRepo "sdk" "rust"))
-"`$TOOLBIN/cargo" build
-"`$TOOLBIN/cargo" test
+"`$TOOLBIN/cargo" build --locked
+"`$TOOLBIN/cargo" test --locked
 "@
 
         Invoke-WslBash -Name "cargo build test eth watcher" -Command @"
 $stablePrefix
 cd $(Quote-Bash (Join-WslPath $wslRepo "watchers" "neo-bridge-watcher-eth"))
-"`$TOOLBIN/cargo" build --release
-"`$TOOLBIN/cargo" test --release
-"`$TOOLBIN/cargo" build --release --features live-rpc
-"`$TOOLBIN/cargo" test --release --features live-rpc
-"`$TOOLBIN/cargo" clippy --release --all-targets -- -D warnings
-"`$TOOLBIN/cargo" clippy --release --features live-rpc --all-targets -- -D warnings
+"`$TOOLBIN/cargo" build --release --locked
+"`$TOOLBIN/cargo" test --release --locked
+"`$TOOLBIN/cargo" build --release --locked --features live-rpc
+"`$TOOLBIN/cargo" test --release --locked --features live-rpc
+"`$TOOLBIN/cargo" clippy --release --locked --all-targets -- -D warnings
+"`$TOOLBIN/cargo" clippy --release --locked --features live-rpc --all-targets -- -D warnings
 "@
 
         Invoke-WslBash -Name "cargo build test tron sol watchers" -Command @"
 $stablePrefix
 cd $(Quote-Bash $wslRepo)
-"`$TOOLBIN/cargo" build --release -p neo-bridge-watcher-tron -p neo-bridge-watcher-sol
-"`$TOOLBIN/cargo" test --release -p neo-bridge-watcher-tron -p neo-bridge-watcher-sol
-"`$TOOLBIN/cargo" clippy --release --all-targets -p neo-bridge-watcher-tron -p neo-bridge-watcher-sol -- -D warnings
+"`$TOOLBIN/cargo" build --release --locked -p neo-bridge-watcher-tron -p neo-bridge-watcher-sol
+"`$TOOLBIN/cargo" test --release --locked -p neo-bridge-watcher-tron -p neo-bridge-watcher-sol
+"`$TOOLBIN/cargo" clippy --release --locked --all-targets -p neo-bridge-watcher-tron -p neo-bridge-watcher-sol -- -D warnings
 "@
 
         Invoke-WslBash -Name "cargo prove build guest elf" -Command @"
@@ -692,7 +706,7 @@ set -euo pipefail
 export PATH="`$HOME/.foundry/bin:`$PATH"
 cd $(Quote-Bash (Join-WslPath $wslRepo "external" "foreign-contracts" "eth"))
 if [ ! -d lib/forge-std ]; then
-  forge install --no-git foundry-rs/forge-std
+  forge install --no-git foundry-rs/forge-std@507fa1482ceb8c9a6c21cbe12f6cd5a13dab0eba
 fi
 forge test -vv
 "@
@@ -700,7 +714,7 @@ forge test -vv
         Invoke-WslBash -Name "cargo test foreign solana" -Command @"
 $stablePrefix
 cd $(Quote-Bash (Join-WslPath $wslRepo "external" "foreign-contracts" "sol"))
-"`$TOOLBIN/cargo" test
+"`$TOOLBIN/cargo" test --locked
 "@
     }
 
@@ -709,7 +723,7 @@ cd $(Quote-Bash (Join-WslPath $wslRepo "external" "foreign-contracts" "sol"))
 $stablePrefix
 export PATH="`$HOME/.cargo/bin:`${TOOLBIN}:`$PATH"
 if ! command -v mdbook >/dev/null 2>&1; then
-  "`$TOOLBIN/cargo" install mdbook --version 0.4.40 --locked
+  "`$TOOLBIN/cargo" install mdbook --version 0.5.3 --locked
 fi
 cd $(Quote-Bash $wslRepo)
 mdbook build

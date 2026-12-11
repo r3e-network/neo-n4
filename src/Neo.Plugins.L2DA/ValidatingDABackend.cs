@@ -38,6 +38,27 @@ internal sealed class ValidatingDAWriter(IDAWriter inner) : IDAWriter
     }
 }
 
+internal sealed class ValidatingProductionDAWriter(IProductionDAWriter inner) : IProductionDAWriter
+{
+    private readonly ValidatingDAWriter _validating = new(inner);
+
+    internal IProductionDAWriter Inner => inner;
+
+    public DAMode Mode => inner.Mode;
+
+    public DAReceiptKind ReceiptKind => inner.ReceiptKind;
+
+    public ValueTask<DAReceipt> PublishAsync(
+        DAPublishRequest request,
+        CancellationToken cancellationToken = default)
+        => _validating.PublishAsync(request, cancellationToken);
+
+    public ValueTask<bool> IsAvailableAsync(
+        DAReceipt receipt,
+        CancellationToken cancellationToken = default)
+        => _validating.IsAvailableAsync(receipt, cancellationToken);
+}
+
 internal sealed class ValidatingDAReader(IDAReader inner) : IDAReader
 {
     internal IDAReader Inner => inner;

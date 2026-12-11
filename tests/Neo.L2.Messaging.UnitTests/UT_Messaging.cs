@@ -352,4 +352,52 @@ public class UT_Messaging
         Assert.AreEqual(0x22, bytes[1]);
         Assert.AreEqual(0x33, bytes[2]);
     }
+
+    [TestMethod]
+    public void Inbox_ConfirmConsumed_PartialFailureDoesNotCorruptReservedOrConsumed()
+    {
+        var inbox = new L1MessageInbox();
+        var m1 = Build(0, 1);
+        var m2 = Build(0, 2);
+        inbox.Enqueue(m1);
+        inbox.Enqueue(m2);
+        var reserved = inbox.Dequeue(2);
+        var badM2 = m2 with { Payload = new byte[] { 0xFF } };
+
+        Assert.ThrowsExactly<InvalidDataException>(
+            () => inbox.ConfirmConsumed(new[] { reserved[0], badM2 }));
+        Assert.AreEqual(0, inbox.ConsumedCount);
+        Assert.AreEqual(2, inbox.ReservedCount);
+    }
+
+    [TestMethod]
+    public void FinalizedWithdrawalProof_Validate_RejectsChainIdMismatch()
+    {
+        var sender = UInt160.Parse("0x" + new string('a', 40));
+        var recipient = UInt160.Parse("0x" + new string('b', 40));
+        var withdrawal = new WithdrawalRequest
+        {
+            ChainId = 2001,
+            EmittingContract = UInt160.Zero,
+            L2Sender = sender,
+            L1Recipient = recipient,
+            L2Asset = sender,
+            L1Asset = recipient,
+            Amount = 10,
+            Nonce = 1,
+        };
+        var leaf = Neo.L2.State.MessageHasher.HashWithdrawal(withdrawal);
+        var tree = new Neo.L2.State.MerkleTree(new[] { leaf });
+        var proofBytes = Neo.L2.State.MerkleProofSerializer.Encode(tree.GetProof(0));
+        var finalized = new FinalizedWithdrawalProof
+        {
+            ChainId = 1001,
+            BatchNumber = 1,
+            WithdrawalRoot = tree.Root,
+            LeafHash = leaf,
+            Proof = proofBytes,
+            Withdrawal = withdrawal,
+        };
+        Assert.ThrowsExactly<InvalidDataException>(() => finalized.Validate(1001));
+    }
 }

@@ -169,11 +169,95 @@ public class UT_ZkVerifier_Vm
         var (_, verifier, _) = Deploy();
         Assert.ThrowsExactly<TestException>(() => verifier.Owner = UInt160.Zero);
     }
+
+    [TestMethod]
+    public void LockRegistry_AndGatewayDomainSeparation_C6_C7_H2()
+    {
+        var (engine, verifier, _) = Deploy();
+        var batchVk = Vk(0x81);
+        var gatewayVk = Vk(0x82);
+        var external = UInt160.Parse("0x" + new string('6', 40));
+        engine.FromHash<ExternalZkVerifier>(external, mock =>
+        {
+            mock.Setup(v => v.VerifyZkProof(ProofSystemSp1, Moq.It.IsAny<byte[]?>(), Moq.It.IsAny<byte[]?>(), Moq.It.IsAny<byte[]?>()))
+                .Returns(true);
+            mock.Setup(v => v.VerifyGatewayZkProof(ProofSystemSp1, Moq.It.IsAny<byte[]?>(), Moq.It.IsAny<byte[]?>(), Moq.It.IsAny<byte[]?>()))
+                .Returns(true);
+        }, checkExistence: false);
+
+        // C6: proofSystem > 4 is rejected.
+        Assert.ThrowsExactly<TestException>(() => verifier.RegisterProofVerifier(5, external, true));
+        Assert.ThrowsExactly<TestException>(() => verifier.RegisterVerificationKey(5, batchVk, true));
+
+        verifier.RegisterProofVerifier(ProofSystemSp1, external, true);
+        verifier.RegisterVerificationKey(ProofSystemSp1, batchVk, true);
+        verifier.RegisterVerificationKey(ProofSystemSp1, gatewayVk, true);
+        verifier.LockProofSystemConfiguration(ProofSystemSp1, batchVk);
+        verifier.LockGatewayProofSystemConfiguration(ProofSystemSp1, gatewayVk);
+
+        // C7: batch proof accepts only batchVk; gateway proof accepts only gatewayVk.
+        var batchCommitment = BuildCommitmentBytes(ProofSystemSp1, batchVk);
+        Assert.IsTrue(verifier.VerifyProof(batchCommitment)!.Value);
+        Assert.IsFalse(verifier.VerifyProof(BuildCommitmentBytes(ProofSystemSp1, gatewayVk))!.Value);
+        // H2: trailing byte on commitment rejected.
+        Assert.IsFalse(verifier.VerifyProof(batchCommitment.Concat(new byte[] { 0x00 }).ToArray())!.Value);
+
+        Assert.IsTrue(verifier.VerifyZkProof(ProofSystemSp1, gatewayVk.ToArray(), R(0xCC), [0x01, 0x02])!.Value);
+        Assert.IsFalse(verifier.VerifyZkProof(ProofSystemSp1, batchVk.ToArray(), R(0xCC), [0x01, 0x02])!.Value);
+
+        // C6: LockRegistry permanently freezes all mutations.
+        verifier.LockRegistry();
+        Assert.IsTrue(verifier.IsRegistryLocked!.Value);
+        Assert.ThrowsExactly<TestException>(() => verifier.RegisterProofVerifier(ProofSystemRiscZero, external, true));
+        Assert.ThrowsExactly<TestException>(() => verifier.RegisterMultisigVerifier(external, true));
+        Assert.ThrowsExactly<TestException>(() => verifier.Owner = UInt160.Parse("0x" + new string('1', 40)));
+    }
+
+    [TestMethod]
+    public void GetLockedKeys_AndGatewayRegistrationAfterBatchLock_Succeed()
+    {
+        var (engine, verifier, _) = Deploy();
+        var batchVk = Vk(0x91);
+        var gatewayVk = Vk(0x92);
+        var external = UInt160.Parse("0x" + new string('7', 40));
+        engine.FromHash<ExternalZkVerifier>(external, _ => { }, checkExistence: false);
+
+        Assert.AreEqual(UInt256.Zero, verifier.GetLockedVerificationKey(ProofSystemSp1));
+        Assert.AreEqual(UInt256.Zero, verifier.GetLockedGatewayVerificationKey(ProofSystemSp1));
+
+        verifier.RegisterProofVerifier(ProofSystemSp1, external, true);
+        verifier.RegisterVerificationKey(ProofSystemSp1, batchVk, true);
+        verifier.LockProofSystemConfiguration(ProofSystemSp1, batchVk);
+        Assert.AreEqual(batchVk, verifier.GetLockedVerificationKey(ProofSystemSp1));
+
+        // Batch VK cannot be revoked once locked, while Gateway VK can still be registered before gateway lock.
+        Assert.ThrowsExactly<TestException>(() => verifier.RegisterVerificationKey(ProofSystemSp1, batchVk, false));
+        verifier.RegisterVerificationKey(ProofSystemSp1, gatewayVk, true);
+        verifier.LockGatewayProofSystemConfiguration(ProofSystemSp1, gatewayVk);
+        Assert.AreEqual(gatewayVk, verifier.GetLockedGatewayVerificationKey(ProofSystemSp1));
+
+        // Once both batch and gateway locks are set, no further VK registrations are permitted.
+        Assert.ThrowsExactly<TestException>(() => verifier.RegisterVerificationKey(ProofSystemSp1, Vk(0x93), true));
+
+        // LockRegistry irreversibly blocks LockProofSystemConfiguration / LockGatewayProofSystemConfiguration / DisableEnvelopeOnlyPermanently.
+        var (e2, v2, _) = Deploy();
+        var verifier2 = UInt160.Parse("0x" + new string('8', 40));
+        e2.FromHash<ExternalZkVerifier>(verifier2, _ => { }, checkExistence: false);
+        v2.RegisterProofVerifier(ProofSystemSp1, verifier2, true);
+        v2.RegisterVerificationKey(ProofSystemSp1, batchVk, true);
+        v2.LockRegistry();
+        Assert.ThrowsExactly<TestException>(() => v2.LockProofSystemConfiguration(ProofSystemSp1, batchVk));
+        Assert.ThrowsExactly<TestException>(() => v2.LockGatewayProofSystemConfiguration(ProofSystemSp1, batchVk));
+        Assert.ThrowsExactly<TestException>(() => v2.DisableEnvelopeOnlyPermanently(ProofSystemSp1));
+    }
 }
 
 public abstract class ExternalZkVerifier(SmartContractInitialize initialize) : SmartContract(initialize)
 {
     [DisplayName("verifyZkProof")]
     public abstract bool VerifyZkProof(BigInteger? proofSystem, byte[]? verificationKeyId, byte[]? publicInputHash, byte[]? proofBytes);
+
+    [DisplayName("verifyGatewayZkProof")]
+    public abstract bool VerifyGatewayZkProof(BigInteger? proofSystem, byte[]? verificationKeyId, byte[]? publicInputHash, byte[]? proofBytes);
 }
 

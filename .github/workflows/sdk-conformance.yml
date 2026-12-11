@@ -47,6 +47,18 @@ jobs:
         with:
           components: rustfmt
 
+      - name: Override nuget.config for the submodule
+        run: |
+          cat > external/neo/nuget.config <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <configuration>
+            <packageSources>
+              <clear />
+              <add key="NuGet.org" value="https://api.nuget.org/v3/index.json" />
+            </packageSources>
+          </configuration>
+          EOF
+
       - name: Setup Node.js
         uses: actions/setup-node@v7
         with:
@@ -106,6 +118,18 @@ jobs:
 
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@1.88.0
+
+      - name: Override nuget.config for the submodule
+        run: |
+          cat > external/neo/nuget.config <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <configuration>
+            <packageSources>
+              <clear />
+              <add key="NuGet.org" value="https://api.nuget.org/v3/index.json" />
+            </packageSources>
+          </configuration>
+          EOF
 
       - name: Setup Node.js
         uses: actions/setup-node@v7

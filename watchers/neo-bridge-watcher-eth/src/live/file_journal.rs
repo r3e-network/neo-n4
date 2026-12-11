@@ -4,9 +4,10 @@
 //! - `cursor.bin` — a single u64 LE: the highest block number we've
 //!   processed. Atomic-renamed on update so a crash mid-write can't
 //!   corrupt it.
-//! - `consumed.log` — append-only log of 12-byte records:
-//!   `[4B chainId LE][8B nonce LE]`. On startup we replay the file
-//!   into an in-memory `HashSet`. New marks append-and-fsync.
+//! - `consumed.log` — versioned append-only log with 4-byte `N4J2` magic
+//!   header followed by 16-byte records:
+//!   `[4B externalChainId LE][4B neoChainId LE][8B nonce LE]`. On startup we
+//!   replay the file into an in-memory `HashSet`. New marks append-and-fsync.
 //!
 //! Why not `rocksdb` / `sled`: this watcher writes O(1) records per
 //! event (typically dozens per day on a quiet bridge, hundreds on a
@@ -21,23 +22,22 @@ use std::path::{Path, PathBuf};
 
 const CURSOR_FILE: &str = "cursor.bin";
 const CONSUMED_FILE: &str = "consumed.log";
-#[cfg(unix)]
+const JOURNAL_V2_MAGIC: [u8; 4] = *b"N4J2";
+const RECORD_V2_LEN: usize = 16;
 const LOCK_FILE: &str = ".lock";
 
 pub struct FileJournal {
     dir: PathBuf,
     cursor: u64,
-    submitted: HashSet<(u32, u64)>,
+    submitted: HashSet<(u32, u32, u64)>,
     /// Open append-only handle. Held for the journal's lifetime so
     /// every `mark_submitted` call appends without re-opening.
     consumed_log: File,
-    /// Exclusive-mode `flock`'d sentinel file held for the journal's
-    /// lifetime. The OS releases the flock on Drop or process exit
+    /// Exclusive-mode advisory lock sentinel file held for the journal's
+    /// lifetime. The OS releases the lock on Drop or process exit
     /// (so a crashed previous instance never blocks restart). Prevents
-    /// two watcher processes from racing on consumed.log — without
-    /// this, interleaved 12-byte appends would corrupt the record
-    /// alignment and invalidate every replay forever.
-    #[cfg(unix)]
+    /// two watcher processes from racing on consumed.log.
+    #[cfg(any(unix, windows))]
     _lock: File,
 }
 
@@ -56,28 +56,52 @@ impl FileJournal {
         // Acquire the inter-process lock BEFORE touching any journal
         // file. If the lock acquisition fails — another instance has
         // it — we want to bail out without having mutated anything.
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         let lock_file = acquire_exclusive_lock(&dir.join(LOCK_FILE))?;
 
         // Replay consumed.log.
         let consumed_path = dir.join(CONSUMED_FILE);
+        let consumed_existed = consumed_path.exists();
         let mut submitted = HashSet::new();
-        if consumed_path.exists() {
+        let mut needs_v2_header = !consumed_existed;
+        if consumed_existed {
             let mut f = File::open(&consumed_path)
                 .map_err(|e| JournalError::Io(format!("open consumed: {e}")))?;
             let mut buf = Vec::new();
             f.read_to_end(&mut buf)
                 .map_err(|e| JournalError::Io(format!("read consumed: {e}")))?;
-            // 12-byte records. A trailing partial record (e.g., from a
-            // crash mid-append) gets discarded — replay-safe because
-            // mark_submitted is idempotent.
-            for chunk in buf.as_chunks::<12>().0 {
-                let chain_id = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
-                let nonce = u64::from_le_bytes([
-                    chunk[4], chunk[5], chunk[6], chunk[7], chunk[8], chunk[9], chunk[10],
-                    chunk[11],
-                ]);
-                submitted.insert((chain_id, nonce));
+            if buf.is_empty() {
+                needs_v2_header = true;
+            } else {
+                if buf.len() < JOURNAL_V2_MAGIC.len() || buf[..4] != JOURNAL_V2_MAGIC {
+                    return Err(JournalError::Io(
+                        "consumed.log is missing N4J2 header (unsupported or corrupted format)"
+                            .into(),
+                    ));
+                }
+                let payload_len = buf.len() - JOURNAL_V2_MAGIC.len();
+                let valid_payload_len = (payload_len / RECORD_V2_LEN) * RECORD_V2_LEN;
+                let valid_len = JOURNAL_V2_MAGIC.len() + valid_payload_len;
+                if valid_len != buf.len() {
+                    drop(f);
+                    let rw = OpenOptions::new()
+                        .write(true)
+                        .open(&consumed_path)
+                        .map_err(|e| JournalError::Io(format!("open consumed for trim: {e}")))?;
+                    rw.set_len(valid_len as u64)
+                        .map_err(|e| JournalError::Io(format!("trim consumed partial tail: {e}")))?;
+                    rw.sync_all()
+                        .map_err(|e| JournalError::Io(format!("sync trimmed consumed: {e}")))?;
+                }
+                for chunk in buf[JOURNAL_V2_MAGIC.len()..valid_len].as_chunks::<16>().0 {
+                    let ext_chain = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+                    let neo_chain = u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
+                    let nonce = u64::from_le_bytes([
+                        chunk[8], chunk[9], chunk[10], chunk[11], chunk[12], chunk[13], chunk[14],
+                        chunk[15],
+                    ]);
+                    submitted.insert((ext_chain, neo_chain, nonce));
+                }
             }
         }
 
@@ -86,6 +110,15 @@ impl FileJournal {
         let cursor = if cursor_path.exists() {
             let mut f = File::open(&cursor_path)
                 .map_err(|e| JournalError::Io(format!("open cursor: {e}")))?;
+            let meta_len = f
+                .metadata()
+                .map_err(|e| JournalError::Io(format!("stat cursor: {e}")))?
+                .len();
+            if meta_len != 8 {
+                return Err(JournalError::Io(format!(
+                    "cursor.bin is {meta_len} bytes, expected 8 — journal corrupted"
+                )));
+            }
             let mut buf = [0u8; 8];
             f.read_exact(&mut buf)
                 .map_err(|e| JournalError::Io(format!("read cursor: {e}")))?;
@@ -94,22 +127,89 @@ impl FileJournal {
             0
         };
 
-        // Open consumed.log for append.
-        let consumed_log = OpenOptions::new()
+        // Open consumed.log for append (read/write needed for set_len rollback on I/O error).
+        let mut consumed_log = OpenOptions::new()
             .create(true)
+            .read(true)
             .append(true)
             .open(&consumed_path)
             .map_err(|e| JournalError::Io(format!("open consumed for append: {e}")))?;
+        if needs_v2_header {
+            consumed_log
+                .write_all(&JOURNAL_V2_MAGIC)
+                .map_err(|e| JournalError::Io(format!("write consumed header: {e}")))?;
+            consumed_log
+                .sync_all()
+                .map_err(|e| JournalError::Io(format!("sync consumed header: {e}")))?;
+            sync_dir(&dir)?;
+        } else if !consumed_existed {
+            sync_dir(&dir)?;
+        }
 
         Ok(Self {
             dir,
             cursor,
             submitted,
             consumed_log,
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             _lock: lock_file,
         })
     }
+}
+
+#[cfg(windows)]
+fn acquire_exclusive_lock(lock_path: &Path) -> Result<File, JournalError> {
+    use std::os::windows::io::AsRawHandle;
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct Overlapped {
+        internal: usize,
+        internal_high: usize,
+        offset: u32,
+        offset_high: u32,
+        h_event: isize,
+    }
+
+    unsafe extern "system" {
+        fn LockFileEx(
+            h_file: isize,
+            dw_flags: u32,
+            dw_reserved: u32,
+            n_bytes_low: u32,
+            n_bytes_high: u32,
+            lp_overlapped: *mut Overlapped,
+        ) -> i32;
+    }
+
+    const LOCKFILE_FAIL_IMMEDIATELY: u32 = 0x0000_0001;
+    const LOCKFILE_EXCLUSIVE_LOCK: u32 = 0x0000_0002;
+
+    let lock_file = OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .open(lock_path)
+        .map_err(|e| JournalError::Io(format!("open .lock: {e}")))?;
+    let mut overlapped = Overlapped::default();
+    let ok = unsafe {
+        LockFileEx(
+            lock_file.as_raw_handle() as isize,
+            LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY,
+            0,
+            1,
+            0,
+            &mut overlapped,
+        )
+    };
+    if ok == 0 {
+        let err = std::io::Error::last_os_error();
+        return Err(JournalError::Io(format!(
+            "another watcher instance has this journal locked at {} (LockFileEx: {err})",
+            lock_path.display()
+        )));
+    }
+    Ok(lock_file)
 }
 
 /// Acquire an exclusive advisory `flock` on the lock-sentinel file.
@@ -165,6 +265,7 @@ impl Journal for FileJournal {
         }
         std::fs::rename(&tmp_path, &final_path)
             .map_err(|e| JournalError::Io(format!("rename cursor: {e}")))?;
+        sync_dir(&self.dir)?;
         self.cursor = block_number;
         Ok(())
     }
@@ -173,31 +274,64 @@ impl Journal for FileJournal {
         Ok(self.cursor)
     }
 
-    fn mark_submitted(&mut self, external_chain_id: u32, nonce: u64) -> Result<bool, JournalError> {
-        if !self.submitted.insert((external_chain_id, nonce)) {
+    fn mark_submitted(
+        &mut self,
+        external_chain_id: u32,
+        neo_chain_id: u32,
+        nonce: u64,
+    ) -> Result<bool, JournalError> {
+        if self
+            .submitted
+            .contains(&(external_chain_id, neo_chain_id, nonce))
+        {
             return Ok(false);
         }
-        // Append the 12-byte record + fsync. fsync ensures the in-memory
-        // set + on-disk log can't diverge across a crash.
-        let mut record = [0u8; 12];
+        // Append the 16-byte record + fsync BEFORE inserting into the
+        // in-memory set so an I/O failure never poisons in-memory state.
+        let mut record = [0u8; RECORD_V2_LEN];
         record[0..4].copy_from_slice(&external_chain_id.to_le_bytes());
-        record[4..12].copy_from_slice(&nonce.to_le_bytes());
-        // Append to the always-open handle.
-        self.consumed_log
+        record[4..8].copy_from_slice(&neo_chain_id.to_le_bytes());
+        record[8..16].copy_from_slice(&nonce.to_le_bytes());
+        let pre_len = self
+            .consumed_log
             .seek(SeekFrom::End(0))
             .map_err(|e| JournalError::Io(format!("seek end: {e}")))?;
-        self.consumed_log
-            .write_all(&record)
-            .map_err(|e| JournalError::Io(format!("append consumed: {e}")))?;
-        self.consumed_log
-            .sync_all()
-            .map_err(|e| JournalError::Io(format!("sync consumed: {e}")))?;
+        if let Err(e) = self.consumed_log.write_all(&record) {
+            let _ = self.consumed_log.set_len(pre_len);
+            return Err(JournalError::Io(format!("append consumed: {e}")));
+        }
+        if let Err(e) = self.consumed_log.sync_all() {
+            let _ = self.consumed_log.set_len(pre_len);
+            return Err(JournalError::Io(format!("sync consumed: {e}")));
+        }
+        self.submitted
+            .insert((external_chain_id, neo_chain_id, nonce));
         Ok(true)
     }
 
-    fn is_submitted(&self, external_chain_id: u32, nonce: u64) -> Result<bool, JournalError> {
-        Ok(self.submitted.contains(&(external_chain_id, nonce)))
+    fn is_submitted(
+        &self,
+        external_chain_id: u32,
+        neo_chain_id: u32,
+        nonce: u64,
+    ) -> Result<bool, JournalError> {
+        Ok(self
+            .submitted
+            .contains(&(external_chain_id, neo_chain_id, nonce)))
     }
+}
+
+#[cfg(unix)]
+fn sync_dir(dir: &Path) -> Result<(), JournalError> {
+    let handle = File::open(dir).map_err(|e| JournalError::Io(format!("open dir: {e}")))?;
+    handle
+        .sync_all()
+        .map_err(|e| JournalError::Io(format!("sync dir: {e}")))
+}
+
+#[cfg(not(unix))]
+fn sync_dir(_dir: &Path) -> Result<(), JournalError> {
+    Ok(())
 }
 
 #[cfg(test)]
@@ -222,7 +356,7 @@ mod tests {
         let dir = temp_dir("empty");
         let j = FileJournal::open(&dir).unwrap();
         assert_eq!(j.cursor().unwrap(), 0);
-        assert!(!j.is_submitted(0xE0000001, 1).unwrap());
+        assert!(!j.is_submitted(0xE0000001, 1099, 1).unwrap());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -256,17 +390,19 @@ mod tests {
         let dir = temp_dir("submitted-persists");
         {
             let mut j = FileJournal::open(&dir).unwrap();
-            assert!(j.mark_submitted(0xE0000001, 7).unwrap());
-            assert!(j.mark_submitted(0xE0000001, 8).unwrap());
-            assert!(j.mark_submitted(0xE0000010, 7).unwrap()); // diff chain
-            assert!(!j.mark_submitted(0xE0000001, 7).unwrap()); // duplicate
+            assert!(j.mark_submitted(0xE0000001, 1099, 7).unwrap());
+            assert!(j.mark_submitted(0xE0000001, 1099, 8).unwrap());
+            assert!(j.mark_submitted(0xE0000010, 1099, 7).unwrap()); // diff ext chain
+            assert!(j.mark_submitted(0xE0000001, 2002, 7).unwrap()); // diff neo chain
+            assert!(!j.mark_submitted(0xE0000001, 1099, 7).unwrap()); // duplicate
         }
         {
             let j = FileJournal::open(&dir).unwrap();
-            assert!(j.is_submitted(0xE0000001, 7).unwrap());
-            assert!(j.is_submitted(0xE0000001, 8).unwrap());
-            assert!(j.is_submitted(0xE0000010, 7).unwrap());
-            assert!(!j.is_submitted(0xE0000010, 8).unwrap());
+            assert!(j.is_submitted(0xE0000001, 1099, 7).unwrap());
+            assert!(j.is_submitted(0xE0000001, 1099, 8).unwrap());
+            assert!(j.is_submitted(0xE0000010, 1099, 7).unwrap());
+            assert!(j.is_submitted(0xE0000001, 2002, 7).unwrap());
+            assert!(!j.is_submitted(0xE0000010, 1099, 8).unwrap());
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -279,21 +415,24 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let consumed_path = dir.join(CONSUMED_FILE);
         let mut f = std::fs::File::create(&consumed_path).unwrap();
-        // First record: chainId 0xE0000001, nonce 7 (valid 12 bytes).
+        f.write_all(&JOURNAL_V2_MAGIC).unwrap();
+        // First record: ext 0xE0000001, neo 1099, nonce 7 (valid 16 bytes).
         f.write_all(&0xE0000001u32.to_le_bytes()).unwrap();
+        f.write_all(&1099u32.to_le_bytes()).unwrap();
         f.write_all(&7u64.to_le_bytes()).unwrap();
-        // Second record: 11 bytes (truncated by 1).
+        // Second record: 15 bytes (truncated by 1).
         f.write_all(&0xE0000001u32.to_le_bytes()).unwrap();
+        f.write_all(&1099u32.to_le_bytes()).unwrap();
         f.write_all(&8u64.to_le_bytes()[..7]).unwrap();
         drop(f);
 
         let j = FileJournal::open(&dir).unwrap();
         assert!(
-            j.is_submitted(0xE0000001, 7).unwrap(),
+            j.is_submitted(0xE0000001, 1099, 7).unwrap(),
             "first complete record must replay"
         );
         assert!(
-            !j.is_submitted(0xE0000001, 8).unwrap(),
+            !j.is_submitted(0xE0000001, 1099, 8).unwrap(),
             "truncated record dropped silently — replay-safe"
         );
         let _ = std::fs::remove_dir_all(&dir);
@@ -320,7 +459,7 @@ mod tests {
                     _ => 0xE000_0040, // Polygon
                 };
                 assert!(
-                    j.mark_submitted(chain, i).unwrap(),
+                    j.mark_submitted(chain, 1099, i).unwrap(),
                     "mark {i} on chain 0x{chain:08X} should be new"
                 );
             }
@@ -344,12 +483,12 @@ mod tests {
                 _ => 0xE000_0040,
             };
             assert!(
-                j.is_submitted(chain, i).unwrap(),
+                j.is_submitted(chain, 1099, i).unwrap(),
                 "mark {i} on chain 0x{chain:08X} did not replay"
             );
         }
         // Sanity: a record that was NEVER written stays unmarked.
-        assert!(!j.is_submitted(0xE000_0001, N + 100).unwrap());
+        assert!(!j.is_submitted(0xE000_0001, 1099, N + 100).unwrap());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -461,8 +600,8 @@ mod tests {
             let mut j = FileJournal::open(&dir).unwrap();
             for step in 1..=STEPS {
                 j.set_cursor(step * 10).unwrap();
-                assert!(j.mark_submitted(0xE000_0001, step).unwrap());
-                assert!(j.mark_submitted(0xE000_0030, step).unwrap());
+                assert!(j.mark_submitted(0xE000_0001, 1099, step).unwrap());
+                assert!(j.mark_submitted(0xE000_0030, 1099, step).unwrap());
             }
         }
 
@@ -475,17 +614,46 @@ mod tests {
         );
         for step in 1..=STEPS {
             assert!(
-                j.is_submitted(0xE000_0001, step).unwrap(),
+                j.is_submitted(0xE000_0001, 1099, step).unwrap(),
                 "Eth mark step {step} dropped"
             );
             assert!(
-                j.is_submitted(0xE000_0030, step).unwrap(),
+                j.is_submitted(0xE000_0030, 1099, step).unwrap(),
                 "BSC mark step {step} dropped"
             );
         }
         // Cross-chain isolation: BSC mark for step S doesn't show up as
         // an Eth mark for the same nonce.
-        assert!(!j.is_submitted(0xE000_0040, 1).unwrap());
+        assert!(!j.is_submitted(0xE000_0040, 1099, 1).unwrap());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn partial_trailing_record_is_truncated_before_subsequent_appends() {
+        let dir = temp_dir("partial-tail-trim");
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let consumed_path = dir.join(CONSUMED_FILE);
+        let mut raw = Vec::new();
+        raw.extend_from_slice(&JOURNAL_V2_MAGIC);
+        raw.extend_from_slice(&0xE000_0001u32.to_le_bytes());
+        raw.extend_from_slice(&1099u32.to_le_bytes());
+        raw.extend_from_slice(&10u64.to_le_bytes());
+        // Trailing 5-byte partial crash tail.
+        raw.extend_from_slice(&[0xDE, 0xAD, 0xBE, 0xEF, 0x01]);
+        std::fs::write(&consumed_path, &raw).unwrap();
+
+        {
+            let mut j = FileJournal::open(&dir).unwrap();
+            assert!(j.is_submitted(0xE000_0001, 1099, 10).unwrap());
+            assert_eq!(std::fs::metadata(&consumed_path).unwrap().len(), 4 + 16);
+            assert!(j.mark_submitted(0xE000_0001, 1099, 11).unwrap());
+            assert_eq!(std::fs::metadata(&consumed_path).unwrap().len(), 4 + 32);
+        }
+
+        let reopened = FileJournal::open(&dir).unwrap();
+        assert!(reopened.is_submitted(0xE000_0001, 1099, 10).unwrap());
+        assert!(reopened.is_submitted(0xE000_0001, 1099, 11).unwrap());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

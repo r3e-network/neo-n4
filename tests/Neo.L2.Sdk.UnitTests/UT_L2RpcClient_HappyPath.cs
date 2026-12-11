@@ -247,4 +247,46 @@ public class UT_L2RpcClient_HappyPath
 
         Assert.IsNull(got);
     }
+
+    [TestMethod]
+    public async Task GetLatestBatchNumber_DefaultHeaders_And_WaitForFinality_Work()
+    {
+        var (stub, http) = NewHttp();
+        var headers = new Dictionary<string, string> { ["X-Api-Key"] = "demo-secret" };
+        using var client = new L2RpcClient(Endpoint, TestChainId, http, headers);
+        stub.EnqueueResult(() => new JObject { ["chainId"] = TestChainId, ["latestBatchNumber"] = JToken.Null });
+        stub.EnqueueResult(() => new JObject { ["chainId"] = TestChainId, ["latestBatchNumber"] = "7" });
+        stub.EnqueueResult(() => new JObject
+        {
+            ["chainId"] = TestChainId,
+            ["batchNumber"] = "7",
+            ["status"] = (byte)BatchStatus.Pending,
+            ["statusName"] = "Pending",
+        });
+        stub.EnqueueResult(() => new JObject
+        {
+            ["chainId"] = TestChainId,
+            ["batchNumber"] = "7",
+            ["status"] = (byte)BatchStatus.Finalized,
+            ["statusName"] = "Finalized",
+        });
+        stub.EnqueueResult(() => new JObject
+        {
+            ["chainId"] = TestChainId,
+            ["batchNumber"] = "8",
+            ["status"] = (byte)BatchStatus.Reverted,
+            ["statusName"] = "Reverted",
+        });
+
+        Assert.IsNull(await client.GetLatestBatchNumberAsync());
+        Assert.AreEqual(7UL, await client.GetLatestBatchNumberAsync());
+        var finalized = await client.WaitForBatchFinalityAsync(
+            7UL,
+            timeout: TimeSpan.FromSeconds(5),
+            pollInterval: TimeSpan.FromMilliseconds(5));
+        Assert.AreEqual(BatchStatus.Finalized, finalized.Status);
+
+        await Assert.ThrowsExactlyAsync<L2RpcProtocolException>(() =>
+            client.WaitForBatchFinalityAsync(8UL, TimeSpan.FromSeconds(5), TimeSpan.FromMilliseconds(5)));
+    }
 }

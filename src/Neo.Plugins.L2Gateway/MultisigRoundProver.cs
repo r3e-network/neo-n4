@@ -94,17 +94,28 @@ public sealed class MultisigRoundProver : IRoundProver
         var sigs = Task.Run(async () => await _signers.SignAsync(canonicalMessage).ConfigureAwait(false))
             .GetAwaiter().GetResult()
             ?? throw new InvalidOperationException("ISignerSet.SignAsync returned null");
-        if (sigs.Count < Threshold)
-            throw new InvalidOperationException(
-                $"got {sigs.Count} signatures, threshold {Threshold} not met");
 
-        // Canonicalize signature ordering: sort by public-key bytes so the encoded proof is
-        // deterministic regardless of signer-callback order. Without this, a prover that
-        // produced sigs in submission order would emit different bytes than one that
-        // produced them in completion order — same signatures, different aggregate hash.
-        var ordered = sigs
-            .Where(s => s is not null)
-            .OrderBy(s => s.PublicKey)
+        var allowedKeys = new HashSet<ECPoint>(_signers.ValidatorKeys);
+        var seenKeys = new HashSet<ECPoint>();
+        var validated = new List<SignerSignature>();
+        foreach (var s in sigs)
+        {
+            if (s is null || s.PublicKey is null || s.PublicKey.IsInfinity) continue;
+            if (!allowedKeys.Contains(s.PublicKey)) continue;
+            if (!seenKeys.Add(s.PublicKey)) continue;
+            if (s.Signature.Length != 64) continue;
+            if (!Crypto.VerifySignature(canonicalMessage, s.Signature.Span, s.PublicKey)) continue;
+            validated.Add(s);
+        }
+
+        if (validated.Count < Threshold)
+            throw new InvalidOperationException(
+                $"got {validated.Count} valid signatures, threshold {Threshold} not met");
+
+        // Canonicalize signature ordering: sort by 33-byte compressed pubkey bytes so the
+        // encoded proof is deterministic and matches AttestationMessage.ComparePublicKeys.
+        var ordered = validated
+            .OrderBy(s => s.PublicKey, Comparer<ECPoint>.Create(AttestationMessage.ComparePublicKeys))
             .ToArray();
 
         var payload = new MultisigProofPayload { Signatures = ordered };

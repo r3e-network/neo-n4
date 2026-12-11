@@ -54,9 +54,11 @@ public sealed class DepositPayload
         // Strict length match: trailing bytes after the amount would be silently ignored,
         // creating a malleability surface where an attacker appends padding the L1 hashes
         // (full bytes) but the L2 ignores. Same defensive pattern as OptimisticProofPayload.
-        if (amountLen < 0 || amountLen > 64 || pos + amountLen != bytes.Length)
+        if (amountLen <= 0 || amountLen > 64 || pos + amountLen != bytes.Length)
             throw new InvalidDataException(
                 $"Invalid amount length {amountLen} (expected total {pos + amountLen}, have {bytes.Length})");
+        if (amountLen > 1 && bytes[pos + amountLen - 1] == 0)
+            throw new InvalidDataException("non-canonical deposit amount encoding has trailing zero bytes");
         var amount = new BigInteger(bytes.Slice(pos, amountLen), isUnsigned: true, isBigEndian: false);
         return new DepositPayload { L1Asset = l1, L2Recipient = l2, Amount = amount };
     }

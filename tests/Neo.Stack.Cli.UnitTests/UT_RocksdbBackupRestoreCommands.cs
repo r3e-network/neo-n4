@@ -167,6 +167,52 @@ public sealed class UT_RocksdbBackupRestoreCommands
         Assert.AreEqual(2, Directory.GetFiles(backupDir, "backup-*.zip").Length);
     }
 
+    [TestMethod]
+    public void ExtractArchiveSafely_RejectsZipSlipPathTraversal()
+    {
+        var archivePath = Path.Combine(_tempDir, "traversal.zip");
+        var destDir = Path.Combine(_tempDir, "extract");
+        using (var archive = ZipFile.Open(archivePath, ZipArchiveMode.Create))
+        {
+            var entry = archive.CreateEntry("../../escape.txt");
+            using var writer = new StreamWriter(entry.Open());
+            writer.Write("malicious");
+        }
+
+        var ex = Assert.ThrowsExactly<InvalidDataException>(
+            () => RocksdbRestoreCommand.ExtractArchiveSafely(archivePath, destDir));
+        StringAssert.Contains(ex.Message, "escapes target directory");
+    }
+
+    [TestMethod]
+    public void ExtractArchiveSafely_RejectsDecompressedSizeOverLimit()
+    {
+        var archivePath = Path.Combine(_tempDir, "bomb.zip");
+        var destDir = Path.Combine(_tempDir, "extract-bomb");
+        using (var archive = ZipFile.Open(archivePath, ZipArchiveMode.Create))
+        {
+            var entry = archive.CreateEntry("payload.bin");
+            using var stream = entry.Open();
+            stream.Write(new byte[2048]);
+        }
+
+        var ex = Assert.ThrowsExactly<InvalidDataException>(
+            () => RocksdbRestoreCommand.ExtractArchiveSafely(archivePath, destDir, maxTotalBytes: 512));
+        StringAssert.Contains(ex.Message, "exceeds maximum allowed");
+    }
+
+    [TestMethod]
+    public async Task ExternalCommandSigner_ReadBoundedAsync_RejectsOversizedOutput()
+    {
+        using var reader = new StringReader(new string('A', 256));
+        using var ms = new MemoryStream(System.Text.Encoding.UTF8.GetBytes(new string('A', 256)));
+        using var sr = new StreamReader(ms);
+
+        var ex = await Assert.ThrowsExactlyAsync<InvalidOperationException>(
+            () => SystemExternalSignerCommandRunner.ReadBoundedAsync(sr, 64, "stdout", CancellationToken.None));
+        StringAssert.Contains(ex.Message, "exceeded 64 byte limit");
+    }
+
     private static void WriteEntry(string nodeDataDir, byte[] key, byte[] value)
     {
         var databaseDir = Path.Combine(nodeDataDir, "rocksdb");

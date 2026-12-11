@@ -28,7 +28,7 @@ public sealed class InMemorySequencerCommitteeProvider : ISequencerCommitteeProv
     private readonly bool _ownsStore;
     private readonly IL2Metrics _metrics;
     private int _maxSize;
-    private bool _disposed;
+    private int _disposed;
 
     /// <inheritdoc />
     public uint ChainId { get; }
@@ -68,7 +68,12 @@ public sealed class InMemorySequencerCommitteeProvider : ISequencerCommitteeProv
         foreach (var (key, value) in _store.EnumeratePrefix(ReadOnlySpan<byte>.Empty))
         {
             var pub = ECPoint.DecodePoint(key, ECCurve.Secp256r1);
+            if (pub.IsInfinity)
+                throw new InvalidOperationException("corrupt CommitteeMember key: point at infinity");
             var member = DecodeMember(pub, value);
+            if (_members.Count >= _maxSize && !_members.ContainsKey(pub))
+                throw new InvalidOperationException(
+                    $"corrupt sequencer committee store: member count exceeds maxCommitteeSize={_maxSize}");
             _members[pub] = member;
         }
     }
@@ -76,11 +81,13 @@ public sealed class InMemorySequencerCommitteeProvider : ISequencerCommitteeProv
     /// <summary>Add a member with status=Active. Throws if already present or committee is full.</summary>
     public void Register(ECPoint pubKey, UInt160 l1Address)
     {
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
         ArgumentNullException.ThrowIfNull(pubKey);
-        // l1Address is the governance slash target only after an independent finalized-dBFT
-        // attribution provider identifies this member. Null would make that evidence impossible
-        // to bind to the L1 bond record.
+        if (pubKey.IsInfinity)
+            throw new ArgumentException("Sequencer public key must not be infinity.", nameof(pubKey));
         ArgumentNullException.ThrowIfNull(l1Address);
+        if (l1Address.Equals(UInt160.Zero))
+            throw new ArgumentException("Sequencer L1 address must be non-zero.", nameof(l1Address));
         int newSize;
         var member = new CommitteeMember
         {
@@ -91,18 +98,15 @@ public sealed class InMemorySequencerCommitteeProvider : ISequencerCommitteeProv
         };
         lock (_gate)
         {
+            ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
             if (_members.ContainsKey(pubKey))
                 throw new InvalidOperationException($"already registered: {pubKey}");
             if (_members.Count >= _maxSize)
                 throw new InvalidOperationException($"committee full ({_maxSize})");
-            _members[pubKey] = member;
             _store.Put(EncodeKey(pubKey), EncodeValue(member));
+            _members[pubKey] = member;
             newSize = _members.Count;
         }
-        // Safe* wrappers: if the metrics sink throws, the registration is already
-        // committed — bubbling that exception would make the caller assume failure
-        // and try to re-register, which would then throw "already registered". See
-        // iter-162/163 fix.
         _metrics.SafeIncrementCounter(MetricNames.SequencersRegistered);
         _metrics.SafeSetGauge(MetricNames.SequencerCommitteeSize, newSize);
     }
@@ -110,16 +114,18 @@ public sealed class InMemorySequencerCommitteeProvider : ISequencerCommitteeProv
     /// <summary>Mark a member as exiting; their entry stays in the committee until <see cref="Finalize"/>.</summary>
     public void BeginExit(ECPoint pubKey, uint exitsAtUnixSeconds)
     {
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
         ArgumentNullException.ThrowIfNull(pubKey);
         lock (_gate)
         {
+            ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
             if (!_members.TryGetValue(pubKey, out var member))
                 throw new InvalidOperationException($"not registered: {pubKey}");
             if (member.Status != 1)
                 throw new InvalidOperationException("already exiting");
             var updated = member with { Status = 2, ExitsAtUnixSeconds = exitsAtUnixSeconds };
-            _members[pubKey] = updated;
             _store.Put(EncodeKey(pubKey), EncodeValue(updated));
+            _members[pubKey] = updated;
         }
         _metrics.SafeIncrementCounter(MetricNames.SequencerExitsStarted);
     }
@@ -127,18 +133,20 @@ public sealed class InMemorySequencerCommitteeProvider : ISequencerCommitteeProv
     /// <summary>Permanently remove an exiting member after their window has elapsed.</summary>
     public void Finalize(ECPoint pubKey, uint nowUnixSeconds)
     {
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
         ArgumentNullException.ThrowIfNull(pubKey);
         int newSize;
         lock (_gate)
         {
+            ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
             if (!_members.TryGetValue(pubKey, out var member))
                 throw new InvalidOperationException($"not registered: {pubKey}");
             if (member.Status != 2)
                 throw new InvalidOperationException("not exiting");
             if (nowUnixSeconds < member.ExitsAtUnixSeconds)
                 throw new InvalidOperationException("exit window still open");
-            _members.Remove(pubKey);
             _store.Delete(EncodeKey(pubKey));
+            _members.Remove(pubKey);
             newSize = _members.Count;
         }
         _metrics.SafeIncrementCounter(MetricNames.SequencerExitsFinalized);
@@ -155,6 +163,7 @@ public sealed class InMemorySequencerCommitteeProvider : ISequencerCommitteeProv
     /// </remarks>
     public void SetMaxCommitteeSize(int max)
     {
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
         if (max < 1 || max > 64) throw new ArgumentOutOfRangeException(nameof(max));
         lock (_gate)
         {
@@ -175,6 +184,7 @@ public sealed class InMemorySequencerCommitteeProvider : ISequencerCommitteeProv
     /// </summary>
     public ValueTask<IReadOnlyList<CommitteeMember>> GetActiveCommitteeAsync(CancellationToken cancellationToken = default)
     {
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
         cancellationToken.ThrowIfCancellationRequested();
         lock (_gate)
         {
@@ -185,6 +195,7 @@ public sealed class InMemorySequencerCommitteeProvider : ISequencerCommitteeProv
     /// <inheritdoc />
     public ValueTask<int> GetMaxCommitteeSizeAsync(CancellationToken cancellationToken = default)
     {
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
         cancellationToken.ThrowIfCancellationRequested();
         lock (_gate) return new ValueTask<int>(_maxSize);
     }
@@ -192,6 +203,7 @@ public sealed class InMemorySequencerCommitteeProvider : ISequencerCommitteeProv
     /// <inheritdoc />
     public ValueTask<bool> IsRegisteredAsync(ECPoint sequencerKey, CancellationToken cancellationToken = default)
     {
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
         cancellationToken.ThrowIfCancellationRequested();
         ArgumentNullException.ThrowIfNull(sequencerKey);
         lock (_gate) return new ValueTask<bool>(_members.ContainsKey(sequencerKey));
@@ -200,9 +212,11 @@ public sealed class InMemorySequencerCommitteeProvider : ISequencerCommitteeProv
     /// <inheritdoc />
     public void Dispose()
     {
-        if (_disposed) return;
-        _disposed = true;
-        if (_ownsStore) _store.Dispose();
+        if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
+        lock (_gate)
+        {
+            if (_ownsStore) _store.Dispose();
+        }
     }
 
     // -- Encoding helpers --
@@ -226,7 +240,11 @@ public sealed class InMemorySequencerCommitteeProvider : ISequencerCommitteeProv
             throw new InvalidOperationException(
                 $"corrupt CommitteeMember encoding: expected 25 bytes, got {value.Length}");
         var l1 = new UInt160(value.Slice(0, 20));
+        if (l1.Equals(UInt160.Zero))
+            throw new InvalidOperationException("corrupt CommitteeMember encoding: L1Address is zero");
         var status = value[20];
+        if (status is not (1 or 2))
+            throw new InvalidOperationException($"corrupt CommitteeMember encoding: invalid status {status}");
         var exits = BinaryPrimitives.ReadUInt32LittleEndian(value.Slice(21, 4));
         return new CommitteeMember
         {

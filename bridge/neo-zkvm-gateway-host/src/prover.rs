@@ -12,18 +12,54 @@ use neo_zkvm_gateway_guest::{
     parse_request_with_gateway_vk,
 };
 use sp1_sdk::{
-    HashableKey, ProvingKey, SP1Proof, SP1ProofWithPublicValues, SP1Stdin,
-    blocking::{Elf, ProveRequest, Prover, ProverClient},
+    HashableKey, ProvingKey, SP1Proof, SP1ProofWithPublicValues, SP1ProvingKey, SP1Stdin,
+    blocking::{CpuProver, Elf, ProveRequest, Prover, ProverClient},
 };
 use sp1_verifier::{GROTH16_VK_BYTES, Groth16Verifier};
-use std::{fs::OpenOptions, io::Read, os::unix::fs::OpenOptionsExt, path::Path};
+use std::{
+    fs::OpenOptions,
+    io::Read,
+    os::unix::fs::OpenOptionsExt,
+    path::Path,
+    sync::OnceLock,
+};
 
-#[path = "../../sp1_runtime_support.rs"]
-mod sp1_runtime_support;
+use crate::sp1_runtime_support;
 
 #[must_use]
 pub const fn gateway_verification_key() -> [u8; 32] {
     GATEWAY_VK_BYTES32
+}
+
+fn cached_gateway_prover() -> Result<&'static (CpuProver, SP1ProvingKey, SP1ProvingKey), GatewayError>
+{
+    static CACHED: OnceLock<Result<(CpuProver, SP1ProvingKey, SP1ProvingKey), String>> =
+        OnceLock::new();
+    CACHED
+        .get_or_init(|| {
+            let prover = ProverClient::builder().cpu().build();
+            let batch_pk = prover
+                .setup(Elf::Static(BATCH_GUEST_ELF))
+                .map_err(|error| format!("batch setup: {error:?}"))?;
+            if batch_pk.verifying_key().hash_u32() != BATCH_VK_WORDS
+                || batch_pk.verifying_key().bytes32_raw() != BATCH_VK_BYTES32
+            {
+                return Err(
+                    "embedded batch ELF does not match the build-locked batch VK".into(),
+                );
+            }
+            let gateway_pk = prover
+                .setup(Elf::Static(GATEWAY_GUEST_ELF))
+                .map_err(|error| format!("Gateway setup: {error:?}"))?;
+            if gateway_pk.verifying_key().bytes32_raw() != GATEWAY_VK_BYTES32 {
+                return Err(
+                    "embedded Gateway ELF does not match the build-locked Gateway VK".into(),
+                );
+            }
+            Ok((prover, batch_pk, gateway_pk))
+        })
+        .as_ref()
+        .map_err(|message| GatewayError::Proving(message.clone()))
 }
 
 pub fn prove_request(
@@ -44,6 +80,7 @@ pub fn prove_request(
             "request bytes do not exactly match the parsed Gateway statement".into(),
         ));
     }
+    const MAX_TOTAL_CHILD_SIDECAR_BYTES: usize = 2 * 1024 * 1024 * 1024;
     let child_directory_metadata = std::fs::symlink_metadata(child_proof_directory)
         .map_err(|error| GatewayError::io(child_proof_directory, error))?;
     if child_directory_metadata.file_type().is_symlink()
@@ -53,30 +90,16 @@ pub fn prove_request(
             "child-proof directory must be a non-symlink directory".into(),
         ));
     }
+    validate_private_dir_metadata(&child_directory_metadata, child_proof_directory)?;
 
-    let prover = ProverClient::builder().cpu().build();
-    let batch_pk = prover
-        .setup(Elf::Static(BATCH_GUEST_ELF))
-        .map_err(|error| GatewayError::Proving(format!("batch setup: {error:?}")))?;
-    if batch_pk.verifying_key().hash_u32() != BATCH_VK_WORDS
-        || batch_pk.verifying_key().bytes32_raw() != BATCH_VK_BYTES32
-    {
-        return Err(GatewayError::Proving(
-            "embedded batch ELF does not match the build-locked batch VK".into(),
-        ));
-    }
-    let gateway_pk = prover
-        .setup(Elf::Static(GATEWAY_GUEST_ELF))
-        .map_err(|error| GatewayError::Proving(format!("Gateway setup: {error:?}")))?;
-    if gateway_pk.verifying_key().bytes32_raw() != GATEWAY_VK_BYTES32 {
-        return Err(GatewayError::Proving(
-            "embedded Gateway ELF does not match the build-locked Gateway VK".into(),
-        ));
-    }
+    let (prover, batch_pk, gateway_pk) = cached_gateway_prover()?;
 
     let expected_public_values = expected_child_public_values(request);
-    let mut child_proofs = Vec::with_capacity(request.constituents.len());
+    let mut stdin = SP1Stdin::new();
+    stdin.write::<Vec<u8>>(&request_bytes.to_vec());
+    let mut deferred_proofs = Vec::with_capacity(request.constituents.len());
     let mut public_input_supplements = Vec::with_capacity(request.constituents.len());
+    let mut total_sidecar_bytes = 0usize;
     for (batch, expected) in request.constituents.iter().zip(&expected_public_values) {
         let filename = canonical_sidecar_filename(
             batch.chain_id,
@@ -90,6 +113,14 @@ pub fn prove_request(
             batch.batch_number,
             &batch.public_input_hash,
         )?;
+        total_sidecar_bytes = total_sidecar_bytes
+            .checked_add(loaded.raw_bytes_len)
+            .filter(|&sum| sum <= MAX_TOTAL_CHILD_SIDECAR_BYTES)
+            .ok_or_else(|| {
+                GatewayError::ChildProof(format!(
+                    "aggregate child sidecar size exceeds {MAX_TOTAL_CHILD_SIDECAR_BYTES} bytes"
+                ))
+            })?;
         let proof = loaded.proof;
         validate_child_proof(&proof, expected)?;
         prover
@@ -100,22 +131,24 @@ pub fn prove_request(
                     batch.chain_id, batch.batch_number
                 ))
             })?;
-        child_proofs.push(proof);
-        public_input_supplements.push(loaded.public_input_supplement.to_vec());
-    }
-
-    let mut stdin = SP1Stdin::new();
-    stdin.write::<Vec<u8>>(&request_bytes.to_vec());
-    stdin.write::<Vec<Vec<u8>>>(&public_input_supplements);
-    for proof in child_proofs {
         let SP1Proof::Compressed(compressed) = proof.proof else {
             unreachable!("proof kind validated before deferred-proof insertion")
         };
+        deferred_proofs.push(compressed);
+        public_input_supplements.push(loaded.public_input_supplement.to_vec());
+    }
+
+    neo_zkvm_gateway_guest::validate_public_input_supplements(request, &public_input_supplements)
+        .map_err(|error| {
+            GatewayError::ChildProof(format!("public-input supplement validation failed: {error}"))
+        })?;
+    stdin.write::<Vec<Vec<u8>>>(&public_input_supplements);
+    for compressed in deferred_proofs {
         stdin.write_proof(*compressed, batch_pk.verifying_key().vk.clone());
     }
 
     let proof = prover
-        .prove(&gateway_pk, stdin)
+        .prove(gateway_pk, stdin)
         .groth16()
         .run()
         .map_err(|error| GatewayError::Proving(format!("recursive Groth16 proving: {error:?}")))?;
@@ -217,6 +250,39 @@ fn validate_child_sp1_version(proof: &SP1ProofWithPublicValues) -> Result<(), Ga
 struct LoadedChildProof {
     proof: SP1ProofWithPublicValues,
     public_input_supplement: [u8; PUBLIC_INPUT_SUPPLEMENT_BYTES],
+    raw_bytes_len: usize,
+}
+
+#[cfg(unix)]
+fn validate_private_dir_metadata(
+    metadata: &std::fs::Metadata,
+    path: &Path,
+) -> Result<(), GatewayError> {
+    use std::os::unix::fs::MetadataExt;
+    let effective_uid = unsafe { libc::geteuid() };
+    if metadata.uid() != effective_uid || metadata.mode() & 0o777 != 0o700 {
+        return Err(GatewayError::ChildProof(format!(
+            "child-proof directory must be owned by daemon user with mode 0700: {}",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn validate_private_file_metadata(
+    metadata: &std::fs::Metadata,
+    path: &Path,
+) -> Result<(), GatewayError> {
+    use std::os::unix::fs::MetadataExt;
+    let effective_uid = unsafe { libc::geteuid() };
+    if metadata.uid() != effective_uid || metadata.mode() & 0o777 != 0o600 {
+        return Err(GatewayError::ChildProof(format!(
+            "child sidecar must be owned by daemon user with mode 0600: {}",
+            path.display()
+        )));
+    }
+    Ok(())
 }
 
 fn load_child_proof(
@@ -239,6 +305,7 @@ fn load_child_proof(
             path.display()
         )));
     }
+    validate_private_file_metadata(&metadata, path)?;
     if metadata.len() > MAX_CHILD_SIDECAR_BYTES as u64 {
         return Err(GatewayError::ChildProof(format!(
             "sidecar exceeds {} bytes: {}",
@@ -306,6 +373,7 @@ fn load_child_proof(
     Ok(LoadedChildProof {
         proof,
         public_input_supplement: supplement,
+        raw_bytes_len: bytes.len(),
     })
 }
 
@@ -377,8 +445,21 @@ mod tests {
         )
         .unwrap();
         let directory = tempfile::tempdir().unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o700))
+                .unwrap();
+        }
         let path = directory.path().join("child");
         std::fs::write(&path, sidecar).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let loaded_open_perms = load_child_proof(&path, 7, 42, &[0x51; 32]);
+            assert!(loaded_open_perms.is_err());
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
         let loaded = load_child_proof(&path, 7, 42, &[0x51; 32]).unwrap();
         assert_eq!(loaded.public_input_supplement[..32], [0x61; 32]);
         assert_eq!(loaded.public_input_supplement[32..64], [0x71; 32]);

@@ -161,4 +161,10 @@ public class UT_BisectionGame
         var ex = Assert.ThrowsExactly<ArgumentException>(() => new BisectionGame(bad!, s));
         StringAssert.Contains(ex.Message, "[1]");
     }
+
+    [TestMethod]
+    public void MaxRoundsFor_HandlesIntMaxValueWithoutOverflow()
+    {
+        Assert.AreEqual(31, BisectionGame.MaxRoundsFor(int.MaxValue));
+    }
 }

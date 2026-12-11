@@ -36,6 +36,26 @@ public sealed record AuditReport
         var body = string.Join("\n", Findings.Select(f => $"  [{(f.Passed ? "ok" : "FAIL")}] {f.Check}: {f.Detail}"));
         return $"{head}\n{body}";
     }
+
+    /// <inheritdoc />
+    public bool Equals(AuditReport? other) => other is not null
+        && ChainId == other.ChainId
+        && FirstBatch == other.FirstBatch
+        && LastBatch == other.LastBatch
+        && (ReferenceEquals(Findings, other.Findings)
+            || (Findings is not null && other.Findings is not null && Findings.SequenceEqual(other.Findings)));
+
+    /// <inheritdoc />
+    public override int GetHashCode()
+    {
+        var hash = new HashCode();
+        hash.Add(ChainId);
+        hash.Add(FirstBatch);
+        hash.Add(LastBatch);
+        if (Findings is not null)
+            foreach (var f in Findings) hash.Add(f);
+        return hash.ToHashCode();
+    }
 }
 
 /// <summary>One pass/fail entry produced by a single audit check.</summary>

@@ -31,8 +31,14 @@ public interface IL2RpcStore
     /// <see cref="ExitModel.Permissionless"/> matches <c>EmergencyManager.EscapeHatchExit*</c>.</summary>
     ExitModel Exit => ExitModel.Permissionless;
 
+    /// <summary>Optional execution VM/profile label (e.g. <c>neovm2-riscv</c> or <c>sp1-stateful-neovm-v1</c>).</summary>
+    string? ExecutionProfile => null;
+
     /// <summary>Look up a sealed batch commitment by its number.</summary>
     L2BatchCommitment? GetBatch(ulong batchNumber);
+
+    /// <summary>Return the highest sealed batch number known to this node, or <c>null</c> when empty.</summary>
+    ulong? GetLatestBatchNumber() => null;
 
     /// <summary>Look up the lifecycle status of a batch.</summary>
     BatchStatus GetBatchStatus(ulong batchNumber);

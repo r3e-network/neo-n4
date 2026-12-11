@@ -163,4 +163,19 @@ public class UT_PublicInputHashConsistencyCheck
         Assert.ThrowsExactly<ArgumentNullException>(
             () => new PublicInputHashConsistencyCheck(null!));
     }
+
+    [TestMethod]
+    public async Task MismatchedReceiptOrL2ToL2MessageRoot_FailsCheck()
+    {
+        var inputs = InputsFor(Mk(1, UInt256.Zero));
+        var hash = StateRootCalculator.HashPublicInputs(inputs);
+        var batch = Mk(1, hash) with { ReceiptRoot = H(0xFE) };
+        var check = new PublicInputHashConsistencyCheck(InputsFor);
+        var findings = await check.RunAsync(new[] { batch });
+        Assert.IsFalse(findings[0].Passed);
+
+        var batch2 = Mk(1, hash) with { L2ToL2MessageRoot = H(0xFD) };
+        var findings2 = await check.RunAsync(new[] { batch2 });
+        Assert.IsFalse(findings2[0].Passed);
+    }
 }

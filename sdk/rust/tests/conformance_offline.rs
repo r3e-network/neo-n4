@@ -64,8 +64,8 @@ async fn rpc_vectors_all_method_shapes_and_u64_serialization_conform() {
             }
             "state-root-max-u64" => {
                 assert_eq!(
-                    client.get_state_root_at(u64::MAX).await.unwrap(),
-                    test_case["result"]
+                    client.get_state_root_at(u64::MAX).await.unwrap().as_deref(),
+                    test_case["result"].as_str()
                 )
             }
             "withdrawal-proof" => assert_eq!(

@@ -129,9 +129,9 @@
     "V2 seals count plus the queue binding rebuilt from the current L1 head,",
     "contiguous nonces, and stored transaction hashes into publicInputHash"
   ],
-  "source": "D:\\Git\\neo-n4\\contracts\\NeoHub.RollupHub\\RollupHubContract.cs",
-  "scriptSha256": "29ac6f7072c0afa685043e328dcf1d2711d499684f13fee31baac4f9db4d4466",
-  "specSha256": "1f20809ecdff09bd91c2f53bae6c8d42ae9f8f20be96d0f71a7e9ef72c3186e5",
-  "sourceSha256": "7affa989e4663bc23c00366b4d1a66519e00981e463fd9a02a4b0b95f3561183",
+  "source": "D:\\Git\\neo-n4\\contracts\\NeoHub.RollupHub\\RollupHubContract.ForcedInclusion.cs",
+  "scriptSha256": "d5b701e89d2a59f1b6f453f45554d8c96d99cb52b68eeed001cc6d4637649368",
+  "specSha256": "ecc3b9a0842efe179f1b3890e5f9c535d85a26ece1bdf5edf5a0db301234a9b9",
+  "sourceSha256": "cee69f0da29ec86de66cf5ceb0cc02b78fe0893680154aea1708916f7718d8ac",
   "exitCode": 0
 }

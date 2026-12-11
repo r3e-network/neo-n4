@@ -1,4 +1,5 @@
 using System;
+using System.Globalization;
 using System.Numerics;
 using Neo;
 using Neo.L2.Bridge.Cli.Commands;
@@ -96,23 +97,57 @@ internal static class DripCommand
         var targetChain = ParseUInt(args, "--target-chain");
         var amountRaw = ArgUtil.Get(args, "--amount", "100000000"); // 1 GAS default
         if (bridge is null || asset is null || recipient is null || targetChain is null) return 1;
-        if (!BigInteger.TryParse(amountRaw, out var amount))
+        if (bridge.Equals(UInt160.Zero) || asset.Equals(UInt160.Zero) || recipient.Equals(UInt160.Zero))
+        {
+            Console.Error.WriteLine("❌ --bridge, --asset, and --recipient must be non-zero UInt160 values");
+            return 1;
+        }
+        if (targetChain.Value == 0)
+        {
+            Console.Error.WriteLine("❌ --target-chain must be a positive L2 chainId");
+            return 1;
+        }
+        if (!BigInteger.TryParse(amountRaw, NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out var amount))
         {
             Console.Error.WriteLine($"❌ --amount '{amountRaw}' is not a valid integer");
             return 1;
         }
 
+        var cooldownRaw = ArgUtil.Get(args, "--cooldown-seconds", FaucetPolicy.Default.CooldownSeconds.ToString(CultureInfo.InvariantCulture));
+        if (!uint.TryParse(cooldownRaw, NumberStyles.None, CultureInfo.InvariantCulture, out var cooldownSeconds))
+        {
+            Console.Error.WriteLine($"❌ --cooldown-seconds '{cooldownRaw}' is not a valid unsigned integer");
+            return 1;
+        }
+        var maxPerDripRaw = ArgUtil.Get(args, "--max-per-drip", FaucetPolicy.Default.MaxPerDrip.ToString(CultureInfo.InvariantCulture));
+        var maxJournalValue = (BigInteger.One << 128) - BigInteger.One;
+        if (!BigInteger.TryParse(maxPerDripRaw, NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out var maxPerDrip)
+            || maxPerDrip <= 0
+            || maxPerDrip > maxJournalValue)
+        {
+            Console.Error.WriteLine($"❌ --max-per-drip '{maxPerDripRaw}' must be in [1, 2^128 - 1]");
+            return 1;
+        }
+        var maxLifetimeRaw = ArgUtil.Get(args, "--max-lifetime", FaucetPolicy.Default.MaxPerRecipientLifetime.ToString(CultureInfo.InvariantCulture));
+        if (!BigInteger.TryParse(maxLifetimeRaw, NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out var maxLifetime)
+            || maxLifetime <= 0
+            || maxLifetime > maxJournalValue)
+        {
+            Console.Error.WriteLine($"❌ --max-lifetime '{maxLifetimeRaw}' must be in [1, 2^128 - 1]");
+            return 1;
+        }
+
         var policy = new FaucetPolicy
         {
-            CooldownSeconds = uint.Parse(ArgUtil.Get(args, "--cooldown-seconds", FaucetPolicy.Default.CooldownSeconds.ToString())),
-            MaxPerDrip = BigInteger.Parse(ArgUtil.Get(args, "--max-per-drip", FaucetPolicy.Default.MaxPerDrip.ToString())),
-            MaxPerRecipientLifetime = BigInteger.Parse(ArgUtil.Get(args, "--max-lifetime", FaucetPolicy.Default.MaxPerRecipientLifetime.ToString())),
+            CooldownSeconds = cooldownSeconds,
+            MaxPerDrip = maxPerDrip,
+            MaxPerRecipientLifetime = maxLifetime,
         };
 
         using var store = OpenJournalStore(args);
         var journal = new FaucetJournal(store);
         var nowUnix = (ulong)DateTimeOffset.UtcNow.ToUnixTimeSeconds();
-        var existing = journal.Get(recipient);
+        var existing = journal.Get(targetChain.Value, asset, recipient);
 
         var decision = policy.Decide(amount, nowUnix, existing);
         if (!decision.Allowed)
@@ -136,7 +171,7 @@ internal static class DripCommand
 
         // Record the drip BEFORE printing the script, so a Ctrl-C between print
         // and journal-write doesn't let the operator accidentally double-spend.
-        journal.RecordDrip(recipient, nowUnix, amount);
+        journal.RecordDrip(targetChain.Value, asset, recipient, nowUnix, amount);
 
         Console.WriteLine($"# faucet drip approved");
         Console.WriteLine($"#   recipient    = {recipient}");
@@ -213,9 +248,57 @@ internal static class StatusCommand
             return 1;
         }
 
-        using var store = OpenJournalStore(args);
+        var targetChain = 0U;
+        var targetChainRaw = ArgUtil.Get(args, "--target-chain", "");
+        if (!string.IsNullOrEmpty(targetChainRaw) && (!uint.TryParse(targetChainRaw, out targetChain) || targetChain == 0))
+        {
+            Console.Error.WriteLine($"❌ --target-chain '{targetChainRaw}' must be a positive uint");
+            return 1;
+        }
+        var asset = UInt160.Zero;
+        var assetRaw = ArgUtil.Get(args, "--asset", "");
+        if (!string.IsNullOrEmpty(assetRaw))
+        {
+            try { asset = UInt160.Parse(assetRaw); }
+            catch (Exception ex)
+            {
+                Console.Error.WriteLine($"❌ --asset invalid: {ex.Message}");
+                return 1;
+            }
+        }
+        if ((targetChain == 0U) != asset.Equals(UInt160.Zero))
+        {
+            Console.Error.WriteLine("❌ specify both --target-chain and --asset together, or omit both");
+            return 1;
+        }
+
+        var store = TryOpenExistingJournalStore(args, out var openError);
+        if (store is null)
+        {
+            Console.Error.WriteLine($"❌ {openError}");
+            return 1;
+        }
+        using var _ = store;
         var journal = new FaucetJournal(store);
-        var entry = journal.Get(recipient);
+        if (targetChain == 0U && asset.Equals(UInt160.Zero))
+        {
+            var matches = journal.ListByRecipient(recipient);
+            if (matches.Count == 0)
+            {
+                Console.WriteLine($"recipient {recipient}: never received a drip from this faucet");
+                return 0;
+            }
+            Console.WriteLine($"recipient {recipient}");
+            foreach (var (matchChain, matchAsset, matchEntry) in matches)
+            {
+                Console.WriteLine($"  scope        = chain {matchChain}, asset {matchAsset}");
+                Console.WriteLine($"  lastDripUnix = {matchEntry.LastDripUnixSeconds} ({DateTimeOffset.FromUnixTimeSeconds((long)matchEntry.LastDripUnixSeconds):u})");
+                Console.WriteLine($"  totalDripped = {matchEntry.TotalDripped}");
+                Console.WriteLine($"  totalCount   = {matchEntry.TotalCount}");
+            }
+            return 0;
+        }
+        var entry = journal.Get(targetChain, asset, recipient);
         if (entry is null)
         {
             Console.WriteLine($"recipient {recipient}: never received a drip from this faucet");
@@ -228,12 +311,18 @@ internal static class StatusCommand
         return 0;
     }
 
-    private static IL2KeyValueStore OpenJournalStore(string[] args)
+    private static IL2KeyValueStore? TryOpenExistingJournalStore(string[] args, out string error)
     {
+        error = "";
         var dir = ArgUtil.Get(args, "--journal", "");
-        return string.IsNullOrEmpty(dir)
-            ? new InMemoryKeyValueStore()
-            : new RocksDbKeyValueStore(dir);
+        if (string.IsNullOrEmpty(dir))
+            return new InMemoryKeyValueStore();
+        if (!Directory.Exists(dir))
+        {
+            error = $"journal directory not found: {dir}";
+            return null;
+        }
+        return new RocksDbKeyValueStore(dir);
     }
 }
 
@@ -242,8 +331,14 @@ internal static class ArgUtil
 {
     public static string Get(string[] args, string name, string defaultValue)
     {
-        for (var i = 0; i < args.Length - 1; i++)
-            if (args[i] == name) return args[i + 1];
+        var prefix = name + "=";
+        for (var i = 0; i < args.Length; i++)
+        {
+            var arg = args[i];
+            if (arg == "--") break;
+            if (arg == name && i + 1 < args.Length) return args[i + 1];
+            if (arg.StartsWith(prefix, StringComparison.Ordinal)) return arg[prefix.Length..];
+        }
         return defaultValue;
     }
 }

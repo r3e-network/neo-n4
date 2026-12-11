@@ -95,6 +95,7 @@ public sealed class NeoFsRestDAWriter : IProductionDAWriter
             message,
             HttpCompletionOption.ResponseHeadersRead,
             cancellationToken).ConfigureAwait(false);
+        NeoFsRestProtocol.RequireSameOrigin(_httpClient.BaseAddress!, response);
         NeoFsRestProtocol.RequireStatus(response, HttpStatusCode.OK, "upload");
 
         var responseBytes = await NeoFsRestProtocol.ReadBoundedAsync(
@@ -214,6 +215,7 @@ public sealed class NeoFsRestDAReader : IProductionDAReader
             message,
             HttpCompletionOption.ResponseHeadersRead,
             cancellationToken).ConfigureAwait(false);
+        NeoFsRestProtocol.RequireSameOrigin(_httpClient.BaseAddress!, response);
         if (response.StatusCode == HttpStatusCode.NotFound) return null;
         NeoFsRestProtocol.RequireStatus(response, HttpStatusCode.OK, "download");
         NeoFsRestProtocol.RequireLocatorHeaders(response, locator);
@@ -273,6 +275,24 @@ internal static class NeoFsRestProtocol
         return Convert.ToBase64String(JsonSerializer.SerializeToUtf8Bytes(attributes));
     }
 
+    internal static void RequireSameOrigin(Uri expectedBaseAddress, HttpResponseMessage response)
+    {
+        var statusCode = (int)response.StatusCode;
+        if (statusCode is >= 300 and < 400)
+            throw new InvalidDataException($"NeoFS REST redirects are prohibited (status {statusCode})");
+        var actualUri = response.RequestMessage?.RequestUri;
+        if (actualUri is not null && actualUri.IsAbsoluteUri)
+        {
+            if (!string.Equals(actualUri.Scheme, expectedBaseAddress.Scheme, StringComparison.OrdinalIgnoreCase)
+                || !string.Equals(actualUri.Host, expectedBaseAddress.Host, StringComparison.OrdinalIgnoreCase)
+                || actualUri.Port != expectedBaseAddress.Port)
+            {
+                throw new InvalidDataException(
+                    $"NeoFS REST response redirected across origins from '{expectedBaseAddress.Authority}' to '{actualUri.Authority}'");
+            }
+        }
+    }
+
     internal static void RequireStatus(
         HttpResponseMessage response,
         HttpStatusCode expected,
@@ -314,7 +334,7 @@ internal static class NeoFsRestProtocol
         await using var input = await content.ReadAsStreamAsync(cancellationToken).ConfigureAwait(false);
         using var output = new MemoryStream(
             content.Headers.ContentLength is > 0 and <= int.MaxValue
-                ? (int)content.Headers.ContentLength.Value
+                ? Math.Min((int)content.Headers.ContentLength.Value, 1024 * 1024)
                 : 0);
         var buffer = ArrayPool<byte>.Shared.Rent(81_920);
         try

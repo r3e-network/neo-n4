@@ -195,4 +195,20 @@ public class UT_DAAvailabilityCheck
         // Renaming this would break operator dashboards / log filters that query by name.
         Assert.AreEqual("da_availability", new DAAvailabilityCheck(new StubDA()).Name);
     }
+
+    [TestMethod]
+    public async Task ReceiptResolverLayerMismatch_FailsClearly()
+    {
+        var c1 = Commit(1);
+        var wrongLayer = new DAReceipt
+        {
+            Commitment = c1,
+            Pointer = ReadOnlyMemory<byte>.Empty,
+            Layer = DAMode.NeoFS,
+        };
+        var check = new DAAvailabilityCheck(new StubDA(c1), _ => wrongLayer);
+        var findings = await check.RunAsync(new[] { Mk(1, c1) });
+        Assert.AreEqual(1, findings.Count);
+        Assert.IsFalse(findings[0].Passed);
+    }
 }

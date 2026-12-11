@@ -120,6 +120,25 @@ public class UT_KeyedStateMerkleTree
         Assert.AreNotEqual(ab_c, a_bc);
     }
 
+    [TestMethod]
+    public void Verify_RejectsTruncatedSiblingsAndExcessDepth()
+    {
+        var pairs = Pairs(4);
+        var sorted = pairs.OrderBy(p => p.Key, BCmp.Instance).ToArray();
+        var root = KeyedStateMerkleTree.ComputeRoot(pairs);
+        var validSiblings = KeyedStateMerkleTree.Prove(pairs, 3);
+
+        // Truncated proof leaves idx > 0 when folding stops early: must reject.
+        Assert.IsFalse(KeyedStateMerkleTree.Verify(
+            root, sorted[3].Key, sorted[3].Value, 3, 4, validSiblings.Take(1).ToArray()));
+
+        // Excess depth (> 64 siblings) must fail closed without OOM/DoS.
+        var padded = new UInt256[65];
+        Array.Fill(padded, UInt256.Zero);
+        Assert.IsFalse(KeyedStateMerkleTree.Verify(
+            root, sorted[0].Key, sorted[0].Value, 0, 4, padded));
+    }
+
     private sealed class BCmp : IComparer<byte[]>
     {
         public static readonly BCmp Instance = new();

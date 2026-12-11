@@ -1,5 +1,6 @@
 import { describe, it, expect } from "vitest";
 import {
+  BatchStatus,
   L2RpcClient,
   L2RpcServerError,
   L2RpcTransportError,
@@ -413,5 +414,111 @@ describe("L2RpcClient — numeric precision and enum safety", () => {
         }),
     });
     await expect(client.getLatestStateRoot()).rejects.toThrow(L2RpcTransportError);
+  });
+
+  it("decodes optional executionProfile and rejects oversized responses", async () => {
+    const client = new L2RpcClient({
+      endpoint: ENDPOINT,
+      chainId: CHAIN_ID,
+      fetch: stubFetch(() => ({
+        chainId: CHAIN_ID,
+        securityLevel: SecurityLevel.Validity,
+        daMode: DAMode.Local,
+        gatewayEnabled: true,
+        sequencer: SequencerModel.Decentralized,
+        exit: ExitModel.Permissionless,
+        executionProfile: "neovm2-riscv",
+      })),
+    });
+    const label = await client.getSecurityLabel();
+    expect(label.executionProfile).toBe("neovm2-riscv");
+    expect(label.daMode).toBe(DAMode.Local);
+    expect(label.sequencer).toBe(SequencerModel.Decentralized);
+
+    const oversizedClient = new L2RpcClient({
+      endpoint: ENDPOINT,
+      chainId: CHAIN_ID,
+      fetch: async () =>
+        new Response("{}", {
+          status: 200,
+          headers: { "content-length": String(17 * 1024 * 1024) },
+        }),
+    });
+    await expect(oversizedClient.getLatestStateRoot()).rejects.toThrow(L2RpcProtocolError);
+  });
+
+  it("rejects URL userinfo and invalid timeoutMs at construction", () => {
+    expect(() => new L2RpcClient({ endpoint: "https://user:pass@node.example:30332", chainId: CHAIN_ID })).toThrow();
+    expect(() => new L2RpcClient({ endpoint: ENDPOINT, chainId: CHAIN_ID, timeoutMs: 0 })).toThrow();
+    expect(() => new L2RpcClient({ endpoint: ENDPOINT, chainId: CHAIN_ID, timeoutMs: Number.NaN })).toThrow();
+  });
+
+  it("bounds streamed non-2xx error bodies instead of reading unbounded text", async () => {
+    const hugeChunk = new Uint8Array(64 * 1024).fill(65);
+    let cancelled = false;
+    const stream = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        controller.enqueue(hugeChunk);
+      },
+      cancel() {
+        cancelled = true;
+      },
+    });
+    const client = new L2RpcClient({
+      endpoint: ENDPOINT,
+      chainId: CHAIN_ID,
+      fetch: async () => new Response(stream, { status: 502 }),
+    });
+    await expect(client.getLatestStateRoot()).rejects.toThrow(L2RpcTransportError);
+    expect(cancelled).toBe(true);
+  });
+
+  it("supports custom headers, getLatestBatchNumber, and waitForBatchFinality", async () => {
+    const seenHeaders: string[] = [];
+    let pollCount = 0;
+    const client = new L2RpcClient({
+      endpoint: ENDPOINT,
+      chainId: CHAIN_ID,
+      headers: { Authorization: "Bearer tok" },
+      fetch: async (_input, init) => {
+        const hdrs = (init?.headers ?? {}) as Record<string, string>;
+        seenHeaders.push(hdrs.Authorization ?? "");
+        const req = JSON.parse(String(init?.body ?? "{}")) as { id: number; method: string; params: unknown[] };
+        if (req.method === "getlatestbatchnumber") {
+          const latest = pollCount === 0 ? null : "42";
+          pollCount += 1;
+          return new Response(
+            JSON.stringify({ jsonrpc: "2.0", id: req.id, result: { chainId: CHAIN_ID, latestBatchNumber: latest } }),
+          );
+        }
+        if (req.method === "getl2batchstatus") {
+          pollCount += 1;
+          const finalized = pollCount >= 4;
+          return new Response(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id: req.id,
+              result: {
+                chainId: CHAIN_ID,
+                batchNumber: "42",
+                status: finalized ? BatchStatus.Finalized : BatchStatus.Pending,
+                statusName: finalized ? "Finalized" : "Pending",
+              },
+            }),
+          );
+        }
+        throw new Error(`unexpected method ${req.method}`);
+      },
+    });
+
+    expect(await client.getLatestBatchNumber()).toBeNull();
+    expect(await client.getLatestBatchNumber()).toBe(42n);
+    const status = await client.waitForBatchFinality(42n, { timeoutMs: 2000, pollIntervalMs: 5 });
+    expect(status.status).toBe(BatchStatus.Finalized);
+    expect(seenHeaders.every((h) => h === "Bearer tok")).toBe(true);
+
+    const aborted = new AbortController();
+    aborted.abort();
+    await expect(client.getLatestBatchNumber({ signal: aborted.signal })).rejects.toThrow(L2RpcTransportError);
   });
 });

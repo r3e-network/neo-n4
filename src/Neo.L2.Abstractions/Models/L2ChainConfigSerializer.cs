@@ -68,6 +68,12 @@ public static class L2ChainConfigSerializer
             throw new ArgumentException(
                 $"DAMode {config.DAMode} is local-only and cannot be encoded for ChainRegistry",
                 nameof(config));
+        if (!Enum.IsDefined(config.SecurityLevel))
+            throw new ArgumentException($"Invalid SecurityLevel {config.SecurityLevel}", nameof(config));
+        if (!Enum.IsDefined(config.Sequencer))
+            throw new ArgumentException($"Invalid SequencerModel {config.Sequencer}", nameof(config));
+        if (!Enum.IsDefined(config.Exit))
+            throw new ArgumentException($"Invalid ExitModel {config.Exit}", nameof(config));
 
         var bytes = new byte[ConfigSize];
         var span = bytes.AsSpan();

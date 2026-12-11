@@ -174,6 +174,74 @@ public class UT_VerifyCommand
             await VerifyCommand.RunAsync(null!));
     }
 
+    [TestMethod]
+    public async Task Verify_RelativePathsResolvedFromPlanDirectory_ExitsZero()
+    {
+        File.WriteAllText(Path.Combine(_tempDir, "A.nef"), "");
+        File.WriteAllText(Path.Combine(_tempDir, "A.manifest.json"), "");
+        var planPath = WritePlan(new[]
+        {
+            ("A", "A.nef", "A.manifest.json"),
+        });
+
+        var rc = await VerifyCommand.RunAsync(new[]
+        {
+            "--plan", planPath,
+            "--rpc", "http://fake-rpc.test",
+        });
+        Assert.AreEqual(0, rc);
+    }
+
+    [TestMethod]
+    public async Task Verify_MalformedRpcUrl_ExitsOne()
+    {
+        var planPath = WritePlan(Array.Empty<(string, string, string)>());
+        var rc = await VerifyCommand.RunAsync(new[]
+        {
+            "--plan", planPath,
+            "--rpc", "not-a-valid-url",
+        });
+        Assert.AreEqual(1, rc);
+    }
+
+    [TestMethod]
+    public async Task Verify_LiveModeQueriesGetVersion_AndFailsOnRpcError()
+    {
+        File.WriteAllText(Path.Combine(_tempDir, "A.nef"), "");
+        File.WriteAllText(Path.Combine(_tempDir, "A.manifest.json"), "");
+        var planPath = WritePlan([("A", "A.nef", "A.manifest.json")]);
+
+        var okRpc = new StubLiveRpc(System.Text.Json.JsonDocument.Parse("""{"protocol":{"network":894710606}}""").RootElement.Clone());
+        var rcOk = await VerifyCommand.RunInternalAsync(
+            ["--plan", planPath, "--rpc", "http://127.0.0.1:20332", "--live"],
+            okRpc);
+        Assert.AreEqual(0, rcOk);
+        Assert.AreEqual("getversion", okRpc.Methods.Single());
+
+        var badRpc = new FailingLiveRpc();
+        var rcBad = await VerifyCommand.RunInternalAsync(
+            ["--plan", planPath, "--rpc", "http://127.0.0.1:20332", "--live"],
+            badRpc);
+        Assert.AreEqual(2, rcBad);
+    }
+
+    private sealed class StubLiveRpc(params System.Text.Json.JsonElement[] responses) : LiveDeployCommand.ILiveRpcClient
+    {
+        private int _index;
+        public List<string> Methods { get; } = [];
+        public Task<System.Text.Json.JsonElement> CallAsync(string method, params object?[] parameters)
+        {
+            Methods.Add(method);
+            return Task.FromResult(responses[_index++]);
+        }
+    }
+
+    private sealed class FailingLiveRpc : LiveDeployCommand.ILiveRpcClient
+    {
+        public Task<System.Text.Json.JsonElement> CallAsync(string method, params object?[] parameters)
+            => throw new InvalidOperationException("connection refused");
+    }
+
     private string WritePlan((string name, string nef, string manifest)[] steps)
     {
         var stepArr = new JArray();

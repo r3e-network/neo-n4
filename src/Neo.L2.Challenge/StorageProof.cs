@@ -67,7 +67,7 @@ public sealed record StorageProof
     /// <summary>Encode to canonical bytes at <paramref name="span"/>; returns the number of bytes written.</summary>
     public int Encode(Span<byte> span)
     {
-        ValidateCaps();
+        Validate();
         var pos = 0;
         BinaryPrimitives.WriteUInt16LittleEndian(span.Slice(pos, 2), (ushort)Key.Length); pos += 2;
         Key.Span.CopyTo(span.Slice(pos, Key.Length)); pos += Key.Length;
@@ -139,8 +139,10 @@ public sealed record StorageProof
         }, pos);
     }
 
-    private void ValidateCaps()
+    internal void Validate()
     {
+        ArgumentNullException.ThrowIfNull(PreSiblings);
+        ArgumentNullException.ThrowIfNull(PostSiblings);
         if (Key.Length > MaxKeyBytes)
             throw new InvalidOperationException($"Key length {Key.Length} > MaxKeyBytes ({MaxKeyBytes})");
         if (PreValue.Length > MaxValueBytes)
@@ -151,6 +153,10 @@ public sealed record StorageProof
             throw new InvalidOperationException($"PreSiblings count {PreSiblings.Count} > MaxSiblingDepth ({MaxSiblingDepth})");
         if (PostSiblings.Count > MaxSiblingDepth)
             throw new InvalidOperationException($"PostSiblings count {PostSiblings.Count} > MaxSiblingDepth ({MaxSiblingDepth})");
+        for (var i = 0; i < PreSiblings.Count; i++)
+            ArgumentNullException.ThrowIfNull(PreSiblings[i]);
+        for (var i = 0; i < PostSiblings.Count; i++)
+            ArgumentNullException.ThrowIfNull(PostSiblings[i]);
     }
 
     /// <inheritdoc />
@@ -176,11 +182,13 @@ public sealed record StorageProof
     {
         var hc = new HashCode();
         hc.Add(LeafIndex);
-        hc.Add(Key.Length);
-        hc.Add(PreValue.Length);
-        hc.Add(PostValue.Length);
+        hc.AddBytes(Key.Span);
+        hc.AddBytes(PreValue.Span);
+        hc.AddBytes(PostValue.Span);
         hc.Add(PreSiblings.Count);
+        foreach (var s in PreSiblings) hc.Add(s);
         hc.Add(PostSiblings.Count);
+        foreach (var s in PostSiblings) hc.Add(s);
         return hc.ToHashCode();
     }
 }

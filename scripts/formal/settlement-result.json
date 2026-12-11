@@ -148,9 +148,9 @@
     "proof_ok models successful external verification, not cryptographic soundness",
     "no governance rollback, reconfiguration or concurrency transitions"
   ],
-  "source": "D:\\Git\\neo-n4\\contracts\\NeoHub.RollupHub\\RollupHubContract.cs",
-  "scriptSha256": "ef462df2653fc2a529eec2af183fd290b02bb975034860eeaa52610b7fdfbb82",
-  "specSha256": "1f20809ecdff09bd91c2f53bae6c8d42ae9f8f20be96d0f71a7e9ef72c3186e5",
-  "sourceSha256": "7affa989e4663bc23c00366b4d1a66519e00981e463fd9a02a4b0b95f3561183",
+  "source": "D:\\Git\\neo-n4\\contracts\\NeoHub.RollupHub\\RollupHubContract.Settlement.cs",
+  "scriptSha256": "abce95e5f9156a0b981b72e8e5ceffe6bac7cc3fa0da6d0373c81511cd6b7bab",
+  "specSha256": "ecc3b9a0842efe179f1b3890e5f9c535d85a26ece1bdf5edf5a0db301234a9b9",
+  "sourceSha256": "f3561f3f13446a76628403f8e681a5619d3be085c54052888e3a6396df992ee6",
   "exitCode": 0
 }

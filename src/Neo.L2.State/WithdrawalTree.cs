@@ -21,9 +21,10 @@ public sealed class WithdrawalTree
     public int Add(WithdrawalRequest withdrawal)
     {
         ArgumentNullException.ThrowIfNull(withdrawal);
+        var leaf = MessageHasher.HashWithdrawal(withdrawal);
         var index = _withdrawals.Count;
         _withdrawals.Add(withdrawal);
-        _leaves.Add(MessageHasher.HashWithdrawal(withdrawal));
+        _leaves.Add(leaf);
         _tree = null;
         return index;
     }

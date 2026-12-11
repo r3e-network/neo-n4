@@ -1,52 +1,70 @@
 {
   "schema": "neo-n4/overflow-safety-model/v1",
   "wholeSystemVerified": false,
-  "scope": "Z3 arithmetic overflow safety: batch/block/nonce increments and key construction non-collision",
+  "scope": "Z3 arithmetic overflow safety: batch/block/nonce increments and Concat key non-collision",
   "obligations": [
     {
-      "name": "batch_increment_safe",
+      "name": "increment_premise_feasible",
       "expected": "sat",
       "actual": "sat",
+      "passed": true
+    },
+    {
+      "name": "batch_increment_safe",
+      "expected": "unsat",
+      "actual": "unsat",
       "passed": true
     },
     {
       "name": "block_increment_safe",
-      "expected": "sat",
-      "actual": "sat",
+      "expected": "unsat",
+      "actual": "unsat",
       "passed": true
     },
     {
       "name": "nonce_increment_safe",
+      "expected": "unsat",
+      "actual": "unsat",
+      "passed": true
+    },
+    {
+      "name": "key_premise_feasible",
       "expected": "sat",
       "actual": "sat",
       "passed": true
     },
     {
       "name": "batch_key_chainid_collision_free",
-      "expected": "sat",
-      "actual": "sat",
-      "passed": true
-    },
-    {
-      "name": "batch_key_batch_collision_free",
-      "expected": "sat",
-      "actual": "sat",
-      "passed": true
-    },
-    {
-      "name": "forced_key_nonce_collision_free",
-      "expected": "sat",
-      "actual": "sat",
-      "passed": true
-    },
-    {
-      "name": "negative_control_overflow_at_boundary",
       "expected": "unsat",
       "actual": "unsat",
       "passed": true
     },
     {
-      "name": "negative_control_key_collision_same_params",
+      "name": "batch_key_batch_collision_free",
+      "expected": "unsat",
+      "actual": "unsat",
+      "passed": true
+    },
+    {
+      "name": "forced_key_nonce_collision_free",
+      "expected": "unsat",
+      "actual": "unsat",
+      "passed": true
+    },
+    {
+      "name": "prefix_domain_separation",
+      "expected": "unsat",
+      "actual": "unsat",
+      "passed": true
+    },
+    {
+      "name": "negative_control_overflow_at_boundary",
+      "expected": "sat",
+      "actual": "sat",
+      "passed": true
+    },
+    {
+      "name": "negative_control_unprefixed_keys_collide",
       "expected": "sat",
       "actual": "sat",
       "passed": true
@@ -54,10 +72,11 @@
   ],
   "status": "passed",
   "trustedAssumptions": [
-    "handwritten Z3 abstraction of ulong (uint64) arithmetic and key-construction helpers",
-    "bounded-model-check over 64-bit bitvectors; practical batch/block/nonce sequences stay far below 2^63",
+    "handwritten Z3 abstraction of ulong (uint64) arithmetic and Concat(prefix, chainId, id) key encoding",
+    "refutation proofs over 64-bit bitvectors; practical batch/block/nonce sequences stay far below 2^63",
     "this models the overflow-safety slice, not full execution semantics or cryptographic identity"
   ],
-  "source": "D:\\Git\\neo-n4\\scripts\\formal\\verify_overflow_safety.py",
+  "source": "D:\\Git\\neo-n4\\contracts\\NeoHub.RollupHub\\RollupHubContract.cs",
+  "sourceSha256": "1b2d2f6babebc94d41b5fb2badeb253e1770a248bb1b6aae334f42d7c6d81859",
   "exitCode": 0
 }

@@ -68,6 +68,9 @@ public static class V3StorageProofVerifier
 
         if (!payload.IsV3) return Verdict.NotV3;
 
+        if (payload.PreStateRoot is null || payload.ClaimedPostStateRoot is null || payload.ReplayedPostStateRoot is null)
+            throw new ArgumentException("payload state roots must be non-null", nameof(payload));
+
         // Same structural check as the v1/v2 verifier: the challenger's whole point is
         // that their replay produced a different post-state. Without this check, a
         // challenger could submit a payload with claimed == replayed and verify
@@ -79,6 +82,9 @@ public static class V3StorageProofVerifier
         // root MUST equal ReplayedPostStateRoot.
         foreach (var proof in payload.StorageProofs)
         {
+            if (proof is null)
+                throw new ArgumentException("payload contains null StorageProof", nameof(payload));
+            proof.Validate();
             var preLeaf = HashEntry(proof.Key.Span, proof.PreValue.Span);
             var preRoot = FoldMerkleProof(preLeaf, proof.PreSiblings, proof.LeafIndex);
             if (!preRoot.Equals(payload.PreStateRoot))
@@ -119,6 +125,8 @@ public static class V3StorageProofVerifier
     {
         ArgumentNullException.ThrowIfNull(leafHash);
         ArgumentNullException.ThrowIfNull(siblings);
+        if (siblings.Count > StorageProof.MaxSiblingDepth)
+            throw new ArgumentException($"siblings count {siblings.Count} exceeds MaxSiblingDepth ({StorageProof.MaxSiblingDepth})", nameof(siblings));
 
         Span<byte> current = stackalloc byte[32];
         leafHash.GetSpan().CopyTo(current);
@@ -142,6 +150,8 @@ public static class V3StorageProofVerifier
             Crypto.Hash256(combined).AsSpan().CopyTo(current);
             index >>= 1;
         }
+        if (index != 0UL)
+            throw new InvalidDataException("storage proof leaf index exceeds sibling tree depth");
         return new UInt256(current);
     }
 }

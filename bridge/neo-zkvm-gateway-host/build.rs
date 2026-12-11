@@ -41,6 +41,8 @@ fn main() {
         "../neo-zkvm-guest/Cargo.toml",
         "../neo-execution-core/src",
         "../neo-execution-core/Cargo.toml",
+        "../../external/neo-vm-rs/Cargo.toml",
+        "../../external/neo-vm-rs/src",
         "../sp1_build_support.rs",
     ] {
         println!("cargo:rerun-if-changed={path}");
@@ -219,7 +221,7 @@ fn run_cargo_prove(directory: &Path, workspace_target: &Path) {
     sp1_build_support::configure_reproducible_build(&mut command);
     command.current_dir(directory);
     sp1_build_support::sanitize_nested_build_environment(&mut command);
-    let _build_lock = sp1_build_support::acquire_reproducible_build_lock()
+    let _build_lock = sp1_build_support::acquire_reproducible_build_lock(workspace_target)
         .unwrap_or_else(|error| panic!("acquire SP1 Docker build lock: {error}"));
     sp1_build_support::isolate_loopback_docker_proxy(
         &mut command,

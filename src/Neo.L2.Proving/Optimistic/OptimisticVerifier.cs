@@ -25,6 +25,8 @@ public sealed class OptimisticVerifier : IL2ProofVerifier
     public OptimisticVerifier(ECPoint sequencerKey)
     {
         ArgumentNullException.ThrowIfNull(sequencerKey);
+        if (sequencerKey.IsInfinity)
+            throw new ArgumentException("sequencer key must not be infinity", nameof(sequencerKey));
         _sequencerKey = sequencerKey;
     }
 
@@ -47,6 +49,12 @@ public sealed class OptimisticVerifier : IL2ProofVerifier
             return new ValueTask<ProofVerificationResult>(ProofVerificationResult.Fail($"decode: {ex.Message}"));
         }
 
+        if (payload.BondContract.Equals(UInt160.Zero))
+            return new ValueTask<ProofVerificationResult>(
+                ProofVerificationResult.Fail("bond contract is zero"));
+        if (payload.BondTxHash.Equals(UInt256.Zero))
+            return new ValueTask<ProofVerificationResult>(
+                ProofVerificationResult.Fail("bond tx hash is zero"));
         if (payload.SequencerSignature.Length != 64)
             return new ValueTask<ProofVerificationResult>(
                 ProofVerificationResult.Fail($"sequencer signature length {payload.SequencerSignature.Length} != 64"));
@@ -59,8 +67,13 @@ public sealed class OptimisticVerifier : IL2ProofVerifier
             return new ValueTask<ProofVerificationResult>(
                 ProofVerificationResult.Fail("sequencer account does not match registered sequencer key"));
 
-        var canonicalBytes = BatchSerializer.EncodePublicInputs(publicInputs);
-        if (!Crypto.VerifySignature(canonicalBytes, payload.SequencerSignature.Span, _sequencerKey))
+        var signingPayload = OptimisticProofPayload.ComputeSigningPayload(
+            publicInputs,
+            payload.BondContract,
+            payload.BondTxHash,
+            payload.SubmittedAt,
+            payload.Sequencer);
+        if (!Crypto.VerifySignature(signingPayload, payload.SequencerSignature.Span, _sequencerKey))
             return new ValueTask<ProofVerificationResult>(
                 ProofVerificationResult.Fail("sequencer signature verification failed"));
 

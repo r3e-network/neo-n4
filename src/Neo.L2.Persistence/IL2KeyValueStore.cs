@@ -72,6 +72,30 @@ public interface IL2KeyValueStore : IDisposable
     /// </remarks>
     IEnumerable<(byte[] Key, byte[] Value)> EnumeratePrefix(ReadOnlySpan<byte> prefix);
 
+    /// <summary>
+    /// Enumerate all entries in <c>[startInclusive, endExclusive)</c> in unsigned lexicographic
+    /// key order. Empty <paramref name="startInclusive"/> starts from the first key; empty
+    /// <paramref name="endExclusive"/> iterates through the end of the store.
+    /// </summary>
+    IEnumerable<(byte[] Key, byte[] Value)> EnumerateRange(
+        ReadOnlySpan<byte> startInclusive,
+        ReadOnlySpan<byte> endExclusive);
+
+    /// <summary>
+    /// Enumerate all entries whose key is less than or equal to <paramref name="startInclusive"/>
+    /// in descending unsigned lexicographic key order. Empty <paramref name="startInclusive"/> starts
+    /// from the last key in the store.
+    /// </summary>
+    IEnumerable<(byte[] Key, byte[] Value)> EnumerateReverse(ReadOnlySpan<byte> startInclusive)
+    {
+        var limit = startInclusive.ToArray();
+        var filtered = limit.Length == 0
+            ? EnumeratePrefix(ReadOnlySpan<byte>.Empty)
+            : EnumeratePrefix(ReadOnlySpan<byte>.Empty)
+                .Where(kv => LexicographicByteArrayComparer.Instance.Compare(kv.Key, limit) <= 0);
+        return filtered.Reverse();
+    }
+
     /// <summary>Total number of keys in the store. Production RocksDB callers should treat this as O(N) — use sparingly.</summary>
     long Count { get; }
 }

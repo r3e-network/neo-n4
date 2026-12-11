@@ -80,7 +80,7 @@ public class UT_Mvp_AllPhases_FullStack
         verifierRegistry.Register(new AttestationVerifier(validators.Select(v => v.pub), threshold: 3));
 
         var committee = new InMemorySequencerCommitteeProvider(ChainA);
-        for (var i = 0; i < 3; i++) committee.Register(GenKey((byte)(50 + i)).pub, UInt160.Zero);
+        for (var i = 0; i < 3; i++) committee.Register(GenKey((byte)(50 + i)).pub, UInt160.Parse("0x" + new string((char)('1' + i), 40)));
 
         var preStateRoot = stateStore.ComputeRoot();
         var honestCommitments = new List<L2BatchCommitment>();

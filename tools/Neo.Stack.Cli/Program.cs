@@ -17,6 +17,8 @@ internal static class Program
 
         var subcommand = args[0];
         var rest = args[1..];
+        if (HasHelpFlag(rest))
+            return PrintHelp();
         // Top-level try/catch matches neo-hub-deploy's pattern. Without it, a
         // FormatException from int.Parse, an IOException from Directory.CreateDirectory,
         // or any subcommand-thrown InvalidDataException leaks as a raw stack trace —
@@ -51,10 +53,21 @@ internal static class Program
         }
     }
 
+    private static bool HasHelpFlag(string[] args)
+    {
+        foreach (var a in args)
+        {
+            if (a == "--") break;
+            if (a is "--help" or "-h") return true;
+        }
+        return false;
+    }
+
     private static int Unknown(string subcommand)
     {
         Console.Error.WriteLine($"Unknown subcommand: {subcommand}");
-        return PrintHelp();
+        PrintHelp();
+        return 1;
     }
 
     private static int PrintHelp()
@@ -66,11 +79,11 @@ internal static class Program
               neo-stack <subcommand> [options]
 
             Subcommands:
-              create-chain          Generate chain.config.json from a template (rollup / zk-rollup / validium / sidechain)
+              create-chain          Generate chain.config.json from a template (11 templates; default: rollup)
               init-l2               Initialize an L2 node working directory
                                     (optional --from-deploy-report installs L1 plugin configs)
               bootstrap-genesis     Bootstrap NeoVM + SP1 genesis state and write genesis-manifest.json
-              register-chain        Validate or sign+broadcast NeoHub.ChainRegistry registration
+              register-chain        Validate or sign+broadcast NeoHub.RollupHub registration
                                     (supports --from-deploy-report; auto-uses genesis-manifest.json)
               deploy-bridge-adapter Configure canonical asset mappings on L1 and L2
               start-sequencer       Start the L2 sequencer (dBFT committee)

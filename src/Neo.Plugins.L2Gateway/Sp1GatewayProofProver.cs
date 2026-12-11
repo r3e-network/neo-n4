@@ -422,29 +422,39 @@ public sealed class Sp1GatewayProofProver : IGatewayProofProver
         if (!File.Exists(path))
             throw new InvalidDataException($"Gateway result artifact is missing: {Path.GetFileName(path)}");
         RejectReparsePoint(path, "Gateway queue artifact");
-        var length = new FileInfo(path).Length;
-        if (length < 0 || length > maxLength)
-        {
-            throw new InvalidDataException(
-                $"{Path.GetFileName(path)} exceeds the {maxLength}-byte protocol limit");
-        }
-        var bytes = await ReadAllBytesWithSharingViolationRetryAsync(path, cancellationToken)
-            .ConfigureAwait(false);
-        if (bytes.Length > maxLength)
-            throw new InvalidDataException($"{Path.GetFileName(path)} changed while being read");
-        return bytes;
-    }
-
-    private static async ValueTask<byte[]> ReadAllBytesWithSharingViolationRetryAsync(
-        string path,
-        CancellationToken cancellationToken)
-    {
         var stopwatch = Stopwatch.StartNew();
         while (true)
         {
             try
             {
-                return await File.ReadAllBytesAsync(path, cancellationToken).ConfigureAwait(false);
+                await using var stream = new FileStream(
+                    path,
+                    FileMode.Open,
+                    FileAccess.Read,
+                    FileShare.Read,
+                    bufferSize: 4096,
+                    FileOptions.Asynchronous | FileOptions.SequentialScan);
+                if (stream.CanSeek && stream.Length > maxLength)
+                {
+                    throw new InvalidDataException(
+                        $"{Path.GetFileName(path)} exceeds the {maxLength}-byte protocol limit");
+                }
+                using var ms = new MemoryStream(
+                    (int)Math.Min(maxLength, stream.CanSeek ? stream.Length : 4096));
+                var buffer = new byte[(int)Math.Min(8192L, Math.Max(1L, (long)maxLength + 1L))];
+                while (true)
+                {
+                    var remaining = ((long)maxLength - ms.Length) + 1L;
+                    var toRead = (int)Math.Min(buffer.Length, remaining);
+                    var read = await stream.ReadAsync(buffer.AsMemory(0, toRead), cancellationToken)
+                        .ConfigureAwait(false);
+                    if (read == 0) break;
+                    if (ms.Length + read > maxLength)
+                        throw new InvalidDataException(
+                            $"{Path.GetFileName(path)} exceeds the {maxLength}-byte protocol limit");
+                    ms.Write(buffer, 0, read);
+                }
+                return ms.ToArray();
             }
             catch (FileNotFoundException)
             {

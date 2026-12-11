@@ -106,7 +106,8 @@ public sealed class ChainAuditor
                 IReadOnlyList<AuditFinding> findings;
                 try
                 {
-                    findings = await check.RunAsync(batches, cancellationToken).ConfigureAwait(false);
+                    findings = await check.RunAsync(batches, cancellationToken).ConfigureAwait(false)
+                        ?? throw new InvalidOperationException("check returned null findings");
                 }
                 catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
                 {

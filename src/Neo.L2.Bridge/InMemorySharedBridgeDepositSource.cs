@@ -10,9 +10,9 @@ namespace Neo.L2.Bridge;
 public sealed class InMemorySharedBridgeDepositSource : ISharedBridgeDepositSource
 {
     private readonly UInt160 _l2BridgeHash;
-    private readonly ConcurrentDictionary<ulong, CrossChainMessage> _ready = new();
-    private readonly ConcurrentDictionary<ulong, CrossChainMessage> _reserved = new();
-    private readonly ConcurrentDictionary<ulong, byte> _consumed = new();
+    private readonly SortedDictionary<ulong, CrossChainMessage> _ready = new();
+    private readonly Dictionary<ulong, CrossChainMessage> _reserved = new();
+    private readonly HashSet<ulong> _consumed = new();
     private readonly Lock _gate = new();
 
     /// <summary>Construct for one L2 chain.</summary>
@@ -43,7 +43,7 @@ public sealed class InMemorySharedBridgeDepositSource : ISharedBridgeDepositSour
         var message = record.ToCrossChainMessage(ChainId, _l2BridgeHash);
         lock (_gate)
         {
-            if (_consumed.ContainsKey(record.Nonce)
+            if (_consumed.Contains(record.Nonce)
                 || _ready.ContainsKey(record.Nonce)
                 || _reserved.ContainsKey(record.Nonce))
                 throw new InvalidOperationException(
@@ -70,11 +70,16 @@ public sealed class InMemorySharedBridgeDepositSource : ISharedBridgeDepositSour
 
         lock (_gate)
         {
-            return _ready
-                .OrderBy(pair => pair.Key)
-                .Take(maxMessages)
-                .Select(pair => pair.Value)
-                .ToArray();
+            if (_ready.Count == 0) return Array.Empty<CrossChainMessage>();
+            var count = Math.Min(maxMessages, _ready.Count);
+            var result = new CrossChainMessage[count];
+            var i = 0;
+            foreach (var pair in _ready)
+            {
+                if (i == count) break;
+                result[i++] = pair.Value;
+            }
+            return result;
         }
     }
 
@@ -88,19 +93,23 @@ public sealed class InMemorySharedBridgeDepositSource : ISharedBridgeDepositSour
 
         lock (_gate)
         {
-            var selected = _ready
-                .OrderBy(pair => pair.Key)
-                .Take(maxMessages)
-                .ToArray();
-            var result = new CrossChainMessage[selected.Length];
-            for (var i = 0; i < selected.Length; i++)
+            if (_ready.Count == 0) return Array.Empty<CrossChainMessage>();
+            var count = Math.Min(maxMessages, _ready.Count);
+            var result = new CrossChainMessage[count];
+            var nonces = new ulong[count];
+            var i = 0;
+            foreach (var pair in _ready)
             {
-                var (nonce, message) = (selected[i].Key, selected[i].Value);
-                if (!_ready.TryRemove(nonce, out _))
-                    throw new InvalidOperationException(
-                        $"deposit nonce {nonce} disappeared during drain");
-                _reserved[nonce] = message;
-                result[i] = message;
+                if (i == count) break;
+                nonces[i] = pair.Key;
+                result[i] = pair.Value;
+                i++;
+            }
+            for (var j = 0; j < count; j++)
+            {
+                var nonce = nonces[j];
+                _ready.Remove(nonce);
+                _reserved[nonce] = result[j];
             }
             return result;
         }
@@ -111,9 +120,9 @@ public sealed class InMemorySharedBridgeDepositSource : ISharedBridgeDepositSour
     {
         lock (_gate)
         {
-            _ready.TryRemove(nonce, out _);
-            _reserved.TryRemove(nonce, out _);
-            _consumed[nonce] = 1;
+            _ready.Remove(nonce);
+            _reserved.Remove(nonce);
+            _consumed.Add(nonce);
         }
     }
 
@@ -125,9 +134,9 @@ public sealed class InMemorySharedBridgeDepositSource : ISharedBridgeDepositSour
         {
             foreach (var nonce in nonces)
             {
-                if (_consumed.ContainsKey(nonce))
+                if (_consumed.Contains(nonce))
                     continue;
-                if (_reserved.TryRemove(nonce, out var message))
+                if (_reserved.Remove(nonce, out var message))
                     _ready[nonce] = message;
             }
         }

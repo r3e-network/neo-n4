@@ -102,18 +102,18 @@ public class UT_RiscVTransactionExecutor
                 var storageContext = GetStorageContext(context);
                 var before = context.InvokeSyscall(
                     ApplicationEngine.System_Storage_Get,
-                    [storageContext, new ByteString(existingKey)]);
+                    [new ByteString(existingKey), storageContext]);
                 CollectionAssert.AreEqual(new byte[] { 0x01 }, before[^1].GetSpan().ToArray());
 
                 context.InvokeSyscall(
                     ApplicationEngine.System_Storage_Put,
-                    [storageContext, new ByteString(existingKey), new ByteString(new byte[] { 0x02 })]);
+                    [new ByteString(new byte[] { 0x02 }), new ByteString(existingKey), storageContext]);
                 context.InvokeSyscall(
                     ApplicationEngine.System_Storage_Put,
-                    [storageContext, new ByteString(newKey), new ByteString(new byte[] { 0x04 })]);
+                    [new ByteString(new byte[] { 0x04 }), new ByteString(newKey), storageContext]);
                 context.InvokeSyscall(
                     ApplicationEngine.System_Storage_Delete,
-                    [storageContext, new ByteString(deletedKey)]);
+                    [new ByteString(deletedKey), storageContext]);
                 return RiscVTestData.Halt(context);
             },
             contract);
@@ -149,7 +149,7 @@ public class UT_RiscVTransactionExecutor
                 var storageContext = GetStorageContext(context);
                 context.InvokeSyscall(
                     ApplicationEngine.System_Storage_Put,
-                    [storageContext, new ByteString(key), new ByteString(new byte[] { 0x99 })]);
+                    [new ByteString(new byte[] { 0x99 }), new ByteString(key), storageContext]);
                 EmitChanged(context, 7, [0xA0]);
                 return RiscVTestData.Fault(context);
             },
@@ -180,7 +180,7 @@ public class UT_RiscVTransactionExecutor
                 var storageContext = GetStorageContext(context);
                 context.InvokeSyscall(
                     ApplicationEngine.System_Storage_Put,
-                    [storageContext, new ByteString(key), new ByteString(new byte[] { 0x05 })]);
+                    [new ByteString(new byte[] { 0x05 }), new ByteString(key), storageContext]);
                 context.InvokeSyscall(
                     ApplicationEngine.System_Contract_Call,
                     System.Array.Empty<StackItem>());
@@ -214,7 +214,7 @@ public class UT_RiscVTransactionExecutor
                 var storageContext = GetStorageContext(context);
                 context.InvokeSyscall(
                     ApplicationEngine.System_Storage_Put,
-                    [storageContext, new ByteString(key), new ByteString(new byte[] { 0x07 })]);
+                    [new ByteString(new byte[] { 0x07 }), new ByteString(key), storageContext]);
                 return RiscVTestData.Halt(context);
             });
 
@@ -243,13 +243,13 @@ public class UT_RiscVTransactionExecutor
                 var storageContext = GetStorageContext(context);
                 context.InvokeSyscall(
                     ApplicationEngine.System_Storage_Put,
-                    [storageContext, new ByteString(new byte[] { 0xAA, 0x01 }), new ByteString(new byte[] { 0x11 })]);
+                    [new ByteString(new byte[] { 0x11 }), new ByteString(new byte[] { 0xAA, 0x01 }), storageContext]);
                 context.InvokeSyscall(
                     ApplicationEngine.System_Storage_Delete,
-                    [storageContext, new ByteString(new byte[] { 0xAA, 0x02 })]);
+                    [new ByteString(new byte[] { 0xAA, 0x02 }), storageContext]);
                 var find = context.InvokeSyscall(
                     ApplicationEngine.System_Storage_Find,
-                    [storageContext, new ByteString(new byte[] { 0xAA }), new Integer((byte)FindOptions.None)]);
+                    [new Integer((byte)FindOptions.None), new ByteString(new byte[] { 0xAA }), storageContext]);
                 var iterator = find[^1];
                 while (context.InvokeSyscall(ApplicationEngine.System_Iterator_Next, [iterator])[^1].GetBoolean())
                 {
@@ -401,7 +401,7 @@ public class UT_RiscVTransactionExecutor
                 var storageContext = GetStorageContext(context);
                 context.InvokeSyscall(
                     ApplicationEngine.System_Storage_Put,
-                    [storageContext, new ByteString(key), new ByteString(new byte[] { 0x44 })]);
+                    [new ByteString(new byte[] { 0x44 }), new ByteString(key), storageContext]);
                 return RiscVTestData.Halt(context);
             });
 
@@ -471,6 +471,42 @@ public class UT_RiscVTransactionExecutor
         Assert.IsTrue(r2.Receipt.Success, r2.FailureReason);
     }
 
+    [TestMethod]
+    public async Task LocalStoragePut_RequiresNeoVmTopOfStackKeyAndCachesStorageContextHandles()
+    {
+        var script = new byte[] { (byte)OpCode.RET };
+        var contract = RiscVTestData.BuildContract(script);
+        using var store = RiscVTestData.CreateStore();
+        var executor = Executor(
+            store,
+            (_, context) =>
+            {
+                var ctx1 = GetStorageContext(context);
+                var ctx2 = GetStorageContext(context);
+                // Reusing cached StorageContext produces identical interop handles across calls.
+                Assert.AreSame(ctx1.GetInterface<object>(), ctx2.GetInterface<object>());
+
+                var key = new byte[] { 0xAB, 0x01 };
+                var value = new byte[] { 0xCD, 0x02 };
+                // NeoVM stack order for PutLocal(key, value): value below (stack[^2]), key on top (stack[^1]).
+                context.InvokeSyscall(
+                    ApplicationEngine.System_Storage_Local_Put,
+                    [new ByteString(value), new ByteString(key)]);
+                var loaded = context.InvokeSyscall(
+                    ApplicationEngine.System_Storage_Local_Get,
+                    [new ByteString(key)]);
+                CollectionAssert.AreEqual(value, loaded[^1].GetSpan().ToArray());
+                return RiscVTestData.Halt(context);
+            },
+            contract);
+
+        var result = await executor.ExecuteAsync(
+            RiscVTestData.BuildTransaction(script),
+            RiscVTestData.Context, RiscVTestData.BlockContext);
+        Assert.IsTrue(result.Receipt.Success, result.FailureReason);
+        CollectionAssert.AreEqual(new byte[] { 0xCD, 0x02 }, GetContractValue(store, contract.Id, [0xAB, 0x01]));
+    }
+
     private static RiscVTransactionExecutor Executor(
         IL2KeyValueStore store,
         RiscVTransactionExecutor.ProgramRunner runner,
@@ -504,8 +540,8 @@ public class UT_RiscVTransactionExecutor
         context.InvokeSyscall(
             ApplicationEngine.System_Runtime_Notify,
             [
-                new ByteString("Changed"u8.ToArray()),
                 new Array(null, [new Integer(value), new ByteString(payload)]),
+                new ByteString("Changed"u8.ToArray()),
             ]);
     }
 

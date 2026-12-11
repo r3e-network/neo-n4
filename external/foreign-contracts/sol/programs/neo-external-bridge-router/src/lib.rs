@@ -67,6 +67,13 @@ const MESSAGE_TYPE_OFFSET: usize = 97;
 const DIR_NEO_TO_FOREIGN: u8 = 1;
 const MSG_TYPE_ASSET_TRANSFER: u8 = 0;
 
+/// Canonical 20-byte sentinel placed in the foreignAsset field for native SOL transfers.
+const NATIVE_ASSET_SENTINEL: [u8; 20] = [0xee; 20];
+
+/// Upper bound on outbound arbitrary metadata payload size in `lock_sol_and_send` (reserved for v1).
+#[allow(dead_code)]
+const MAX_PAYLOAD_LEN: usize = 4096;
+
 #[program]
 pub mod neo_external_bridge_router {
     use super::*;
@@ -88,11 +95,31 @@ pub mod neo_external_bridge_router {
 
         let state = &mut ctx.accounts.bridge_state;
         state.owner = ctx.accounts.owner.key();
+        state.pending_owner = None;
         state.external_chain_id = external_chain_id;
         state.threshold = threshold;
         state.committee = committee;
         state.outbound_nonce_counter = 0;
         state.bump = ctx.bumps.bridge_state;
+        Ok(())
+    }
+
+    /// Initiate a two-step ownership transfer to `new_owner`.
+    pub fn transfer_ownership(ctx: Context<SetCommittee>, new_owner: Pubkey) -> Result<()> {
+        let state = &mut ctx.accounts.bridge_state;
+        require!(state.owner == ctx.accounts.owner.key(), BridgeError::NotOwner);
+        require!(new_owner != Pubkey::default(), BridgeError::ZeroOwner);
+        state.pending_owner = Some(new_owner);
+        Ok(())
+    }
+
+    /// Complete a two-step ownership transfer initiated by the current owner.
+    pub fn accept_ownership(ctx: Context<AcceptOwnership>) -> Result<()> {
+        let state = &mut ctx.accounts.bridge_state;
+        let pending = state.pending_owner.ok_or(BridgeError::NoPendingOwner)?;
+        require!(pending == ctx.accounts.pending_owner.key(), BridgeError::NotPendingOwner);
+        state.owner = pending;
+        state.pending_owner = None;
         Ok(())
     }
 
@@ -127,6 +154,12 @@ pub mod neo_external_bridge_router {
     ) -> Result<()> {
         require!(amount > 0, BridgeError::ZeroAmount);
         require!(neo_recipient != [0u8; 20], BridgeError::ZeroRecipient);
+        require!(payload.is_empty(), BridgeError::PayloadNotSupported);
+        if deadline != 0 {
+            let now = u64::try_from(Clock::get()?.unix_timestamp)
+                .map_err(|_| BridgeError::InvalidTimestamp)?;
+            require!(deadline > now, BridgeError::PastDeadline);
+        }
 
         // Transfer lamports caller → vault.
         let cpi_ctx = CpiContext::new(
@@ -191,7 +224,8 @@ pub mod neo_external_bridge_router {
         // derived from `(src_neo_chain_id, nonce)`. Anchor's `init`
         // constraint will fail if it already exists, giving us O(1)
         // replay rejection without an extra storage read.
-        let _consumed = &ctx.accounts.consumed_nonce; // Anchor ensured init.
+        let clock = Clock::get()?;
+        ctx.accounts.consumed_nonce.created_at_slot = clock.slot;
 
         // Recipient at offset 37 (20B) — read the Solana pubkey from
         // bytes 37..69. This is a 32-byte read, so we use offsets
@@ -204,10 +238,12 @@ pub mod neo_external_bridge_router {
         let recipient_b20: [u8; 20] = message_bytes[37..57]
             .try_into()
             .map_err(|_| BridgeError::MalformedRecipient)?;
+        require!(recipient_b20 != [0u8; 20], BridgeError::ZeroRecipient);
         // Deadline at offset 57 (8B LE).
         let deadline = read_u64_le(&message_bytes, 57);
         if deadline != 0 {
-            let now = Clock::get()?.unix_timestamp as u64;
+            let now = u64::try_from(clock.unix_timestamp)
+                .map_err(|_| BridgeError::InvalidTimestamp)?;
             require!(now <= deadline, BridgeError::PastDeadline);
         }
         let message_type = message_bytes[MESSAGE_TYPE_OFFSET];
@@ -234,7 +270,7 @@ pub mod neo_external_bridge_router {
         )?;
 
         // Read amount from asset-transfer payload at offset 102+:
-        //   [20B foreignAsset (we ignore — SOL only)]
+        //   [20B foreignAsset (must equal NATIVE_ASSET_SENTINEL for SOL)]
         //   [4B amountLength LE]
         //   [amountLength × amount LE]
         let payload_len = read_u32_le(&message_bytes, 98) as usize;
@@ -243,6 +279,10 @@ pub mod neo_external_bridge_router {
             BridgeError::PayloadLengthMismatch
         );
         require!(payload_len >= 24, BridgeError::AssetPayloadTooShort);
+        require!(
+            message_bytes[FIXED_PREFIX_LEN..FIXED_PREFIX_LEN + 20] == NATIVE_ASSET_SENTINEL,
+            BridgeError::UnsupportedAsset
+        );
         let amount_len = read_u32_le(&message_bytes, FIXED_PREFIX_LEN + 20) as usize;
         require!(
             amount_len > 0 && amount_len <= 32,
@@ -252,9 +292,8 @@ pub mod neo_external_bridge_router {
             payload_len == 24 + amount_len,
             BridgeError::PayloadLengthMismatch
         );
-        let amount = read_uint_le(&message_bytes, FIXED_PREFIX_LEN + 24, amount_len);
-        require!(amount <= u64::MAX as u128, BridgeError::AmountOverflowU64);
-        let amount_u64 = amount as u64;
+        let amount_u64 = parse_amount_u64_le(&message_bytes, FIXED_PREFIX_LEN + 24, amount_len)?;
+        require!(amount_u64 > 0, BridgeError::ZeroAmount);
 
         // Transfer SOL from vault to recipient.
         let recipient_account = &ctx.accounts.recipient;
@@ -273,19 +312,31 @@ pub mod neo_external_bridge_router {
             recipient_bytes[20..] == [0u8; 12],
             BridgeError::RecipientNotSolanaCanonical
         );
-        // Vault → recipient. The vault PDA is owned by the program; direct
-        // lamport-mutation works because we control the vault. Preserve the
-        // vault's rent-exempt minimum so the runtime can't garbage-collect the
-        // vault account out from under us (which would drop all bookkeeping
-        // state with it).
+        // Vault -> recipient via SystemProgram CPI signed by the vault PDA so the
+        // System-owned vault account can debit lamports cleanly on Solana runtime.
         let vault_account_info = ctx.accounts.vault.to_account_info();
         let vault_data_len = vault_account_info.data_len();
         let rent_min = Rent::get()?.minimum_balance(vault_data_len);
         let vault_lamports = vault_account_info.lamports();
-        let withdrawable = vault_lamports.saturating_sub(rent_min);
-        require!(amount_u64 <= withdrawable, BridgeError::InsufficientVault);
-        **vault_account_info.try_borrow_mut_lamports()? -= amount_u64;
-        **recipient_account.try_borrow_mut_lamports()? += amount_u64;
+        let remaining = vault_lamports
+            .checked_sub(amount_u64)
+            .ok_or(BridgeError::InsufficientVault)?;
+        require!(
+            remaining == 0 || remaining >= rent_min,
+            BridgeError::InsufficientVault
+        );
+        let vault_bump = [ctx.bumps.vault];
+        let vault_seeds: &[&[u8]] = &[b"vault", &vault_bump];
+        let signer_seeds = [vault_seeds];
+        let transfer_ctx = CpiContext::new_with_signer(
+            ctx.accounts.system_program.key(),
+            anchor_lang::system_program::Transfer {
+                from: vault_account_info,
+                to: recipient_account.to_account_info(),
+            },
+            &signer_seeds,
+        );
+        anchor_lang::system_program::transfer(transfer_ctx, amount_u64)?;
 
         emit!(WithdrawalFinalizedEvent {
             neo_chain_id: src_neo_chain_id,
@@ -320,6 +371,14 @@ pub struct Initialize<'info> {
 #[derive(Accounts)]
 pub struct SetCommittee<'info> {
     pub owner: Signer<'info>,
+
+    #[account(mut, seeds = [b"bridge_state"], bump = bridge_state.bump)]
+    pub bridge_state: Account<'info, BridgeState>,
+}
+
+#[derive(Accounts)]
+pub struct AcceptOwnership<'info> {
+    pub pending_owner: Signer<'info>,
 
     #[account(mut, seeds = [b"bridge_state"], bump = bridge_state.bump)]
     pub bridge_state: Account<'info, BridgeState>,
@@ -390,6 +449,7 @@ pub struct FinalizeWithdrawal<'info> {
 #[account]
 pub struct BridgeState {
     pub owner: Pubkey,
+    pub pending_owner: Option<Pubkey>,
     pub external_chain_id: u32,
     pub threshold: u8,
     pub committee: Vec<[u8; ED25519_PUBKEY_LEN]>,
@@ -399,9 +459,9 @@ pub struct BridgeState {
 
 impl BridgeState {
     pub fn space(max_committee: usize) -> usize {
-        // Anchor account discriminator (8) + Pubkey (32) + u32 (4) +
-        // u8 (1) + Vec header (4) + max_committee × 32 + u64 (8) + u8 (1)
-        8 + 32 + 4 + 1 + 4 + max_committee * ED25519_PUBKEY_LEN + 8 + 1
+        // Anchor account discriminator (8) + owner Pubkey (32) + Option<Pubkey> (1 + 32) +
+        // u32 (4) + u8 (1) + Vec header (4) + max_committee × 32 + u64 (8) + u8 (1)
+        8 + 32 + 33 + 4 + 1 + 4 + max_committee * ED25519_PUBKEY_LEN + 8 + 1
     }
 }
 
@@ -491,6 +551,22 @@ pub enum BridgeError {
     DuplicateSignerIdx,
     #[msg("signerIdx >= committee size")]
     SignerIdxOutOfRange,
+    #[msg("unsupported foreign asset sentinel for native SOL transfer")]
+    UnsupportedAsset,
+    #[msg("outbound payload exceeds MAX_PAYLOAD_LEN")]
+    PayloadTooLarge,
+    #[msg("clock unix timestamp is invalid or negative")]
+    InvalidTimestamp,
+    #[msg("committee member public key must be non-zero")]
+    ZeroCommitteeMember,
+    #[msg("calldata payload is not supported in v0")]
+    PayloadNotSupported,
+    #[msg("new owner must be non-zero")]
+    ZeroOwner,
+    #[msg("no pending owner transfer")]
+    NoPendingOwner,
+    #[msg("signer is not pending owner")]
+    NotPendingOwner,
 }
 
 // ─── helpers ─────────────────────────────────────────────────────────
@@ -504,8 +580,12 @@ fn validate_committee(committee: &[[u8; ED25519_PUBKEY_LEN]], threshold: u8) -> 
         threshold > 0 && (threshold as usize) <= committee.len(),
         BridgeError::BadThreshold
     );
-    // Reject duplicates (O(n²) acceptable for committees ≤ 64).
+    // Reject all-zero pubkeys and duplicates (O(n²) acceptable for committees <= 64).
     for i in 0..committee.len() {
+        require!(
+            committee[i] != [0u8; ED25519_PUBKEY_LEN],
+            BridgeError::ZeroCommitteeMember
+        );
         for j in (i + 1)..committee.len() {
             require!(
                 committee[i] != committee[j],
@@ -532,15 +612,34 @@ fn read_u64_le(data: &[u8], offset: usize) -> u64 {
     u64::from_le_bytes(bytes)
 }
 
+#[cfg(test)]
 fn read_uint_le(data: &[u8], offset: usize, length: usize) -> u128 {
     let mut v: u128 = 0;
-    if data.len() < offset.saturating_add(length) {
+    if length > 16 || data.len() < offset.saturating_add(length) {
         return v;
     }
     for i in 0..length {
         v |= (data[offset + i] as u128) << (8 * i);
     }
     v
+}
+
+fn parse_amount_u64_le(data: &[u8], offset: usize, length: usize) -> Result<u64> {
+    let end = offset
+        .checked_add(length)
+        .ok_or(BridgeError::AmountLenOutOfBounds)?;
+    let slice = data.get(offset..end).ok_or(BridgeError::AssetPayloadTooShort)?;
+    require!(
+        !slice.is_empty() && slice.len() <= 32,
+        BridgeError::AmountLenOutOfBounds
+    );
+    for &b in slice.iter().skip(8) {
+        require!(b == 0, BridgeError::AmountOverflowU64);
+    }
+    let mut bytes = [0u8; 8];
+    let copy_len = slice.len().min(8);
+    bytes[..copy_len].copy_from_slice(&slice[..copy_len]);
+    Ok(u64::from_le_bytes(bytes))
 }
 
 // Helper variants used inside Anchor's #[account(seeds = ...)] expansion.
@@ -646,6 +745,7 @@ fn verify_sigverify_ix_matches(
 ) -> Result<()> {
     require!(data.len() >= 16, BridgeError::SigVerifyMismatch);
     require!(data[0] == 1, BridgeError::SigVerifyMismatch); // exactly 1 signature
+    require!(data[1] == 0, BridgeError::SigVerifyMismatch); // canonical zero padding
     let sig_offset = u16::from_le_bytes([data[2], data[3]]) as usize;
     let sig_instruction_index = u16::from_le_bytes([data[4], data[5]]);
     let pubkey_offset = u16::from_le_bytes([data[6], data[7]]) as usize;
@@ -665,15 +765,23 @@ fn verify_sigverify_ix_matches(
         BridgeError::SigVerifyMismatch
     );
     require!(
-        sig_offset + 64 <= data.len(),
+        sig_offset >= 16 && pubkey_offset >= 16 && message_data_offset >= 16,
         BridgeError::SigVerifyMismatch
     );
     require!(
-        pubkey_offset + ED25519_PUBKEY_LEN <= data.len(),
+        sig_offset.checked_add(64).is_some_and(|end| end <= data.len()),
         BridgeError::SigVerifyMismatch
     );
     require!(
-        message_data_offset + message_data_size <= data.len(),
+        pubkey_offset
+            .checked_add(ED25519_PUBKEY_LEN)
+            .is_some_and(|end| end <= data.len()),
+        BridgeError::SigVerifyMismatch
+    );
+    require!(
+        message_data_offset
+            .checked_add(message_data_size)
+            .is_some_and(|end| end <= data.len()),
         BridgeError::SigVerifyMismatch
     );
     let pubkey_in_ix = &data[pubkey_offset..pubkey_offset + ED25519_PUBKEY_LEN];
@@ -751,7 +859,7 @@ mod tests {
     #[test]
     fn validate_committee_accepts_well_formed() {
         let members: Vec<[u8; ED25519_PUBKEY_LEN]> =
-            (0..3).map(|i| [i as u8; ED25519_PUBKEY_LEN]).collect();
+            (1..=3).map(|i| [i as u8; ED25519_PUBKEY_LEN]).collect();
         assert!(validate_committee(&members, 2).is_ok());
     }
 
@@ -763,7 +871,7 @@ mod tests {
 
     #[test]
     fn validate_committee_rejects_too_large() {
-        let members: Vec<[u8; ED25519_PUBKEY_LEN]> = (0..(MAX_COMMITTEE_SIZE + 1))
+        let members: Vec<[u8; ED25519_PUBKEY_LEN]> = (1..=(MAX_COMMITTEE_SIZE + 1))
             .map(|i| [(i & 0xFF) as u8; ED25519_PUBKEY_LEN])
             .collect();
         assert!(validate_committee(&members, 1).is_err());
@@ -772,14 +880,14 @@ mod tests {
     #[test]
     fn validate_committee_rejects_zero_threshold() {
         let members: Vec<[u8; ED25519_PUBKEY_LEN]> =
-            (0..3).map(|i| [i as u8; ED25519_PUBKEY_LEN]).collect();
+            (1..=3).map(|i| [i as u8; ED25519_PUBKEY_LEN]).collect();
         assert!(validate_committee(&members, 0).is_err());
     }
 
     #[test]
     fn validate_committee_rejects_threshold_above_size() {
         let members: Vec<[u8; ED25519_PUBKEY_LEN]> =
-            (0..3).map(|i| [i as u8; ED25519_PUBKEY_LEN]).collect();
+            (1..=3).map(|i| [i as u8; ED25519_PUBKEY_LEN]).collect();
         assert!(validate_committee(&members, 4).is_err());
     }
 
@@ -791,15 +899,21 @@ mod tests {
     }
 
     #[test]
+    fn validate_committee_rejects_zero_pubkey() {
+        let members = vec![[0u8; ED25519_PUBKEY_LEN], [0x42u8; ED25519_PUBKEY_LEN]];
+        assert!(validate_committee(&members, 1).is_err());
+    }
+
+    #[test]
     fn validate_committee_accepts_unanimity_threshold() {
         let members: Vec<[u8; ED25519_PUBKEY_LEN]> =
-            (0..5).map(|i| [i as u8; ED25519_PUBKEY_LEN]).collect();
+            (1..=5).map(|i| [i as u8; ED25519_PUBKEY_LEN]).collect();
         assert!(validate_committee(&members, 5).is_ok());
     }
 
     #[test]
     fn validate_committee_accepts_max_size() {
-        let members: Vec<[u8; ED25519_PUBKEY_LEN]> = (0..MAX_COMMITTEE_SIZE)
+        let members: Vec<[u8; ED25519_PUBKEY_LEN]> = (1..=MAX_COMMITTEE_SIZE)
             .map(|i| [(i & 0xFF) as u8; ED25519_PUBKEY_LEN])
             .collect();
         assert!(validate_committee(&members, MAX_COMMITTEE_SIZE as u8).is_ok());
@@ -919,5 +1033,48 @@ mod tests {
     #[test]
     fn message_type_constants() {
         assert_eq!(MSG_TYPE_ASSET_TRANSFER, 0, "asset-transfer is the v0 default");
+        assert_eq!(NATIVE_ASSET_SENTINEL, [0xee; 20]);
+    }
+
+    #[test]
+    fn parse_amount_u64_le_handles_zero_padded_32_byte_amounts() {
+        let mut buf = [0u8; 32];
+        buf[..8].copy_from_slice(&42_000_000u64.to_le_bytes());
+        assert_eq!(parse_amount_u64_le(&buf, 0, 32).unwrap(), 42_000_000u64);
+    }
+
+    #[test]
+    fn parse_amount_u64_le_rejects_non_zero_high_bytes_without_shift_overflow() {
+        let mut buf = [0u8; 32];
+        buf[16] = 1;
+        assert!(parse_amount_u64_le(&buf, 0, 32).is_err());
+
+        let mut buf8 = [0u8; 9];
+        buf8[8] = 1;
+        assert!(parse_amount_u64_le(&buf8, 0, 9).is_err());
+    }
+
+    #[test]
+    fn sigverify_parser_rejects_header_overlap_and_nonzero_padding() {
+        let pubkey = [0x42u8; ED25519_PUBKEY_LEN];
+        let message = b"canonical message";
+        let mut bad_padding = sigverify_ix_data(&pubkey, message, u16::MAX, u16::MAX, u16::MAX);
+        bad_padding[1] = 1;
+        assert!(verify_sigverify_ix_matches(&bad_padding, &pubkey, message).is_err());
+
+        let mut overlapping = sigverify_ix_data(&pubkey, message, u16::MAX, u16::MAX, u16::MAX);
+        // Point sig_offset inside the 16-byte header.
+        overlapping[2] = 4;
+        overlapping[3] = 0;
+        assert!(verify_sigverify_ix_matches(&overlapping, &pubkey, message).is_err());
+    }
+
+    #[test]
+    fn bridge_state_space_includes_pending_owner_option() {
+        assert_eq!(BridgeState::space(0), 8 + 32 + 33 + 4 + 1 + 4 + 8 + 1);
+        assert_eq!(
+            BridgeState::space(MAX_COMMITTEE_SIZE),
+            8 + 32 + 33 + 4 + 1 + 4 + MAX_COMMITTEE_SIZE * ED25519_PUBKEY_LEN + 8 + 1
+        );
     }
 }

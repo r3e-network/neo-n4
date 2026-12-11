@@ -76,10 +76,8 @@ for name in "${CONTRACTS[@]}"; do
     raw="$out_dir/NeoHub.$name.artifacts.cs"
     dest="$TESTING_ARTIFACTS/NeoHub$name.artifacts.cs"
     tmp="$dest.tmp"
-    # Strip a UTF-8 BOM and CRs, then give the generated class a valid identifier.
-    sed -e '1s/^\xEF\xBB\xBF//' -e 's/\r$//' \
-        -e "s/public abstract class NeoHub\\.$name(/public abstract class NeoHub$name(/" \
-        "$raw" > "$tmp"
+    # Strip a UTF-8 BOM and CRs portably (works on both GNU and BSD/macOS), then fix the identifier.
+    python3 -c 'import pathlib, sys; text = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8-sig").replace("\r\n", "\n"); text = text.replace(f"public abstract class NeoHub.{sys.argv[2]}(", f"public abstract class NeoHub{sys.argv[2]}("); pathlib.Path(sys.argv[3]).write_text(text, encoding="utf-8")' "$raw" "$name" "$tmp"
     if ! grep -q "public abstract class NeoHub$name(" "$tmp"; then
         rm -f "$tmp"
         echo "generated artifact for NeoHub.$name does not declare class NeoHub.$name" >&2

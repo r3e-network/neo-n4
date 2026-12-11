@@ -19,12 +19,15 @@ public class UT_ProofWitnessStore
         await store.CommitAsync(artifact);
 
         Assert.AreEqual(artifact, await store.GetAsync(artifact.ChainId, artifact.BatchNumber));
-        Assert.AreEqual(1L, backend.Count);
+        Assert.AreEqual(2L, backend.Count);
         var (key, value) = backend.EnumeratePrefix("PWIT"u8).Single();
         CollectionAssert.AreEqual("PWIT"u8.ToArray(), key[..4]);
         Assert.AreEqual(artifact.ChainId, BinaryPrimitives.ReadUInt32LittleEndian(key.AsSpan(4, 4)));
         Assert.AreEqual(artifact.BatchNumber, BinaryPrimitives.ReadUInt64LittleEndian(key.AsSpan(8, 8)));
         Assert.AreEqual(artifact, ProofWitnessArtifactSerializer.Decode(value));
+        var (orderedKey, _) = backend.EnumeratePrefix("PWI2"u8).Single();
+        Assert.AreEqual(artifact.ChainId, BinaryPrimitives.ReadUInt32BigEndian(orderedKey.AsSpan(4, 4)));
+        Assert.AreEqual(artifact.BatchNumber, BinaryPrimitives.ReadUInt64BigEndian(orderedKey.AsSpan(8, 8)));
     }
 
     [TestMethod]
@@ -275,6 +278,35 @@ public class UT_ProofWitnessStore
         Assert.IsNull(await store.GetSettlementRollbackAsync(first.ChainId));
         await store.CommitAsync(first);
         Assert.AreEqual(first, await store.GetAsync(first.ChainId, first.BatchNumber));
+    }
+
+    [TestMethod]
+    public async Task ReconciledWatermark_SkipsEarlierBatchesAndRewindsOnTailQuarantine()
+    {
+        using var backend = new InMemoryKeyValueStore();
+        using var store = new KeyValueProofWitnessStore(backend);
+        var b1 = SampleArtifact(1);
+        var b2 = SampleArtifact(2);
+        var b3 = SampleArtifact(3);
+        await store.CommitAsync(b1);
+        await store.CommitAsync(b2);
+        await store.CommitAsync(b3);
+
+        Assert.AreEqual(0UL, await store.GetFullyReconciledWatermarkAsync(b1.ChainId));
+        await store.SetFullyReconciledWatermarkAsync(b1.ChainId, 2);
+        Assert.AreEqual(2UL, await store.GetFullyReconciledWatermarkAsync(b1.ChainId));
+
+        var tail = new List<ulong>();
+        await foreach (var item in store.EnumerateCommittedFromAsync(b1.ChainId, 3))
+            tail.Add(item.BatchNumber);
+        CollectionAssert.AreEqual(new[] { 3UL }, tail);
+
+        var checkpoint = await store.QuarantineRevertedTailAsync(b2.ChainId, 2, b2.ContentHash);
+        Assert.AreEqual(2UL, checkpoint.FirstBatchNumber);
+        Assert.AreEqual(1UL, await store.GetFullyReconciledWatermarkAsync(b1.ChainId));
+        Assert.IsNotNull(await store.GetAsync(b1.ChainId, 1));
+        Assert.IsNull(await store.GetAsync(b2.ChainId, 2));
+        Assert.IsNull(await store.GetAsync(b3.ChainId, 3));
     }
 
     [TestMethod]
@@ -752,5 +784,82 @@ public class UT_ProofWitnessStore
             ],
         };
         return Neo.Extensions.IO.ISerializableExtensions.ToArray(transaction);
+    }
+
+    [TestMethod]
+    public async Task EnumerateCommittedFromAsync_UsesRangeSeekAndBackfillsLegacyKeys()
+    {
+        using var inner = new InMemoryKeyValueStore();
+        var counting = new RangeCountingStore(inner);
+        using var store = new KeyValueProofWitnessStore(counting);
+
+        var b1 = SampleArtifact(batchNumber: 1);
+        var b2 = SampleArtifact(batchNumber: 2);
+        var b3 = SampleArtifact(batchNumber: 3);
+
+        // Simulate legacy PWIT-only entry for batch 1 before PWI2 existed.
+        var legacyKey = new byte[4 + 4 + 8];
+        "PWIT"u8.CopyTo(legacyKey);
+        BinaryPrimitives.WriteUInt32LittleEndian(legacyKey.AsSpan(4, 4), b1.ChainId);
+        BinaryPrimitives.WriteUInt64LittleEndian(legacyKey.AsSpan(8, 8), b1.BatchNumber);
+        inner.Put(legacyKey, ProofWitnessArtifactSerializer.Encode(b1));
+
+        // Commit batches 2 and 3 normally (writes PWIT + PWI2).
+        await store.CommitAsync(b2);
+        await store.CommitAsync(b3);
+
+        counting.ResetCounters();
+        var all = new List<ulong>();
+        await foreach (var item in store.EnumerateCommittedFromAsync(b1.ChainId, 1))
+            all.Add(item.BatchNumber);
+        CollectionAssert.AreEqual(new ulong[] { 1, 2, 3 }, all);
+        Assert.AreEqual(1, counting.EnumeratePrefixCalls, "legacy backfill scans PWIT once");
+        Assert.AreEqual(1, counting.EnumerateRangeCalls);
+
+        counting.ResetCounters();
+        var tail = new List<ulong>();
+        await foreach (var item in store.EnumerateCommittedFromAsync(b1.ChainId, 3))
+            tail.Add(item.BatchNumber);
+        CollectionAssert.AreEqual(new ulong[] { 3 }, tail);
+        Assert.AreEqual(0, counting.EnumeratePrefixCalls, "subsequent queries must seek via EnumerateRange only");
+        Assert.AreEqual(1, counting.EnumerateRangeCalls);
+    }
+
+    private sealed class RangeCountingStore(InMemoryKeyValueStore inner) : IAtomicL2KeyValueStore
+    {
+        public int EnumeratePrefixCalls { get; private set; }
+        public int EnumerateRangeCalls { get; private set; }
+        public void ResetCounters() { EnumeratePrefixCalls = 0; EnumerateRangeCalls = 0; }
+        public long Count => inner.Count;
+        public bool Contains(ReadOnlySpan<byte> key) => inner.Contains(key);
+        public byte[]? Get(ReadOnlySpan<byte> key) => inner.Get(key);
+        public void Put(ReadOnlySpan<byte> key, ReadOnlySpan<byte> value) => inner.Put(key, value);
+        public bool TryPut(ReadOnlySpan<byte> key, ReadOnlySpan<byte> value) => inner.TryPut(key, value);
+        public bool CompareExchange(ReadOnlySpan<byte> key, ReadOnlySpan<byte> expectedValue, ReadOnlySpan<byte> newValue)
+            => inner.CompareExchange(key, expectedValue, newValue);
+        public bool CompareExchangeBatch(
+            IEnumerable<(ReadOnlyMemory<byte> Key, ReadOnlyMemory<byte>? ExpectedValue)> conditions,
+            IEnumerable<(ReadOnlyMemory<byte> Key, ReadOnlyMemory<byte>? Value)> mutations)
+            => inner.CompareExchangeBatch(conditions, mutations);
+        public bool CompareExchangeAll(
+            IEnumerable<(ReadOnlyMemory<byte> Key, ReadOnlyMemory<byte> Value)> expected,
+            IEnumerable<(ReadOnlyMemory<byte> Key, ReadOnlyMemory<byte> Value)> replacement)
+            => inner.CompareExchangeAll(expected, replacement);
+        public void ReplaceAll(IEnumerable<(ReadOnlyMemory<byte> Key, ReadOnlyMemory<byte> Value)> entries)
+            => inner.ReplaceAll(entries);
+        public bool Delete(ReadOnlySpan<byte> key) => inner.Delete(key);
+        public IEnumerable<(byte[] Key, byte[] Value)> EnumeratePrefix(ReadOnlySpan<byte> prefix)
+        {
+            EnumeratePrefixCalls++;
+            return inner.EnumeratePrefix(prefix);
+        }
+        public IEnumerable<(byte[] Key, byte[] Value)> EnumerateRange(
+            ReadOnlySpan<byte> startInclusive,
+            ReadOnlySpan<byte> endExclusive)
+        {
+            EnumerateRangeCalls++;
+            return inner.EnumerateRange(startInclusive, endExclusive);
+        }
+        public void Dispose() { }
     }
 }

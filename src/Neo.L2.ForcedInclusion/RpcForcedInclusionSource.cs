@@ -38,8 +38,10 @@ public sealed class RpcForcedInclusionSource : IForcedInclusionSource, IDisposab
     private readonly ConcurrentDictionary<ulong, byte> _knownNonces = new();
     private readonly Lock _cacheGate = new();
     private readonly SemaphoreSlim _fetchConcurrency = new(8, 8); // Cap concurrent L1 RPC calls
+    private readonly SemaphoreSlim _refreshGate = new(1, 1);
     private List<ForcedInclusionEntry>? _cachedDrain;
     private DateTime _cacheUntilUtc = DateTime.MinValue;
+    private long _cacheGeneration;
     private int _disposedFlag;
 
     /// <inheritdoc />
@@ -67,6 +69,9 @@ public sealed class RpcForcedInclusionSource : IForcedInclusionSource, IDisposab
         ArgumentNullException.ThrowIfNull(rpc);
         ArgumentNullException.ThrowIfNull(registryHash);
         ArgumentNullException.ThrowIfNull(knownNonces);
+        if (registryHash.Equals(UInt160.Zero))
+            throw new ArgumentException("registryHash must not be zero", nameof(registryHash));
+        ChainIdValidator.ValidateL2(chainId);
         _rpc = rpc;
         _registryHash = registryHash;
         ChainId = chainId;
@@ -113,22 +118,32 @@ public sealed class RpcForcedInclusionSource : IForcedInclusionSource, IDisposab
             root, NeoHubDeployReport.RelativeForcedInclusionEventStoreDir);
         System.IO.Directory.CreateDirectory(absolute);
         var store = new RocksDbKeyValueStore(absolute);
-        var scanner = new RpcForcedInclusionEventScanner(
-            rpc,
-            forcedInclusionHash,
-            chainId,
-            store,
-            startHeight,
-            finalityDepth,
-            maximumBlocksPerScan,
-            ownsStore: true);
-        return new RpcForcedInclusionSource(
-            rpc,
-            forcedInclusionHash,
-            chainId,
-            Array.Empty<ulong>(),
-            ownsRpc: ownsRpc,
-            eventScanner: scanner);
+        RpcForcedInclusionEventScanner? scanner = null;
+        try
+        {
+            scanner = new RpcForcedInclusionEventScanner(
+                rpc,
+                forcedInclusionHash,
+                chainId,
+                store,
+                startHeight,
+                finalityDepth,
+                maximumBlocksPerScan,
+                ownsStore: true);
+            return new RpcForcedInclusionSource(
+                rpc,
+                forcedInclusionHash,
+                chainId,
+                Array.Empty<ulong>(),
+                ownsRpc: ownsRpc,
+                eventScanner: scanner);
+        }
+        catch
+        {
+            scanner?.Dispose();
+            store.Dispose();
+            throw;
+        }
     }
 
     /// <summary>
@@ -151,6 +166,7 @@ public sealed class RpcForcedInclusionSource : IForcedInclusionSource, IDisposab
     /// </summary>
     public bool RegisterNonce(ulong nonce)
     {
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposedFlag) != 0, this);
         _eventScanner?.TrackNonce(nonce);
         return RegisterDiscoveredNonce(nonce);
     }
@@ -160,6 +176,7 @@ public sealed class RpcForcedInclusionSource : IForcedInclusionSource, IDisposab
     {
         lock (_cacheGate)
         {
+            _cacheGeneration++;
             _cachedDrain = null;
             _cacheUntilUtc = DateTime.MinValue;
         }
@@ -168,6 +185,7 @@ public sealed class RpcForcedInclusionSource : IForcedInclusionSource, IDisposab
     /// <inheritdoc />
     public async ValueTask<IReadOnlyList<ForcedInclusionEntry>> DrainAsync(int max, CancellationToken cancellationToken = default)
     {
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposedFlag) != 0, this);
         if (max < 0) throw new ArgumentOutOfRangeException(nameof(max), "max must be non-negative");
         cancellationToken.ThrowIfCancellationRequested();
         if (max == 0) return Array.Empty<ForcedInclusionEntry>();
@@ -186,19 +204,45 @@ public sealed class RpcForcedInclusionSource : IForcedInclusionSource, IDisposab
         }
         if (drained is null)
         {
-            drained = await FetchPendingAsync(cancellationToken).ConfigureAwait(false);
-            lock (_cacheGate)
+            await _refreshGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+            try
             {
-                _cachedDrain = drained;
-                _cacheUntilUtc = DateTime.UtcNow + _cacheTtl;
+                long generation;
+                lock (_cacheGate)
+                {
+                    if (_cachedDrain is not null && DateTime.UtcNow < _cacheUntilUtc)
+                    {
+                        drained = new List<ForcedInclusionEntry>(_cachedDrain);
+                        generation = -1;
+                    }
+                    else
+                    {
+                        generation = _cacheGeneration;
+                    }
+                }
+                if (drained is null)
+                {
+                    drained = await FetchPendingAsync(cancellationToken).ConfigureAwait(false);
+                    drained.Sort((a, b) => a.Nonce.CompareTo(b.Nonce));
+                    lock (_cacheGate)
+                    {
+                        if (_cacheGeneration == generation)
+                        {
+                            _cachedDrain = new List<ForcedInclusionEntry>(drained);
+                            _cacheUntilUtc = DateTime.UtcNow + _cacheTtl;
+                        }
+                    }
+                }
+            }
+            finally
+            {
+                try { _refreshGate.Release(); }
+                catch (ObjectDisposedException) { }
             }
         }
 
         // Queue identity is proven by contiguous nonce and txHash, never by deadline reordering.
-        return drained
-            .OrderBy(e => e.Nonce)
-            .Take(max)
-            .ToArray();
+        return drained.Take(max).ToArray();
     }
 
     /// <inheritdoc />
@@ -206,6 +250,7 @@ public sealed class RpcForcedInclusionSource : IForcedInclusionSource, IDisposab
         ulong nonce,
         CancellationToken cancellationToken = default)
     {
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposedFlag) != 0, this);
         cancellationToken.ThrowIfCancellationRequested();
         var consumed = await RpcContractReader.InvokeReadAsync(
             _rpc,
@@ -274,7 +319,8 @@ public sealed class RpcForcedInclusionSource : IForcedInclusionSource, IDisposab
         }
         finally
         {
-            _fetchConcurrency.Release();
+            try { _fetchConcurrency.Release(); }
+            catch (ObjectDisposedException) { }
         }
     }
 
@@ -298,9 +344,23 @@ public sealed class RpcForcedInclusionSource : IForcedInclusionSource, IDisposab
                 _rpc, _registryHash, "getEntry", new object[] { ChainId, nonce }, ct)
                 .ConfigureAwait(false);
         }
+        catch
+        {
+            _ = consumedTask.ContinueWith(
+                static t => _ = t.Exception,
+                CancellationToken.None,
+                TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously,
+                TaskScheduler.Default);
+            throw;
+        }
         await consumedTask.ConfigureAwait(false);
 
-        if (RpcContractReader.ParseBoolean(consumedTask.Result)) return null;
+        if (RpcContractReader.ParseBoolean(consumedTask.Result))
+        {
+            _eventScanner?.ForgetNonce(nonce);
+            _knownNonces.TryRemove(nonce, out _);
+            return null;
+        }
         var entryBytes = RpcContractReader.ParseByteArray(entryResult);
         if (entryBytes.Length == 0) return null; // L1 returns empty bytes when nonce not stored
         return DecodeEntry(nonce, entryBytes);
@@ -333,7 +393,16 @@ public sealed class RpcForcedInclusionSource : IForcedInclusionSource, IDisposab
         // The queue's txHash is the canonical transaction id (TransactionHasher): the same value
         // BatchBuilder re-derives when the drained entry enters a batch and the SP1 guest folds
         // into the commitment txRoot.
-        var encodedTxHash = TransactionHasher.Hash(tx);
+        UInt256 encodedTxHash;
+        try
+        {
+            encodedTxHash = TransactionHasher.Hash(tx);
+        }
+        catch (ArgumentException ex)
+        {
+            throw new InvalidDataException(
+                $"forced-tx entry nonce {nonce} contains invalid serialized transaction bytes: {ex.Message}", ex);
+        }
         if (!encodedTxHash.Equals(txHash))
             throw new InvalidDataException(
                 $"forced-tx entry nonce {nonce} txHash does not match the canonical transaction id of encodedTx");
@@ -354,6 +423,7 @@ public sealed class RpcForcedInclusionSource : IForcedInclusionSource, IDisposab
         if (Interlocked.Exchange(ref _disposedFlag, 1) != 0) return;
         _eventScanner?.Dispose();
         _fetchConcurrency.Dispose();
+        _refreshGate.Dispose();
         if (_ownsRpc) _rpc.Dispose();
     }
 

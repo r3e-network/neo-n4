@@ -22,7 +22,7 @@ public abstract class MockL1MessageReceiver(SmartContractInitialize initialize) 
 {
     [DisplayName("onCrossChainMessage")]
     public abstract void OnCrossChainMessage(
-        BigInteger? sourceChainId, BigInteger? nonce, BigInteger? messageType, byte[]? payload);
+        BigInteger? sourceChainId, BigInteger? nonce, UInt160? sender, BigInteger? messageType, byte[]? payload);
 }
 
 /// <summary>
@@ -108,6 +108,38 @@ public class UT_SharedBridge_Vm
     /// Real RollupHub + real SharedBridge in one engine; only the verifier stub, NEP-17 asset,
     /// and generic message receiver are mocks. SettlementManager storage is bound to RollupHub.
     /// </summary>
+    private static void SetupMockNep17(
+        TestEngine engine,
+        UInt160 assetHash,
+        Func<NeoHubSharedBridge> getBridge,
+        bool invokeCallback = true)
+    {
+        engine.FromHash<MockNep17>(assetHash, m =>
+            m.Setup(c => c.Transfer(It.IsAny<UInt160?>(), It.IsAny<UInt160?>(), It.IsAny<BigInteger?>(), It.IsAny<object?>()))
+                .Returns((UInt160? from, UInt160? to, BigInteger? amount, object? _) =>
+                {
+                    var boundBridge = getBridge();
+                    if (to == boundBridge.Hash && invokeCallback)
+                    {
+                        var previousCallingScriptHash = engine.OnGetCallingScriptHash;
+                        engine.OnGetCallingScriptHash = (executing, calling) =>
+                            executing == boundBridge.Hash
+                                ? assetHash
+                                : previousCallingScriptHash?.Invoke(executing, calling) ?? calling;
+                        try
+                        {
+                            boundBridge.OnNEP17Payment(from, amount ?? BigInteger.Zero, null);
+                        }
+                        finally
+                        {
+                            engine.OnGetCallingScriptHash = previousCallingScriptHash;
+                        }
+                    }
+                    return true;
+                }),
+            checkExistence: false);
+    }
+
     private static BridgeStack Deploy(bool receiverFaults = false)
     {
         var engine = new TestEngine(true);
@@ -120,21 +152,23 @@ public class UT_SharedBridge_Vm
         var hub = engine.Deploy<NeoHubRollupHub>(NeoHubRollupHub.Nef, NeoHubRollupHub.Manifest,
             new object[] { owner, VerifierHash });
 
-        engine.FromHash<MockNep17>(AssetHash, m =>
-            m.Setup(c => c.Transfer(It.IsAny<UInt160?>(), It.IsAny<UInt160?>(), It.IsAny<BigInteger?>(), It.IsAny<object?>())).Returns(true),
-            checkExistence: false);
+        NeoHubSharedBridge? bridge = null;
+        SetupMockNep17(engine, AssetHash, () => bridge!);
         var receiver = engine.FromHash<MockL1MessageReceiver>(ReceiverHash, mock =>
         {
             var callback = mock.Setup(r => r.OnCrossChainMessage(
-                It.IsAny<BigInteger?>(), It.IsAny<BigInteger?>(),
+                It.IsAny<BigInteger?>(), It.IsAny<BigInteger?>(), It.IsAny<UInt160?>(),
                 It.IsAny<BigInteger?>(), It.IsAny<byte[]?>()));
             if (receiverFaults) callback.Throws(new InvalidOperationException("receiver rejected"));
         }, checkExistence: false);
 
-        var bridge = engine.Deploy<NeoHubSharedBridge>(
+        bridge = engine.Deploy<NeoHubSharedBridge>(
             NeoHubSharedBridge.Nef, NeoHubSharedBridge.Manifest,
             new object[] { owner, hub.Hash });
         Assert.AreEqual(hub.Hash, bridge.SettlementManager);
+
+        hub.RegisterChain(ChainA, ConfigForChain(ChainA), new UInt256(CanonicalEncodingVectors.Fill(0x10)));
+        hub.RegisterChain(ChainB, ConfigForChain(ChainB), new UInt256(CanonicalEncodingVectors.Fill(0x10)));
 
         // Local mapping replaces TokenRegistry; register both chains used by these tests.
         bridge.RegisterMapping(BuildMapping(AssetHash, ChainA, L2Asset));
@@ -256,7 +290,8 @@ public class UT_SharedBridge_Vm
     /// <paramref name="leaves"/> as its withdrawalRoot, and finalize it.</summary>
     private static void SettleWithdrawalBatch(BridgeStack stack, uint chainId, byte[][] leaves)
     {
-        stack.Hub.RegisterChain(chainId, ConfigForChain(chainId), new UInt256(CanonicalEncodingVectors.Fill(0x10)));
+        if (!stack.Hub.IsActive(chainId)!.Value)
+            stack.Hub.RegisterChain(chainId, ConfigForChain(chainId), new UInt256(CanonicalEncodingVectors.Fill(0x10)));
         stack.Hub.SubmitBatch(
             BuildCommitmentHeader(chainId, TreeRoot(leaves)),
             CanonicalEncodingVectors.Fill(0xB1),
@@ -289,7 +324,8 @@ public class UT_SharedBridge_Vm
         BridgeStack stack, uint chainId, byte[][] messages, bool finalize = true)
     {
         var leaves = messages.Select(Hash256).ToArray();
-        stack.Hub.RegisterChain(chainId, ConfigForChain(chainId), new UInt256(CanonicalEncodingVectors.Fill(0x10)));
+        if (!stack.Hub.IsActive(chainId)!.Value)
+            stack.Hub.RegisterChain(chainId, ConfigForChain(chainId), new UInt256(CanonicalEncodingVectors.Fill(0x10)));
         stack.Hub.SubmitBatch(
             BuildCommitmentHeader(
                 chainId, CanonicalEncodingVectors.Fill(0x05), TreeRoot(leaves)),
@@ -337,13 +373,14 @@ public class UT_SharedBridge_Vm
         Mock.Get(stack.Receiver).Verify(r => r.OnCrossChainMessage(
             (BigInteger)ChainA,
             (BigInteger)41,
+            MessageSender,
             (BigInteger)2,
             It.Is<byte[]?>(actual => actual != null && actual.SequenceEqual(payload))), Times.Once);
 
         Assert.ThrowsExactly<TestException>(() => stack.Bridge.FinalizeL2ToL1Message(
             ChainA, 1, messages[1], ProofSiblings(leaves, index), index));
         Mock.Get(stack.Receiver).Verify(r => r.OnCrossChainMessage(
-            It.IsAny<BigInteger?>(), It.IsAny<BigInteger?>(),
+            It.IsAny<BigInteger?>(), It.IsAny<BigInteger?>(), It.IsAny<UInt160?>(),
             It.IsAny<BigInteger?>(), It.IsAny<byte[]?>()), Times.Once);
     }
 
@@ -358,7 +395,7 @@ public class UT_SharedBridge_Vm
         stack.Bridge.FinalizeL2ToL1Message(ChainA, 1, message, new List<object>(), 0);
         Assert.IsTrue(stack.Bridge.IsL2ToL1MessageConsumed(new UInt256(Hash256(message))));
         Mock.Get(stack.Receiver).Verify(r => r.OnCrossChainMessage(
-            (BigInteger)ChainA, (BigInteger)7, (BigInteger)2,
+            (BigInteger)ChainA, (BigInteger)7, MessageSender, (BigInteger)2,
             It.Is<byte[]?>(payload => payload != null && payload.SequenceEqual(new byte[] { 0x01, 0x02 }))),
             Times.Once);
     }
@@ -384,7 +421,7 @@ public class UT_SharedBridge_Vm
             ChainA, 1, messages[0], ProofSiblings(leaves, index), (ulong)index + 2));
         Assert.IsFalse(stack.Bridge.IsL2ToL1MessageConsumed(new UInt256(hash)));
         Mock.Get(stack.Receiver).Verify(r => r.OnCrossChainMessage(
-            It.IsAny<BigInteger?>(), It.IsAny<BigInteger?>(),
+            It.IsAny<BigInteger?>(), It.IsAny<BigInteger?>(), It.IsAny<UInt160?>(),
             It.IsAny<BigInteger?>(), It.IsAny<byte[]?>()), Times.Never);
 
         var pending = Deploy();
@@ -397,7 +434,7 @@ public class UT_SharedBridge_Vm
             ChainA, 1, pendingMessage, new List<object>(), 0));
         Assert.IsFalse(pending.Bridge.IsL2ToL1MessageConsumed(new UInt256(Hash256(pendingMessage))));
         Mock.Get(pending.Receiver).Verify(r => r.OnCrossChainMessage(
-            It.IsAny<BigInteger?>(), It.IsAny<BigInteger?>(),
+            It.IsAny<BigInteger?>(), It.IsAny<BigInteger?>(), It.IsAny<UInt160?>(),
             It.IsAny<BigInteger?>(), It.IsAny<byte[]?>()), Times.Never);
     }
 
@@ -421,7 +458,7 @@ public class UT_SharedBridge_Vm
             ChainA, 1, unknownType, new List<object>(), 0));
         Assert.IsFalse(stack.Bridge.IsL2ToL1MessageConsumed(new UInt256(Hash256(message))));
         Mock.Get(stack.Receiver).Verify(r => r.OnCrossChainMessage(
-            It.IsAny<BigInteger?>(), It.IsAny<BigInteger?>(),
+            It.IsAny<BigInteger?>(), It.IsAny<BigInteger?>(), It.IsAny<UInt160?>(),
             It.IsAny<BigInteger?>(), It.IsAny<byte[]?>()), Times.Never);
     }
 
@@ -487,6 +524,7 @@ public class UT_SharedBridge_Vm
         var sb = stack.Bridge;
 
         var chainId = CanonicalEncodingVectors.WithdrawalChainId;
+        stack.Hub.RegisterChain(chainId, ConfigForChain(chainId), new UInt256(CanonicalEncodingVectors.Fill(0x10)));
         var emitting = new UInt160(Repeat(CanonicalEncodingVectors.FillWithdrawalEmitting, 20));
         var l2Sender = new UInt160(Repeat(CanonicalEncodingVectors.FillWithdrawalL2Sender, 20));
         var l2Asset = new UInt160(Repeat(CanonicalEncodingVectors.FillWithdrawalL2Asset, 20));
@@ -499,10 +537,7 @@ public class UT_SharedBridge_Vm
 
         // The vector's L1 asset is a different hash from the shared AssetHash fixture, so it
         // needs its own NEP-17 mock or the payout's `transfer` call cannot resolve.
-        stack.Engine.FromHash<MockNep17>(l1Asset, m =>
-            m.Setup(c => c.Transfer(It.IsAny<UInt160?>(), It.IsAny<UInt160?>(),
-                It.IsAny<BigInteger?>(), It.IsAny<object?>())).Returns(true),
-            checkExistence: false);
+        SetupMockNep17(stack.Engine, l1Asset, () => sb);
 
         // The payout path asserts the (l1Asset, chainId) ↔ l2Asset mapping, so register the
         // pair the vector encodes before touching escrow.
@@ -708,5 +743,86 @@ public class UT_SharedBridge_Vm
         StringAssert.Contains(exception.Message, "message payload exceeds 65474 bytes");
         Assert.AreEqual((BigInteger)1, stack.Bridge.GetL1ToL2Nonce(ChainA),
             "a rejected message must not advance the queue nonce");
+    }
+
+    [TestMethod]
+    public void PerChainPause_AndEmergencyExitGate_AndMappingImmutability_H3_C4_M4()
+    {
+        var stack = Deploy();
+        var gcCouncil = new[]
+        {
+            Neo.Cryptography.ECC.ECPoint.Parse("03b209fd4f53a7170ea4444e0cb0a6bb6a53c2bd016926989cf85f9b0fba17a70c",
+                Neo.Cryptography.ECC.ECCurve.Secp256r1)
+        };
+        var gc = stack.Engine.Deploy<NeoHubGovernanceController>(
+            NeoHubGovernanceController.Nef, NeoHubGovernanceController.Manifest,
+            new object[] { stack.Engine.Sender, gcCouncil, (BigInteger)1, (BigInteger)100 });
+        stack.Bridge.EmergencyManager = gc.Hash;
+
+        // M4: reverse lookup and immutable l2Asset enforcement.
+        Assert.AreEqual(AssetHash, stack.Bridge.GetL1Asset(L2Asset, ChainA));
+        var otherL2 = UInt160.Parse("0x" + new string('9', 40));
+        Assert.ThrowsExactly<TestException>(() =>
+            stack.Bridge.RegisterMapping(BuildMapping(AssetHash, ChainA, otherL2)));
+
+        var recipient = UInt160.Parse("0x" + new string('c', 40));
+        stack.Bridge.Deposit(AssetHash, 500, ChainA, recipient);
+        var emitting = UInt160.Parse("0x" + new string('d', 40));
+        var l2Sender = UInt160.Parse("0x" + new string('e', 40));
+        var leafBytes = LeafBytes(ChainA, emitting, l2Sender, recipient, L2Asset, 200, nonce: 1);
+        var leaf = new UInt256(leafBytes);
+        SettleWithdrawalBatch(stack, ChainA, [leafBytes]);
+
+        // H3: pausing ChainA blocks deposit and withdrawal for ChainA, while ChainB continues.
+        gc.PauseChain(ChainA);
+        Assert.ThrowsExactly<TestException>(() => stack.Bridge.Deposit(AssetHash, 100, ChainA, recipient));
+        Assert.ThrowsExactly<TestException>(() => stack.Bridge.FinalizeWithdrawalWithProof(
+            ChainA, 1, leaf, new List<object>(), 0, emitting, l2Sender, L2Asset, 1, AssetHash, recipient, 200));
+        stack.Bridge.Deposit(AssetHash, 100, ChainB, recipient);
+        gc.UnpauseChain(ChainA);
+
+        // C4: global pause blocks EmergencyFinalizeWithdrawalWithProof for un-gatewayed batch 1.
+        gc.Pause();
+        Assert.ThrowsExactly<TestException>(() => stack.Bridge.EmergencyFinalizeWithdrawalWithProof(
+            ChainA, 1, leaf, new List<object>(), 0, emitting, l2Sender, L2Asset, 1, AssetHash, recipient, 200));
+
+        // M2: non-standard NEP-17 token that skips OnNEP17Payment callback must revert Deposit.
+        var badAsset = UInt160.Parse("0x" + new string('c', 40));
+        SetupMockNep17(stack.Engine, badAsset, () => stack.Bridge, invokeCallback: false);
+        stack.Bridge.RegisterMapping(BuildMapping(badAsset, ChainA, UInt160.Parse("0x" + new string('d', 40))));
+        Assert.ThrowsExactly<TestException>(() => stack.Bridge.Deposit(badAsset, 100, ChainA, recipient));
+
+        // M3: single-chain pause passes IsChainPaused check in EmergencyFinalizeWithdrawalWithProof and reaches settlement verification.
+        gc.Unpause();
+        gc.PauseChain(ChainA);
+        Assert.ThrowsExactly<TestException>(() => stack.Bridge.FinalizeWithdrawalWithProof(
+            ChainA, 1, leaf, new List<object>(), 0, emitting, l2Sender, L2Asset, 1, AssetHash, recipient, 200));
+        var ex = Assert.ThrowsExactly<TestException>(() => stack.Bridge.EmergencyFinalizeWithdrawalWithProof(
+            ChainA, 1, leaf, new List<object>(), 0, emitting, l2Sender, L2Asset, 1, AssetHash, recipient, 200));
+        StringAssert.Contains(ex.Message, "emergency withdrawal verification failed");
+    }
+
+    [TestMethod]
+    public void Deposit_And_SendMessage_RejectInactiveOrUnregisteredTargetChain()
+    {
+        var stack = Deploy();
+        var recipient = UInt160.Parse("0x" + new string('c', 40));
+        var target = UInt160.Parse("0x" + new string('2', 40));
+
+        const uint unregisteredChain = 9999;
+        stack.Bridge.RegisterMapping(BuildMapping(AssetHash, unregisteredChain, L2Asset));
+        var exDep = Assert.ThrowsExactly<TestException>(() =>
+            stack.Bridge.Deposit(AssetHash, 100, unregisteredChain, recipient));
+        StringAssert.Contains(exDep.Message, "target chain inactive or not registered");
+
+        var exMsg = Assert.ThrowsExactly<TestException>(() =>
+            stack.Bridge.SendMessage(unregisteredChain, target, [0x01]));
+        StringAssert.Contains(exMsg.Message, "target chain inactive or not registered");
+
+        stack.Hub.PauseChain(ChainA);
+        Assert.ThrowsExactly<TestException>(() =>
+            stack.Bridge.Deposit(AssetHash, 100, ChainA, recipient));
+        Assert.ThrowsExactly<TestException>(() =>
+            stack.Bridge.SendMessage(ChainA, target, [0x01]));
     }
 }

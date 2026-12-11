@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "neo-n4-sdk"
-version = "0.1.0"
+version = "1.1.0"
 description = "Typed Python client for the Neo Elastic Network L2 RPC surface"
 readme = "README.md"
 requires-python = ">=3.10"

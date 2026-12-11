@@ -43,6 +43,7 @@ public sealed class RiscVTransactionExecutor : ITransactionExecutor
         Transaction transaction,
         BatchBlockContext batchContext);
 
+    private const int MaxTrackedNonces = 100_000;
     private readonly IL2KeyValueStore _state;
     private readonly ProtocolSettings _settings;
     private readonly INotificationCollector _collector;
@@ -50,6 +51,7 @@ public sealed class RiscVTransactionExecutor : ITransactionExecutor
     private readonly ContractResolver? _contractResolver;
     private readonly long _gasLimit;
     private readonly HashSet<(UInt160 Sender, uint Nonce)> _consumedNonces = new();
+    private readonly Queue<(UInt160 Sender, uint Nonce)> _nonceOrder = new();
     private readonly Lock _nonceGate = new();
 
     /// <inheritdoc />
@@ -142,6 +144,9 @@ public sealed class RiscVTransactionExecutor : ITransactionExecutor
         {
             if (!_consumedNonces.Add(nonceKey))
                 return Failed(transaction.Hash, "duplicate sender nonce");
+            _nonceOrder.Enqueue(nonceKey);
+            while (_nonceOrder.Count > MaxTrackedNonces)
+                _consumedNonces.Remove(_nonceOrder.Dequeue());
         }
 
         using var stateTransaction = new ExecutionStateTransaction(_state);
@@ -149,6 +154,11 @@ public sealed class RiscVTransactionExecutor : ITransactionExecutor
         try
         {
             contract = _contractResolver?.Invoke(transaction, batchContext);
+        }
+        catch (OperationCanceledException)
+        {
+            ReleaseNonceReservation(nonceKey);
+            throw;
         }
         catch (Exception ex) when (ex is not OutOfMemoryException)
         {
@@ -168,6 +178,12 @@ public sealed class RiscVTransactionExecutor : ITransactionExecutor
                 _gasLimit,
                 cancellationToken);
         }
+        catch (OperationCanceledException)
+        {
+            stateTransaction.Rollback();
+            ReleaseNonceReservation(nonceKey);
+            throw;
+        }
         catch (Exception ex) when (ex is not OutOfMemoryException)
         {
             stateTransaction.Rollback();
@@ -183,10 +199,12 @@ public sealed class RiscVTransactionExecutor : ITransactionExecutor
             }
             catch (OperationCanceledException)
             {
+                ReleaseNonceReservation(nonceKey);
                 throw;
             }
             catch (Exception ex) when (ex is DllNotFoundException or EntryPointNotFoundException or RiscVHostUnavailableException)
             {
+                ReleaseNonceReservation(nonceKey);
                 throw;
             }
             catch (Exception ex) when (ex is not OutOfMemoryException)
@@ -244,6 +262,12 @@ public sealed class RiscVTransactionExecutor : ITransactionExecutor
                     Effects = effects,
                 };
             }
+            catch (OperationCanceledException)
+            {
+                stateTransaction.Rollback();
+                ReleaseNonceReservation(nonceKey);
+                throw;
+            }
             catch (Exception ex) when (ex is not OutOfMemoryException)
             {
                 stateTransaction.Rollback();
@@ -253,6 +277,14 @@ public sealed class RiscVTransactionExecutor : ITransactionExecutor
         finally
         {
             hostContext.Dispose();
+        }
+    }
+
+    private void ReleaseNonceReservation((UInt160 Sender, uint Nonce) nonceKey)
+    {
+        lock (_nonceGate)
+        {
+            _consumedNonces.Remove(nonceKey);
         }
     }
 

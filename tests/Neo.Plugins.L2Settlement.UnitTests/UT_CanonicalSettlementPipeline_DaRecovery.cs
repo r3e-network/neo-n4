@@ -103,6 +103,11 @@ public sealed partial class UT_CanonicalSettlementPipeline
         var artifact = await recoveredStore.GetAsync(ChainId, 1);
         Assert.IsNotNull(artifact);
         Assert.AreEqual(original.ContentHash, artifact.ContentHash);
+
+        var manifest = await recoveredStore.GetProofAsync(artifact.ContentHash);
+        Assert.IsNotNull(manifest);
+        Assert.IsTrue(manifest.SettlementFinalized);
+        Assert.IsTrue(manifest.SettlementObserved);
     }
 
     [TestMethod]

@@ -113,7 +113,7 @@ public sealed partial class CanonicalSettlementPipeline
                 .ConfigureAwait(false);
             if (status == BatchStatus.Finalized)
             {
-                await PublishFinalizedMessageProofsAsync(existing, cancellationToken)
+                await PublishFinalizedOutputsAsync(existing, cancellationToken)
                     .ConfigureAwait(false);
             }
             return existing.ExecutionResult.PostStateRoot;
@@ -125,7 +125,7 @@ public sealed partial class CanonicalSettlementPipeline
         ValidateExecution(batch, execution);
         var artifact = CreateCanonicalArtifact(batch, execution, receipt);
         ValidateCommittedArtifact(artifact);
-        await ValidateRecordedBatchCommitmentAsync(
+        var recordedCommitment = await ValidateRecordedBatchCommitmentAsync(
             artifact, status, cancellationToken).ConfigureAwait(false);
 
         var artifactBytes = ProofWitnessArtifactSerializer.Encode(artifact);
@@ -141,9 +141,57 @@ public sealed partial class CanonicalSettlementPipeline
                 "persisted artifact differs from the canonical recovered bytes");
         }
         await EnsureExecutionStateCommittedAsync(persisted, cancellationToken).ConfigureAwait(false);
+        InvalidateCachedDurableCheckpoint();
+        if (status is BatchStatus.Pending or BatchStatus.Challengeable or BatchStatus.Finalized)
+        {
+            var existingManifest = await _store.GetProofAsync(
+                persisted.ContentHash, cancellationToken).ConfigureAwait(false);
+            if (existingManifest is null)
+            {
+                if (recordedCommitment is not null && !recordedCommitment.Proof.IsEmpty)
+                {
+                    var recoveredManifest = new ProofResultManifest
+                    {
+                        ProofType = persisted.ProofType,
+                        ChainId = persisted.ChainId,
+                        BatchNumber = persisted.BatchNumber,
+                        ArtifactContentHash = persisted.ContentHash,
+                        PublicInputHash = recordedCommitment.PublicInputHash,
+                        VerificationKeyId = persisted.VerificationKeyId,
+                        ProofSystem = persisted.ProofSystem,
+                        ExecutionSemanticId = persisted.ExecutionSemanticId,
+                        Proof = recordedCommitment.Proof.ToArray(),
+                        PublicValues = ReadOnlyMemory<byte>.Empty,
+                        SubmissionState = ProofSubmissionState.SettlementObserved,
+                        SettlementFinalized = status == BatchStatus.Finalized,
+                        ForcedInclusionFinalized = false,
+                    };
+                    ValidateManifest(persisted, recoveredManifest);
+                    await _store.PutProofAsync(recoveredManifest, cancellationToken)
+                        .ConfigureAwait(false);
+                }
+                else
+                {
+                    await ProveCommittedArtifactAsync(persisted, cancellationToken)
+                        .ConfigureAwait(false);
+                    if (status == BatchStatus.Finalized)
+                    {
+                        await _store.MarkSettlementFinalizedAsync(
+                            persisted.ContentHash, cancellationToken).ConfigureAwait(false);
+                    }
+                    else
+                    {
+                        await _store.MarkSubmissionObservedAsync(
+                            persisted.ContentHash, cancellationToken).ConfigureAwait(false);
+                    }
+                }
+            }
+        }
         if (status == BatchStatus.Finalized)
         {
-            await PublishFinalizedMessageProofsAsync(persisted, cancellationToken)
+            await PublishFinalizedOutputsAsync(persisted, cancellationToken)
+                .ConfigureAwait(false);
+            await AcknowledgeProofArtifactsAsync(persisted, cancellationToken)
                 .ConfigureAwait(false);
         }
         await EmitRecoveryMetricsAsync(cancellationToken).ConfigureAwait(false);
@@ -175,12 +223,12 @@ public sealed partial class CanonicalSettlementPipeline
             publicInputs);
     }
 
-    private async ValueTask ValidateRecordedBatchCommitmentAsync(
+    private async ValueTask<L2BatchCommitment?> ValidateRecordedBatchCommitmentAsync(
         ProofWitnessArtifactV1 artifact,
         BatchStatus status,
         CancellationToken cancellationToken)
     {
-        if (status == BatchStatus.Unknown) return;
+        if (status == BatchStatus.Unknown) return null;
         if (status is not (BatchStatus.Pending or BatchStatus.Challengeable or BatchStatus.Finalized))
             throw new InvalidDataException($"cannot validate batch commitment for status {status}");
         if (_client is not ISettlementBatchCommitmentClient commitmentClient)
@@ -215,5 +263,6 @@ public sealed partial class CanonicalSettlementPipeline
             throw new InvalidDataException(
                 $"L1 commitment for batch {artifact.ChainId}/{artifact.BatchNumber} differs from the recovered artifact");
         }
+        return recorded;
     }
 }

@@ -68,3 +68,5 @@ chain-*/
 nul
 test-results.txt
 *-result.j
+.venv-formal/
+bin_audit_*/

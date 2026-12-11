@@ -39,13 +39,16 @@ public sealed class RpcSequencerCommitteeProvider : ISequencerCommitteeProvider,
     private readonly UInt160 _registryHash;
     private readonly TimeSpan _cacheTtl;
     private readonly bool _ownsRpc;
+    private readonly bool _useGovernanceControllerAbi;
     private readonly ConcurrentDictionary<ECPoint, byte> _knownKeys = new();
     private readonly Lock _cacheGate = new();
+    private readonly SemaphoreSlim _refreshGate = new(1, 1);
     private CommitteeMember[]? _cachedCommittee;
     private DateTime _cacheUntilUtc = DateTime.MinValue;
+    private long _cacheGeneration;
     private int _cachedMaxSize = -1;
     private DateTime _cachedMaxSizeUntilUtc = DateTime.MinValue;
-    private bool _disposed;
+    private int _disposed;
 
     /// <inheritdoc />
     public uint ChainId { get; }
@@ -68,25 +71,38 @@ public sealed class RpcSequencerCommitteeProvider : ISequencerCommitteeProvider,
     /// shield the L1 RPC from per-block fanout in dBFT.
     /// </param>
     /// <param name="ownsRpc">If true, <see cref="Dispose"/> disposes <paramref name="rpc"/>.</param>
+    /// <param name="useGovernanceControllerAbi">
+    /// Set <see langword="true"/> (default) when targeting the consolidated 4-pillar
+    /// <c>GovernanceController</c> ABI (<c>isSequencerRegistered</c>/<c>getSequencerAddress</c>)
+    /// instead of legacy <c>SequencerRegistry</c>.
+    /// </param>
     public RpcSequencerCommitteeProvider(
         JsonRpcClient rpc,
         UInt160 registryHash,
         uint chainId,
         IEnumerable<ECPoint> genesisKeys,
         TimeSpan? cacheTtl = null,
-        bool ownsRpc = false)
+        bool ownsRpc = false,
+        bool useGovernanceControllerAbi = true)
     {
         ArgumentNullException.ThrowIfNull(rpc);
         ArgumentNullException.ThrowIfNull(registryHash);
         ArgumentNullException.ThrowIfNull(genesisKeys);
+        if (registryHash == UInt160.Zero)
+            throw new ArgumentException("registryHash must be non-zero", nameof(registryHash));
+        if (chainId == 0)
+            throw new ArgumentOutOfRangeException(nameof(chainId), "chainId must be > 0");
         _rpc = rpc;
         _registryHash = registryHash;
         ChainId = chainId;
         _cacheTtl = cacheTtl ?? TimeSpan.FromSeconds(5);
         _ownsRpc = ownsRpc;
+        _useGovernanceControllerAbi = useGovernanceControllerAbi;
         foreach (var key in genesisKeys)
         {
             ArgumentNullException.ThrowIfNull(key);
+            if (key.IsInfinity)
+                throw new ArgumentException("genesis committee key cannot be point at infinity", nameof(genesisKeys));
             _knownKeys[key] = 1;
         }
     }
@@ -99,7 +115,10 @@ public sealed class RpcSequencerCommitteeProvider : ISequencerCommitteeProvider,
     /// <returns><see langword="true"/> if the key was newly added; <see langword="false"/> if already known.</returns>
     public bool RegisterKnownKey(ECPoint key)
     {
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
         ArgumentNullException.ThrowIfNull(key);
+        if (key.IsInfinity)
+            throw new ArgumentException("committee key cannot be point at infinity", nameof(key));
         var added = _knownKeys.TryAdd(key, 1);
         if (added) InvalidateCache();
         return added;
@@ -115,14 +134,18 @@ public sealed class RpcSequencerCommitteeProvider : ISequencerCommitteeProvider,
     {
         lock (_cacheGate)
         {
+            _cacheGeneration++;
             _cachedCommittee = null;
             _cacheUntilUtc = DateTime.MinValue;
+            _cachedMaxSize = -1;
+            _cachedMaxSizeUntilUtc = DateTime.MinValue;
         }
     }
 
     /// <inheritdoc />
     public async ValueTask<IReadOnlyList<CommitteeMember>> GetActiveCommitteeAsync(CancellationToken cancellationToken = default)
     {
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
         cancellationToken.ThrowIfCancellationRequested();
 
         lock (_cacheGate)
@@ -131,34 +154,64 @@ public sealed class RpcSequencerCommitteeProvider : ISequencerCommitteeProvider,
                 return _cachedCommittee;
         }
 
-        var snapshot = _knownKeys.Keys.ToArray();
-        var statusTasks = snapshot.Select(k => FetchMemberAsync(k, cancellationToken)).ToArray();
-        var members = await Task.WhenAll(statusTasks).ConfigureAwait(false);
-        var live = members.Where(m => m is not null).Cast<CommitteeMember>().ToArray();
-
-        lock (_cacheGate)
+        await _refreshGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
         {
-            _cachedCommittee = live;
-            _cacheUntilUtc = DateTime.UtcNow + _cacheTtl;
+            long generation;
+            lock (_cacheGate)
+            {
+                if (_cachedCommittee is not null && DateTime.UtcNow < _cacheUntilUtc)
+                    return _cachedCommittee;
+                generation = _cacheGeneration;
+            }
+
+            var snapshot = _knownKeys.Keys.ToArray();
+            var statusTasks = snapshot.Select(k => FetchMemberAsync(k, cancellationToken)).ToArray();
+            var members = await Task.WhenAll(statusTasks).ConfigureAwait(false);
+            var live = members.Where(m => m is not null).Cast<CommitteeMember>().ToArray();
+
+            lock (_cacheGate)
+            {
+                if (_cacheGeneration == generation)
+                {
+                    _cachedCommittee = live;
+                    _cacheUntilUtc = DateTime.UtcNow + _cacheTtl;
+                }
+            }
+            return live;
         }
-        return live;
+        finally
+        {
+            try { _refreshGate.Release(); }
+            catch (ObjectDisposedException) { }
+        }
     }
 
     /// <inheritdoc />
     public async ValueTask<int> GetMaxCommitteeSizeAsync(CancellationToken cancellationToken = default)
     {
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
         cancellationToken.ThrowIfCancellationRequested();
+        long generation;
         lock (_cacheGate)
         {
             if (_cachedMaxSize >= 0 && DateTime.UtcNow < _cachedMaxSizeUntilUtc)
                 return _cachedMaxSize;
+            generation = _cacheGeneration;
         }
-        var raw = await RpcContractReader.InvokeReadAsync(_rpc, _registryHash, "getMaxCommitteeSize", Array.Empty<object>(), cancellationToken).ConfigureAwait(false);
-        var size = RpcContractReader.ParseInteger(raw);
+        var size = _useGovernanceControllerAbi
+            ? 21
+            : RpcContractReader.ParseInteger(
+                await RpcContractReader.InvokeReadAsync(
+                    _rpc, _registryHash, "getMaxCommitteeSize", Array.Empty<object>(), cancellationToken)
+                    .ConfigureAwait(false));
         lock (_cacheGate)
         {
-            _cachedMaxSize = size;
-            _cachedMaxSizeUntilUtc = DateTime.UtcNow + _cacheTtl;
+            if (_cacheGeneration == generation)
+            {
+                _cachedMaxSize = size;
+                _cachedMaxSizeUntilUtc = DateTime.UtcNow + _cacheTtl;
+            }
         }
         return size;
     }
@@ -166,12 +219,14 @@ public sealed class RpcSequencerCommitteeProvider : ISequencerCommitteeProvider,
     /// <inheritdoc />
     public async ValueTask<bool> IsRegisteredAsync(ECPoint sequencerKey, CancellationToken cancellationToken = default)
     {
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
         ArgumentNullException.ThrowIfNull(sequencerKey);
         cancellationToken.ThrowIfCancellationRequested();
         // L1 contract is the source of truth — don't rely on the local known-keys set.
         // A key absent from known-keys but registered on L1 (operator missed an event)
         // would silently report unregistered if we shortcut here.
-        var raw = await RpcContractReader.InvokeReadAsync(_rpc, _registryHash, "isRegistered",
+        var method = _useGovernanceControllerAbi ? "isSequencerRegistered" : "isRegistered";
+        var raw = await RpcContractReader.InvokeReadAsync(_rpc, _registryHash, method,
             new object[] { ChainId, EncodePubKey(sequencerKey) }, cancellationToken).ConfigureAwait(false);
         return RpcContractReader.ParseBoolean(raw);
     }
@@ -179,9 +234,24 @@ public sealed class RpcSequencerCommitteeProvider : ISequencerCommitteeProvider,
     private async Task<CommitteeMember?> FetchMemberAsync(ECPoint pubKey, CancellationToken ct)
     {
         var pkBytes = EncodePubKey(pubKey);
-        var statusRaw = await RpcContractReader.InvokeReadAsync(_rpc, _registryHash, "getStatus", new object[] { ChainId, pkBytes }, ct).ConfigureAwait(false);
-        var status = (byte)RpcContractReader.ParseInteger(statusRaw);
-        if (status == 0) return null; // not registered on L1 — drop from known set
+        byte status;
+        if (_useGovernanceControllerAbi)
+        {
+            var registeredRaw = await RpcContractReader.InvokeReadAsync(
+                _rpc, _registryHash, "isSequencerRegistered", new object[] { ChainId, pkBytes }, ct)
+                .ConfigureAwait(false);
+            if (!RpcContractReader.ParseBoolean(registeredRaw)) return null;
+            status = 1;
+        }
+        else
+        {
+            var statusRaw = await RpcContractReader.InvokeReadAsync(_rpc, _registryHash, "getStatus", new object[] { ChainId, pkBytes }, ct).ConfigureAwait(false);
+            var parsedStatus = RpcContractReader.ParseInteger(statusRaw);
+            if (parsedStatus < 0 || parsedStatus > 2)
+                throw new InvalidDataException($"SequencerRegistry getStatus returned out-of-range status {parsedStatus}");
+            status = (byte)parsedStatus;
+            if (status == 0) return null; // not registered on L1 — drop from known set
+        }
 
         var addressRaw = await RpcContractReader.InvokeReadAsync(_rpc, _registryHash, "getSequencerAddress", new object[] { ChainId, pkBytes }, ct).ConfigureAwait(false);
         var address = RpcContractReader.ParseUInt160(addressRaw);
@@ -206,8 +276,8 @@ public sealed class RpcSequencerCommitteeProvider : ISequencerCommitteeProvider,
     /// <inheritdoc />
     public void Dispose()
     {
-        if (_disposed) return;
-        _disposed = true;
+        if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
+        _refreshGate.Dispose();
         if (_ownsRpc) _rpc.Dispose();
     }
 }

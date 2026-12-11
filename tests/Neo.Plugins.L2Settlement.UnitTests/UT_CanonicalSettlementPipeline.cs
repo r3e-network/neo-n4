@@ -1412,7 +1412,8 @@ public sealed partial class UT_CanonicalSettlementPipeline
         IL2Prover prover,
         ISettlementClient client,
         IForcedInclusionFinalizationClient? forcedInclusionFinalizer = null,
-        IEnumerable<Neo.L2.Messaging.IFinalizedMessageProofSink>? finalizedMessageProofSinks = null) => new(
+        IEnumerable<Neo.L2.Messaging.IFinalizedMessageProofSink>? finalizedMessageProofSinks = null,
+        IEnumerable<IFinalizedBatchSink>? finalizedBatchSinks = null) => new(
             executor,
             writer,
             store,
@@ -1420,7 +1421,8 @@ public sealed partial class UT_CanonicalSettlementPipeline
             client,
             ZkProfile(),
             forcedInclusionFinalizer: forcedInclusionFinalizer,
-            finalizedMessageProofSinks: finalizedMessageProofSinks);
+            finalizedMessageProofSinks: finalizedMessageProofSinks,
+            finalizedBatchSinks: finalizedBatchSinks);
 
     private static ProofWitnessPipelineProfile ZkProfile() =>
         ProofWitnessPipelineProfile.Zk(

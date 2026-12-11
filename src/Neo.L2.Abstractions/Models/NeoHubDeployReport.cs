@@ -40,6 +40,68 @@ public sealed record NeoHubDeployReport(
     /// <summary>Pillar 4 GovernanceController contract hash (defaults to GovernanceController or OwnerScriptHash).</summary>
     public UInt160 GovernanceController => Contracts.TryGetValue("GovernanceController", out var h) ? h : OwnerScriptHash;
 
+    /// <inheritdoc />
+    public bool Equals(NeoHubDeployReport? other)
+    {
+        if (other is null) return false;
+        if (ReferenceEquals(this, other)) return true;
+        return string.Equals(Rpc, other.Rpc, StringComparison.Ordinal)
+            && Network == other.Network
+            && string.Equals(OwnerAddress, other.OwnerAddress, StringComparison.Ordinal)
+            && Equals(OwnerScriptHash, other.OwnerScriptHash)
+            && L2ChainId == other.L2ChainId
+            && Equals(ChainRegistry, other.ChainRegistry)
+            && Equals(VerifierRegistry, other.VerifierRegistry)
+            && Equals(SharedBridge, other.SharedBridge)
+            && Equals(MessageRouter, other.MessageRouter)
+            && Equals(SettlementManager, other.SettlementManager)
+            && Equals(ForcedInclusion, other.ForcedInclusion)
+            && DictionariesEqual(Contracts, other.Contracts)
+            && DictionariesEqual(DeployHeights, other.DeployHeights);
+    }
+
+    /// <inheritdoc />
+    public override int GetHashCode()
+    {
+        var hash = new HashCode();
+        hash.Add(Rpc, StringComparer.Ordinal);
+        hash.Add(Network);
+        hash.Add(OwnerAddress, StringComparer.Ordinal);
+        hash.Add(OwnerScriptHash);
+        hash.Add(L2ChainId);
+        hash.Add(ChainRegistry);
+        hash.Add(VerifierRegistry);
+        hash.Add(SharedBridge);
+        hash.Add(MessageRouter);
+        hash.Add(SettlementManager);
+        hash.Add(ForcedInclusion);
+        if (Contracts is not null)
+            foreach (var kv in Contracts.OrderBy(p => p.Key, StringComparer.Ordinal))
+            {
+                hash.Add(kv.Key, StringComparer.Ordinal);
+                hash.Add(kv.Value);
+            }
+        if (DeployHeights is not null)
+            foreach (var kv in DeployHeights.OrderBy(p => p.Key, StringComparer.Ordinal))
+            {
+                hash.Add(kv.Key, StringComparer.Ordinal);
+                hash.Add(kv.Value);
+            }
+        return hash.ToHashCode();
+    }
+
+    private static bool DictionariesEqual<TValue>(
+        IReadOnlyDictionary<string, TValue>? left,
+        IReadOnlyDictionary<string, TValue>? right)
+    {
+        if (ReferenceEquals(left, right)) return true;
+        if (left is null || right is null || left.Count != right.Count) return false;
+        foreach (var kv in left)
+            if (!right.TryGetValue(kv.Key, out var rv) || !EqualityComparer<TValue>.Default.Equals(kv.Value, rv))
+                return false;
+        return true;
+    }
+
     // DeployHeights: confirmed L1 block indices for deploy records with blockIndex.
     // Empty when the report predates height materialization or heights were not resolved.
 
@@ -177,9 +239,9 @@ public sealed record NeoHubDeployReport(
 
         // Materialize scanner start heights when the evidence report includes blockIndex
         // so WireProduction can default from plugin config without re-typed args.
-        DeployHeights.TryGetValue("ForcedInclusion", out var forcedHeight);
-        DeployHeights.TryGetValue("SharedBridge", out var sharedBridgeHeight);
-        DeployHeights.TryGetValue("MessageRouter", out var messageRouterHeight);
+        var forcedHeight = ResolveHeight(DeployHeights, "ForcedInclusion", "RollupHub");
+        var sharedBridgeHeight = ResolveHeight(DeployHeights, "SharedBridge");
+        var messageRouterHeight = ResolveHeight(DeployHeights, "MessageRouter", "SharedBridge");
         var settlementConfig = new Dictionary<string, object?>
         {
             ["ChainId"] = L2ChainId,
@@ -746,6 +808,9 @@ public sealed record NeoHubDeployReport(
     /// <summary>Canonical RocksDB path for MessageRouter L1→L2 event scanner store.</summary>
     public const string RelativeMessageRouterEventStoreDir = "data/settlement/message-router-events";
 
+    /// <summary>Canonical RocksDB path for MessageRouter durable finalized L2→L1 proof cache.</summary>
+    public const string RelativeMessageRouterProofStoreDir = "data/settlement/message-router-proofs";
+
     /// <summary>
     /// Canonical RocksDB path for Multisig/Optimistic local <c>PersistentDAWriter</c>
     /// (node-local durability only — not public DA evidence).
@@ -798,6 +863,7 @@ public sealed record NeoHubDeployReport(
             RelativeForcedInclusionEventStoreDir,
             RelativeSharedBridgeDepositEventStoreDir,
             RelativeMessageRouterEventStoreDir,
+            RelativeMessageRouterProofStoreDir,
             RelativeLocalDaStoreDir,
             RelativeRpcProofStoreDir,
             RelativeGatewayOutboxStoreDir,
@@ -827,7 +893,7 @@ public sealed record NeoHubDeployReport(
                 || string.IsNullOrWhiteSpace(prop.GetString()))
                 return (byte)ProofType.Multisig;
             var name = prop.GetString()!;
-            if (!Enum.TryParse<ProofType>(name, ignoreCase: true, out var proofType))
+            if (!Enum.TryParse<ProofType>(name, ignoreCase: true, out var proofType) || !Enum.IsDefined(proofType))
                 throw new ArgumentException(
                     $"chain.config.json proofType='{name}' is not a valid ProofType");
             return (byte)proofType;
@@ -858,7 +924,7 @@ public sealed record NeoHubDeployReport(
                 || string.IsNullOrWhiteSpace(prop.GetString()))
                 return (byte)DAMode.Local;
             var name = prop.GetString()!;
-            if (!Enum.TryParse<DAMode>(name, ignoreCase: true, out var daMode))
+            if (!Enum.TryParse<DAMode>(name, ignoreCase: true, out var daMode) || !Enum.IsDefined(daMode))
                 throw new ArgumentException(
                     $"chain.config.json daMode='{name}' is not a valid DAMode");
             return (byte)daMode;
@@ -932,6 +998,18 @@ public sealed record NeoHubDeployReport(
                 yield return Path.Combine(relative, "config.from-deploy.json");
             }
         }
+    }
+
+    private static uint ResolveHeight(IReadOnlyDictionary<string, uint> heights, string name, params string[] fallbacks)
+    {
+        if (heights.TryGetValue(name, out var height) && height != 0)
+            return height;
+        foreach (var fallback in fallbacks)
+        {
+            if (heights.TryGetValue(fallback, out var fallbackHeight) && fallbackHeight != 0)
+                return fallbackHeight;
+        }
+        return 0;
     }
 
     private static UInt160 ResolveContract(IReadOnlyDictionary<string, UInt160> contracts, string name, params string[] fallbacks)

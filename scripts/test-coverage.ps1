@@ -9,7 +9,11 @@ $ErrorActionPreference = "Stop"
 $PSNativeCommandUseErrorActionPreference = $true
 
 $repoRoot = Resolve-Path (Join-Path $PSScriptRoot "..")
-$resultsPath = Join-Path $repoRoot $ResultsDirectory
+$resultsPath = if ([System.IO.Path]::IsPathRooted($ResultsDirectory)) {
+    $ResultsDirectory
+} else {
+    Join-Path $repoRoot $ResultsDirectory
+}
 $settingsPath = Join-Path $repoRoot "coverage.runsettings"
 $solutionPath = Join-Path $repoRoot "Neo.L2.sln"
 $riscVManifestPath = Join-Path $repoRoot "external/neo-riscv-vm/Cargo.toml"
@@ -93,14 +97,21 @@ try {
     }
 
     function Normalize-CoverageFile([string]$name, [string[]]$knownFiles) {
-        $normalized = $name -replace "\\", "/"
-        foreach ($prefix in @("/mnt/d/Git/neo-n4/", "D:/Git/neo-n4/")) {
+        $normalized = ($name -replace "\\", "/").TrimStart("/")
+        $repoPrefix = ($repoRoot.Path -replace "\\", "/").TrimStart("/").TrimEnd("/") + "/"
+        if ($normalized.StartsWith($repoPrefix, [System.StringComparison]::OrdinalIgnoreCase)) {
+            return $normalized.Substring($repoPrefix.Length)
+        }
+        foreach ($prefix in @("mnt/d/Git/neo-n4/", "D:/Git/neo-n4/")) {
             if ($normalized.StartsWith($prefix, [System.StringComparison]::OrdinalIgnoreCase)) {
                 return $normalized.Substring($prefix.Length)
             }
         }
 
-        $matches = @($knownFiles | Where-Object { $_.EndsWith($normalized, [System.StringComparison]::OrdinalIgnoreCase) })
+        $matches = @($knownFiles | Where-Object {
+            $normalized.EndsWith("/" + $_, [System.StringComparison]::OrdinalIgnoreCase) -or
+            [string]::Equals($normalized, $_, [System.StringComparison]::OrdinalIgnoreCase)
+        })
         if ($matches.Count -eq 1) { return $matches[0] }
 
         $basename = Split-Path -Leaf $normalized

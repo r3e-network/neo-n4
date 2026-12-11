@@ -46,6 +46,18 @@ public sealed class UT_PersistentL2PayoutOutbox
         Assert.AreEqual(L2PayoutRelayState.Poisoned, poisoned.State);
         Assert.AreEqual(2, poisoned.RetryCount);
         StringAssert.Contains(poisoned.LastError, "still unavailable");
+
+        // LoadPending must exclude poisoned entries so healthy payouts are never starved.
+        Assert.AreEqual(0, outbox.LoadPending().Count);
+        Assert.AreEqual(1, outbox.LoadPoisoned().Count);
+
+        // Multi-byte UTF-8 error messages truncate cleanly on char boundary without throwing.
+        var unpoisoned = outbox.Unpoison(poisoned);
+        Assert.AreEqual(L2PayoutRelayState.Enqueued, unpoisoned.State);
+        var multiByte = new string('€', 4096);
+        var retried = outbox.RecordFailure(unpoisoned, new IOException(multiByte), maximumRetries: 3);
+        Assert.IsNotNull(retried.LastError);
+        Assert.IsTrue(System.Text.Encoding.UTF8.GetByteCount(retried.LastError!) <= 4096);
     }
 
     [TestMethod]

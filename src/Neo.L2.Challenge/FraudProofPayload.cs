@@ -143,8 +143,7 @@ public sealed record FraudProofPayload
         foreach (var p in StorageProofs)
         {
             ArgumentNullException.ThrowIfNull(p);
-            // EncodedSize getter validates internally; reading it triggers the cap checks.
-            _ = p.EncodedSize;
+            p.Validate();
         }
 
         var totalSize = EncodedSize;
@@ -213,9 +212,11 @@ public sealed record FraudProofPayload
             var txBytes = new byte[declaredLen];
             bytes.Slice(V2HeaderSize, (int)declaredLen).CopyTo(txBytes);
 
-            // For v2: strict length match. For v3: continue past the v2 tail to read storage proofs.
+            // For v2: strict length match and non-empty witness (v2 with 0 bytes would violate canonical IsV1/IsV2 dispatch).
             if (version == Version2)
             {
+                if (declaredLen == 0)
+                    throw new ArgumentException("v2 payload must have non-empty disputedTxBytes (use v1 instead)");
                 if (bytes.Length != V2HeaderSize + declaredLen)
                     throw new ArgumentException(
                         $"v2 payload length {bytes.Length} != header({V2HeaderSize}) + disputedTxLen({declaredLen})");

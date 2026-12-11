@@ -68,4 +68,19 @@ public class UT_FaucetJournal
         Assert.ThrowsExactly<ArgumentException>(() => journal.RecordDrip(Recipient, 0, 0));
         Assert.ThrowsExactly<ArgumentException>(() => journal.RecordDrip(Recipient, 0, -1));
     }
+
+    [TestMethod]
+    public void ListByRecipient_FindsScopedDripsWithoutPassingChainOrAsset()
+    {
+        using var store = new InMemoryKeyValueStore();
+        var journal = new FaucetJournal(store);
+        var asset = UInt160.Parse("0x" + new string('2', 40));
+        journal.RecordDrip(1001, asset, Recipient, 1_700_000_000UL, 100_000_000);
+
+        var list = journal.ListByRecipient(Recipient);
+        Assert.AreEqual(1, list.Count);
+        Assert.AreEqual(1001U, list[0].TargetChain);
+        Assert.AreEqual(asset, list[0].Asset);
+        Assert.AreEqual(new BigInteger(100_000_000), list[0].Entry.TotalDripped);
+    }
 }

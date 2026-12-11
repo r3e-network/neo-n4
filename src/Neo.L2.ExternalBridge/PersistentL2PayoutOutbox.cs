@@ -132,7 +132,7 @@ public sealed class PersistentL2PayoutOutbox : IDisposable
         }
     }
 
-    /// <summary>Load all non-terminal work in adapter sequence order.</summary>
+    /// <summary>Load all active non-terminal work (excluding Acknowledged and Poisoned) in adapter sequence order.</summary>
     public IReadOnlyList<L2PayoutRelayCheckpoint> LoadPending()
     {
         lock (_gate)
@@ -140,7 +140,22 @@ public sealed class PersistentL2PayoutOutbox : IDisposable
             ThrowIfDisposed();
             return _store.EnumeratePrefix(ItemPrefix)
                 .Select(pair => DecodeAndValidateKey(pair.Key, pair.Value))
-                .Where(checkpoint => checkpoint.State != L2PayoutRelayState.Acknowledged)
+                .Where(checkpoint => checkpoint.State is not (L2PayoutRelayState.Acknowledged or L2PayoutRelayState.Poisoned))
+                .OrderBy(checkpoint => checkpoint.Instruction.Adapter.ToString(), StringComparer.Ordinal)
+                .ThenBy(checkpoint => checkpoint.Instruction.Sequence)
+                .ToArray();
+        }
+    }
+
+    /// <summary>Load all poisoned payout entries requiring operator inspection or recovery.</summary>
+    public IReadOnlyList<L2PayoutRelayCheckpoint> LoadPoisoned()
+    {
+        lock (_gate)
+        {
+            ThrowIfDisposed();
+            return _store.EnumeratePrefix(ItemPrefix)
+                .Select(pair => DecodeAndValidateKey(pair.Key, pair.Value))
+                .Where(checkpoint => checkpoint.State == L2PayoutRelayState.Poisoned)
                 .OrderBy(checkpoint => checkpoint.Instruction.Adapter.ToString(), StringComparer.Ordinal)
                 .ThenBy(checkpoint => checkpoint.Instruction.Sequence)
                 .ToArray();
@@ -224,12 +239,7 @@ public sealed class PersistentL2PayoutOutbox : IDisposable
         if (maximumRetries <= 0) throw new ArgumentOutOfRangeException(nameof(maximumRetries));
         checkpoint = LoadCurrent(checkpoint.Instruction);
         var retryCount = checked(checkpoint.RetryCount + 1);
-        var error = exception.Message;
-        if (Encoding.UTF8.GetByteCount(error) > MaxErrorBytes)
-        {
-            var bytes = Encoding.UTF8.GetBytes(error);
-            error = Encoding.UTF8.GetString(bytes, 0, MaxErrorBytes);
-        }
+        var error = TruncateUtf8Safe(exception.Message, MaxErrorBytes);
         return Save(checkpoint, checkpoint with
         {
             State = retryCount >= maximumRetries
@@ -238,6 +248,56 @@ public sealed class PersistentL2PayoutOutbox : IDisposable
             RetryCount = retryCount,
             LastError = error,
         });
+    }
+
+    /// <summary>Reset an expired prepared transaction back to its pre-prepared retryable state.</summary>
+    public L2PayoutRelayCheckpoint ResetExpiredPrepared(L2PayoutRelayCheckpoint checkpoint)
+    {
+        ArgumentNullException.ThrowIfNull(checkpoint);
+        return checkpoint.State switch
+        {
+            L2PayoutRelayState.CreditPrepared => Save(checkpoint, checkpoint with
+            {
+                State = L2PayoutRelayState.Enqueued,
+                PreparedCreditTransaction = ReadOnlyMemory<byte>.Empty,
+            }),
+            L2PayoutRelayState.AcknowledgementPrepared => Save(checkpoint, checkpoint with
+            {
+                State = L2PayoutRelayState.Credited,
+                PreparedAcknowledgementTransaction = ReadOnlyMemory<byte>.Empty,
+            }),
+            _ => throw new InvalidOperationException(
+                $"Cannot reset expired prepared tx from state {checkpoint.State}."),
+        };
+    }
+
+    /// <summary>Clear Poisoned status for operator retry, resetting retry count to 0.</summary>
+    public L2PayoutRelayCheckpoint Unpoison(L2PayoutRelayCheckpoint checkpoint)
+    {
+        ArgumentNullException.ThrowIfNull(checkpoint);
+        if (checkpoint.State != L2PayoutRelayState.Poisoned)
+            throw new InvalidOperationException($"Checkpoint is not Poisoned (state={checkpoint.State}).");
+        var restoredState = checkpoint.L2TransactionHash != UInt256.Zero
+            ? L2PayoutRelayState.Credited
+            : L2PayoutRelayState.Enqueued;
+        return Save(checkpoint, checkpoint with
+        {
+            State = restoredState,
+            PreparedCreditTransaction = ReadOnlyMemory<byte>.Empty,
+            PreparedAcknowledgementTransaction = ReadOnlyMemory<byte>.Empty,
+            RetryCount = 0,
+            LastError = null,
+        });
+    }
+
+    private static string TruncateUtf8Safe(string text, int maxBytes)
+    {
+        if (Encoding.UTF8.GetByteCount(text) <= maxBytes) return text;
+        var bytes = Encoding.UTF8.GetBytes(text);
+        var len = maxBytes;
+        while (len > 0 && (bytes[len] & 0xC0) == 0x80)
+            len--;
+        return Encoding.UTF8.GetString(bytes, 0, len);
     }
 
     /// <inheritdoc />
@@ -367,7 +427,7 @@ public sealed class PersistentL2PayoutOutbox : IDisposable
                 RetryCount = retryCount,
                 LastError = errorBytes.Length == 0 ? null : Encoding.UTF8.GetString(errorBytes),
             };
-            ValidateCheckpoint(checkpoint);
+            ValidateCheckpoint(checkpoint, validateInstruction: false);
             return checkpoint;
         }
         catch (EndOfStreamException exception)
@@ -386,10 +446,11 @@ public sealed class PersistentL2PayoutOutbox : IDisposable
         return checkpoint;
     }
 
-    private static void ValidateCheckpoint(L2PayoutRelayCheckpoint checkpoint)
+    private static void ValidateCheckpoint(L2PayoutRelayCheckpoint checkpoint, bool validateInstruction = true)
     {
         ArgumentNullException.ThrowIfNull(checkpoint);
-        ValidateInstruction(checkpoint.Instruction);
+        if (validateInstruction)
+            ValidateInstruction(checkpoint.Instruction);
         if (checkpoint.RetryCount < 0)
             throw new InvalidDataException("Payout retry count is negative.");
         ValidateOptionalTransaction(checkpoint.PreparedCreditTransaction, "prepared credit");

@@ -24,6 +24,7 @@ namespace NeoHub.Sp1Groth16Verifier;
 [ContractPermission(
     "0x726cb6e0cd8628a1350a611384688911ab75f51b",
     "sha256",
+    "bn254Serialize",
     "bn254Deserialize",
     "bn254Add",
     "bn254Mul",
@@ -41,6 +42,21 @@ public class Sp1Groth16VerifierContract : SmartContract
     private const int Sp1ProofSize = ProofHeaderSize + RawGroth16ProofSize;
     private const int G1Size = 64;
     private const int G2Size = 128;
+
+    private static readonly byte[] KeyAlphaBeta = new byte[] { 0x01 };
+    private static readonly byte[] KeyBatchBaseIc = new byte[] { 0x02 };
+    private static readonly byte[] KeyGatewayBaseIc = new byte[] { 0x03 };
+
+    /// <summary>
+    /// Precompute static BN254 pairing <c>e(Alpha, Beta)</c> and base IC linear combinations
+    /// (<c>Ic0 + Ic1 * vkey + Ic4 * vkRoot</c>) at deploy/update time to save gas on every proof check.
+    /// </summary>
+    public static void _deploy(object data, bool update)
+    {
+        Storage.Put(KeyAlphaBeta, CryptoLib.Bn254Serialize(ComputeAlphaBeta()));
+        Storage.Put(KeyBatchBaseIc, CryptoLib.Bn254Serialize(ComputeBaseIc(ExpectedProgramVKey())));
+        Storage.Put(KeyGatewayBaseIc, CryptoLib.Bn254Serialize(ComputeBaseIc(ExpectedGatewayProgramVKey())));
+    }
 
     private const int ExitCodeOffset = SelectorSize;
     private const int VkRootOffset = ExitCodeOffset + FieldElementSize;
@@ -71,6 +87,26 @@ public class Sp1Groth16VerifierContract : SmartContract
         byte[] verificationKeyId,
         byte[] publicInputHash,
         byte[] proofBytes)
+        => VerifySp1Groth16Core(proofSystem, verificationKeyId, ExpectedProgramVKey(), KeyBatchBaseIc, publicInputHash, proofBytes);
+
+    /// <summary>
+    /// Verifies one SP1 Groth16 Gateway aggregation proof against the canonical N4 Gateway global-root input hash.
+    /// </summary>
+    [Safe]
+    public static bool VerifyGatewayZkProof(
+        byte proofSystem,
+        byte[] verificationKeyId,
+        byte[] publicInputHash,
+        byte[] proofBytes)
+        => VerifySp1Groth16Core(proofSystem, verificationKeyId, ExpectedGatewayProgramVKey(), KeyGatewayBaseIc, publicInputHash, proofBytes);
+
+    private static bool VerifySp1Groth16Core(
+        byte proofSystem,
+        byte[] verificationKeyId,
+        byte[] expectedProgramVKey,
+        byte[] baseIcStorageKey,
+        byte[] publicInputHash,
+        byte[] proofBytes)
     {
         verificationKeyId ??= new byte[0];
         publicInputHash ??= new byte[0];
@@ -79,7 +115,7 @@ public class Sp1Groth16VerifierContract : SmartContract
         ExecutionEngine.Assert(proofSystem == ProofSystemSp1, "proofSystem must be SP1");
         ExecutionEngine.Assert(verificationKeyId.Length == ProgramVKeySize,
             "SP1 program vkey must be 32 bytes");
-        ExecutionEngine.Assert(BytesEqual(verificationKeyId, 0, ExpectedProgramVKey()),
+        ExecutionEngine.Assert(BytesEqual(verificationKeyId, 0, expectedProgramVKey),
             "SP1 program vkey is not the released guest VK");
         ExecutionEngine.Assert(publicInputHash.Length == PublicInputHashSize,
             "publicInputHash must be 32 bytes");
@@ -93,21 +129,20 @@ public class Sp1Groth16VerifierContract : SmartContract
             "SP1 recursion VK root mismatch");
 
         var publicValuesDigest = HashCommittedPublicValues(publicInputHash);
-        var exitCode = ReadFixedBytes(proofBytes, ExitCodeOffset, FieldElementSize);
         var vkRoot = ReadFixedBytes(proofBytes, VkRootOffset, FieldElementSize);
         var nonce = ReadFixedBytes(proofBytes, NonceOffset, FieldElementSize);
 
         ExecutionEngine.Assert(IsCanonicalScalar(verificationKeyId), "SP1 program vkey is not in Fr");
         ExecutionEngine.Assert(IsCanonicalScalar(publicValuesDigest), "public-values digest is not in Fr");
-        ExecutionEngine.Assert(IsCanonicalScalar(exitCode), "exit code is not in Fr");
         ExecutionEngine.Assert(IsCanonicalScalar(vkRoot), "recursion VK root is not in Fr");
         ExecutionEngine.Assert(IsCanonicalScalar(nonce), "proof nonce is not in Fr");
 
-        var linearCombination = CryptoLib.Bn254Deserialize(Ic0());
-        linearCombination = AddScaled(linearCombination, Ic1(), verificationKeyId);
+        // ExitCode == 0 is asserted above, so Ic3 * 0 is the identity element and omitted.
+        var cachedBaseIc = Storage.Get(baseIcStorageKey);
+        var linearCombination = cachedBaseIc != null
+            ? CryptoLib.Bn254Deserialize((byte[])cachedBaseIc!)
+            : ComputeBaseIc(expectedProgramVKey);
         linearCombination = AddScaled(linearCombination, Ic2(), publicValuesDigest);
-        linearCombination = AddScaled(linearCombination, Ic3(), exitCode);
-        linearCombination = AddScaled(linearCombination, Ic4(), vkRoot);
         linearCombination = AddScaled(linearCombination, Ic5(), nonce);
 
         var proofA = CryptoLib.Bn254Deserialize(ReadFixedBytes(proofBytes, ProofAOffset, G1Size));
@@ -115,12 +150,25 @@ public class Sp1Groth16VerifierContract : SmartContract
         var proofC = CryptoLib.Bn254Deserialize(ReadFixedBytes(proofBytes, ProofCOffset, G1Size));
 
         var left = CryptoLib.Bn254Pairing(proofA, proofB);
-        var alphaBeta = CryptoLib.Bn254Pairing(CryptoLib.Bn254Deserialize(Alpha()), CryptoLib.Bn254Deserialize(Beta()));
+        var cachedAlphaBeta = Storage.Get(KeyAlphaBeta);
+        var alphaBeta = cachedAlphaBeta != null
+            ? CryptoLib.Bn254Deserialize((byte[])cachedAlphaBeta!)
+            : ComputeAlphaBeta();
         var publicGamma = CryptoLib.Bn254Pairing(linearCombination, CryptoLib.Bn254Deserialize(Gamma()));
         var cDelta = CryptoLib.Bn254Pairing(proofC, CryptoLib.Bn254Deserialize(Delta()));
         var right = CryptoLib.Bn254Add(CryptoLib.Bn254Add(alphaBeta, publicGamma), cDelta);
 
         return CryptoLib.Bn254Equal(left, right);
+    }
+
+    private static object ComputeAlphaBeta()
+        => CryptoLib.Bn254Pairing(CryptoLib.Bn254Deserialize(Alpha()), CryptoLib.Bn254Deserialize(Beta()));
+
+    private static object ComputeBaseIc(byte[] programVKey)
+    {
+        var linearCombination = CryptoLib.Bn254Deserialize(Ic0());
+        linearCombination = AddScaled(linearCombination, Ic1(), programVKey);
+        return AddScaled(linearCombination, Ic4(), ExpectedVkRoot());
     }
 
     private static object AddScaled(object accumulator, byte[] pointBytes, byte[] scalar)
@@ -131,10 +179,7 @@ public class Sp1Groth16VerifierContract : SmartContract
 
     private static byte[] HashCommittedPublicValues(byte[] publicInputHash)
     {
-        var committed = new byte[1 + PublicInputHashSize];
-        committed[0] = 0;
-        for (var i = 0; i < PublicInputHashSize; i++) committed[i + 1] = publicInputHash[i];
-        var digest = (byte[])CryptoLib.Sha256((ByteString)committed);
+        var digest = (byte[])CryptoLib.Sha256((ByteString)Helper.Concat(new byte[] { 0 }, publicInputHash));
         digest[0] = (byte)(digest[0] & 0x1F);
         return digest;
     }
@@ -165,12 +210,7 @@ public class Sp1Groth16VerifierContract : SmartContract
         return true;
     }
 
-    private static byte[] ReadFixedBytes(byte[] value, int offset, int count)
-    {
-        var result = new byte[count];
-        for (var i = 0; i < count; i++) result[i] = value[offset + i];
-        return result;
-    }
+    private static byte[] ReadFixedBytes(byte[] value, int offset, int count) => value.Range(offset, count);
 
     // 2026-11-17 V2 refresh: binds the exact contiguous L1 forced-queue identity.
     // Must equal neo-zkvm-guest/vk_manifest.rs PINNED_BATCH_VK_BYTES32 and the
@@ -179,6 +219,13 @@ public class Sp1Groth16VerifierContract : SmartContract
     {
         0x00, 0x8E, 0x89, 0xF1, 0xD4, 0xEE, 0x95, 0xF6, 0xD7, 0xB7, 0xA5, 0xB3, 0x5F, 0xBC, 0x87, 0x2E,
         0x31, 0xA9, 0x6A, 0x43, 0xD6, 0xCF, 0xA6, 0xB5, 0x3E, 0x0E, 0xD1, 0xDA, 0x86, 0x83, 0x29, 0xA8,
+    };
+
+    // Must equal neo-zkvm-gateway-guest/vk_manifest.rs PINNED_GATEWAY_VK_BYTES32.
+    private static byte[] ExpectedGatewayProgramVKey() => new byte[]
+    {
+        0x00, 0xE6, 0x75, 0xB1, 0x87, 0x49, 0x5F, 0x38, 0x27, 0x5F, 0x21, 0xC6, 0x84, 0x95, 0x69, 0xF5,
+        0x68, 0xE9, 0x4A, 0xCC, 0xE8, 0x48, 0x5A, 0x5D, 0x30, 0x83, 0xD2, 0x75, 0xED, 0x6D, 0xEE, 0x20,
     };
 
     private static byte[] ExpectedSelector() => new byte[] { 0x43, 0x88, 0xA2, 0x1C };
@@ -263,13 +310,6 @@ public class Sp1Groth16VerifierContract : SmartContract
         0xA6, 0xD4, 0xD5, 0x51, 0xE5, 0x74, 0x3A, 0x33, 0x68, 0x04, 0xF8, 0xEF, 0xFB, 0x7F, 0x07, 0xAC,
     };
 
-    private static byte[] Ic3() => new byte[]
-    {
-        0x09, 0x7C, 0x87, 0x5A, 0x6E, 0xBD, 0x09, 0x99, 0xB0, 0x6E, 0x72, 0x67, 0xFF, 0x3D, 0x8A, 0x6B,
-        0xF8, 0x59, 0xBB, 0x96, 0x35, 0xAB, 0xAE, 0x07, 0xCB, 0x6B, 0x35, 0x34, 0xBA, 0x40, 0x9A, 0x83,
-        0x2D, 0x84, 0xB7, 0x3F, 0xB0, 0xF3, 0x97, 0xE3, 0x56, 0xB5, 0x24, 0xF2, 0xD0, 0xE9, 0xDD, 0xC9,
-        0xD0, 0xF6, 0xAC, 0x75, 0xE5, 0x66, 0x04, 0x11, 0x47, 0xEE, 0x85, 0x54, 0x87, 0x91, 0x83, 0xEC,
-    };
 
     private static byte[] Ic4() => new byte[]
     {

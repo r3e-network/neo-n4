@@ -234,10 +234,10 @@ public class UT_StartCommands
         var matchingReader = new FixedCommitteeReader(RotatedValidator);
 
         var matchingResult = await StartSequencerCommand.RunAsync(
-            StartArgs("--rpc", "http://l2.invalid", "--dry-run"),
+            StartArgs("--rpc", "https://l2.invalid", "--dry-run"),
             committeeReader: matchingReader);
         var mismatchingResult = await StartSequencerCommand.RunAsync(
-            StartArgs("--rpc", "http://l2.invalid", "--dry-run"),
+            StartArgs("--rpc", "https://l2.invalid", "--dry-run"),
             committeeReader: new FixedCommitteeReader(Validator));
 
         Assert.AreEqual(0, matchingResult);

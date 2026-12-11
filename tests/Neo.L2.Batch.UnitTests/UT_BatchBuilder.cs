@@ -476,4 +476,12 @@ public class UT_BatchBuilder
         Assert.IsNull(sealedBatch.L2ToL1Messages);
         Assert.IsNull(sealedBatch.L2ToL2Messages);
     }
+
+    [TestMethod]
+    public void Batch_AddBlock_RejectsDuplicateLastBlockOnceNonEmpty()
+    {
+        var builder = new BatchBuilder(1001, 1, 100, UInt256.Zero);
+        builder.AddBlock(100, 1_000);
+        Assert.ThrowsExactly<ArgumentOutOfRangeException>(() => builder.AddBlock(100, 1_001));
+    }
 }

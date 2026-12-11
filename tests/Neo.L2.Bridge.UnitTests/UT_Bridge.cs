@@ -673,7 +673,7 @@ public class UT_Bridge
 
         var req = new WithdrawalRequest
         {
-            ChainId = 1U,
+            ChainId = LocalChain,
             EmittingContract = UInt160.Zero,
             L2Sender = Sender,
             L1Recipient = Recipient,
@@ -722,5 +722,58 @@ public class UT_Bridge
     {
         var r = new AssetRegistry();
         Assert.ThrowsExactly<ArgumentNullException>(() => r.SetActive(null!, false));
+    }
+
+    [TestMethod]
+    public void WithdrawalProcessor_Stage_AllowsCanonicalNeoZeroDecimalAmount()
+    {
+        var registry = new AssetRegistry();
+        registry.Register(new AssetMapping
+        {
+            L1Asset = NeoL1,
+            L2ChainId = LocalChain,
+            L2Asset = NeoL2,
+            L1Decimals = 0,
+            L2Decimals = 8,
+            AssetType = AssetType.Nep17,
+            LockMint = true,
+            MintBurn = true,
+            Active = true,
+        });
+        var proc = new WithdrawalProcessor(LocalChain, registry);
+        var req = new WithdrawalRequest
+        {
+            ChainId = LocalChain,
+            EmittingContract = UInt160.Zero,
+            L2Sender = Sender,
+            L1Recipient = Recipient,
+            L2Asset = NeoL2,
+            L1Asset = NeoL1,
+            Amount = new BigInteger(2),
+            Nonce = 1,
+        };
+        var leaf = proc.Stage(req);
+        Assert.AreEqual(MessageHasher.HashWithdrawal(req), leaf);
+        var (_, tree) = proc.SealBatch();
+        Assert.AreEqual(1, tree.Count);
+        Assert.AreEqual(leaf, tree.GetProof(0).Leaf);
+    }
+
+    [TestMethod]
+    public void WithdrawalProcessor_Stage_RejectsWrongChainId()
+    {
+        var proc = new WithdrawalProcessor(LocalChain, RegistryWithGas());
+        var req = new WithdrawalRequest
+        {
+            ChainId = LocalChain + 1,
+            EmittingContract = UInt160.Zero,
+            L2Sender = Sender,
+            L1Recipient = Recipient,
+            L2Asset = GasL2,
+            L1Asset = GasL1,
+            Amount = new BigInteger(100),
+            Nonce = 1,
+        };
+        Assert.ThrowsExactly<ArgumentException>(() => proc.Stage(req));
     }
 }

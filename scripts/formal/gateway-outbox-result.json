@@ -35,6 +35,30 @@
       "passed": true
     },
     {
+      "name": "confirmed_irreversible_under_prove",
+      "expected": "unsat",
+      "actual": "unsat",
+      "passed": true
+    },
+    {
+      "name": "confirmed_irreversible_under_submit",
+      "expected": "unsat",
+      "actual": "unsat",
+      "passed": true
+    },
+    {
+      "name": "confirmed_irreversible_under_failure",
+      "expected": "unsat",
+      "actual": "unsat",
+      "passed": true
+    },
+    {
+      "name": "confirmed_irreversible_under_recover",
+      "expected": "unsat",
+      "actual": "unsat",
+      "passed": true
+    },
+    {
       "name": "failure_never_confirms",
       "expected": "unsat",
       "actual": "unsat",
@@ -69,7 +93,7 @@
       "expected": "sat",
       "actual": "sat",
       "passed": true,
-      "witness": "[s = 1, r = 0, has_proof = True]"
+      "witness": "[r = 0, s = 1, has_proof = True]"
     },
     {
       "name": "poison_feasible",
@@ -125,8 +149,8 @@
   ],
   "source": "D:\\Git\\neo-n4\\src\\Neo.Plugins.L2Gateway\\GatewayOutbox.cs",
   "plugin": "D:\\Git\\neo-n4\\src\\Neo.Plugins.L2Gateway\\L2GatewayPlugin.cs",
-  "scriptSha256": "681f3443bfa9c7942ceec4460088a8594f09189b7880a927c0148180e0f48339",
-  "specSha256": "1419cc700489674bfed61c7333f17c482463ddc6ab695a10c2dbc27732afc03c",
-  "sourceSha256": "5e91640f0599499c6c1d8a49beae1dc7afba3e52c6284745c0414c3e89dd07c4:f04c2ede93e11c77c8c4406a10737c5c2edf523be41dea4c9f8b43544b9b5928",
+  "scriptSha256": "9715746e320aed6abd8372f353944447bb022a344baf70f139e0f0c5e0c2b579",
+  "specSha256": "ecc3b9a0842efe179f1b3890e5f9c535d85a26ece1bdf5edf5a0db301234a9b9",
+  "sourceSha256": "062cb228ec17982c4c4c01cf17e5c89062b1ba5bc40f96ccbc65a4264b89103c:4af9d0da31deb8b5f1390e128169fc1a359f36410399a176cc3e38a20b337a5d",
   "exitCode": 0
 }

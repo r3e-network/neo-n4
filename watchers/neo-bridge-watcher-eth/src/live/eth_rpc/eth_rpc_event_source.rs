@@ -2,23 +2,23 @@ use serde::Deserialize;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::event_source::{EventSource, EventSourceError, LockedEvent};
-use crate::live::json_rpc_types::{JsonRpcRequest, JsonRpcResponse};
+use crate::live::json_rpc_types::{JsonRpcRequest, read_json_rpc_response};
 
 use super::raw_log::RawLog;
-use super::{
-    EthRpcError, EthRpcEventSourceBuilder, decode_hex_u64, decode_locked_event,
-    locked_event_topic_hash,
-};
+use super::{EthRpcError, EthRpcEventSourceBuilder, decode_hex_u64, decode_locked_event};
 
 /// Live `EventSource` impl backed by Eth JSON-RPC.
 pub struct EthRpcEventSource {
     pub(super) client: reqwest::blocking::Client,
     pub(super) rpc_url: String,
     pub(super) router_address: [u8; 20],
+    pub(super) router_address_hex: String,
+    pub(super) locked_topic_hex: String,
     pub(super) chunk_size: u64,
     pub(super) min_confirmations: u64,
     pub(super) queue: std::collections::VecDeque<LockedEvent>,
     pub(super) next_block_to_poll: u64,
+    pub(super) cached_effective_head: Option<u64>,
     /// Monotonically incrementing JSON-RPC request id.
     pub(super) next_request_id: AtomicU64,
 }
@@ -37,20 +37,32 @@ impl EventSource for EthRpcEventSource {
             self.next_block_to_poll = start_block;
         }
 
-        let head = self.fetch_block_number()?;
-        let effective_head = head.saturating_sub(self.min_confirmations);
+        let effective_head = match self.cached_effective_head {
+            Some(cached) if self.next_block_to_poll <= cached => cached,
+            _ => {
+                let head = self.fetch_block_number()?;
+                let Some(effective) = head.checked_sub(self.min_confirmations) else {
+                    self.cached_effective_head = None;
+                    return Ok(None);
+                };
+                self.cached_effective_head = Some(effective);
+                effective
+            }
+        };
         if self.next_block_to_poll > effective_head {
             return Ok(None);
         }
 
         let from = self.next_block_to_poll;
-        let to = (from.saturating_add(self.chunk_size - 1)).min(effective_head);
+        let to = (from.saturating_add(self.chunk_size.saturating_sub(1))).min(effective_head);
         let logs = self.fetch_locked_logs(from, to)?;
 
-        for log in logs {
-            self.queue.push_back(decode_locked_event(&log)?);
-        }
-        self.next_block_to_poll = to + 1;
+        let decoded: Vec<LockedEvent> = logs
+            .iter()
+            .map(decode_locked_event)
+            .collect::<Result<Vec<_>, _>>()?;
+        self.queue.extend(decoded);
+        self.next_block_to_poll = to.saturating_add(1);
 
         Ok(self.queue.pop_front())
     }
@@ -86,15 +98,13 @@ impl EthRpcEventSource {
 
     /// `eth_getLogs` for the `Locked` topic on the router address.
     fn fetch_locked_logs(&self, from: u64, to: u64) -> Result<Vec<RawLog>, EthRpcError> {
-        let topic_locked = locked_event_topic_hash();
-        let address_hex = format!("0x{}", hex::encode(self.router_address));
         let req = JsonRpcRequest {
             jsonrpc: "2.0",
             id: self.next_id(),
             method: "eth_getLogs",
             params: serde_json::json!([{
-                "address": address_hex,
-                "topics": [format!("0x{}", hex::encode(topic_locked))],
+                "address": &self.router_address_hex,
+                "topics": [&self.locked_topic_hex],
                 "fromBlock": format!("0x{:x}", from),
                 "toBlock": format!("0x{:x}", to),
             }]),
@@ -128,14 +138,13 @@ impl EthRpcEventSource {
     }
 
     fn send<T: for<'de> Deserialize<'de>>(&self, req: &JsonRpcRequest) -> Result<T, EthRpcError> {
-        let resp: JsonRpcResponse<T> = self
+        let http_resp = self
             .client
             .post(&self.rpc_url)
             .json(req)
             .send()
-            .map_err(|e| EthRpcError::Http(format!("send: {e}")))?
-            .json()
-            .map_err(|e| EthRpcError::Decode(format!("response json: {e}")))?;
+            .map_err(|e| EthRpcError::Http(format!("send: {e}")))?;
+        let resp = read_json_rpc_response::<T>(http_resp).map_err(EthRpcError::Decode)?;
         if let Some(err) = resp.error {
             return Err(EthRpcError::Rpc {
                 code: err.code,

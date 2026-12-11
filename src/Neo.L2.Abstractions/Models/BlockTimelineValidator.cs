@@ -39,7 +39,7 @@ public static class BlockTimelineValidator
             {
                 var previous = timeline[index - 1]
                     ?? throw new InvalidOperationException($"BlockTimeline[{index - 1}] is null");
-                if (entry.BlockIndex != previous.BlockIndex + 1)
+                if (previous.BlockIndex == ulong.MaxValue || entry.BlockIndex != previous.BlockIndex + 1)
                     throw new InvalidOperationException(
                         $"BlockTimeline[{index}] block index {entry.BlockIndex} is not contiguous after {previous.BlockIndex}");
                 if (entry.BlockTimestamp < previous.BlockTimestamp)
@@ -67,8 +67,9 @@ public static class BlockTimelineValidator
             throw new InvalidOperationException(
                 $"BlockTimeline starts at block {timeline[0]!.BlockIndex}, expected the batch's first block {firstBlock.Value}");
         if (lastBlock is not null
-            && timeline.Count != checked((long)(lastBlock.Value - timeline[0]!.BlockIndex + 1)))
+            && (lastBlock.Value < timeline[0]!.BlockIndex
+                || (ulong)(timeline.Count - 1) != lastBlock.Value - timeline[0]!.BlockIndex))
             throw new InvalidOperationException(
-                $"BlockTimeline covers {timeline.Count} blocks, expected {lastBlock.Value - timeline[0]!.BlockIndex + 1} for the batch's block range");
+                $"BlockTimeline covers {timeline.Count} blocks, expected range [{timeline[0]!.BlockIndex}..{lastBlock.Value}] for the batch's block range");
     }
 }

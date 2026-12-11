@@ -139,16 +139,16 @@ public static class RiscVHost
     {
         get
         {
-            if (_isAvailableCache is { } cached) return cached;
             lock (AvailabilityLock)
             {
                 if (_isAvailableCache is { } innerCached) return innerCached;
                 var script = new byte[] { 0x40 };
-                var scriptHandle = GCHandle.Alloc(script, GCHandleType.Pinned);
+                GCHandle scriptHandle = default;
                 NativeExecutionResult output = default;
                 var nativeReturned = false;
                 try
                 {
+                    scriptHandle = GCHandle.Alloc(script, GCHandleType.Pinned);
                     var invoked = NativeExecuteScriptWithHost(
                         scriptHandle.AddrOfPinnedObject(),
                         (nuint)script.Length,
@@ -184,7 +184,7 @@ public static class RiscVHost
                     }
                     finally
                     {
-                        scriptHandle.Free();
+                        if (scriptHandle.IsAllocated) scriptHandle.Free();
                         GC.KeepAlive(PinnedHostCallback);
                         GC.KeepAlive(PinnedHostFreeCallback);
                     }
@@ -194,7 +194,14 @@ public static class RiscVHost
     }
 
     /// <summary>Most recent stateful native-library probe error.</summary>
-    public static string? LastAvailabilityError => _lastAvailabilityError;
+    public static string? LastAvailabilityError
+    {
+        get
+        {
+            lock (AvailabilityLock)
+                return _lastAvailabilityError;
+        }
+    }
 
     /// <summary>Reset the process-local availability probe cache.</summary>
     public static void ResetAvailabilityCache()
@@ -223,13 +230,16 @@ public static class RiscVHost
         ArgumentNullException.ThrowIfNull(context);
 
         var scriptBytes = script.ToArray();
-        var scriptHandle = GCHandle.Alloc(scriptBytes, GCHandleType.Pinned);
-        var contextHandle = GCHandle.Alloc(context, GCHandleType.Normal);
-        var userData = GCHandle.ToIntPtr(contextHandle);
+        GCHandle scriptHandle = default;
+        GCHandle contextHandle = default;
+        IntPtr userData = IntPtr.Zero;
         NativeExecutionResult output = default;
         var nativeReturned = false;
         try
         {
+            scriptHandle = GCHandle.Alloc(scriptBytes, GCHandleType.Pinned);
+            contextHandle = GCHandle.Alloc(context, GCHandleType.Normal);
+            userData = GCHandle.ToIntPtr(contextHandle);
             var invoked = NativeExecuteScriptWithHost(
                 scriptHandle.AddrOfPinnedObject(),
                 (nuint)scriptBytes.Length,
@@ -277,9 +287,9 @@ public static class RiscVHost
             }
             finally
             {
-                ReleaseOutstandingCallbackAllocations(userData);
-                contextHandle.Free();
-                scriptHandle.Free();
+                if (userData != IntPtr.Zero) ReleaseOutstandingCallbackAllocations(userData);
+                if (contextHandle.IsAllocated) contextHandle.Free();
+                if (scriptHandle.IsAllocated) scriptHandle.Free();
                 GC.KeepAlive(PinnedHostCallback);
                 GC.KeepAlive(PinnedHostFreeCallback);
             }
@@ -307,7 +317,9 @@ public static class RiscVHost
         {
             context = GCHandle.FromIntPtr(userData).Target as RiscVHostExecutionContext;
             if (context is null) return false;
-            var input = ReadStack(inputStackPtr, inputStackLen, context, depth: 0);
+            var totalItems = 0;
+            long totalBytes = 0;
+            var input = ReadStack(inputStackPtr, inputStackLen, context, depth: 0, ref totalItems, ref totalBytes);
             var result = context.InvokeNativeSyscall(
                 api,
                 instructionPointer,
@@ -320,11 +332,19 @@ public static class RiscVHost
             output = CreateHostStackResult(result, context, userData);
             return true;
         }
-        catch (Exception ex) when (ex is not OutOfMemoryException)
+        catch (Exception ex)
         {
             if (context is null) return false;
-            output = CreateHostErrorResult(ex, userData);
-            return true;
+            try
+            {
+                output = CreateHostErrorResult(ex, userData);
+                return true;
+            }
+            catch
+            {
+                output = default;
+                return false;
+            }
         }
     }
 
@@ -345,7 +365,8 @@ public static class RiscVHost
         var lease = new NativeAllocationLease(owner);
         try
         {
-            var stackPtr = WriteStack(stack, context, lease, depth: 0);
+            var totalItems = 0;
+            var stackPtr = WriteStack(stack, context, lease, depth: 0, ref totalItems);
             var result = new NativeHostResult
             {
                 StackPtr = stackPtr,
@@ -404,7 +425,9 @@ public static class RiscVHost
         IntPtr stackPtr,
         nuint stackLen,
         RiscVHostExecutionContext context,
-        int depth)
+        int depth,
+        ref int totalItems,
+        ref long totalBytes)
     {
         if (depth > MaxNativeStackDepth)
             throw new InvalidOperationException("native stack nesting exceeds the supported maximum");
@@ -414,6 +437,9 @@ public static class RiscVHost
         var length = checked((int)stackLen);
         if (length > MaxNativeStackItems)
             throw new InvalidOperationException("native stack exceeds the supported item count");
+        totalItems = checked(totalItems + length);
+        if (totalItems > MaxNativeStackItems)
+            throw new InvalidOperationException("native stack exceeds the cumulative item budget");
 
         var output = new StackItem[length];
         var itemSize = Marshal.SizeOf<NativeStackItem>();
@@ -423,26 +449,31 @@ public static class RiscVHost
             output[index] = native.Kind switch
             {
                 0 => new Integer(native.IntegerValue),
-                1 => new ByteString(ReadBytes(native)),
+                1 => new ByteString(ReadBytes(native, ref totalBytes)),
                 2 => StackItem.Null,
                 3 => native.IntegerValue == 0 ? StackItem.False : StackItem.True,
-                4 => new Array(context.ReferenceCounter, ReadStack(native.BytesPtr, native.BytesLen, context, depth + 1)),
-                5 => new Integer(new BigInteger(ReadBytes(native))),
+                4 => new Array(context.ReferenceCounter, ReadStack(native.BytesPtr, native.BytesLen, context, depth + 1, ref totalItems, ref totalBytes)),
+                5 => new Integer(new BigInteger(ReadBytes(native, ref totalBytes))),
                 6 => StackItem.FromInterface(ResolveIterator(context, native.IntegerValue)),
-                7 => new Struct(context.ReferenceCounter, ReadStack(native.BytesPtr, native.BytesLen, context, depth + 1)),
-                8 => ReadMap(native, context, depth + 1),
+                7 => new Struct(context.ReferenceCounter, ReadStack(native.BytesPtr, native.BytesLen, context, depth + 1, ref totalItems, ref totalBytes)),
+                8 => ReadMap(native, context, depth + 1, ref totalItems, ref totalBytes),
                 9 => StackItem.FromInterface(context.ResolveHandle(checked((ulong)native.IntegerValue))),
                 10 => new Pointer(context.PointerScript, checked((int)native.IntegerValue)),
-                11 => new Buffer(ReadBytes(native)),
+                11 => new Buffer(ReadBytes(native, ref totalBytes)),
                 _ => throw new InvalidOperationException($"unsupported native stack kind {native.Kind}"),
             };
         }
         return output;
     }
 
-    private static Map ReadMap(NativeStackItem native, RiscVHostExecutionContext context, int depth)
+    private static Map ReadMap(
+        NativeStackItem native,
+        RiscVHostExecutionContext context,
+        int depth,
+        ref int totalItems,
+        ref long totalBytes)
     {
-        var children = ReadStack(native.BytesPtr, native.BytesLen, context, depth);
+        var children = ReadStack(native.BytesPtr, native.BytesLen, context, depth, ref totalItems, ref totalBytes);
         if ((children.Length & 1) != 0)
             throw new InvalidOperationException("native map contains an odd flattened item count");
         var map = new Map(context.ReferenceCounter);
@@ -462,11 +493,14 @@ public static class RiscVHost
             ?? throw new InvalidOperationException("native iterator handle has the wrong type");
     }
 
-    private static byte[] ReadBytes(NativeStackItem native)
+    private static byte[] ReadBytes(NativeStackItem native, ref long totalBytes)
     {
         var length = checked((int)native.BytesLen);
         if (length > MaxNativeByteLength)
             throw new InvalidOperationException("native stack byte payload exceeds the supported maximum");
+        totalBytes = checked(totalBytes + length);
+        if (totalBytes > MaxNativeByteLength)
+            throw new InvalidOperationException("native stack exceeds the cumulative byte budget");
         if (length == 0) return System.Array.Empty<byte>();
         if (native.BytesPtr == IntPtr.Zero)
             throw new InvalidOperationException("native byte pointer is null for a non-empty payload");
@@ -479,19 +513,23 @@ public static class RiscVHost
         IReadOnlyList<StackItem> stack,
         RiscVHostExecutionContext context,
         NativeAllocationLease lease,
-        int depth)
+        int depth,
+        ref int totalItems)
     {
         if (depth > MaxNativeStackDepth)
             throw new InvalidOperationException("managed stack nesting exceeds the supported maximum");
         if (stack.Count > MaxNativeStackItems)
             throw new InvalidOperationException("managed stack exceeds the supported item count");
+        totalItems = checked(totalItems + stack.Count);
+        if (totalItems > MaxNativeStackItems)
+            throw new InvalidOperationException("managed stack exceeds the cumulative item budget");
         if (stack.Count == 0) return IntPtr.Zero;
 
         var itemSize = Marshal.SizeOf<NativeStackItem>();
         var stackPtr = lease.Allocate(checked(itemSize * stack.Count));
         for (var index = 0; index < stack.Count; index++)
         {
-            var native = WriteItem(stack[index], context, lease, depth);
+            var native = WriteItem(stack[index], context, lease, depth, ref totalItems);
             Marshal.StructureToPtr(native, IntPtr.Add(stackPtr, checked(index * itemSize)), fDeleteOld: false);
         }
         return stackPtr;
@@ -501,7 +539,8 @@ public static class RiscVHost
         StackItem item,
         RiscVHostExecutionContext context,
         NativeAllocationLease lease,
-        int depth)
+        int depth,
+        ref int totalItems)
     {
         ArgumentNullException.ThrowIfNull(item);
         return item switch
@@ -513,9 +552,9 @@ public static class RiscVHost
             Integer integer => new NativeStackItem { Kind = 0, IntegerValue = checked((long)integer.GetInteger()) },
             ByteString bytes => WriteBytesItem(1, bytes.GetSpan().ToArray(), lease),
             Buffer bytes => WriteBytesItem(11, bytes.GetSpan().ToArray(), lease),
-            Struct structure => WriteCollectionItem(7, structure, context, lease, depth + 1),
-            Array array => WriteCollectionItem(4, array, context, lease, depth + 1),
-            Map map => WriteMapItem(map, context, lease, depth + 1),
+            Struct structure => WriteCollectionItem(7, structure, context, lease, depth + 1, ref totalItems),
+            Array array => WriteCollectionItem(4, array, context, lease, depth + 1, ref totalItems),
+            Map map => WriteMapItem(map, context, lease, depth + 1, ref totalItems),
             Neo.VM.Types.Boolean boolean => new NativeStackItem
             {
                 Kind = 3,
@@ -553,12 +592,13 @@ public static class RiscVHost
         IReadOnlyList<StackItem> items,
         RiscVHostExecutionContext context,
         NativeAllocationLease lease,
-        int depth)
+        int depth,
+        ref int totalItems)
     {
         return new NativeStackItem
         {
             Kind = kind,
-            BytesPtr = WriteStack(items, context, lease, depth),
+            BytesPtr = WriteStack(items, context, lease, depth, ref totalItems),
             BytesLen = (nuint)items.Count,
         };
     }
@@ -567,8 +607,11 @@ public static class RiscVHost
         Map map,
         RiscVHostExecutionContext context,
         NativeAllocationLease lease,
-        int depth)
+        int depth,
+        ref int totalItems)
     {
+        if (map.Count > MaxNativeStackItems / 2)
+            throw new InvalidOperationException("managed map exceeds the cumulative item budget");
         var flattened = new StackItem[checked(map.Count * 2)];
         var index = 0;
         foreach (var entry in map)
@@ -579,7 +622,7 @@ public static class RiscVHost
         return new NativeStackItem
         {
             Kind = 8,
-            BytesPtr = WriteStack(flattened, context, lease, depth),
+            BytesPtr = WriteStack(flattened, context, lease, depth, ref totalItems),
             BytesLen = (nuint)flattened.Length,
         };
     }
@@ -598,15 +641,22 @@ public static class RiscVHost
     private sealed class NativeAllocationLease(IntPtr owner) : IDisposable
     {
         private readonly List<IntPtr> _allocations = new();
+        private long _allocatedBytes;
         private int _disposed;
 
         public IntPtr Owner { get; } = owner;
 
         public IntPtr Allocate(int length)
         {
+            if (length < 0)
+                throw new ArgumentOutOfRangeException(nameof(length), "allocation length must be non-negative");
+            var nextTotal = checked(_allocatedBytes + length);
+            if (nextTotal > MaxNativeByteLength)
+                throw new InvalidOperationException("managed stack exceeds the cumulative native byte budget");
             if (length == 0) return IntPtr.Zero;
             var pointer = Marshal.AllocHGlobal(length);
             _allocations.Add(pointer);
+            _allocatedBytes = nextTotal;
             return pointer;
         }
 

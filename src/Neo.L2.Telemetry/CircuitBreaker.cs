@@ -63,9 +63,13 @@ public sealed class CircuitBreaker
         if (failureThreshold < 1)
             throw new ArgumentOutOfRangeException(nameof(failureThreshold),
                 "failureThreshold must be >= 1");
+        var resolvedTimeout = openTimeout ?? TimeSpan.FromSeconds(30);
+        if (resolvedTimeout <= TimeSpan.Zero)
+            throw new ArgumentOutOfRangeException(nameof(openTimeout),
+                "openTimeout must be positive");
         _name = name;
         _failureThreshold = failureThreshold;
-        _openTimeout = openTimeout ?? TimeSpan.FromSeconds(30);
+        _openTimeout = resolvedTimeout;
         _time = timeProvider ?? TimeProvider.System;
     }
 
@@ -110,10 +114,23 @@ public sealed class CircuitBreaker
     {
         lock (_gate)
         {
-            _failureCount++;
+            if (_failureCount < int.MaxValue)
+                _failureCount++;
             _probeInFlight = false;
             if (_failureCount >= _failureThreshold)
                 _openedAt = _time.GetUtcNow();
+        }
+    }
+
+    /// <summary>
+    /// Release an in-flight half-open probe slot without recording either success or failure
+    /// (for caller-driven cancellation or non-endpoint lookups like unknown transaction).
+    /// </summary>
+    public void CancelProbe()
+    {
+        lock (_gate)
+        {
+            _probeInFlight = false;
         }
     }
 }

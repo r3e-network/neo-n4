@@ -604,6 +604,62 @@ public class UT_BatchSealer
             () => sealer.AcknowledgeExecution(3, postStateRoot));
     }
 
+    [TestMethod]
+    public void OnBlockCommit_FreshBatchFailure_KeepsSealerCleanAndRollsBackL1Messages()
+    {
+        var unsignedMsg = new CrossChainMessage
+        {
+            SourceChainId = 0,
+            TargetChainId = 1001,
+            Nonce = 5,
+            Sender = UInt160.Zero,
+            Receiver = UInt160.Zero,
+            MessageType = MessageType.Deposit,
+            Payload = new byte[] { 0x42 },
+            MessageHash = UInt256.Zero,
+        };
+        var l1Msg = unsignedMsg with
+        {
+            MessageHash = Neo.L2.State.MessageHasher.HashMessage(unsignedMsg),
+        };
+        var failForced = true;
+        var drained = new List<CrossChainMessage> { l1Msg };
+        var rolledBack = new List<CrossChainMessage>();
+        var sealer = new BatchSealer(
+            ForcedSettings(maxBlocks: 1),
+            new InMemoryMetrics(),
+            () => 0L,
+            forcedDrain: _ =>
+            {
+                if (failForced) throw new InvalidOperationException("forced source unavailable");
+                return Array.Empty<(ulong, UInt256, ReadOnlyMemory<byte>)>();
+            },
+            l1MessageDrain: _ =>
+            {
+                var take = drained.ToArray();
+                drained.Clear();
+                return take;
+            },
+            onFreshBatchRollback: items =>
+            {
+                rolledBack.AddRange(items);
+                drained.AddRange(items);
+            });
+
+        Assert.ThrowsExactly<InvalidOperationException>(
+            () => sealer.OnBlockCommit(1, 1000, 11, NoTxs()));
+        Assert.IsFalse(sealer.HasOpenBatch, "failed fresh batch must not leave _builder open");
+        Assert.IsNull(sealer.PendingBatch);
+        Assert.AreEqual(1, rolledBack.Count);
+        Assert.AreEqual(l1Msg.Nonce, rolledBack[0].Nonce);
+
+        failForced = false;
+        var recovered = sealer.OnBlockCommit(1, 1000, 11, NoTxs());
+        Assert.IsNotNull(recovered);
+        Assert.AreEqual(1, recovered.L1Messages.Count);
+        Assert.AreEqual(l1Msg.Nonce, recovered.L1Messages[0].Nonce);
+    }
+
     private static IEnumerable<byte[]> NoTxs() => Array.Empty<byte[]>();
 
     private static IEnumerable<byte[]> MakeTxs(int n)

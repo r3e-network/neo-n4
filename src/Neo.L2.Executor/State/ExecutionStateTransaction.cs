@@ -156,6 +156,32 @@ public sealed class ExecutionStateTransaction : IL2KeyValueStore
         }
     }
 
+    /// <inheritdoc />
+    public IEnumerable<(byte[] Key, byte[] Value)> EnumerateRange(
+        ReadOnlySpan<byte> startInclusive,
+        ReadOnlySpan<byte> endExclusive)
+    {
+        var startBytes = startInclusive.ToArray();
+        var endBytes = endExclusive.ToArray();
+        lock (_gate)
+        {
+            EnsureReadable();
+            var merged = new SortedDictionary<byte[], byte[]>(LexicographicByteArrayComparer.Instance);
+            foreach (var (key, value) in _backing.EnumerateRange(startBytes, endBytes))
+                merged[key] = value;
+            foreach (var (key, change) in _changes)
+            {
+                if (startBytes.Length > 0 && key.AsSpan().SequenceCompareTo(startBytes) < 0)
+                    continue;
+                if (endBytes.Length > 0 && key.AsSpan().SequenceCompareTo(endBytes) >= 0)
+                    continue;
+                if (change.CurrentValue is null) merged.Remove(key);
+                else merged[key] = change.CurrentValue.ToArray();
+            }
+            return merged.Select(static entry => (entry.Key.ToArray(), entry.Value.ToArray())).ToArray();
+        }
+    }
+
     /// <summary>Snapshot canonical net transitions without committing them.</summary>
     public IReadOnlyList<CanonicalStorageChange> GetChanges()
     {
@@ -187,34 +213,58 @@ public sealed class ExecutionStateTransaction : IL2KeyValueStore
         {
             EnsureActive();
             var changes = GetChanges();
-            var commitGate = CommitGates.GetValue(_backing, static _ => new object());
-            lock (commitGate)
+            if (changes.Count > 0)
             {
-                ValidateBeforeImages(changes);
-                var applied = new List<CanonicalStorageChange>(changes.Count);
-                try
+                var commitGate = CommitGates.GetValue(_backing, static _ => new object());
+                lock (commitGate)
                 {
-                    foreach (var change in changes)
+                    if (_backing is IAtomicL2KeyValueStore atomicBacking)
                     {
-                        Apply(change);
-                        applied.Add(change);
+                        var conditions = new (ReadOnlyMemory<byte> Key, ReadOnlyMemory<byte>? ExpectedValue)[changes.Count];
+                        var mutations = new (ReadOnlyMemory<byte> Key, ReadOnlyMemory<byte>? Value)[changes.Count];
+                        for (var i = 0; i < changes.Count; i++)
+                        {
+                            var change = changes[i];
+                            conditions[i] = (change.Key, change.OldValue);
+                            mutations[i] = (
+                                change.Key,
+                                change.Operation == CanonicalStorageOperation.Delete
+                                    ? null
+                                    : change.NewValue);
+                        }
+                        if (!atomicBacking.CompareExchangeBatch(conditions, mutations))
+                            throw new InvalidOperationException(
+                                "execution state changed concurrently during atomic commit");
                     }
-                }
-                catch (Exception commitError)
-                {
-                    try
+                    else
                     {
-                        for (var index = applied.Count - 1; index >= 0; index--)
-                            Restore(applied[index]);
+                        ValidateBeforeImages(changes);
+                        var applied = new List<CanonicalStorageChange>(changes.Count);
+                        try
+                        {
+                            foreach (var change in changes)
+                            {
+                                Apply(change);
+                                applied.Add(change);
+                            }
+                        }
+                        catch (Exception commitError)
+                        {
+                            try
+                            {
+                                for (var index = applied.Count - 1; index >= 0; index--)
+                                    Restore(applied[index]);
+                            }
+                            catch (Exception rollbackError)
+                            {
+                                throw new AggregateException(
+                                    "execution state commit and compensating rollback both failed",
+                                    commitError,
+                                    rollbackError);
+                            }
+                            throw;
+                        }
                     }
-                    catch (Exception rollbackError)
-                    {
-                        throw new AggregateException(
-                            "execution state commit and compensating rollback both failed",
-                            commitError,
-                            rollbackError);
-                    }
-                    throw;
                 }
             }
             _status = TransactionStatus.Committed;

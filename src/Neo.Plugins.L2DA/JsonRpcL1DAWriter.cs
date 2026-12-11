@@ -51,7 +51,8 @@ public sealed class JsonRpcL1DAWriter : IDAWriter, IDisposable
     private readonly SignAndSendAsync _signAndSend;
     private readonly ConfirmTransactionAsync _confirmTransaction;
     private readonly string _isAvailableRpcMethod;
-    private bool _disposed;
+    private readonly bool _ownsRpc;
+    private int _disposed;
 
     /// <summary>Construct.</summary>
     /// <param name="rpc">Connected JSON-RPC client to L1.</param>
@@ -63,14 +64,19 @@ public sealed class JsonRpcL1DAWriter : IDAWriter, IDisposable
     /// <param name="isAvailableRpcMethod">L1 contract method name to call (read-only) to
     /// confirm a previously-published commitment is still queryable. Defaults to
     /// <c>"isAvailable"</c>; operators with a different DA contract can override.</param>
+    /// <param name="ownsRpc">Whether disposing this writer disposes <paramref name="rpc"/>.</param>
     public JsonRpcL1DAWriter(
         JsonRpcClient rpc,
         UInt160 daContractHash,
         SignAndSendAsync signAndSend,
         ConfirmTransactionAsync confirmTransaction,
-        string isAvailableRpcMethod = "isAvailable")
+        string isAvailableRpcMethod = "isAvailable",
+        bool ownsRpc = false)
     {
         ArgumentNullException.ThrowIfNull(rpc);
+        ArgumentNullException.ThrowIfNull(daContractHash);
+        if (daContractHash.Equals(UInt160.Zero))
+            throw new ArgumentException("daContractHash must be non-zero", nameof(daContractHash));
         ArgumentNullException.ThrowIfNull(signAndSend);
         ArgumentNullException.ThrowIfNull(confirmTransaction);
         ArgumentException.ThrowIfNullOrEmpty(isAvailableRpcMethod);
@@ -79,6 +85,7 @@ public sealed class JsonRpcL1DAWriter : IDAWriter, IDisposable
         _signAndSend = signAndSend;
         _confirmTransaction = confirmTransaction;
         _isAvailableRpcMethod = isAvailableRpcMethod;
+        _ownsRpc = ownsRpc;
     }
 
     /// <inheritdoc />
@@ -91,7 +98,7 @@ public sealed class JsonRpcL1DAWriter : IDAWriter, IDisposable
     public async ValueTask<DAReceipt> PublishAsync(DAPublishRequest request, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(request);
-        ObjectDisposedException.ThrowIf(_disposed, this);
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
 
         // Same defensive cap as RpcSettlementClient: a buggy delegate that returns a null
         // tx hash would otherwise propagate as a deep NRE. Surface it here.
@@ -128,7 +135,7 @@ public sealed class JsonRpcL1DAWriter : IDAWriter, IDisposable
     {
         ArgumentNullException.ThrowIfNull(receipt);
         ArgumentNullException.ThrowIfNull(receipt.Commitment);
-        ObjectDisposedException.ThrowIf(_disposed, this);
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
 
         if (!receipt.HasRequiredMetadata(Mode, ReceiptKind)
             || receipt.Pointer.Length != UInt256.Length)
@@ -181,7 +188,17 @@ public sealed class JsonRpcL1DAWriter : IDAWriter, IDisposable
                 _daContractHash.ToString(), _isAvailableRpcMethod);
             return false;
         }
-        return stackObj["value"]?.AsString() == "true";
+        try
+        {
+            return RpcContractReader.ParseBoolean(stackObj);
+        }
+        catch (InvalidOperationException)
+        {
+            Logs.RuntimeLogger.Warning(
+                "JsonRpcL1DAWriter isAvailable probe returned an invalid Boolean value from {Contract}.{Method}",
+                _daContractHash.ToString(), _isAvailableRpcMethod);
+            return false;
+        }
     }
 
     private static JArray BuildIsAvailableParams(UInt256 commitment)
@@ -197,8 +214,7 @@ public sealed class JsonRpcL1DAWriter : IDAWriter, IDisposable
     /// <inheritdoc />
     public void Dispose()
     {
-        if (_disposed) return;
-        _disposed = true;
-        _rpc.Dispose();
+        if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
+        if (_ownsRpc) _rpc.Dispose();
     }
 }

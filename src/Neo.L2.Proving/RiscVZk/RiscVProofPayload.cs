@@ -62,6 +62,9 @@ public sealed record RiscVProofPayload
         // Defense-in-depth: UInt256 is a reference type; `required` only forces
         // "must be set," not "non-null." Same iter-154+ hashing-primitive pattern.
         ArgumentNullException.ThrowIfNull(VerificationKeyId);
+        if (ProofSystem is < ProofSystem.Sp1 or > ProofSystem.Axiom)
+            throw new InvalidDataException(
+                $"Unknown ProofSystem byte {(byte)ProofSystem} (valid range: {(byte)ProofSystem.Sp1}..{(byte)ProofSystem.Axiom})");
         // Symmetry with Decode: Decode rejects > MaxProofBytes, so refuse to Encode
         // bytes the round-trip would later fail on.
         if (ProofBytes.Length > MaxProofBytes)
@@ -90,9 +93,9 @@ public sealed record RiscVProofPayload
         // silently treat as "not the expected one", a silent verifier-route mismatch that
         // could cause the wrong backend to be selected.
         var systemByte = bytes[1];
-        if (systemByte > (byte)ProofSystem.Axiom)
+        if (systemByte is < (byte)ProofSystem.Sp1 or > (byte)ProofSystem.Axiom)
             throw new InvalidDataException(
-                $"Unknown ProofSystem byte {systemByte} (valid range: {(byte)ProofSystem.Unknown}..{(byte)ProofSystem.Axiom})");
+                $"Unknown ProofSystem byte {systemByte} (valid range: {(byte)ProofSystem.Sp1}..{(byte)ProofSystem.Axiom})");
         var system = (ProofSystem)systemByte;
         var vk = new UInt256(bytes.Slice(2, 32));
         var len = BinaryPrimitives.ReadInt32LittleEndian(bytes.Slice(34, 4));

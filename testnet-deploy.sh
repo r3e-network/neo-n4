@@ -5,7 +5,8 @@
 set -e
 
 # Configuration
-export NEO_N4_TESTNET_WIF="KyjFxv5kVCKQrFUUa7rv1iak8jZh6YsaRnyAsk63UREg7F7FdP7h"
+# Operators MUST export NEO_N4_TESTNET_WIF in their shell environment before running.
+: "${NEO_N4_TESTNET_WIF:=}"
 
 # SP1 Verification Keys (from vk_manifest.rs)
 SP1_BATCH_VK="00a619e3a891082a2d23e22b966ac4664725753466c60eda17e7f5c6fc7179ef"
@@ -17,11 +18,11 @@ NETWORK_MAGIC="894710606"  # Neo N3 Testnet
 L2_CHAIN_ID="1"
 
 # Governance Configuration (PLACEHOLDER - needs real committee keys)
-GOVERNANCE_COUNCIL="02b3622bf4017bdfe317c58aed5f4c753f206b7db896046fa7d774bbc4bf7f8dc2,03b209fd4f53a7170ea4444e0cb0a6bb6a53c2bd016926989cf85f9b0fba17a70c,02ca0e27697b9c248f6f16e085fd0061e26f44da85b58ee835c110caa5ec3ba554"
-GOVERNANCE_THRESHOLD="2"
+GOVERNANCE_COUNCIL="${GOVERNANCE_COUNCIL:-02b3622bf4017bdfe317c58aed5f4c753f206b7db896046fa7d774bbc4bf7f8dc2,03b209fd4f53a7170ea4444e0cb0a6bb6a53c2bd016926989cf85f9b0fba17a70c,02ca0e27697b9c248f6f16e085fd0061e26f44da85b58ee835c110caa5ec3ba554}"
+GOVERNANCE_THRESHOLD="${GOVERNANCE_THRESHOLD:-2}"
 
-# Emergency Configuration
-EMERGENCY_COUNCIL="NikhQp1aAD1YFCiwknhM5LQQebj4464bCJ"  # Derived from WIF key
+# Emergency Configuration — operators MUST set EMERGENCY_COUNCIL explicitly
+EMERGENCY_COUNCIL="${EMERGENCY_COUNCIL:-}"
 
 # Domain Configuration for fraud proofs (SHA256 hashes of domain strings)
 FRAUD_REPLAY_DOMAIN="34f50a3abd881f11e79491ee5a68d43a2aff136404d60fb17eedeba257416c79"
@@ -37,7 +38,7 @@ echo "L2 Chain ID:       $L2_CHAIN_ID"
 echo "SP1 Batch VK:      $SP1_BATCH_VK"
 echo "Gateway VK:        $GATEWAY_VK"
 echo "Governance:        $GOVERNANCE_THRESHOLD-of-3 multisig"
-echo "Emergency Council: $EMERGENCY_COUNCIL"
+echo "Emergency Council: ${EMERGENCY_COUNCIL:-<unset: set EMERGENCY_COUNCIL>}"
 echo ""
 echo "═══════════════════════════════════════════════════════════════"
 echo ""
@@ -71,7 +72,7 @@ echo "==================="
 echo ""
 cat << DEPLOY_CMD
 dotnet run --project tools/Neo.Hub.Deploy --configuration Release -- deploy-testnet \
-  deploy-plan-5pillar.json \
+  --plan deploy-plan-5pillar.json \
   --rpc $RPC_ENDPOINT \
   --expected-network $NETWORK_MAGIC \
   --l2-chain-id $L2_CHAIN_ID \
@@ -81,7 +82,7 @@ dotnet run --project tools/Neo.Hub.Deploy --configuration Release -- deploy-test
   --gateway-replay-domain $GATEWAY_REPLAY_DOMAIN \
   --governance-council "$GOVERNANCE_COUNCIL" \
   --governance-threshold $GOVERNANCE_THRESHOLD \
-  --emergency-council $EMERGENCY_COUNCIL \
+  --emergency-council "${EMERGENCY_COUNCIL:-<EMERGENCY_COUNCIL_ADDRESS>}" \
   --wif-env NEO_N4_TESTNET_WIF
 DEPLOY_CMD
 echo ""
@@ -90,7 +91,7 @@ echo ""
 echo "⚠️  REVIEW REQUIRED:"
 echo ""
 echo "1. Governance council keys above are PLACEHOLDER public keys"
-echo "2. Emergency council address is derived from the provided WIF"
+echo "2. Export NEO_N4_TESTNET_WIF and EMERGENCY_COUNCIL before executing"
 echo "3. Fraud/gateway replay domains are testnet defaults"
 echo ""
 echo "To proceed with actual deployment, run:"
@@ -100,12 +101,20 @@ echo "To see deployment plan only:"
 echo "  bash testnet-deploy.sh plan"
 echo ""
 
-if [[ "$1" == "execute" ]]; then
+if [[ "${1:-}" == "execute" ]]; then
+  if [[ -z "${NEO_N4_TESTNET_WIF:-}" ]]; then
+    echo "Error: NEO_N4_TESTNET_WIF must be exported in the environment before executing deployment." >&2
+    exit 1
+  fi
+  if [[ -z "${EMERGENCY_COUNCIL:-}" ]]; then
+    echo "Error: EMERGENCY_COUNCIL must be set explicitly before executing deployment." >&2
+    exit 1
+  fi
   echo "Executing deployment in 5 seconds... (Ctrl+C to abort)"
   sleep 5
-  
+
   dotnet run --project tools/Neo.Hub.Deploy --configuration Release -- deploy-testnet \
-    deploy-plan-5pillar.json \
+    --plan deploy-plan-5pillar.json \
     --rpc "$RPC_ENDPOINT" \
     --expected-network "$NETWORK_MAGIC" \
     --l2-chain-id "$L2_CHAIN_ID" \
@@ -117,7 +126,9 @@ if [[ "$1" == "execute" ]]; then
     --governance-threshold "$GOVERNANCE_THRESHOLD" \
     --emergency-council "$EMERGENCY_COUNCIL" \
     --wif-env NEO_N4_TESTNET_WIF
-elif [[ "$1" == "plan" ]]; then
+elif [[ "${1:-}" == "plan" ]]; then
   echo "Generating deployment plan..."
-  dotnet run --project tools/Neo.Hub.Deploy --configuration Release -- verify deploy-plan-5pillar.json
+  dotnet run --project tools/Neo.Hub.Deploy --configuration Release -- verify \
+    --plan deploy-plan-5pillar.json \
+    --rpc "$RPC_ENDPOINT"
 fi

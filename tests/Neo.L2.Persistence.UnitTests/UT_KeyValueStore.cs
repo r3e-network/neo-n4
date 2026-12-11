@@ -473,4 +473,39 @@ public abstract class KeyValueStoreContractTests
         Assert.IsNotNull(store.Get(new byte[] { 0x02 }));
         Assert.AreEqual(1L, store.Count);
     }
+
+    [TestMethod]
+    public void EnumerateReverse_AndConcurrentDispose_DoNotCrashOrCorrupt()
+    {
+        var dir = Path.Combine(Path.GetTempPath(), "neo4-rocks-dispose-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            var store = new RocksDbKeyValueStore(dir);
+            for (byte i = 1; i <= 5; i++)
+                store.Put([i], [i]);
+            var rev = store.EnumerateReverse([0x04]).Select(kv => kv.Key[0]).ToArray();
+            CollectionAssert.AreEqual(new byte[] { 4, 3, 2, 1 }, rev);
+
+            using var started = new ManualResetEventSlim(false);
+            using var releaseIter = new ManualResetEventSlim(false);
+            var iterTask = Task.Run(() =>
+            {
+                using var e = store.EnumeratePrefix(ReadOnlySpan<byte>.Empty).GetEnumerator();
+                Assert.IsTrue(e.MoveNext());
+                started.Set();
+                releaseIter.Wait();
+                while (e.MoveNext()) { }
+            });
+            Assert.IsTrue(started.Wait(TimeSpan.FromSeconds(5)));
+            var disposeTask = Task.Run(() => store.Dispose());
+            Thread.Sleep(50);
+            releaseIter.Set();
+            Task.WaitAll(new[] { iterTask, disposeTask }, TimeSpan.FromSeconds(10));
+            Assert.ThrowsExactly<ObjectDisposedException>(() => store.Get([0x01]));
+        }
+        finally
+        {
+            try { if (Directory.Exists(dir)) Directory.Delete(dir, true); } catch { }
+        }
+    }
 }

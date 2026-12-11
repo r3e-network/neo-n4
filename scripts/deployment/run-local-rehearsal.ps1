@@ -40,8 +40,13 @@ function Convert-ToWslPath {
 function Join-ProcessArguments {
     param([string[]]$Arguments)
     return ($Arguments | ForEach-Object {
-        if ($_ -match "[\s`"]") {
-            '"' + ($_ -replace '"', '\"') + '"'
+        if ([string]::IsNullOrEmpty($_)) {
+            '""'
+        }
+        elseif ($_ -match '[\s"]') {
+            $escaped = [System.Text.RegularExpressions.Regex]::Replace($_, '(\\+)"', '$1$1\"')
+            $escaped = [System.Text.RegularExpressions.Regex]::Replace($escaped, '(\\+)$', '$1$1')
+            '"' + ($escaped -replace '(?<!\\)"', '\"') + '"'
         }
         else {
             $_
@@ -72,26 +77,31 @@ function Invoke-Logged {
         $stdout = Join-Path $LogDir "$safe.stdout.tmp"
         $stderr = Join-Path $LogDir "$safe.stderr.tmp"
         try {
-            $process = Start-Process `
-                -FilePath $File `
-                -ArgumentList (Join-ProcessArguments $Arguments) `
-                -WorkingDirectory $WorkingDirectory `
-                -NoNewWindow `
-                -Wait `
-                -PassThru `
-                -RedirectStandardOutput $stdout `
-                -RedirectStandardError $stderr
+            $psi = [System.Diagnostics.ProcessStartInfo]::new()
+            $psi.FileName = $File
+            $psi.WorkingDirectory = $WorkingDirectory
+            $psi.UseShellExecute = $false
+            $psi.RedirectStandardOutput = $true
+            $psi.RedirectStandardError = $true
+            $psi.CreateNoWindow = $true
+            foreach ($arg in $Arguments) {
+                [void]$psi.ArgumentList.Add($arg)
+            }
+            $process = [System.Diagnostics.Process]::new()
+            $process.StartInfo = $psi
+            [void]$process.Start()
+            $stdoutTask = $process.StandardOutput.ReadToEndAsync()
+            $stderrTask = $process.StandardError.ReadToEndAsync()
+            $process.WaitForExit()
             $exitCode = $process.ExitCode
+            $stdoutText = $stdoutTask.GetAwaiter().GetResult()
+            $stderrText = $stderrTask.GetAwaiter().GetResult()
 
-            foreach ($stream in @($stdout, $stderr)) {
-                if (Test-Path -LiteralPath $stream) {
-                    $bytes = [System.IO.File]::ReadAllBytes($stream)
-                    if ($bytes.Length -gt 0) {
-                        $cleanBytes = $bytes | Where-Object { $_ -ne 0 }
-                        if ($cleanBytes.Count -gt 0) {
-                            $text = [System.Text.Encoding]::UTF8.GetString([byte[]]$cleanBytes)
-                            $text | Tee-Object -FilePath $log -Append
-                        }
+            foreach ($text in @($stdoutText, $stderrText)) {
+                if (-not [string]::IsNullOrEmpty($text)) {
+                    $clean = $text -replace "`0", ""
+                    if (-not [string]::IsNullOrEmpty($clean)) {
+                        $clean | Tee-Object -FilePath $log -Append
                     }
                 }
             }
@@ -197,7 +207,7 @@ try {
     $wslLinuxDevnetDir = Convert-ToWslPath $linuxDevnetDir
     Invoke-Logged "riscv-host-release" "wsl.exe" @(
         "bash", "-lc",
-        "cd $(Quote-BashLiteral "$wslRepo/external/neo-riscv-vm") && export PATH=`"`$HOME/.cargo/bin:`$PATH`" && cargo build -p neo-riscv-host --release"
+        "cd $(Quote-BashLiteral "$wslRepo/external/neo-riscv-vm") && export PATH=`"`$HOME/.cargo/bin:`$PATH`" && cargo build --locked -p neo-riscv-host --release"
     )
     Invoke-Logged "devnet-riscv-1-wsl" "wsl.exe" @(
         "bash", "-lc",
@@ -302,22 +312,53 @@ echo "router=$router" | tee "__WSL_OUT__/external-bridge/anvil-router.txt"
 "$HOME/.foundry/bin/cast" call "$router" 'lockedBalances(address)(uint256)' 0x0000000000000000000000000000000000000000 --rpc-url http://127.0.0.1:__ANVIL_PORT__ | tee "__WSL_OUT__/external-bridge/anvil-locked-balance.log"
 "$HOME/.foundry/bin/forge" test -vv | tee "__WSL_OUT__/external-bridge/forge-test.log"
 '@
-        $bash = $bashTemplate.
-            Replace("__WSL_REPO__", $wslRepo).
-            Replace("__WSL_OUT__", $wslOut).
-            Replace("__ANVIL_PORT__", [string]$AnvilPort).
-            Replace("__PK__", $pk).
-            Replace("__OWNER__", $owner).
-            Replace("__MEMBERS__", $members)
+        $bashTemplate = @'
+set -euo pipefail
+wsl_repo="$1"
+wsl_out="$2"
+anvil_port="$3"
+pk="$4"
+owner="$5"
+members="$6"
+cd "$wsl_repo/external/foreign-contracts/eth"
+mkdir -p "$wsl_out/external-bridge"
+anvil_pid=""
+cleanup() {
+  if [[ -n "$anvil_pid" ]]; then
+    kill "$anvil_pid" >/dev/null 2>&1 || true
+    wait "$anvil_pid" >/dev/null 2>&1 || true
+  fi
+}
+trap cleanup EXIT
+"$HOME/.foundry/bin/anvil" --host 127.0.0.1 --port "$anvil_port" > "$wsl_out/external-bridge/anvil.log" 2>&1 &
+anvil_pid=$!
+for i in {1..30}; do
+  if "$HOME/.foundry/bin/cast" block-number --rpc-url "http://127.0.0.1:$anvil_port" >/dev/null 2>&1; then break; fi
+  sleep 1
+done
+"$HOME/.foundry/bin/cast" block-number --rpc-url "http://127.0.0.1:$anvil_port" >/dev/null
+router=$("$HOME/.foundry/bin/forge" create --rpc-url "http://127.0.0.1:$anvil_port" --private-key "$pk" --broadcast src/NeoExternalBridgeRouter.sol:NeoExternalBridgeRouter --constructor-args 0xE0000002 "$owner" | tee "$wsl_out/external-bridge/anvil-forge-create.log" | awk '/Deployed to:/ {print $3}')
+if [[ -z "$router" ]]; then
+  echo "Failed to parse deployed router address." >&2
+  exit 1
+fi
+echo "router=$router" | tee "$wsl_out/external-bridge/anvil-router.txt"
+"$HOME/.foundry/bin/cast" send "$router" 'setCommittee(address[],uint8)' "[$members]" 2 --private-key "$pk" --rpc-url "http://127.0.0.1:$anvil_port" | tee "$wsl_out/external-bridge/anvil-setcommittee.log"
+"$HOME/.foundry/bin/cast" call "$router" 'threshold()(uint8)' --rpc-url "http://127.0.0.1:$anvil_port" | tee "$wsl_out/external-bridge/anvil-threshold.log"
+"$HOME/.foundry/bin/cast" send "$router" 'lockETHAndSend(uint32,bytes20,bytes,uint64)' 0 0x0000000000000000000000000000000000000001 0x 0 --value 1 --private-key "$pk" --rpc-url "http://127.0.0.1:$anvil_port" | tee "$wsl_out/external-bridge/anvil-lock.log"
+"$HOME/.foundry/bin/cast" call "$router" 'lockedBalances(address)(uint256)' 0x0000000000000000000000000000000000000000 --rpc-url "http://127.0.0.1:$anvil_port" | tee "$wsl_out/external-bridge/anvil-locked-balance.log"
+"$HOME/.foundry/bin/forge" test -vv | tee "$wsl_out/external-bridge/forge-test.log"
+'@
         $anvilScript = Join-Path $BridgeDir "anvil-rehearsal.sh"
         $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
-        [System.IO.File]::WriteAllText($anvilScript, ($bash -replace "`r`n", "`n"), $utf8NoBom)
-        Invoke-Logged "anvil-evm-rehearsal" "wsl.exe" @("bash", (Convert-ToWslPath $anvilScript))
+        [System.IO.File]::WriteAllText($anvilScript, ($bashTemplate -replace "`r`n", "`n"), $utf8NoBom)
+        Invoke-Logged "anvil-evm-rehearsal" "wsl.exe" @("bash", (Convert-ToWslPath $anvilScript), $wslRepo, $wslOut, [string]$AnvilPort, $pk, $owner, $members)
         Add-StepResult "Local EVM Anvil rehearsal" "passed" "Router deploy, committee registration, lock path, and Foundry tests passed."
     }
 
     Assert-Command "wsl.exe"
-    Invoke-Logged "foreign-solana-cargo-test" "wsl.exe" @("bash", "-lc", "cd $(Convert-ToWslPath $RepoRoot)/external/foreign-contracts/sol && cargo test")
+    $wslSolDir = Quote-BashLiteral "$((Convert-ToWslPath $RepoRoot))/external/foreign-contracts/sol"
+    Invoke-Logged "foreign-solana-cargo-test" "wsl.exe" @("bash", "-lc", "cd $wslSolDir && cargo test --locked")
     Add-StepResult "Foreign Solana tests" "passed" "cargo test passed."
 
     $summary.finishedAt = (Get-Date).ToString("o")

@@ -151,6 +151,24 @@ public class UT_L1MessageDrain
         Assert.ThrowsExactly<ArgumentNullException>(() => L1MessageDrain.FromDeposits(null!));
     }
 
+    [TestMethod]
+    public void CombineWithRollback_RollsBackPriorDrainsWhenLaterDrainThrows()
+    {
+        var rolledBack = new List<ulong>();
+        var drain = L1MessageDrain.CombineWithRollback(
+            (
+                _ => new[] { Msg(0, 11), Msg(0, 12) },
+                items => rolledBack.AddRange(items.Select(m => m.Nonce))
+            ),
+            (
+                _ => throw new InvalidOperationException("second drain failed"),
+                _ => Assert.Fail("second rollback must not be invoked when drain threw")
+            ));
+
+        Assert.ThrowsExactly<InvalidOperationException>(() => drain(10));
+        CollectionAssert.AreEqual(new[] { 11UL, 12UL }, rolledBack);
+    }
+
     /// <summary>
     /// Deposit source that only materializes staged messages on <see cref="ScanAsync"/>,
     /// matching production <c>RpcSharedBridgeDepositSource</c> discovery semantics.

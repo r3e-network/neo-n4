@@ -1,11 +1,13 @@
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
 use serde::Deserialize;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use crate::live::json_rpc_types::{JsonRpcRequest, JsonRpcResponse};
+use crate::live::json_rpc_types::{JsonRpcRequest, read_json_rpc_response};
 use crate::submitter::{InboundSubmission, NeoSubmitter, SubmitterError};
 
 use super::invoke_function_result::InvokeFunctionResult;
-use super::{NeoRpcError, NeoRpcSubmitterBuilder, SignAndSend, decode_hex_bytes};
+use super::{NeoRpcError, NeoRpcSubmitterBuilder, SignAndSend};
 
 /// Live `NeoSubmitter` impl backed by Neo JSON-RPC + an operator-supplied
 /// signer.
@@ -32,10 +34,18 @@ impl<S: SignAndSend> NeoSubmitter for NeoRpcSubmitter<S> {
             )
             .into());
         }
-        let script_bytes = decode_hex_bytes(&resp.script)
-            .map_err(|e| NeoRpcError::Decode(format!("script: {e}")))?;
+        let expected_script = self.build_expected_receive_script(&submission);
+        let script_bytes = STANDARD
+            .decode(resp.script.trim())
+            .map_err(|e| NeoRpcError::Decode(format!("script base64: {e}")))?;
+        if script_bytes != expected_script {
+            return Err(NeoRpcError::Decode(
+                "invokefunction returned script does not match expected receive invocation".into(),
+            )
+            .into());
+        }
 
-        let tx_hash = self.sign_and_send.sign_and_send(&script_bytes)?;
+        let tx_hash = self.sign_and_send.sign_and_send(&expected_script)?;
         Ok(tx_hash)
     }
 
@@ -68,6 +78,31 @@ impl<S: SignAndSend> NeoRpcSubmitter<S> {
         NeoRpcSubmitterBuilder::new(rpc_url, escrow_address, signer, sign_and_send)
     }
 
+    pub(super) fn build_expected_receive_script(&self, submission: &InboundSubmission) -> Vec<u8> {
+        const CALL_FLAGS_ALL: u8 = 0x0F;
+        // First 4 bytes of SHA-256("System.Contract.Call") in wire order.
+        const SYSTEM_CONTRACT_CALL: [u8; 4] = [0x62, 0x7d, 0x5b, 0x52];
+        let mut script = Vec::with_capacity(
+            64 + submission.message_bytes.len() + submission.proof_bytes.len(),
+        );
+        emit_push_bytes(&mut script, &submission.proof_bytes);
+        emit_push_bytes(&mut script, &submission.message_bytes);
+        emit_push_u32(&mut script, submission.external_chain_id);
+        script.push(0x13); // PUSH3 (arg count)
+        script.push(0xC0); // PACK
+        script.push(0x10 + CALL_FLAGS_ALL); // PUSH15 (CallFlags.All)
+        emit_push_bytes(&mut script, b"receive");
+        let escrow_le: [u8; 20] = {
+            let mut le = self.escrow_address;
+            le.reverse();
+            le
+        };
+        emit_push_bytes(&mut script, &escrow_le);
+        script.push(0x41); // SYSCALL
+        script.extend_from_slice(&SYSTEM_CONTRACT_CALL);
+        script
+    }
+
     pub(super) fn build_invokefunction(
         &self,
         submission: &InboundSubmission,
@@ -80,8 +115,8 @@ impl<S: SignAndSend> NeoRpcSubmitter<S> {
             "receive",
             [
                 { "type": "Integer", "value": submission.external_chain_id.to_string() },
-                { "type": "ByteArray", "value": hex::encode(&submission.message_bytes) },
-                { "type": "ByteArray", "value": hex::encode(&submission.proof_bytes) },
+                { "type": "ByteArray", "value": STANDARD.encode(&submission.message_bytes) },
+                { "type": "ByteArray", "value": STANDARD.encode(&submission.proof_bytes) },
             ],
             [
                 {
@@ -121,14 +156,13 @@ impl<S: SignAndSend> NeoRpcSubmitter<S> {
             method,
             params,
         };
-        let resp: JsonRpcResponse<T> = self
+        let http_resp = self
             .client
             .post(&self.rpc_url)
             .json(&req)
             .send()
-            .map_err(|e| NeoRpcError::Http(format!("send: {e}")))?
-            .json()
-            .map_err(|e| NeoRpcError::Decode(format!("response json: {e}")))?;
+            .map_err(|e| NeoRpcError::Http(format!("send: {e}")))?;
+        let resp = read_json_rpc_response::<T>(http_resp).map_err(NeoRpcError::Decode)?;
         if let Some(err) = resp.error {
             return Err(NeoRpcError::Rpc {
                 code: err.code,
@@ -143,5 +177,38 @@ impl<S: SignAndSend> NeoRpcSubmitter<S> {
         }
         resp.result
             .ok_or_else(|| NeoRpcError::Decode("response has no result and no error".into()))
+    }
+}
+
+fn emit_push_bytes(out: &mut Vec<u8>, data: &[u8]) {
+    let len = data.len();
+    if let Ok(n) = u8::try_from(len) {
+        out.push(0x0C); // PUSHDATA1
+        out.push(n);
+    } else if let Ok(n) = u16::try_from(len) {
+        out.push(0x0D); // PUSHDATA2
+        out.extend_from_slice(&n.to_le_bytes());
+    } else {
+        out.push(0x0E); // PUSHDATA4
+        out.extend_from_slice(&(len as u32).to_le_bytes());
+    }
+    out.extend_from_slice(data);
+}
+
+fn emit_push_u32(out: &mut Vec<u8>, value: u32) {
+    if value <= 16 {
+        out.push(0x10 + value as u8); // PUSH0..PUSH16
+    } else if value <= i8::MAX as u32 {
+        out.push(0x00); // PUSHINT8
+        out.push(value as u8);
+    } else if value <= i16::MAX as u32 {
+        out.push(0x01); // PUSHINT16
+        out.extend_from_slice(&(value as u16).to_le_bytes());
+    } else if value <= i32::MAX as u32 {
+        out.push(0x02); // PUSHINT32
+        out.extend_from_slice(&value.to_le_bytes());
+    } else {
+        out.push(0x03); // PUSHINT64 (bit 31 set requires 64-bit signed int)
+        out.extend_from_slice(&(value as u64).to_le_bytes());
     }
 }

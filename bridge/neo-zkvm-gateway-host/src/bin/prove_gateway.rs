@@ -5,6 +5,7 @@ use std::{path::PathBuf, time::Duration};
 use tracing::error;
 
 fn main() {
+    let _ = neo_zkvm_gateway_host::apply_memory_limit();
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -38,6 +39,8 @@ fn parse_daemon_args(args: &[String]) -> Result<DaemonConfig, String> {
     let mut queue = None;
     let mut child_proofs = None;
     let mut poll_ms = 1000u64;
+    let mut max_queue_tasks = DEFAULT_MAX_QUEUE_TASKS;
+    let mut max_queue_bytes = DEFAULT_MAX_QUEUE_BYTES;
     let mut index = 1;
     while index < args.len() {
         match args[index].as_str() {
@@ -54,6 +57,28 @@ fn parse_daemon_args(args: &[String]) -> Result<DaemonConfig, String> {
                     return Err("--poll-ms must be positive".into());
                 }
             }
+            "--max-queue-tasks" => {
+                index += 1;
+                max_queue_tasks = args
+                    .get(index)
+                    .ok_or("--max-queue-tasks requires a positive integer")?
+                    .parse()
+                    .map_err(|_| "--max-queue-tasks requires a positive integer")?;
+                if max_queue_tasks == 0 {
+                    return Err("--max-queue-tasks must be positive".into());
+                }
+            }
+            "--max-queue-bytes" => {
+                index += 1;
+                max_queue_bytes = args
+                    .get(index)
+                    .ok_or("--max-queue-bytes requires a positive integer")?
+                    .parse()
+                    .map_err(|_| "--max-queue-bytes requires a positive integer")?;
+                if max_queue_bytes == 0 {
+                    return Err("--max-queue-bytes must be positive".into());
+                }
+            }
             value => return Err(format!("unexpected argument: {value}")),
         }
         index += 1;
@@ -62,8 +87,8 @@ fn parse_daemon_args(args: &[String]) -> Result<DaemonConfig, String> {
         queue_directory: queue.ok_or("--queue is required")?,
         child_proof_directory: child_proofs.ok_or("--child-proofs is required")?,
         poll_interval: Duration::from_millis(poll_ms),
-        max_queue_tasks: DEFAULT_MAX_QUEUE_TASKS,
-        max_queue_bytes: DEFAULT_MAX_QUEUE_BYTES,
+        max_queue_tasks,
+        max_queue_bytes,
     })
 }
 
@@ -77,5 +102,59 @@ fn next_path(args: &[String], index: &mut usize, flag: &str) -> Result<PathBuf, 
 fn print_usage() {
     eprintln!("usage:");
     eprintln!("  prove-gateway build-manifest");
-    eprintln!("  prove-gateway daemon --queue <dir> --child-proofs <dir> [--poll-ms <positive>]");
+    eprintln!(
+        "  prove-gateway daemon --queue <dir> --child-proofs <dir> [--poll-ms <positive>] [--max-queue-tasks <positive>] [--max-queue-bytes <positive>]"
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn to_args(parts: &[&str]) -> Vec<String> {
+        parts.iter().map(|s| (*s).to_string()).collect()
+    }
+
+    #[test]
+    fn parse_daemon_args_parses_queue_limits_and_rejects_zero() {
+        let cfg = parse_daemon_args(&to_args(&[
+            "daemon",
+            "--queue",
+            "/tmp/q",
+            "--child-proofs",
+            "/tmp/c",
+            "--max-queue-tasks",
+            "128",
+            "--max-queue-bytes",
+            "4096",
+        ]))
+        .unwrap();
+        assert_eq!(cfg.max_queue_tasks, 128);
+        assert_eq!(cfg.max_queue_bytes, 4096);
+
+        assert!(
+            parse_daemon_args(&to_args(&[
+                "daemon",
+                "--queue",
+                "/tmp/q",
+                "--child-proofs",
+                "/tmp/c",
+                "--max-queue-tasks",
+                "0",
+            ]))
+            .is_err()
+        );
+        assert!(
+            parse_daemon_args(&to_args(&[
+                "daemon",
+                "--queue",
+                "/tmp/q",
+                "--child-proofs",
+                "/tmp/c",
+                "--max-queue-bytes",
+                "0",
+            ]))
+            .is_err()
+        );
+    }
 }

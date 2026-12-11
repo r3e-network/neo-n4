@@ -1,9 +1,11 @@
 use std::net::TcpListener;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread;
 
 use super::{HealthState, handle_request};
+
+const MAX_CONCURRENT_CONNECTIONS: usize = 8;
 
 /// HTTP server exposing the health endpoints. Holds the listener +
 /// background thread; teardown via `Drop` (sets a stop flag and waits
@@ -35,17 +37,57 @@ impl HealthServer {
         listener.set_nonblocking(true)?;
         let stop = Arc::new(AtomicBool::new(false));
         let stop_c = stop.clone();
+        let active_connections = Arc::new(AtomicUsize::new(0));
         let handle = thread::spawn(move || {
             while !stop_c.load(Ordering::Acquire) {
                 match listener.accept() {
                     Ok((mut stream, _)) => {
                         let _ = stream.set_nonblocking(false);
-                        handle_request(&mut stream, &state, healthy_threshold_secs);
+                        let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+                        let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(2)));
+                        if active_connections
+                            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                                (n < MAX_CONCURRENT_CONNECTIONS).then_some(n + 1)
+                            })
+                            .is_err()
+                        {
+                            // At concurrency cap — drop connection immediately so
+                            // slowloris peers cannot stall accept/liveness probes.
+                            drop(stream);
+                            continue;
+                        }
+                        let state_c = state.clone();
+                        let active_c = active_connections.clone();
+                        let spawned = thread::Builder::new()
+                            .name("watcher-health-conn".into())
+                            .spawn(move || {
+                                struct Guard(Arc<AtomicUsize>);
+                                impl Drop for Guard {
+                                    fn drop(&mut self) {
+                                        self.0.fetch_sub(1, Ordering::AcqRel);
+                                    }
+                                }
+                                let _guard = Guard(active_c);
+                                handle_request(&mut stream, &state_c, healthy_threshold_secs);
+                            });
+                        if spawned.is_err() {
+                            active_connections.fetch_sub(1, Ordering::AcqRel);
+                        }
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                         thread::sleep(std::time::Duration::from_millis(50));
                     }
-                    Err(_) => break,
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            std::io::ErrorKind::Interrupted | std::io::ErrorKind::ConnectionAborted
+                        ) =>
+                    {
+                        continue;
+                    }
+                    Err(_) => {
+                        thread::sleep(std::time::Duration::from_millis(50));
+                    }
                 }
             }
         });

@@ -21,11 +21,18 @@ internal static class OperatorTransactionBroadcaster
 
         var rpcOption = Option(optionPrefix, "rpc");
         var networkOption = Option(optionPrefix, "expected-network");
+        var allowInsecureHttpOption = Option(optionPrefix, "allow-insecure-http");
         var rpcValue = ArgUtil.Get(args, rpcOption, "");
         if (!Uri.TryCreate(rpcValue, UriKind.Absolute, out var rpcEndpoint)
             || rpcEndpoint.Scheme is not ("http" or "https"))
         {
             Console.Error.WriteLine($"{rpcOption} must be an absolute HTTP(S) Neo JSON-RPC endpoint");
+            return 10;
+        }
+        if (!IsAllowedRpcEndpoint(rpcEndpoint, ArgUtil.HasFlag(args, allowInsecureHttpOption)))
+        {
+            Console.Error.WriteLine(
+                $"{rpcOption} uses plaintext HTTP to non-loopback host '{rpcEndpoint.Host}'; use https:// or pass {allowInsecureHttpOption} for dev/test");
             return 10;
         }
 
@@ -77,6 +84,11 @@ internal static class OperatorTransactionBroadcaster
             (signer as IDisposable)?.Dispose();
         }
     }
+
+    internal static bool IsAllowedRpcEndpoint(Uri endpoint, bool allowInsecureHttp)
+        => endpoint.Scheme.Equals(Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase)
+            || (endpoint.Scheme.Equals(Uri.UriSchemeHttp, StringComparison.OrdinalIgnoreCase)
+                && (endpoint.IsLoopback || allowInsecureHttp));
 
     private static string Option(string prefix, string name)
     {

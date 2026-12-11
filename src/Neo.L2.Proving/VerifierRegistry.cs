@@ -73,8 +73,16 @@ public sealed class VerifierRegistry
                     ProofVerificationResult.Fail($"no verifier registered for {commitment.ProofType}"));
         }
 
+        if (commitment.LastBlock < commitment.FirstBlock)
+        {
+            return new ValueTask<ProofVerificationResult>(
+                ProofVerificationResult.Fail("commitment LastBlock precedes FirstBlock"));
+        }
+
         if (commitment.ChainId != publicInputs.ChainId
             || commitment.BatchNumber != publicInputs.BatchNumber
+            || commitment.FirstBlock != publicInputs.FirstBlock
+            || commitment.LastBlock != publicInputs.LastBlock
             || !commitment.PreStateRoot.Equals(publicInputs.PreStateRoot)
             || !commitment.PostStateRoot.Equals(publicInputs.PostStateRoot)
             || !commitment.TxRoot.Equals(publicInputs.TxRoot)

@@ -138,25 +138,17 @@ public class UT_CreateChainCommand
     }
 
     [TestMethod]
-    public void CreateChain_UnknownTemplate_FallsBackToRollup()
+    public void CreateChain_UnknownTemplate_ExitsOne()
     {
-        // TemplateCatalog.Resolve returns the default (rollup) for unknown names —
-        // pin that the config reflects rollup dimensions even though the operator
-        // typed an invalid template name. The 'template' string in the JSON still
-        // shows what the operator typed (so they can spot the typo).
         var rc = CreateChainCommand.Run(new[]
         {
             "--chain-id", "5099",
             "--template", "not-a-real-template",
             "--output", _tempDir,
         });
-        Assert.AreEqual(0, rc);
-        var config = File.ReadAllText(Path.Combine(_tempDir, "chain.config.json"));
-        // Operator's typed template is preserved verbatim (so they can grep for it).
-        StringAssert.Contains(config, "\"template\": \"not-a-real-template\"");
-        // But the dimensions fall back to rollup defaults.
-        StringAssert.Contains(config, "\"securityLevel\": \"Optimistic\"");
-        StringAssert.Contains(config, "\"daMode\": \"NeoFS\"");
+        Assert.AreEqual(1, rc);
+        Assert.IsFalse(File.Exists(Path.Combine(_tempDir, "chain.config.json")),
+            "unknown template must be rejected without writing chain.config.json");
     }
 
     [TestMethod]

@@ -30,7 +30,7 @@ public class UT_MerkleProofDecoder
         {
             Leaf = H(0x01),
             LeafIndex = 1,
-            PathBitmap = 0,
+            PathBitmap = 1,
             Siblings = siblings,
         };
         var bytes = MerkleProofSerializer.Encode(proof);
@@ -106,5 +106,25 @@ public class UT_MerkleProofDecoder
         Assert.AreEqual(s[0], decoded[0]);
         Assert.AreEqual(s[1], decoded[1]);
         Assert.AreEqual(s[2], decoded[2]);
+    }
+
+    [TestMethod]
+    public void Decode_RejectsNegativeOrExcessiveSiblingCount()
+    {
+        var buf = new byte[MerkleProofDecoder.HeaderSize];
+        System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(buf.AsSpan(44, 4), -1);
+        Assert.ThrowsExactly<InvalidDataException>(() => MerkleProofDecoder.Decode(buf));
+
+        System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(
+            buf.AsSpan(44, 4), MerkleProofDecoder.MaxSiblings + 1);
+        Assert.ThrowsExactly<InvalidDataException>(() => MerkleProofDecoder.Decode(buf));
+    }
+
+    [TestMethod]
+    public void Decode_RejectsNegativeLeafIndex()
+    {
+        var buf = new byte[MerkleProofDecoder.HeaderSize];
+        System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(buf.AsSpan(32, 4), -5);
+        Assert.ThrowsExactly<InvalidDataException>(() => MerkleProofDecoder.Decode(buf));
     }
 }

@@ -1,3 +1,5 @@
+using System.Diagnostics;
+
 namespace Neo.L2.Telemetry;
 
 /// <summary>
@@ -16,7 +18,7 @@ public sealed class TokenBucketRateLimiter
     private readonly double _refillRatePerSecond;
     private readonly int _burstCapacity;
     private double _tokens;
-    private DateTime _lastRefillUtc = DateTime.UtcNow;
+    private long _lastRefillTimestamp = Stopwatch.GetTimestamp();
 
     /// <summary>Current token count (diagnostic).</summary>
     public double AvailableTokens { get { lock (_gate) { Refill(); return _tokens; } } }
@@ -32,7 +34,7 @@ public sealed class TokenBucketRateLimiter
     /// <param name="burstCapacity">Maximum tokens that can accumulate (e.g. 200 = bursts of 200).</param>
     public TokenBucketRateLimiter(double refillRatePerSecond = 100, int burstCapacity = 200)
     {
-        if (refillRatePerSecond <= 0)
+        if (!double.IsFinite(refillRatePerSecond) || refillRatePerSecond <= 0)
             throw new ArgumentOutOfRangeException(nameof(refillRatePerSecond));
         if (burstCapacity <= 0)
             throw new ArgumentOutOfRangeException(nameof(burstCapacity));
@@ -61,10 +63,10 @@ public sealed class TokenBucketRateLimiter
 
     private void Refill()
     {
-        var now = DateTime.UtcNow;
-        var elapsed = (now - _lastRefillUtc).TotalSeconds;
+        var now = Stopwatch.GetTimestamp();
+        var elapsed = Stopwatch.GetElapsedTime(_lastRefillTimestamp, now).TotalSeconds;
         if (elapsed <= 0) return;
         _tokens = Math.Min(_burstCapacity, _tokens + elapsed * _refillRatePerSecond);
-        _lastRefillUtc = now;
+        _lastRefillTimestamp = now;
     }
 }

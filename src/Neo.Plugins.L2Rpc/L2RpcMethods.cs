@@ -53,6 +53,18 @@ public sealed class L2RpcMethods
         return obj;
     });
 
+    /// <summary>RPC: <c>getlatestbatchnumber</c>.</summary>
+    public JToken? GetLatestBatchNumber(JArray @params) => Time("getlatestbatchnumber", () =>
+    {
+        var chainId = ReadUInt(@params, 0);
+        AssertOurChain(chainId);
+        var latest = _store.GetLatestBatchNumber();
+        var obj = new JObject();
+        obj["chainId"] = chainId;
+        obj["latestBatchNumber"] = latest.HasValue ? ULongWire(latest.Value) : JToken.Null;
+        return obj;
+    });
+
     /// <summary>RPC: <c>getl2stateroot</c>. Optional batch param; otherwise latest.</summary>
     public JToken? GetL2StateRoot(JArray @params) => Time("getl2stateroot", () =>
     {
@@ -165,6 +177,8 @@ public sealed class L2RpcMethods
         obj["sequencerName"] = _store.Sequencer.ToString();
         obj["exit"] = (byte)_store.Exit;
         obj["exitName"] = _store.Exit.ToString();
+        if (!string.IsNullOrWhiteSpace(_store.ExecutionProfile))
+            obj["executionProfile"] = _store.ExecutionProfile;
         return obj;
     });
 
@@ -195,7 +209,7 @@ public sealed class L2RpcMethods
     private void AssertOurChain(uint chainId)
     {
         if (chainId != _store.ChainId)
-            throw new ArgumentException($"chainId {chainId} differs from local {_store.ChainId}");
+            throw new ArgumentException($"chainId {chainId} differs from local {_store.ChainId}", nameof(chainId));
     }
 
     private static (uint chainId, ulong batchNumber) ReadChainAndBatch(JArray @params)
@@ -207,8 +221,8 @@ public sealed class L2RpcMethods
         // ArgumentOutOfRangeException with a confusing message when idx >= Count. RPC callers
         // get a clearer "param[N] missing" instead.
         if (idx >= @params.Count)
-            throw new ArgumentException($"param[{idx}] missing (only {@params.Count} provided)");
-        return @params[idx] ?? throw new ArgumentException($"param[{idx}] missing");
+            throw new ArgumentException($"param[{idx}] missing (only {@params.Count} provided)", nameof(@params));
+        return @params[idx] ?? throw new ArgumentException($"param[{idx}] missing", nameof(@params));
     }
 
     private static ulong ReadULong(JArray @params, int idx)
@@ -218,7 +232,7 @@ public sealed class L2RpcMethods
             && ulong.TryParse(text.AsString(), NumberStyles.None, CultureInfo.InvariantCulture, out var value)
             && text.AsString() == value.ToString(CultureInfo.InvariantCulture))
             return value;
-        throw new ArgumentException($"param[{idx}] must be a canonical decimal u64 string");
+        throw new ArgumentException($"param[{idx}] must be a canonical decimal u64 string", nameof(@params));
     }
 
     private static uint ReadUInt(JArray @params, int idx)
@@ -233,23 +247,31 @@ public sealed class L2RpcMethods
                 && Math.Truncate(value) == value)
                 return (uint)value;
         }
-        throw new ArgumentException($"param[{idx}] must be a u32 JSON number");
+        throw new ArgumentException($"param[{idx}] must be a u32 JSON number", nameof(@params));
     }
 
     private static UInt256 ReadUInt256(JArray @params, int idx)
     {
         var token = RequireParam(@params, idx);
         if (token is not JString text)
-            throw new ArgumentException($"param[{idx}] must be a UInt256 string");
-        return UInt256.Parse(text.AsString());
+            throw new ArgumentException($"param[{idx}] must be a UInt256 string", nameof(@params));
+        try { return UInt256.Parse(text.AsString()); }
+        catch (Exception ex) when (ex is FormatException or ArgumentException)
+        {
+            throw new ArgumentException($"param[{idx}] must be a valid UInt256 hex string", nameof(@params), ex);
+        }
     }
 
     private static UInt160 ReadUInt160(JArray @params, int idx)
     {
         var token = RequireParam(@params, idx);
         if (token is not JString text)
-            throw new ArgumentException($"param[{idx}] must be a UInt160 string");
-        return UInt160.Parse(text.AsString());
+            throw new ArgumentException($"param[{idx}] must be a UInt160 string", nameof(@params));
+        try { return UInt160.Parse(text.AsString()); }
+        catch (Exception ex) when (ex is FormatException or ArgumentException)
+        {
+            throw new ArgumentException($"param[{idx}] must be a valid UInt160 hex string", nameof(@params), ex);
+        }
     }
 
     private static JString ULongWire(ulong value) =>
@@ -273,6 +295,7 @@ public sealed class L2RpcMethods
         obj["daCommitment"] = batch.DACommitment.ToString();
         obj["publicInputHash"] = batch.PublicInputHash.ToString();
         obj["proofType"] = (byte)batch.ProofType;
+        obj["proofTypeName"] = batch.ProofType.ToString();
         obj["proof"] = Convert.ToHexString(batch.Proof.Span);
         obj["encoded"] = Convert.ToHexString(bytes);
         return obj;

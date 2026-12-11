@@ -24,9 +24,11 @@
 pub mod eth_rpc;
 pub mod file_journal;
 pub mod health;
-pub(crate) mod json_rpc_types;
+#[doc(hidden)]
+pub mod json_rpc_types;
 pub mod neo_rpc;
-pub mod test_support;
+#[cfg(test)]
+pub(crate) mod test_support;
 
 pub use eth_rpc::{EthRpcError, EthRpcEventSource, EthRpcEventSourceBuilder};
 pub use file_journal::FileJournal;

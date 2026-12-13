@@ -91,11 +91,11 @@ kubectl exec <batcher-pod> -- ./BatchChecker --queue-depth
 ```
 # Healthy baseline
 l2_settlement_submit_failures_total 0
-l2_settlement_pending_batches 0
+l2_settlement_pending 0
 
 # Problem indicators
 l2_settlement_submit_failures_total 15  # Increasing!
-l2_settlement_pending_batches 127       # Growing!
+l2_settlement_pending 127       # Growing!
 ```
 
 #### Step 2: Determine Root Cause

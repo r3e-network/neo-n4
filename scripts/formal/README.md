@@ -3,7 +3,7 @@
 ## Status
 
 **Whole-system formal verification is NOT complete.** This directory contains
-twenty Z3 models and two CTL models — the `BatchSerializer.Decode` length arithmetic,
+nineteen Z3 models, two CTL models and two manifest-correspondence models — the `BatchSerializer.Decode` length arithmetic,
 an inductive safety model of the atomic `RegisterChain` registration state machine,
 an inductive safety model of the forced-inclusion FIFO queue, inductive safety
 models of SharedBridge L1 escrow conservation and the L2 bridge token-supply
@@ -20,7 +20,7 @@ an inductive model
 of the optimistic-challenge bisection game, spec-correspondence models of the
 doc.md §3.2 chain-config and batch-commitment wire formats the §3.2 settlement
 method surface, and the §10/§11 bridge method surface, and an inductive safety
-model of a registered chain's settlement state machine — not a verifier for C#/NeoVM
+model of a registered chain's settlement state machine, and an end-to-end asset-conservation model — not a verifier for C#/NeoVM
 programs. Property tests, mutation tests and SP1 execution proofs are different
 evidence classes; none is a substitute for a system-wide correctness proof. See
 also settlement-model.md, registration-model.md, forced-inclusion-model.md,
@@ -61,6 +61,7 @@ python -m venv .venv-formal
 .venv-formal/bin/python scripts/formal/verify_l2_bridge.py
 .venv-formal/bin/python scripts/formal/verify_outbox_liveness.py
 .venv-formal/bin/python scripts/formal/verify_settlement.py
+.venv-formal/bin/python scripts/formal/verify_end_to_end_conservation.py
 ```
 
 Each runner writes its JSON/text evidence beside itself, including source/script/spec

@@ -170,11 +170,14 @@ All phases (0/1/2/3/4/5/6) are ✅.
   `neo-zkvm-gateway-{guest,host}` SP1 recursive terminal proof. Halo2/Risc0 alternatives may
   still plug into the seam; they are not prerequisites for the shipped SP1 path.
 
-Phase 6 (12 CLI subcommands: create-chain / init-l2 / register-chain / deploy-bridge-adapter
-/ start-{sequencer,batcher,prover} / submit-batch / validate / scaffold-executor / new-l2 /
-list-templates) is ✅ — every subcommand is functional. The 3 commands that need L1/L2
-wallet integration (register-chain, deploy-bridge-adapter, submit-batch) print structured
-operator plans rather than performing the wallet-side submission.
+Phase 6 (15 CLI subcommands: create-chain / init-l2 / bootstrap-genesis / register-chain /
+deploy-bridge-adapter / start-{sequencer,batcher,prover} / submit-batch / validate /
+scaffold-executor / new-l2 / list-templates / rocksdb-backup / rocksdb-restore) is ✅ —
+every subcommand is functional. The 3 commands that need L1/L2 wallet integration
+(register-chain, deploy-bridge-adapter, submit-batch) print a structured operator plan by
+default and only touch the chain with `--broadcast`, which signs and submits it (WIF from
+`NEO_N4_OPERATOR_WIF`, or an external `--signer-command`). `neo-stack <subcommand> --help`
+prints the global manual; there is no per-subcommand option listing.
 
 ## Don'ts
 

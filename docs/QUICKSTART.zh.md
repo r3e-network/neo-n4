@@ -239,8 +239,8 @@ neo-stack invoke --contract 0xABC... --method sayHello --args '["World"]'
 用数学证明代码的正确性。
 
 **覆盖范围：**
-- ✅ 23 个 Z3 模型
-- ✅ 91 个测试（100%通过）
+- ✅ 23 个模型运行器（19 个 Z3、2 个 CTL、2 个清单对应）
+- ✅ 109 个自测（`unittest discover` 必须以 0 退出）
 - ✅ 配置、批次、结算、桥接、治理
 
 **示例：**

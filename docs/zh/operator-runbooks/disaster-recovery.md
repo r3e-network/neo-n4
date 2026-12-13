@@ -91,11 +91,11 @@ kubectl exec <batcher-pod> -- ./BatchChecker --queue-depth
 ```
 # 健康基线
 l2_settlement_submit_failures_total 0
-l2_settlement_pending_batches 0
+l2_settlement_pending 0
 
 # 问题指标
 l2_settlement_submit_failures_total 15  # 递增中！
-l2_settlement_pending_batches 127       # 增长中！
+l2_settlement_pending 127       # 增长中！
 ```
 
 #### 第 2 步：确定根因

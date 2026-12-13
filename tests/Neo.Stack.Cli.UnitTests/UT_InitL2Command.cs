@@ -30,7 +30,7 @@ public class UT_InitL2Command
     private void SeedChainDirWithConfig()
     {
         Directory.CreateDirectory(_tempDir);
-        File.WriteAllText(Path.Combine(_tempDir, "chain.config.json"), "{}");
+        File.WriteAllText(Path.Combine(_tempDir, "chain.config.json"), """{"chainId":1099}""");
     }
 
     [TestMethod]
@@ -105,6 +105,58 @@ public class UT_InitL2Command
 
         Assert.AreEqual(3, second);
         StringAssert.Contains(File.ReadAllText(destination), "123");
+    }
+
+    [TestMethod]
+    [DataRow("--node-config", "node")]
+    [DataRow("--batcher-node-config", "batcher-node")]
+    public void InitL2_ReusesMatchingConfigWithoutWriting(string option, string deployment)
+    {
+        SeedChainDirWithConfig();
+        var dir = Directory.CreateDirectory(Path.Combine(_tempDir, deployment));
+        var config = Path.Combine(dir.FullName, "config.json");
+        File.WriteAllText(config, "{}");
+        File.SetLastWriteTimeUtc(config, new DateTime(2020, 1, 2, 3, 4, 5, DateTimeKind.Utc));
+        var original = File.GetLastWriteTimeUtc(config);
+        Assert.AreEqual(0, InitL2Command.Run(["--chain-id", "1099", "--output", _tempDir, option, config]));
+        Assert.AreEqual(original, File.GetLastWriteTimeUtc(config));
+    }
+
+    [TestMethod]
+    public void InitL2_DirectoryAtBatcherConfigPathLeavesNodeUntouched()
+    {
+        SeedChainDirWithConfig();
+        Directory.CreateDirectory(Path.Combine(_tempDir, "batcher-node", "config.json"));
+        var source = Path.Combine(_tempDir, "reviewed.json");
+        File.WriteAllText(source, "{}");
+        Assert.AreEqual(3, InitL2Command.Run(
+            ["--chain-id", "1099", "--output", _tempDir, "--node-config", source, "--batcher-node-config", source]));
+        Assert.IsFalse(Directory.Exists(Path.Combine(_tempDir, "node")));
+        Assert.IsFalse(Directory.Exists(Path.Combine(_tempDir, "data")));
+    }
+
+    [TestMethod]
+    public void InitL2_PreservesUtf8PreambleOfReviewedConfig()
+    {
+        SeedChainDirWithConfig();
+        var source = Path.Combine(_tempDir, "reviewed.json");
+        File.WriteAllText(source, """{"ProtocolConfiguration":{"Network":123}}""", System.Text.Encoding.UTF8);
+        Assert.AreEqual(0, InitL2Command.Run(["--chain-id", "1099", "--output", _tempDir, "--node-config", source]));
+        CollectionAssert.AreEqual(File.ReadAllBytes(source), File.ReadAllBytes(Path.Combine(_tempDir, "node", "config.json")));
+    }
+
+    [TestMethod]
+    [DataRow("null")]
+    [DataRow("[]")]
+    [DataRow("""{"ProtocolConfiguration":{"Network":123,"Network":456}}""")]
+    public void InitL2_RejectsInvalidNodeConfigBeforeCreatingLayout(string json)
+    {
+        SeedChainDirWithConfig();
+        var source = Path.Combine(_tempDir, "reviewed.json");
+        File.WriteAllText(source, json);
+        Assert.AreEqual(3, InitL2Command.Run(["--chain-id", "1099", "--output", _tempDir, "--node-config", source]));
+        Assert.IsFalse(Directory.Exists(Path.Combine(_tempDir, "node")));
+        Assert.IsFalse(Directory.Exists(Path.Combine(_tempDir, "data")));
     }
 
     [TestMethod]
@@ -429,8 +481,11 @@ public class UT_InitL2Command
             "--chain-id", "1099",
             "--output", _tempDir,
             "--from-deploy-report", reportPath,
+            "--da", "L1",
         ]);
         Assert.AreEqual(0, rc);
+        var da = File.ReadAllText(Path.Combine(_tempDir, "node", "Plugins", "Neo.Plugins.L2DA", "config.json"));
+        StringAssert.Contains(da, $"\"DAMode\": {(byte)Neo.L2.DAMode.L1}");
         Assert.IsTrue(File.Exists(Path.Combine(_tempDir, "l1.deployed.json")));
         Assert.IsTrue(File.Exists(Path.Combine(
             _tempDir, "Plugins", "Neo.Plugins.L2Settlement", "config.json")));
@@ -474,6 +529,8 @@ public class UT_InitL2Command
             "--from-deploy-report", reportPath,
         ]);
         Assert.AreEqual(4, rc);
+        Assert.IsFalse(Directory.Exists(Path.Combine(_tempDir, "data")));
+        Assert.IsFalse(Directory.Exists(Path.Combine(_tempDir, "node")));
     }
 
     // ---- Helpers ----

@@ -16,6 +16,8 @@ internal static class CreateChainCommand
 {
     public static int Run(string[] args)
     {
+        if (!ArgUtil.ValidateOptions(args, ["--chain-id", "--template", "--vm", "--output", "--path"]))
+            return 1;
         var templateName = ArgUtil.Get(args, "--template", "rollup");
         if (!TemplateCatalog.IsKnown(templateName))
         {
@@ -67,11 +69,23 @@ internal static class CreateChainCommand
         };
         var json = JsonSerializer.Serialize(payload, new JsonSerializerOptions { WriteIndented = true })
             + Environment.NewLine;
+        if (File.Exists(configPath))
+        {
+            if (File.ReadAllText(configPath).ReplaceLineEndings() != json.ReplaceLineEndings())
+            {
+                Console.Error.WriteLine($"Existing configuration differs at '{configPath}'. " +
+                    "Use init-l2 for an existing chain or choose a new --output directory.");
+                return 1;
+            }
+            Console.WriteLine($"Configuration already matches: {configPath}");
+            PrintNextStep(chainId, output);
+            return 0;
+        }
         var tmpConfigPath = configPath + $".tmp-{Guid.NewGuid():N}";
         try
         {
             File.WriteAllText(tmpConfigPath, json);
-            File.Move(tmpConfigPath, configPath, overwrite: true);
+            File.Move(tmpConfigPath, configPath, overwrite: false);
         }
         finally
         {
@@ -93,7 +107,10 @@ internal static class CreateChainCommand
         Console.WriteLine($"  config file    = {configPath}");
         Console.WriteLine();
         Console.WriteLine($"Templates: {TemplateCatalog.ValidNames} (default: {TemplateCatalog.All[0].Name}). Run `neo-stack list-templates` for use-case descriptions.");
-        Console.WriteLine($"Next: `neo-stack init-l2 --chain-id {chainId}`");
+        PrintNextStep(chainId, output);
         return 0;
     }
+
+    private static void PrintNextStep(uint chainId, string output) =>
+        Console.WriteLine($"Next: `neo-stack init-l2 --chain-id {chainId} --output {ArgUtil.QuotePath(output)}`");
 }

@@ -21,6 +21,7 @@
 
   <ItemGroup>
     <InternalsVisibleTo Include="Neo.Plugins.L2Batch.UnitTests" />
+    <InternalsVisibleTo Include="Neo.Plugins.L2Settlement" />
   </ItemGroup>
 
 </Project>

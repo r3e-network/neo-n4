@@ -20,13 +20,19 @@ neither. Both are now implemented (see CHANGELOG), and the model pins the closed
   L1-storage-derived queue binding into the 384-byte public-inputs domain (batch-spec model).
 - Revert/lock invariants: `revertBatch` takes (chainId, batchNumber); `lockGovernance` is
   parameterless; `isGovernanceLocked` is queryable.
-- Registry surface presence (`registerChain`/`updateChain`/`pauseChain`/`resumeChain`): the
-  post-lock authorization guards in this contract are the only authority path, so the owner
-  cannot route around them through a missing entry point.
+- The registry writes must accept `registerChain(chainId, configBytes, genesisStateRoot)`,
+  `updateChain(chainId, configBytes)`, `pauseChain(chainId)` and `resumeChain(chainId)`.
+  The single-argument `updateChain(configBytes)` remains available to existing callers.
+  The model checks ordered parameter types and return types and rejects duplicate
+  name/arity pairs. The three registration reads, `isActive`, `getChainConfig`
+  and `getGenesisStateRoot`, must be marked safe.
 
-`verify_settlement_abi.py` has 19 obligations, all pass. `settlement-abi-result.json` records
-spec/script hashes and trusted assumptions. Three self-tests: all-green, missing-method
-fail-closed, and missing-manifest fail-closed.
+The model checks 23 obligations. `settlement-abi-result.json` records the results,
+hashes and trusted assumptions. Before checking methods it verifies the standalone
+NEF matches the typed fixture byte for byte. Eight self-tests cover mismatched bytecode,
+the current manifest, missing methods, reversed overload order and missing
+overloads, wrong parameter order, duplicate signatures, an unsafe read and a
+missing manifest.
 
 ## Boundary and limits
 

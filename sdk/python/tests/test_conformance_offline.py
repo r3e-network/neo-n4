@@ -38,6 +38,62 @@ class VectorTransport:
 
 
 class SharedSdkConformanceTests(unittest.TestCase):
+    def test_exact_finality_vectors(self) -> None:
+        vectors = load_vectors()
+        spec = vectors["commitmentFinality"]
+        batch = next(case["result"] for case in vectors["rpc"]["cases"] if case["name"] == spec["batchCase"])
+        for case in spec["cases"]:
+            with self.subTest(case=case["name"]):
+                steps = iter(case["steps"])
+
+                def respond(request):
+                    if request["method"] == "getl2batch":
+                        result = batch
+                    else:
+                        self.assertEqual(request["method"], "getl2batchstatus")
+                        self.assertEqual(request["params"], spec["params"])
+                        result = dict(chainId=batch["chainId"], batchNumber=batch["batchNumber"], **next(steps))
+                    return {"jsonrpc": "2.0", "id": request["id"], "result": result}
+
+                transport = VectorTransport(respond)
+                client = L2RpcClient("http://node.example:30332", batch["chainId"], transport=transport)
+                expected = client.get_batch(int(batch["batchNumber"]))
+                if case["error"]:
+                    with self.assertRaisesRegex(L2RpcProtocolError, case["error"]):
+                        client.wait_for_commitment_finality(expected, timeout_seconds=5, poll_interval_seconds=0.001)
+                else:
+                    result = client.wait_for_commitment_finality(expected, timeout_seconds=5, poll_interval_seconds=0.001)
+                    self.assertEqual(BatchStatus.FINALIZED, result.status)
+                self.assertEqual(len(transport.requests), len(case["steps"]) + 1)
+
+    def test_commitment_methods_reject_a_batch_from_another_chain_without_a_request(self) -> None:
+        vectors = load_vectors()
+        batch = next(
+            case["result"] for case in vectors["rpc"]["cases"] if case["name"] == "batch-complete-large-u64"
+        )
+        transport = VectorTransport(
+            lambda request: {"jsonrpc": "2.0", "id": request["id"], "result": batch}
+        )
+        origin = L2RpcClient("http://node.example:30332", batch["chainId"], transport=transport)
+        other = L2RpcClient("http://node.example:30332", batch["chainId"] + 1, transport=transport)
+        expected = origin.get_batch(int(batch["batchNumber"]))
+        for name, call in (
+            ("get_commitment_status", other.get_commitment_status),
+            ("wait_for_commitment_finality", other.wait_for_commitment_finality),
+        ):
+            with self.subTest(method=name):
+                with self.assertRaises(L2RpcMismatchedChainIdError) as raised:
+                    call(expected)
+                self.assertEqual(
+                    ("getl2batch", batch["chainId"] + 1, batch["chainId"]),
+                    (raised.exception.method, raised.exception.expected, raised.exception.got),
+                )
+                self.assertEqual(
+                    f"getl2batch: batch has chainId {batch['chainId']}, expected {batch['chainId'] + 1}",
+                    str(raised.exception),
+                )
+        self.assertEqual(1, len(transport.requests))
+
     def test_rpc_vectors_all_method_shapes_and_u64_serialization_conform(self) -> None:
         vectors = load_vectors()
         chain_id = vectors["rpc"]["chainId"]
@@ -178,10 +234,15 @@ class SharedSdkConformanceTests(unittest.TestCase):
             self.assertIsNotNone(batch)
             self.assertEqual(9_007_199_254_740_993, batch.batch_number)
             self.assertEqual("AABBCC", batch.proof)
-        elif name == "batch-status":
+        elif name == "batch-nonuniform-root":
+            batch = client.get_batch(7)
+            self.assertIsNotNone(batch)
+            self.assertEqual(test_case["result"]["withdrawalRoot"], batch.withdrawal_root)
+        elif name in {"batch-status", "batch-status-without-name"}:
             status = client.get_batch_status(9_007_199_254_740_993)
             self.assertEqual(9_007_199_254_740_993, status.batch_number)
             self.assertEqual(BatchStatus.FINALIZED, status.status)
+            self.assertEqual("Finalized", status.status_name)
         elif name == "latest-state-root":
             self.assertEqual(test_case["result"], client.get_latest_state_root())
         elif name == "state-root-max-u64":
@@ -203,6 +264,10 @@ class SharedSdkConformanceTests(unittest.TestCase):
             self.assertEqual(SecurityLevel.VALIDITY, client.get_security_level().level)
         elif name == "security-label":
             self.assertEqual(SecurityLevel.VALIDIUM, client.get_security_label().security_level)
+        elif name == "latest-batch-empty":
+            self.assertIsNone(client.get_latest_batch_number())
+        elif name == "latest-batch-large-u64":
+            self.assertEqual(9_007_199_254_740_993, client.get_latest_batch_number())
         else:
             self.fail(f"unknown conformance case {name}")
 
@@ -219,7 +284,20 @@ class SharedSdkConformanceTests(unittest.TestCase):
             "mismatched-deposit-nonce",
         }:
             client.get_deposit_status(1, 42)
-        elif name == "mismatched-batch-number":
+        elif name in {
+            "mismatched-batch-root",
+            "mismatched-batch-proof",
+            "mismatched-batch-height",
+            "truncated-batch-header",
+        }:
+            client.get_batch(7)
+        elif name in {
+            "mismatched-batch-number",
+            "mismatched-status-name",
+            "null-status-name",
+            "numeric-status-name",
+            "unknown-batch-status",
+        }:
             client.get_batch_status(7)
         else:
             self.fail(f"unknown response-error conformance case {name}")

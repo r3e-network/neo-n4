@@ -9,6 +9,24 @@ namespace Neo.L2.Executor.UnitTests;
 public class UT_Sp1StateWitnessSource
 {
     [TestMethod]
+    public void CaptureForReplay_ScansOnceAndRecognizesCommittedState()
+    {
+        using var state = new InterleavingAtomicStore();
+        NeoVMGenesisBootstrap.Run(state);
+        var root = Sp1StateWitnessSource.InitializeGenesisContractBindings(state);
+        var source = new Sp1StateWitnessSource(state, root);
+        var expected = source.Capture(root);
+        var scans = state.FullScans;
+
+        Assert.AreEqual(expected, source.CaptureForReplay(root, UInt256.Zero));
+        Assert.AreEqual(scans + 1, state.FullScans);
+        Assert.IsNull(source.CaptureForReplay(UInt256.Zero, root));
+        Assert.AreEqual(scans + 2, state.FullScans);
+        Assert.ThrowsExactly<InvalidDataException>(() => source.CaptureForReplay(UInt256.Zero, UInt256.Zero));
+        Assert.AreEqual(scans + 3, state.FullScans);
+    }
+
+    [TestMethod]
     public async Task GenesisBindings_AreIdempotentAndCaptureCompleteNeoState()
     {
         using var state = new InMemoryKeyValueStore();
@@ -281,8 +299,13 @@ public class UT_Sp1StateWitnessSource
 
         public bool Contains(ReadOnlySpan<byte> key) => _inner.Contains(key);
 
-        public IEnumerable<(byte[] Key, byte[] Value)> EnumeratePrefix(
-            ReadOnlySpan<byte> prefix) => _inner.EnumeratePrefix(prefix);
+        public int FullScans { get; private set; }
+
+        public IEnumerable<(byte[] Key, byte[] Value)> EnumeratePrefix(ReadOnlySpan<byte> prefix)
+        {
+            if (prefix.IsEmpty) FullScans++;
+            return _inner.EnumeratePrefix(prefix);
+        }
 
         public IEnumerable<(byte[] Key, byte[] Value)> EnumerateRange(
             ReadOnlySpan<byte> startInclusive,

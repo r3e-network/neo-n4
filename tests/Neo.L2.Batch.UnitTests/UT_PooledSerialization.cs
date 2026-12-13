@@ -25,6 +25,21 @@ public class UT_PooledSerialization
     };
 
     [TestMethod]
+    public void WriteTo_PreservesPrefixAndSuffixAndRejectsShortBuffersBeforeWriting()
+    {
+        var batch = MakeCommitment(3) with { Proof = new byte[] { 3, 4, 5 } };
+        var expected = BatchSerializer.Encode(batch);
+        var buffer = new byte[expected.Length + 2];
+        Array.Fill(buffer, (byte)0xFF);
+        Assert.ThrowsExactly<ArgumentException>(() => BatchSerializer.WriteTo(batch, buffer.AsSpan(1, expected.Length - 1)));
+        Assert.IsTrue(Array.TrueForAll(buffer, b => b == 0xFF));
+        Assert.AreEqual(expected.Length, BatchSerializer.WriteTo(batch, buffer.AsSpan(1)));
+        CollectionAssert.AreEqual(expected, buffer[1..^1]);
+        Assert.AreEqual((byte)0xFF, buffer[0]);
+        Assert.AreEqual((byte)0xFF, buffer[^1]);
+    }
+
+    [TestMethod]
     public void PooledSerialize_MatchesBatchSerializer_ByteForByte()
     {
         // The pooled path is a pure allocation optimization: its output must be

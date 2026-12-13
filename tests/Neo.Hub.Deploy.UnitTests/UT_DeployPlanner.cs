@@ -1,4 +1,5 @@
 using Neo.Json;
+using Neo.L2;
 
 namespace Neo.Hub.Deploy.UnitTests;
 
@@ -405,49 +406,34 @@ public class UT_DeployPlanner
     [TestMethod]
     public void PostDeployActions_DefaultPlan_EmitsAllWiringHints()
     {
-        // Pin the operator-facing hints emitted by `plan` after a successful resolution.
-        // Without these, an operator could miss the cycle-break + governance wiring
-        // post-deploy steps, leaving Phase-3 challenges with no slash payout path AND
-        // §16.1 admission / §16 council-veto silently broken; the bridge committee
-        // governance never gets wired; or miss the exact executable-v4 registration
-        // boundary that prevents structural evidence from authorizing state changes.
         var plan = ScaffoldPlan.Default();
-        var bundle = DeployPlanner.Plan(plan, name => H((byte)(name.Length & 0xFF)));
+        var hashes = plan.Steps.Select((step, i) => (step.Name, Hash: H((byte)(i + 1))))
+            .ToDictionary(x => x.Name, x => x.Hash);
+        var bundle = DeployPlanner.Plan(plan, name => hashes[name]);
         var actions = ScaffoldPlan.PostDeployActions(bundle).ToList();
-        // 2 sequencer/forced-inclusion slasher registrations +
-        // 7 forced-inclusion enforcement/spam-control hints + 1 emergency-withdrawal wiring hint +
-        // 4 governance-controller bindings (ChainRegistry, VerifierRegistry, SettlementManager,
-        //   OptimisticChallenge — the last is new for H12) +
-        // 4 ContractZkVerifier SP1 hints + 2 outer VerifierRegistry route/freeze hints +
-        // 1 exact atomic v4 profile registration + 1 fraud-verifier security-boundary note +
-        // 1 OptimisticChallenge freeze (H12) +
-        // 4 external-bridge governance/setup pointers + 2 payout-route hints +
-        // 1 escrow freeze + 4 Phase-C slash/member-binding hints +
-        // 2 bridge committee + dispatch-table freezes (H12) +
-        // 4 SettlementManager dependency hints + 3 MessageRouter Gateway trust-root hints +
-        // 2 registry/settlement freezes +
-        // 1 MessageRouter filter hint = 44.
-        // 6 base hints + 3 multisig-route hints.
-        //
-        // The multisig hints are what make the COMMITTEE-ATTESTATION route work at all:
-        // without `SetGovernanceController` the verifier cannot check the sequencer
-        // registry, and without `RegisterMultisigVerifier` the ZkVerifier has no route to
-        // it (the reserved proof-system byte 0 can never be registered), so every
-        // multisig commitment would verify as `false`. The `SetMinQuorum` hint exists
-        // because the verifier deploys with DefaultMinQuorum = 1 — without an explicit
-        // raise, a single registered sequencer's signature finalizes batches and the
-        // committee gate silently degrades to 1-of-N.
-        Assert.AreEqual(9, actions.Count);
+        var live = LiveDeployCommand.BuildPostDeployCalls(hashes, LiveDeployCommand.NativeGasHash, 100_000,
+            new UInt256(Enumerable.Repeat((byte)1, 32).ToArray()), 1001,
+            new UInt256(Enumerable.Repeat((byte)2, 32).ToArray()),
+            new UInt256(Enumerable.Repeat((byte)3, 32).ToArray()),
+            new UInt256(Enumerable.Repeat((byte)4, 32).ToArray()));
+        var expected = live.Select(call => call.Name == "RollupHub.SetForcedInclusionFee"
+            ? "RollupHub.SetFee" : string.Join(".", call.Name.Split('.').Take(2))).ToArray();
+        CollectionAssert.AreEqual(expected, actions.Select(a => a.Split('(')[0]).ToArray(),
+            "The default offline checklist must follow the live deployment order.");
 
-        StringAssert.Contains(actions[0], "RollupHub.SetGovernanceController(GovernanceController)");
-        StringAssert.Contains(actions[1], "SharedBridge.SetSettlementManager(RollupHub)");
-        StringAssert.Contains(actions[2], "SharedBridge.SetEmergencyManager(GovernanceController)");
-        StringAssert.Contains(actions[3], "ZkVerifier.RegisterProofVerifier(ProofSystem.Sp1=1, Sp1Groth16Verifier, allowed=true)");
-        StringAssert.Contains(actions[4], "ZkVerifier.RegisterVerificationKey(ProofSystem.Sp1=1, <SP1_PROGRAM_VK_FROM_RELEASE_MANIFEST>, allowed=true)");
-        StringAssert.Contains(actions[5], "ZkVerifier.DisableEnvelopeOnlyPermanently(ProofSystem.Sp1=1)");
-        StringAssert.Contains(actions[6], "MultisigVerifier.SetGovernanceController(GovernanceController)");
-        StringAssert.Contains(actions[7], "MultisigVerifier.SetMinQuorum(<COMMITTEE_MULTISIG_QUORUM>)");
-        StringAssert.Contains(actions[8], "ZkVerifier.RegisterMultisigVerifier(MultisigVerifier, allowed=true)");
+        var registered = new HashSet<ProofType>();
+        if (actions.Any(action => action.StartsWith("ZkVerifier.RegisterProofVerifier(ProofSystem.Sp1=", StringComparison.Ordinal)))
+            registered.Add(ProofType.Zk);
+        if (actions.Any(action => action.StartsWith("ZkVerifier.RegisterMultisigVerifier(", StringComparison.Ordinal)))
+            registered.Add(ProofType.Multisig);
+        Assert.IsTrue(ProofRouting.ProductionVerifierRoutes.SetEquals(registered),
+            "The default deployment and operator preflight must agree on supported proof types.");
+
+        StringAssert.Contains(actions[5], "<SP1_PROGRAM_VK_FROM_RELEASE_MANIFEST>");
+        StringAssert.Contains(actions[6], "Sp1Groth16Verifier, allowed=true");
+        StringAssert.Contains(actions[9], "<GATEWAY_PROGRAM_VK>");
+        StringAssert.Contains(actions[14], "<COMMITTEE_MULTISIG_QUORUM>");
+        StringAssert.Contains(actions[16], "MultisigVerifier, allowed=true");
     }
 
     [TestMethod]

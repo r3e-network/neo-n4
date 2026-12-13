@@ -33,6 +33,37 @@ class L2RpcClientTests(unittest.TestCase):
     endpoint = "http://node.example:30332"
     chain_id = 1099
 
+    def test_latest_batch_requires_explicit_nullable_field(self):
+        transport = StubTransport(lambda req: ok_response(req, {"chainId": self.chain_id}))
+        client = L2RpcClient(self.endpoint, self.chain_id, transport=transport)
+        with self.assertRaisesRegex(L2RpcProtocolError, "latestBatchNumber"):
+            client.get_latest_batch_number()
+
+    def test_finality_deadline_excludes_extra_poll_and_late_success(self):
+        from unittest.mock import patch
+
+        for late in (False, True):
+            with self.subTest(late=late), patch("neo_n4_sdk.time") as clock:
+                now = 0.0
+                clock.monotonic.side_effect = lambda: now
+
+                def advance(seconds):
+                    nonlocal now
+                    now += seconds
+
+                def respond(request):
+                    if late:
+                        advance(2)
+                    status = BatchStatus.FINALIZED if now >= 1 else BatchStatus.PENDING
+                    return ok_response(request, {"chainId": self.chain_id, "batchNumber": "7", "status": status})
+
+                clock.sleep.side_effect = advance
+                transport = StubTransport(respond)
+                client = L2RpcClient(self.endpoint, self.chain_id, transport=transport)
+                with self.assertRaises(TimeoutError):
+                    client.wait_for_batch_finality(7, timeout_seconds=1, poll_interval_seconds=3)
+                self.assertEqual(len(transport.requests), 1)
+
     def test_package_exposes_version(self):
         self.assertEqual(__version__, "1.1.0")
 

@@ -14,6 +14,45 @@ namespace Neo.Plugins.L2Bridge.UnitTests;
 public class UT_L2BridgePlugin
 {
     [TestMethod]
+    public void Configuration_BindsBothProcessorsAndRetainsThemOnReload()
+    {
+        using var plugin = new L2BridgePlugin();
+        var pending = plugin.WithdrawalProcessor;
+        Assert.AreEqual(0u, pending.LocalChainId);
+        plugin.ApplyConfiguration(1001);
+        var withdrawals = plugin.WithdrawalProcessor;
+        var deposits = plugin.DepositProcessor;
+        Assert.AreNotSame(pending, withdrawals);
+        Assert.AreEqual(1001u, plugin.ChainId);
+        Assert.AreEqual(plugin.ChainId, withdrawals.LocalChainId);
+        Assert.AreEqual(plugin.ChainId, deposits.LocalChainId);
+        plugin.ApplyConfiguration(null);
+        plugin.ApplyConfiguration(1001);
+        Assert.ThrowsExactly<System.IO.InvalidDataException>(() => plugin.ApplyConfiguration(0));
+        Assert.ThrowsExactly<InvalidOperationException>(() => plugin.ApplyConfiguration(1002));
+        Assert.AreSame(withdrawals, plugin.WithdrawalProcessor);
+        Assert.AreSame(deposits, plugin.DepositProcessor);
+        Assert.AreEqual(1001u, plugin.ChainId);
+    }
+
+    [TestMethod]
+    public void Configuration_ConflictingPrewiredSourceLeavesUnconfiguredProcessorsIntact()
+    {
+        using var plugin = new L2BridgePlugin();
+        var withdrawals = plugin.WithdrawalProcessor;
+        var deposits = plugin.DepositProcessor;
+        var source = new InMemorySharedBridgeDepositSource(1001, UInt160.Parse("0x" + new string('e', 40)));
+        plugin.WithDepositSource(source);
+        Assert.ThrowsExactly<InvalidOperationException>(() => plugin.ApplyConfiguration(1002));
+        Assert.AreEqual(0u, plugin.ChainId);
+        Assert.AreSame(withdrawals, plugin.WithdrawalProcessor);
+        Assert.AreSame(deposits, plugin.DepositProcessor);
+        plugin.ApplyConfiguration(1001);
+        Assert.AreSame(source, plugin.DepositSource);
+        Assert.AreEqual(1001u, plugin.WithdrawalProcessor.LocalChainId);
+    }
+
+    [TestMethod]
     public void Constructor_DoesNotThrow()
     {
         // Plugin construction must not require an active Neo host — this lets tests +
@@ -46,11 +85,6 @@ public class UT_L2BridgePlugin
     [TestMethod]
     public void DepositProcessor_AfterConstruction_IsAvailable()
     {
-        // Neo's Plugin base ctor runs Configure() at construction time (Plugin.cs:107),
-        // so by the time `new L2BridgePlugin()` returns, the iter-144 lazy init has
-        // populated _depositProcessor via the `??= new DepositProcessor(...)` guard
-        // in Configure. Pin so a refactor that defers Configure or breaks the lazy-init
-        // ??= surfaces here.
         using var plugin = new L2BridgePlugin();
         Assert.IsNotNull(plugin.DepositProcessor);
     }
@@ -90,7 +124,7 @@ public class UT_L2BridgePlugin
             Assert.AreEqual(20260716u, plugin.ChainId);
             Assert.AreEqual(20260716u, plugin.Settings.ChainId);
             Assert.AreEqual(20260716u, plugin.DepositProcessor.LocalChainId);
-            Assert.IsNotNull(plugin.WithdrawalProcessor);
+            Assert.AreEqual(20260716u, plugin.WithdrawalProcessor.LocalChainId);
         }
         finally
         {
@@ -204,9 +238,6 @@ public class UT_L2BridgePlugin
         // WithdrawalProcessor (the source comment claims this; the test pins it).
         // Without the propagation, operators' metrics dashboard would silently miss
         // every l2.bridge.* signal on a re-wire.
-        // The plugin's _chainId is 0 outside a real Plugin host (Configure runs against
-        // an empty config), so we exercise the WithdrawalProcessor path which doesn't
-        // depend on per-chain message routing — only on AssetRegistry lookup by L2 asset.
         using var plugin = new L2BridgePlugin(new L2BridgeSettings { ChainId = 1u });
         var l1Asset = UInt160.Parse("0x" + new string('1', 40));
         var l2Asset = UInt160.Parse("0x" + new string('2', 40));
@@ -238,6 +269,10 @@ public class UT_L2BridgePlugin
             Nonce = 1,
         };
         plugin.WithdrawalProcessor.Stage(withdrawal);
+        plugin.ApplyConfiguration(1);
+        plugin.ApplyConfiguration(null);
+        Assert.AreEqual(1, plugin.WithdrawalProcessor.StagedCount);
+        Assert.ThrowsExactly<InvalidOperationException>(() => plugin.WithdrawalProcessor.Stage(withdrawal));
 
         Assert.AreEqual(1, captured.GetCounter(MetricNames.WithdrawalsStaged),
             "metrics swap must reach the existing WithdrawalProcessor");
@@ -271,9 +306,6 @@ public class UT_L2BridgePlugin
         var captured = new InMemoryMetrics();
         plugin.WithMetrics(captured);
 
-        // DepositProcessor.Process needs a CrossChainMessage targeting the local chain
-        // (chainId 0 in the no-config-host scenario). The DepositPayload encoder builds
-        // the canonical [20B L1Asset][20B L2Recipient][4B amountLen][N bytes amount].
         var recipient = UInt160.Parse("0x" + new string('b', 40));
         var payload = new Neo.L2.Bridge.DepositPayload
         {
@@ -281,17 +313,9 @@ public class UT_L2BridgePlugin
             L2Recipient = recipient,
             Amount = new System.Numerics.BigInteger(500),
         };
-        var message = new Neo.L2.CrossChainMessage
-        {
-            SourceChainId = 1u,
-            TargetChainId = 1u,
-            Nonce = 7UL,
-            MessageType = Neo.L2.MessageType.Deposit,
-            Sender = UInt160.Parse("0x" + new string('a', 40)),
-            Receiver = recipient,
-            Payload = payload.Encode(),
-            MessageHash = UInt256.Zero,
-        };
+        var message = Neo.L2.Messaging.MessageBuilder.Build(
+            0, plugin.ChainId, 7, UInt160.Parse("0x" + new string('a', 40)),
+            recipient, Neo.L2.MessageType.Deposit, payload.Encode());
         plugin.DepositProcessor.Process(message);
 
         Assert.AreEqual(1, captured.GetCounter(MetricNames.DepositsProcessed),

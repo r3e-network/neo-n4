@@ -31,30 +31,42 @@ public sealed class L2RpcMethods
     }
 
     /// <summary>RPC: <c>getl2batch</c>.</summary>
-    public JToken? GetL2Batch(JArray @params) => Time("getl2batch", () =>
+    public JToken? GetL2Batch(JArray @params) => Time("getl2batch", @params, 2, () =>
     {
         var (chainId, batchNumber) = ReadChainAndBatch(@params);
         AssertOurChain(chainId);
+        if (_store is InMemoryL2RpcStore indexed)
+            return indexed.RenderBatch<JToken>(batchNumber, EncodeBatch);
         var batch = _store.GetBatch(batchNumber);
-        return batch is null ? JToken.Null : EncodeBatch(batch);
+        return batch is null ? JToken.Null : EncodeBatch(batch, BatchSerializer.Encode(batch));
     });
 
     /// <summary>RPC: <c>getl2batchstatus</c>.</summary>
-    public JToken? GetL2BatchStatus(JArray @params) => Time("getl2batchstatus", () =>
+    public JToken? GetL2BatchStatus(JArray @params) => Time("getl2batchstatus", @params, 3, () =>
     {
         var (chainId, batchNumber) = ReadChainAndBatch(@params);
         AssertOurChain(chainId);
-        var status = _store.GetBatchStatus(batchNumber);
+        var includeHash = @params.Count == 3 && (RequireParam(@params, 2) is JBoolean option
+            ? option.AsBoolean()
+            : throw new ArgumentException("param[2] must be a boolean includeCommitmentHash", nameof(@params)));
+        var (status, hash) = includeHash
+            ? _store.GetBatchStatusWithCommitmentHash(batchNumber)
+            : (_store.GetBatchStatus(batchNumber), null);
+        if (!Enum.IsDefined(status) || (includeHash &&
+            (status is BatchStatus.Unknown or BatchStatus.Reverted) != (hash is null)))
+            throw new InvalidDataException($"Invalid status or commitment hash for batch {chainId}/{batchNumber}");
         var obj = new JObject();
         obj["chainId"] = chainId;
         obj["batchNumber"] = ULongWire(batchNumber);
         obj["status"] = (byte)status;
         obj["statusName"] = status.ToString();
+        if (includeHash)
+            obj["commitmentHash"] = hash is null ? JToken.Null : new JString(hash.ToString());
         return obj;
     });
 
     /// <summary>RPC: <c>getlatestbatchnumber</c>.</summary>
-    public JToken? GetLatestBatchNumber(JArray @params) => Time("getlatestbatchnumber", () =>
+    public JToken? GetLatestBatchNumber(JArray @params) => Time("getlatestbatchnumber", @params, 1, () =>
     {
         var chainId = ReadUInt(@params, 0);
         AssertOurChain(chainId);
@@ -66,11 +78,11 @@ public sealed class L2RpcMethods
     });
 
     /// <summary>RPC: <c>getl2stateroot</c>. Optional batch param; otherwise latest.</summary>
-    public JToken? GetL2StateRoot(JArray @params) => Time("getl2stateroot", () =>
+    public JToken? GetL2StateRoot(JArray @params) => Time("getl2stateroot", @params, 2, () =>
     {
         var chainId = ReadUInt(@params, 0);
         AssertOurChain(chainId);
-        if (@params.Count >= 2 && @params[1] is not null)
+        if (@params.Count == 2)
         {
             var batchNumber = ReadULong(@params, 1);
             // An UNKNOWN batch must be distinguishable from "this batch exists and its
@@ -86,7 +98,7 @@ public sealed class L2RpcMethods
     });
 
     /// <summary>RPC: <c>getl2withdrawalproof</c>.</summary>
-    public JToken? GetL2WithdrawalProof(JArray @params) => Time("getl2withdrawalproof", () =>
+    public JToken? GetL2WithdrawalProof(JArray @params) => Time("getl2withdrawalproof", @params, 2, () =>
     {
         var chainId = ReadUInt(@params, 0);
         AssertOurChain(chainId);
@@ -96,7 +108,7 @@ public sealed class L2RpcMethods
     });
 
     /// <summary>RPC: <c>getl2messageproof</c>.</summary>
-    public JToken? GetL2MessageProof(JArray @params) => Time("getl2messageproof", () =>
+    public JToken? GetL2MessageProof(JArray @params) => Time("getl2messageproof", @params, 2, () =>
     {
         var chainId = ReadUInt(@params, 0);
         AssertOurChain(chainId);
@@ -106,7 +118,7 @@ public sealed class L2RpcMethods
     });
 
     /// <summary>RPC: <c>getl1depositstatus</c>.</summary>
-    public JToken? GetL1DepositStatus(JArray @params) => Time("getl1depositstatus", () =>
+    public JToken? GetL1DepositStatus(JArray @params) => Time("getl1depositstatus", @params, 2, () =>
     {
         var sourceChainId = ReadUInt(@params, 0);
         var nonce = ReadULong(@params, 1);
@@ -124,7 +136,7 @@ public sealed class L2RpcMethods
     });
 
     /// <summary>RPC: <c>getcanonicalasset</c>.</summary>
-    public JToken? GetCanonicalAsset(JArray @params) => Time("getcanonicalasset", () =>
+    public JToken? GetCanonicalAsset(JArray @params) => Time("getcanonicalasset", @params, 1, () =>
     {
         var l2Asset = ReadUInt160(@params, 0);
         var l1 = _store.GetCanonicalAsset(l2Asset);
@@ -132,7 +144,7 @@ public sealed class L2RpcMethods
     });
 
     /// <summary>RPC: <c>getbridgedasset</c>.</summary>
-    public JToken? GetBridgedAsset(JArray @params) => Time("getbridgedasset", () =>
+    public JToken? GetBridgedAsset(JArray @params) => Time("getbridgedasset", @params, 2, () =>
     {
         var l1Asset = ReadUInt160(@params, 0);
         var chainId = ReadUInt(@params, 1);
@@ -142,7 +154,7 @@ public sealed class L2RpcMethods
     });
 
     /// <summary>RPC: <c>getsecuritylevel</c>.</summary>
-    public JToken? GetSecurityLevel(JArray @params) => Time("getsecuritylevel", () =>
+    public JToken? GetSecurityLevel(JArray @params) => Time("getsecuritylevel", @params, 1, () =>
     {
         var chainId = ReadUInt(@params, 0);
         AssertOurChain(chainId);
@@ -162,7 +174,7 @@ public sealed class L2RpcMethods
     /// sequencer model / exit model). Mirrors the on-chain <c>ChainRegistry.getSequencerModel</c>
     /// + <c>getExitModel</c> readers.
     /// </remarks>
-    public JToken? GetSecurityLabel(JArray @params) => Time("getsecuritylabel", () =>
+    public JToken? GetSecurityLabel(JArray @params) => Time("getsecuritylabel", @params, 1, () =>
     {
         var chainId = ReadUInt(@params, 0);
         AssertOurChain(chainId);
@@ -182,12 +194,16 @@ public sealed class L2RpcMethods
         return obj;
     });
 
-    private JToken? Time(string method, Func<JToken?> body)
+    private JToken? Time(string method, JArray parameters, int maxParameters, Func<JToken?> body)
     {
         var sw = System.Diagnostics.Stopwatch.StartNew();
         JToken? result;
         try
         {
+            ArgumentNullException.ThrowIfNull(parameters);
+            if (parameters.Count > maxParameters)
+                throw new ArgumentException(
+                    $"{method} accepts at most {maxParameters} parameters, received {parameters.Count}", nameof(parameters));
             result = body();
         }
         catch (Exception ex) when (ex is not OutOfMemoryException)
@@ -277,9 +293,8 @@ public sealed class L2RpcMethods
     private static JString ULongWire(ulong value) =>
         new(value.ToString(CultureInfo.InvariantCulture));
 
-    private static JToken? EncodeBatch(L2BatchCommitment batch)
+    private static JToken EncodeBatch(L2BatchCommitment batch, ReadOnlySpan<byte> bytes)
     {
-        var bytes = BatchSerializer.Encode(batch);
         var obj = new JObject();
         obj["chainId"] = batch.ChainId;
         obj["batchNumber"] = ULongWire(batch.BatchNumber);

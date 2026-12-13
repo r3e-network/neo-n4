@@ -14,6 +14,94 @@ fn rpc_response(id: i64, jsonrpc: &str, result: Value) -> String {
 }
 
 #[tokio::test]
+async fn exact_finality_vectors() {
+    use std::time::Duration;
+    let vectors = vectors();
+    let spec = &vectors["commitmentFinality"];
+    let batch: neo_n4_sdk::L2BatchView = serde_json::from_value(
+        vectors["rpc"]["cases"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|case| case["name"] == spec["batchCase"])
+            .unwrap()["result"]
+            .clone(),
+    )
+    .unwrap();
+    for case in spec["cases"].as_array().unwrap() {
+        let mut server = Server::new_async().await;
+        let mut mocks = vec![];
+        for (index, step) in case["steps"].as_array().unwrap().iter().enumerate() {
+            let id = index as i64 + 1;
+            let mut status = step.clone();
+            status["chainId"] = batch.chain_id.into();
+            status["batchNumber"] = batch.batch_number.to_string().into();
+            mocks.push(
+                server
+                    .mock("POST", "/")
+                    .match_body(Matcher::Json(serde_json::json!({
+                        "jsonrpc": "2.0", "method": "getl2batchstatus", "params": spec["params"], "id": id,
+                    })))
+                    .with_status(200)
+                    .with_body(rpc_response(id, "2.0", status))
+                    .create_async()
+                    .await,
+            );
+        }
+        let client = L2RpcClient::new(server.url(), batch.chain_id).unwrap();
+        let result = client
+            .wait_for_commitment_finality(&batch, Duration::from_secs(5), Duration::from_millis(1))
+            .await;
+        let message = case["error"].as_str().unwrap();
+        if message.is_empty() {
+            assert_eq!(result.unwrap().status(), BatchStatus::Finalized);
+        } else {
+            let err = result.unwrap_err();
+            assert!(matches!(err, L2RpcError::Protocol { .. }));
+            assert!(err.to_string().contains(message), "{err}");
+        }
+        for mock in mocks {
+            mock.assert_async().await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn commitment_methods_reject_a_batch_from_another_chain_without_a_request() {
+    use std::time::Duration;
+
+    let vectors = vectors();
+    let batch: neo_n4_sdk::L2BatchView = serde_json::from_value(
+        vectors["rpc"]["cases"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|case| case["name"] == "batch-complete-large-u64")
+            .unwrap()["result"]
+            .clone(),
+    )
+    .unwrap();
+    let client = L2RpcClient::new("http://node.example:30332", batch.chain_id + 1).unwrap();
+    for error in [
+        client.get_commitment_status(&batch).await.err().unwrap(),
+        client
+            .wait_for_commitment_finality(&batch, Duration::from_secs(1), Duration::from_millis(1))
+            .await
+            .err()
+            .unwrap(),
+    ] {
+        assert!(
+            matches!(
+                &error,
+                L2RpcError::MismatchedChainId { method, expected, got }
+                    if method == "getl2batch" && *expected == batch.chain_id + 1 && *got == batch.chain_id
+            ),
+            "{error}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn rpc_vectors_all_method_shapes_and_u64_serialization_conform() {
     let vectors = vectors();
     let rpc = &vectors["rpc"];
@@ -48,13 +136,21 @@ async fn rpc_vectors_all_method_shapes_and_u64_serialization_conform() {
                 assert_eq!(batch.batch_number, 9_007_199_254_740_993);
                 assert_eq!(batch.proof, "AABBCC");
             }
-            "batch-status" => {
+            "batch-nonuniform-root" => {
+                let batch = client.get_batch(7).await.unwrap().unwrap();
+                assert_eq!(
+                    batch.withdrawal_root,
+                    "0xa74c32dd1a532a52e350bad61f43a3f9260bfd6382b832f93e7bf13e22801e49"
+                );
+            }
+            "batch-status" | "batch-status-without-name" => {
                 let status = client
                     .get_batch_status(9_007_199_254_740_993)
                     .await
                     .unwrap();
                 assert_eq!(status.batch_number, 9_007_199_254_740_993);
                 assert_eq!(status.status(), BatchStatus::Finalized);
+                assert_eq!(status.status_name, "Finalized");
             }
             "latest-state-root" => {
                 assert_eq!(
@@ -114,6 +210,13 @@ async fn rpc_vectors_all_method_shapes_and_u64_serialization_conform() {
             "security-label" => assert_eq!(
                 client.get_security_label().await.unwrap().security_level(),
                 SecurityLevel::Validium
+            ),
+            "latest-batch-empty" => {
+                assert_eq!(client.get_latest_batch_number().await.unwrap(), None)
+            }
+            "latest-batch-large-u64" => assert_eq!(
+                client.get_latest_batch_number().await.unwrap(),
+                Some(9_007_199_254_740_993)
             ),
             name => panic!("unknown conformance case {name}"),
         }
@@ -211,7 +314,15 @@ async fn response_error_vectors_chain_shape_and_hex_fail_closed() {
             "numeric-u64" | "mismatched-deposit-source-chain" | "mismatched-deposit-nonce" => {
                 client.get_deposit_status(1, 42).await.unwrap_err()
             }
-            "mismatched-batch-number" => client.get_batch_status(7).await.unwrap_err(),
+            "mismatched-batch-root"
+            | "mismatched-batch-proof"
+            | "mismatched-batch-height"
+            | "truncated-batch-header" => client.get_batch(7).await.unwrap_err(),
+            "mismatched-batch-number"
+            | "mismatched-status-name"
+            | "null-status-name"
+            | "numeric-status-name"
+            | "unknown-batch-status" => client.get_batch_status(7).await.unwrap_err(),
             name => panic!("unknown response-error conformance case {name}"),
         };
 

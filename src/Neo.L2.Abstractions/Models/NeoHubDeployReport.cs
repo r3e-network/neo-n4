@@ -25,6 +25,9 @@ public sealed record NeoHubDeployReport(
     IReadOnlyDictionary<string, UInt160> Contracts,
     IReadOnlyDictionary<string, uint> DeployHeights)
 {
+    /// <summary>True when the report or any selected deployment was simulated.</summary>
+    public bool IsDryRun { get; private init; }
+
     /// <summary>
     /// Default <c>--operator</c> for register-chain: the deploy signer script hash
     /// (hot-wallet / multisig account that owns NeoHub contracts after deploy).
@@ -47,6 +50,7 @@ public sealed record NeoHubDeployReport(
         if (ReferenceEquals(this, other)) return true;
         return string.Equals(Rpc, other.Rpc, StringComparison.Ordinal)
             && Network == other.Network
+            && IsDryRun == other.IsDryRun
             && string.Equals(OwnerAddress, other.OwnerAddress, StringComparison.Ordinal)
             && Equals(OwnerScriptHash, other.OwnerScriptHash)
             && L2ChainId == other.L2ChainId
@@ -66,6 +70,7 @@ public sealed record NeoHubDeployReport(
         var hash = new HashCode();
         hash.Add(Rpc, StringComparer.Ordinal);
         hash.Add(Network);
+        hash.Add(IsDryRun);
         hash.Add(OwnerAddress, StringComparer.Ordinal);
         hash.Add(OwnerScriptHash);
         hash.Add(L2ChainId);
@@ -118,10 +123,21 @@ public sealed record NeoHubDeployReport(
     public static NeoHubDeployReport Parse(string json)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(json);
-        using var doc = JsonDocument.Parse(json);
+        using var doc = JsonDocument.Parse(json, L2ChainConfigJsonReader.DocumentOptions);
         var root = doc.RootElement;
+        if (root.ValueKind != JsonValueKind.Object)
+            throw new ArgumentException("deploy report must be a JSON object");
+        var dryRun = false;
+        if (root.TryGetProperty("dryRun", out var simulated))
+        {
+            if (simulated.ValueKind is not (JsonValueKind.True or JsonValueKind.False))
+                throw new ArgumentException("deploy report dryRun must be a boolean");
+            dryRun = simulated.GetBoolean();
+        }
 
         var rpc = RequireString(root, "rpc");
+        if (!Uri.TryCreate(rpc, UriKind.Absolute, out var endpoint) || endpoint.Scheme is not ("http" or "https"))
+            throw new ArgumentException("deploy report rpc must be an absolute HTTP or HTTPS URI");
         var network = RequireUInt32(root, "network");
         var ownerAddress = RequireString(root, "ownerAddress");
         var ownerScriptHash = RequireHash(root, "ownerScriptHash");
@@ -136,31 +152,38 @@ public sealed record NeoHubDeployReport(
         var heights = new Dictionary<string, uint>(StringComparer.Ordinal);
         foreach (var record in records.EnumerateArray())
         {
-            if (!record.TryGetProperty("category", out var category)
-                || !string.Equals(category.GetString(), "deploy", StringComparison.Ordinal))
+            if (record.ValueKind != JsonValueKind.Object)
+                throw new ArgumentException("deploy report records must be objects");
+            if (!record.TryGetProperty("category", out var category) || category.ValueKind != JsonValueKind.String
+                || !category.ValueEquals("deploy"))
                 continue;
-            if (!record.TryGetProperty("status", out var status))
+            if (!record.TryGetProperty("status", out var status) || status.ValueKind != JsonValueKind.String)
                 continue;
             var statusText = status.GetString();
             if (!string.Equals(statusText, "deployed", StringComparison.Ordinal)
                 && !string.Equals(statusText, "reused", StringComparison.Ordinal)
                 && !string.Equals(statusText, "dry-run", StringComparison.Ordinal))
                 continue;
-            if (!record.TryGetProperty("name", out var nameEl)
+            if (!record.TryGetProperty("name", out var nameEl) || nameEl.ValueKind != JsonValueKind.String
                 || string.IsNullOrWhiteSpace(nameEl.GetString()))
                 throw new ArgumentException("deploy record missing name");
+            dryRun |= statusText == "dry-run";
             var name = nameEl.GetString()!;
-            if (!record.TryGetProperty("contractHash", out var hashEl)
+            if (!record.TryGetProperty("contractHash", out var hashEl) || hashEl.ValueKind != JsonValueKind.String
                 || string.IsNullOrWhiteSpace(hashEl.GetString()))
                 throw new ArgumentException($"deploy record '{name}' missing contractHash");
-            var hash = UInt160.Parse(hashEl.GetString()!);
+            if (!UInt160.TryParse(hashEl.GetString()!, out var hash) || hash is null)
+                throw new ArgumentException($"deploy record '{name}' has an invalid contractHash");
             if (hash.Equals(UInt160.Zero))
                 throw new ArgumentException($"deploy record '{name}' has a zero contractHash");
-            contracts[name] = hash;
-            if (record.TryGetProperty("blockIndex", out var heightEl)
-                && heightEl.ValueKind == JsonValueKind.Number
-                && heightEl.TryGetUInt32(out var height))
-                heights[name] = height;
+            if (!contracts.TryAdd(name, hash))
+                throw new ArgumentException($"duplicate deploy record for '{name}'");
+            if (record.TryGetProperty("blockIndex", out var heightEl) && heightEl.ValueKind != JsonValueKind.Null)
+            {
+                if (heightEl.ValueKind != JsonValueKind.Number || !heightEl.TryGetUInt32(out var height))
+                    throw new ArgumentException($"deploy record '{name}' blockIndex must be a uint32 or null");
+                heights.Add(name, height);
+            }
         }
 
         return new NeoHubDeployReport(
@@ -176,7 +199,10 @@ public sealed record NeoHubDeployReport(
             ResolveContract(contracts, "SettlementManager", "RollupHub"),
             ResolveContract(contracts, "ForcedInclusion", "RollupHub"),
             contracts,
-            heights);
+            heights)
+        {
+            IsDryRun = dryRun,
+        };
     }
 
     /// <summary>
@@ -185,16 +211,34 @@ public sealed record NeoHubDeployReport(
     /// configs under <c>node/Plugins</c> and <c>batcher-node/Plugins</c> when those roots
     /// exist (after <c>init-l2</c>).
     /// </summary>
-    /// <returns>Relative paths written (for CLI reporting).</returns>
+    /// <returns>Relative paths installed or verified (for CLI reporting).</returns>
     public IReadOnlyList<string> WriteOperatorArtifacts(string chainDirectory)
+        => WriteOperatorArtifacts(chainDirectory, ReadChainConfig(chainDirectory), initializeNodePlugins: false);
+
+    /// <summary>
+    /// Install artifacts from a single reviewed configuration snapshot. Initialization may
+    /// request both node layouts before they exist and select a DA fallback for older configs.
+    /// All destinations are checked before publication. Conflicts leave existing files intact.
+    /// </summary>
+    public IReadOnlyList<string> WriteOperatorArtifacts(
+        string chainDirectory, string chainConfigJson, bool initializeNodePlugins, DAMode fallbackDaMode = DAMode.Local)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(chainDirectory);
-        Directory.CreateDirectory(chainDirectory);
-        var written = new List<string>();
-        var jsonOptions = new JsonSerializerOptions { WriteIndented = true };
+        if (IsDryRun)
+            throw new InvalidOperationException("A dry-run report cannot install deployment settings. " +
+                "Use register-chain without --broadcast to preview the simulated deployment.");
+        if (!Enum.IsDefined(fallbackDaMode))
+            throw new ArgumentOutOfRangeException(nameof(fallbackDaMode));
+        using var config = ParseChainConfig(chainConfigJson);
+        var root = config.RootElement;
+        if (root.TryGetProperty("chainId", out _))
+            L2ChainConfigJsonReader.RequireChainId(root, L2ChainId);
+        var proofTypeByte = (byte)ReadLabel(root, "proofType", ProofType.Multisig);
+        var daModeByte = (byte)ReadLabel(root, "daMode", fallbackDaMode);
+        var gatewayEnabled = ReadGatewayEnabled(root);
 
-        foreach (var storeDir in EnsureSettlementStoreDirectories(chainDirectory))
-            written.Add(storeDir + Path.DirectorySeparatorChar);
+        var artifacts = new OperatorArtifactSet(chainDirectory, initializeNodePlugins);
+        var jsonOptions = new JsonSerializerOptions { WriteIndented = true };
 
         Contracts.TryGetValue("RollupHub", out var rollupHub);
         Contracts.TryGetValue("ZkVerifier", out var zkVerifier);
@@ -227,15 +271,7 @@ public sealed record NeoHubDeployReport(
                 pair => pair.Value.ToString(),
                 StringComparer.Ordinal),
         };
-        var deployedPath = Path.Combine(chainDirectory, "l1.deployed.json");
-        File.WriteAllText(
-            deployedPath,
-            JsonSerializer.Serialize(deployed, jsonOptions) + Environment.NewLine);
-        written.Add("l1.deployed.json");
-
-        // Prefer chain.config.json proofType so zk-rollup / optimistic templates do not
-        // silently materialize Multisig settlement configs.
-        var proofTypeByte = ResolveProofTypeByte(chainDirectory);
+        artifacts.Add("l1.deployed.json", JsonSerializer.Serialize(deployed, jsonOptions) + Environment.NewLine);
 
         // Materialize scanner start heights when the evidence report includes blockIndex
         // so WireProduction can default from plugin config without re-typed args.
@@ -269,11 +305,7 @@ public sealed record NeoHubDeployReport(
             ["PluginConfiguration"] = settlementConfig,
         };
         var settlementJson = JsonSerializer.Serialize(settlement, jsonOptions) + Environment.NewLine;
-        written.AddRange(WritePluginConfig(
-            chainDirectory,
-            "Neo.Plugins.L2Settlement",
-            settlementJson,
-            alsoWriteFromDeployCopy: true));
+        artifacts.AddPlugin("Neo.Plugins.L2Settlement", settlementJson);
 
         var batch = new Dictionary<string, object?>
         {
@@ -287,11 +319,7 @@ public sealed record NeoHubDeployReport(
             },
         };
         var batchJson = JsonSerializer.Serialize(batch, jsonOptions) + Environment.NewLine;
-        written.AddRange(WritePluginConfig(
-            chainDirectory,
-            "Neo.Plugins.L2Batch",
-            batchJson,
-            alsoWriteFromDeployCopy: true));
+        artifacts.AddPlugin("Neo.Plugins.L2Batch", batchJson);
 
         // L2-side bridge: same chain id as batch/settlement for deposit consumer + withdrawal staging.
         var bridge = new Dictionary<string, object?>
@@ -302,11 +330,7 @@ public sealed record NeoHubDeployReport(
             },
         };
         var bridgeJson = JsonSerializer.Serialize(bridge, jsonOptions) + Environment.NewLine;
-        written.AddRange(WritePluginConfig(
-            chainDirectory,
-            "Neo.Plugins.L2Bridge",
-            bridgeJson,
-            alsoWriteFromDeployCopy: true));
+        artifacts.AddPlugin("Neo.Plugins.L2Bridge", bridgeJson);
 
         // Prover plugin: same ProofType byte as settlement so Stage-0/1/2 selection matches
         // WireProduction without re-typing chain.config.
@@ -318,11 +342,7 @@ public sealed record NeoHubDeployReport(
             },
         };
         var proverJson = JsonSerializer.Serialize(prover, jsonOptions) + Environment.NewLine;
-        written.AddRange(WritePluginConfig(
-            chainDirectory,
-            "Neo.Plugins.L2Prover",
-            proverJson,
-            alsoWriteFromDeployCopy: true));
+        artifacts.AddPlugin("Neo.Plugins.L2Prover", proverJson);
 
         // Metrics: default loopback scrape endpoint for host composition / Neo.CLI plugins.
         var metrics = new Dictionary<string, object?>
@@ -336,16 +356,11 @@ public sealed record NeoHubDeployReport(
             },
         };
         var metricsJson = JsonSerializer.Serialize(metrics, jsonOptions) + Environment.NewLine;
-        written.AddRange(WritePluginConfig(
-            chainDirectory,
-            "Neo.Plugins.L2Metrics",
-            metricsJson,
-            alsoWriteFromDeployCopy: true));
+        artifacts.AddPlugin("Neo.Plugins.L2Metrics", metricsJson);
 
         // DA plugin: advertise chain.config daMode; Local Multisig points DataDirectory at
         // the settlement local DA store. Public modes leave DataDirectory unset so hosts
         // inject production backends (no simulated/local fallback).
-        var daModeByte = ResolveDAModeByte(chainDirectory);
         var daPluginConfig = new Dictionary<string, object?>
         {
             ["Profile"] = "Development",
@@ -358,15 +373,10 @@ public sealed record NeoHubDeployReport(
             ["PluginConfiguration"] = daPluginConfig,
         };
         var daJson = JsonSerializer.Serialize(da, jsonOptions) + Environment.NewLine;
-        written.AddRange(WritePluginConfig(
-            chainDirectory,
-            "Neo.Plugins.L2DA",
-            daJson,
-            alsoWriteFromDeployCopy: true));
+        artifacts.AddPlugin("Neo.Plugins.L2DA", daJson);
 
         // Gateway: default durable publication settings; host attaches outbox + production
         // aggregator/prover/publisher before accepting work when gatewayEnabled.
-        var gatewayEnabled = ResolveGatewayEnabled(chainDirectory);
         var gateway = new Dictionary<string, object?>
         {
             ["PluginConfiguration"] = new Dictionary<string, object?>
@@ -376,11 +386,7 @@ public sealed record NeoHubDeployReport(
             },
         };
         var gatewayJson = JsonSerializer.Serialize(gateway, jsonOptions) + Environment.NewLine;
-        written.AddRange(WritePluginConfig(
-            chainDirectory,
-            "Neo.Plugins.L2Gateway",
-            gatewayJson,
-            alsoWriteFromDeployCopy: true));
+        artifacts.AddPlugin("Neo.Plugins.L2Gateway", gatewayJson);
 
         // Operator checklist for WireProduction args that are not plugin config fields.
         // Deploy heights materialize from the evidence report when blockIndex is present;
@@ -784,13 +790,8 @@ public sealed record NeoHubDeployReport(
                 ["message"] = MessageRouter.ToString(),
             },
         };
-        var notesPath = Path.Combine(chainDirectory, "l1.wireproduction-notes.json");
-        File.WriteAllText(
-            notesPath,
-            JsonSerializer.Serialize(notes, jsonOptions) + Environment.NewLine);
-        written.Add("l1.wireproduction-notes.json");
-
-        return written;
+        artifacts.Add("l1.wireproduction-notes.json", JsonSerializer.Serialize(notes, jsonOptions) + Environment.NewLine);
+        return artifacts.Install();
     }
 
     /// <summary>Relative path of the genesis manifest written by <c>bootstrap-genesis</c>.</summary>
@@ -881,123 +882,63 @@ public sealed record NeoHubDeployReport(
     /// </summary>
     public static byte ResolveProofTypeByte(string chainDirectory)
     {
-        ArgumentException.ThrowIfNullOrWhiteSpace(chainDirectory);
-        var configPath = Path.Combine(chainDirectory, "chain.config.json");
-        if (!File.Exists(configPath))
-            return (byte)ProofType.Multisig;
-        try
-        {
-            using var doc = JsonDocument.Parse(File.ReadAllText(configPath));
-            if (!doc.RootElement.TryGetProperty("proofType", out var prop)
-                || prop.ValueKind != JsonValueKind.String
-                || string.IsNullOrWhiteSpace(prop.GetString()))
-                return (byte)ProofType.Multisig;
-            var name = prop.GetString()!;
-            if (!Enum.TryParse<ProofType>(name, ignoreCase: true, out var proofType) || !Enum.IsDefined(proofType))
-                throw new ArgumentException(
-                    $"chain.config.json proofType='{name}' is not a valid ProofType");
-            return (byte)proofType;
-        }
-        catch (JsonException ex)
-        {
-            throw new ArgumentException(
-                $"chain.config.json is not valid JSON: {ex.Message}", ex);
-        }
+        using var doc = ParseChainConfig(ReadChainConfig(chainDirectory));
+        return (byte)ReadLabel(doc.RootElement, "proofType", ProofType.Multisig);
     }
 
-    /// <summary>
-    /// Map <c>chain.config.json</c> <c>daMode</c> name to the DA plugin byte.
-    /// Defaults to <see cref="DAMode.Local"/> when the file or field is absent (host-local
-    /// Multisig durability — not a ChainRegistry public label).
-    /// </summary>
+    /// <summary>Read the local DA setting. Missing values use host-local durability.</summary>
     public static byte ResolveDAModeByte(string chainDirectory)
     {
-        ArgumentException.ThrowIfNullOrWhiteSpace(chainDirectory);
-        var configPath = Path.Combine(chainDirectory, "chain.config.json");
-        if (!File.Exists(configPath))
-            return (byte)DAMode.Local;
-        try
-        {
-            using var doc = JsonDocument.Parse(File.ReadAllText(configPath));
-            if (!doc.RootElement.TryGetProperty("daMode", out var prop)
-                || prop.ValueKind != JsonValueKind.String
-                || string.IsNullOrWhiteSpace(prop.GetString()))
-                return (byte)DAMode.Local;
-            var name = prop.GetString()!;
-            if (!Enum.TryParse<DAMode>(name, ignoreCase: true, out var daMode) || !Enum.IsDefined(daMode))
-                throw new ArgumentException(
-                    $"chain.config.json daMode='{name}' is not a valid DAMode");
-            return (byte)daMode;
-        }
-        catch (JsonException ex)
-        {
-            throw new ArgumentException(
-                $"chain.config.json is not valid JSON: {ex.Message}", ex);
-        }
+        using var doc = ParseChainConfig(ReadChainConfig(chainDirectory));
+        return (byte)ReadLabel(doc.RootElement, "daMode", DAMode.Local);
     }
 
-    /// <summary>
-    /// Read <c>chain.config.json</c> <c>gatewayEnabled</c>. Defaults to <c>true</c> when
-    /// absent so gateway-capable templates keep the plugin enabled.
-    /// </summary>
+    /// <summary>Read the gateway flag. Legacy configurations default to enabled.</summary>
     public static bool ResolveGatewayEnabled(string chainDirectory)
     {
+        using var doc = ParseChainConfig(ReadChainConfig(chainDirectory));
+        return ReadGatewayEnabled(doc.RootElement);
+    }
+
+    private static string ReadChainConfig(string chainDirectory)
+    {
         ArgumentException.ThrowIfNullOrWhiteSpace(chainDirectory);
-        var configPath = Path.Combine(chainDirectory, "chain.config.json");
-        if (!File.Exists(configPath))
-            return true;
+        var path = Path.Combine(chainDirectory, "chain.config.json");
+        try { return File.ReadAllText(path); }
+        catch (FileNotFoundException) { return "{}"; }
+        catch (DirectoryNotFoundException) { return "{}"; }
+    }
+
+    private static JsonDocument ParseChainConfig(string json)
+    {
         try
         {
-            using var doc = JsonDocument.Parse(File.ReadAllText(configPath));
-            if (!doc.RootElement.TryGetProperty("gatewayEnabled", out var prop))
-                return true;
-            if (prop.ValueKind is not (JsonValueKind.True or JsonValueKind.False))
-                throw new ArgumentException("chain.config.json gatewayEnabled must be a boolean");
-            return prop.GetBoolean();
+            var doc = JsonDocument.Parse(json, L2ChainConfigJsonReader.DocumentOptions);
+            if (doc.RootElement.ValueKind == JsonValueKind.Object) return doc;
+            doc.Dispose();
+            throw new ArgumentException("chain.config.json must be a JSON object");
         }
         catch (JsonException ex)
         {
-            throw new ArgumentException(
-                $"chain.config.json is not valid JSON: {ex.Message}", ex);
+            throw new ArgumentException($"chain.config.json is not valid JSON: {ex.Message}", ex);
         }
     }
 
-    private static IEnumerable<string> WritePluginConfig(
-        string chainDirectory,
-        string pluginName,
-        string json,
-        bool alsoWriteFromDeployCopy)
+    private static T ReadLabel<T>(JsonElement root, string field, T fallback) where T : struct, Enum
     {
-        var relativeRoots = new[]
-        {
-            Path.Combine("Plugins", pluginName),
-            Path.Combine("node", "Plugins", pluginName),
-            Path.Combine("batcher-node", "Plugins", pluginName),
-        };
-        foreach (var relative in relativeRoots)
-        {
-            var absoluteDir = Path.Combine(chainDirectory, relative);
-            // Always write under top-level Plugins/; only write under node/batcher roots
-            // when those trees already exist (created by init-l2).
-            var isTopLevelPlugin = relative.StartsWith(
-                "Plugins" + Path.DirectorySeparatorChar, StringComparison.Ordinal);
-            if (!isTopLevelPlugin)
-            {
-                var parent = Path.GetDirectoryName(absoluteDir);
-                if (parent is null || !Directory.Exists(parent))
-                    continue;
-            }
-            Directory.CreateDirectory(absoluteDir);
-            var configPath = Path.Combine(absoluteDir, "config.json");
-            File.WriteAllText(configPath, json);
-            yield return Path.Combine(relative, "config.json");
-            if (alsoWriteFromDeployCopy)
-            {
-                var fromDeploy = Path.Combine(absoluteDir, "config.from-deploy.json");
-                File.WriteAllText(fromDeploy, json);
-                yield return Path.Combine(relative, "config.from-deploy.json");
-            }
-        }
+        if (!root.TryGetProperty(field, out var property)) return fallback;
+        if (property.ValueKind == JsonValueKind.String &&
+            L2ChainConfigJsonReader.TryParseLabel<T>(property.GetString(), out var value, ignoreCase: true))
+            return value;
+        throw new ArgumentException($"chain.config.json '{field}' must be a single {typeof(T).Name} name");
+    }
+
+    private static bool ReadGatewayEnabled(JsonElement root)
+    {
+        if (!root.TryGetProperty("gatewayEnabled", out var property)) return true;
+        if (property.ValueKind is not (JsonValueKind.True or JsonValueKind.False))
+            throw new ArgumentException("chain.config.json gatewayEnabled must be a boolean");
+        return property.GetBoolean();
     }
 
     private static uint ResolveHeight(IReadOnlyDictionary<string, uint> heights, string name, params string[] fallbacks)
@@ -1024,9 +965,6 @@ public sealed record NeoHubDeployReport(
         throw new ArgumentException(
             $"deploy report is missing a deployed/reused record for '{name}' (or fallbacks: {string.Join(", ", fallbacks)})");
     }
-
-    private static UInt160 RequireContract(IReadOnlyDictionary<string, UInt160> contracts, string name)
-        => ResolveContract(contracts, name);
 
     private static string RequireString(JsonElement root, string field)
     {

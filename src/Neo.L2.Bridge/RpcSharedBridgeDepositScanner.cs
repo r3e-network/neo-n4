@@ -57,6 +57,9 @@ public sealed class RpcSharedBridgeDepositScanner : IDisposable
             ownsStore: false);
     }
 
+    internal long? TrackedNonceRevision =>
+        (_core.Store as IKeyPrefixRevisionSource)?.GetPrefixRevision(_noncePrefix);
+
     /// <summary>Load all discovered, not-yet-confirmed-consumed nonces from durable state.</summary>
     public IReadOnlyList<ulong> LoadTrackedNonces()
         => _core.LoadTrackedNonces(_noncePrefix, "shared-bridge deposit");

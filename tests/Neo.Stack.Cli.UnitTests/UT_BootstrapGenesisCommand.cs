@@ -4,6 +4,7 @@ using System.Text.Json;
 using System.Threading.Tasks;
 using Neo;
 using Neo.Stack.Cli.Commands;
+using Neo.L2.Persistence;
 
 namespace Neo.Stack.Cli.UnitTests;
 
@@ -68,6 +69,76 @@ public class UT_BootstrapGenesisCommand
         Assert.AreEqual(
             "InMemoryKeyValueStore",
             doc.RootElement.GetProperty("storeKind").GetString());
+    }
+
+    [TestMethod]
+    public void Bootstrap_RejectsMismatchedChainBeforeWritingAnything()
+    {
+        SeedChain();
+        Assert.AreEqual(2, BootstrapGenesisCommand.Run(
+            ["--output", _tempDir, "--chain-id", "1099", "--force"]));
+        Assert.AreEqual(1, Directory.GetFileSystemEntries(_tempDir).Length);
+    }
+
+    [TestMethod]
+    public void Bootstrap_ForceVerifiesOriginalRocksDbAndPreservesAdvancedState()
+    {
+        SeedChain();
+        string[] args = ["--chain-id", "20260716", "--output", _tempDir];
+        Assert.AreEqual(0, BootstrapGenesisCommand.Run(args));
+        Assert.AreEqual(0, BootstrapGenesisCommand.Run([.. args, "--force"]));
+        var manifest = Path.Combine(_tempDir, BootstrapGenesisCommand.ManifestFileName);
+        var original = File.ReadAllBytes(manifest);
+        var state = Path.Combine(_tempDir, BootstrapGenesisCommand.RelativeStateDir);
+        using (var rocks = new RocksDbKeyValueStore(state))
+            rocks.Put("app-data"u8, "keep"u8);
+        Assert.AreEqual(3, BootstrapGenesisCommand.Run([.. args, "--force"]));
+        Assert.AreEqual(3, BootstrapGenesisCommand.Run([.. args, "--force", "--ephemeral"]));
+        CollectionAssert.AreEqual(original, File.ReadAllBytes(manifest));
+        using var restored = new RocksDbKeyValueStore(state);
+        CollectionAssert.AreEqual("keep"u8.ToArray(), restored.Get("app-data"u8));
+    }
+
+    [TestMethod]
+    public void Bootstrap_ForcePreservesEmptiedDatabaseWithExistingManifest()
+    {
+        SeedChain();
+        string[] args = ["--chain-id", "20260716", "--output", _tempDir];
+        Assert.AreEqual(0, BootstrapGenesisCommand.Run(args));
+        var state = Path.Combine(_tempDir, BootstrapGenesisCommand.RelativeStateDir);
+        using (var rocks = new RocksDbKeyValueStore(state))
+            rocks.ReplaceAll([]);
+        Assert.AreEqual(3, BootstrapGenesisCommand.Run([.. args, "--force"]));
+        using var restored = new RocksDbKeyValueStore(state);
+        Assert.AreEqual(0, restored.Count);
+    }
+
+    [TestMethod]
+    public void Bootstrap_ForcePreservesUnrecognizedStateDirectory()
+    {
+        SeedChain();
+        var dir = Directory.CreateDirectory(Path.Combine(_tempDir, BootstrapGenesisCommand.RelativeStateDir));
+        var file = Path.Combine(dir.FullName, "operator-data.txt");
+        File.WriteAllText(file, "keep");
+        Assert.AreEqual(3, BootstrapGenesisCommand.Run(
+            ["--chain-id", "20260716", "--output", _tempDir, "--force"]));
+        Assert.AreEqual("keep", File.ReadAllText(file));
+        Assert.IsFalse(File.Exists(Path.Combine(_tempDir, BootstrapGenesisCommand.ManifestFileName)));
+    }
+
+    [TestMethod]
+    [DataRow(true)]
+    [DataRow(false)]
+    public async Task Register_RejectsWrongChainManifestEvenForPreview(bool automatic)
+    {
+        SeedChain();
+        var path = Path.Combine(_tempDir, automatic ? BootstrapGenesisCommand.ManifestFileName : "other.json");
+        var root = "0x" + new string('1', 64);
+        File.WriteAllText(path, $$"""{"chainId":1099,"initialStateRoot":"{{root}}"}""");
+        string[] args = ["--chain-id", "20260716", "--output", _tempDir];
+        if (!automatic) args = [.. args, "--genesis-manifest", path];
+        Assert.AreEqual(4, await RegisterChainCommand.RunAsync(args));
+        Assert.AreEqual(2, Directory.GetFileSystemEntries(_tempDir).Length);
     }
 
     [TestMethod]

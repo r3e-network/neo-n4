@@ -11,6 +11,9 @@ namespace Neo.L2.Persistence;
 /// supports multi-GB state.
 /// </summary>
 /// <remarks>
+/// See doc.md §7.3 and §8. Dispose rejects new operations. Scans that have already
+/// started retain their snapshot until exhausted or disposed. Release all enumerators
+/// before reopening the same directory.
 /// <para>
 /// Construction opens (or creates if absent) a column-family-free RocksDB database at
 /// the configured path. The library handles concurrent reads + writes; this wrapper
@@ -28,15 +31,30 @@ namespace Neo.L2.Persistence;
 /// <see cref="DbOptions"/>.
 /// </para>
 /// </remarks>
-public sealed class RocksDbKeyValueStore : IAtomicL2KeyValueStore, IDurableL2KeyValueStore
+public sealed class RocksDbKeyValueStore : IAtomicL2KeyValueStore, IDurableL2KeyValueStore, IRevisionCheckedStore
 {
     private readonly RocksDb _db;
     private readonly ReaderWriterLockSlim _lock = new(LockRecursionPolicy.NoRecursion);
     private readonly WriteOptions _durableWriteOptions = new WriteOptions().SetSync(true);
-    private readonly Lock _iteratorGate = new();
-    private readonly ManualResetEventSlim _noActiveIterators = new(true);
-    private int _activeIterators;
+    // One reference belongs to the open store. Each native iterator takes one
+    // while holding the read lock, then releases it after destroying the iterator.
+    private int _handleReferences = 1;
     private int _disposed;
+    private KeyPrefixRevisions _revisions;
+
+    long IKeyPrefixRevisionSource.GetPrefixRevision(ReadOnlySpan<byte> prefix)
+    {
+        _lock.EnterWriteLock();
+        try
+        {
+            ThrowIfDisposed();
+            return _revisions.Observe(prefix);
+        }
+        finally
+        {
+            _lock.ExitWriteLock();
+        }
+    }
 
     /// <summary>Path on disk where the RocksDB database lives.</summary>
     public string DataDirectory { get; }
@@ -49,13 +67,25 @@ public sealed class RocksDbKeyValueStore : IAtomicL2KeyValueStore, IDurableL2Key
 
     /// <summary>Open with caller-supplied <see cref="DbOptions"/> (lets operators tune compaction, compression, etc.).</summary>
     public RocksDbKeyValueStore(string dataDirectory, DbOptions options)
+        : this(dataDirectory, options, readOnly: false)
+    {
+    }
+
+    /// <summary>Open an existing store for offline inspection without creating or rewriting its files.</summary>
+    /// <remarks>See doc.md §8. Stop the writer first for a consistent recovery point across stores.</remarks>
+    public static RocksDbKeyValueStore OpenReadOnly(string dataDirectory)
+        => new(dataDirectory, CheckpointOptions(), readOnly: true);
+
+    private RocksDbKeyValueStore(string dataDirectory, DbOptions options, bool readOnly)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(dataDirectory);
         ArgumentNullException.ThrowIfNull(options);
         DataDirectory = dataDirectory;
         try
         {
-            _db = RocksDb.Open(options, dataDirectory);
+            _db = readOnly
+                ? RocksDb.OpenReadOnly(options, dataDirectory, false)
+                : RocksDb.Open(options, dataDirectory);
         }
         catch (RocksDbException ex) when (LooksLikeLockHeld(ex.Message))
         {
@@ -80,6 +110,44 @@ public sealed class RocksDbKeyValueStore : IAtomicL2KeyValueStore, IDurableL2Key
         .SetCreateIfMissing(true)
         .SetCompression(Compression.Snappy);
 
+    private static DbOptions CheckpointOptions() => DefaultOptions()
+        .SetCreateIfMissing(false)
+        .SetParanoidChecks(true)
+        .SetWalRecoveryMode(Recovery.AbsoluteConsistency);
+
+    internal static RocksDbKeyValueStore OpenExisting(string path) => new(path, CheckpointOptions());
+
+    // Read-only verification avoids replaying WAL records into new files or rewriting
+    // the MANIFEST before the original checkpoint has been checked.
+    internal static long VerifyCheckpoint(string path)
+    {
+        using var db = RocksDb.OpenReadOnly(CheckpointOptions(), path, false);
+        Native.Instance.rocksdb_verify_checksum(db.Handle);
+        return CountEntries(db);
+    }
+
+    private static long CountEntries(RocksDb db)
+    {
+        long count = 0;
+        using var iter = db.NewIterator();
+        iter.SeekToFirst();
+        while (HasEntry(iter))
+        {
+            count++;
+            iter.Next();
+        }
+        return count;
+    }
+
+    // RocksDB reports both normal exhaustion and read errors through Valid() == false.
+    // Never treat an unreadable suffix as proof of a complete snapshot (doc.md §8).
+    private static bool HasEntry(Iterator iterator)
+    {
+        if (iterator.Valid()) return true;
+        Native.Instance.rocksdb_iter_get_error(iterator.Handle);
+        return false;
+    }
+
     /// <inheritdoc />
     public long Count
     {
@@ -91,11 +159,7 @@ public sealed class RocksDbKeyValueStore : IAtomicL2KeyValueStore, IDurableL2Key
             try
             {
                 ThrowIfDisposed();
-                long count = 0;
-                using var iter = _db.NewIterator();
-                iter.SeekToFirst();
-                while (iter.Valid()) { count++; iter.Next(); }
-                return count;
+                return CountEntries(_db);
             }
             finally
             {
@@ -116,6 +180,7 @@ public sealed class RocksDbKeyValueStore : IAtomicL2KeyValueStore, IDurableL2Key
         try
         {
             ThrowIfDisposed();
+            _revisions.Changed(keyArr);
             _db.Put(keyArr, valueArr);
         }
         finally
@@ -137,6 +202,7 @@ public sealed class RocksDbKeyValueStore : IAtomicL2KeyValueStore, IDurableL2Key
         {
             ThrowIfDisposed();
             if (_db.Get(keyArr) is not null) return false;
+            _revisions.Changed(keyArr);
             _db.Put(keyArr, valueArr, writeOptions: _durableWriteOptions);
             return true;
         }
@@ -164,6 +230,7 @@ public sealed class RocksDbKeyValueStore : IAtomicL2KeyValueStore, IDurableL2Key
             var current = _db.Get(keyArr);
             if (current is null || !current.AsSpan().SequenceEqual(expectedValue))
                 return false;
+            _revisions.Changed(keyArr);
             _db.Put(keyArr, newValueArr, writeOptions: _durableWriteOptions);
             return true;
         }
@@ -198,9 +265,10 @@ public sealed class RocksDbKeyValueStore : IAtomicL2KeyValueStore, IDurableL2Key
         try
         {
             ThrowIfDisposed();
-            var existed = _db.Get(keyArr) is not null;
+            if (_db.Get(keyArr) is null) return false;
+            _revisions.Changed(keyArr);
             _db.Remove(keyArr);
-            return existed;
+            return true;
         }
         finally
         {
@@ -228,6 +296,18 @@ public sealed class RocksDbKeyValueStore : IAtomicL2KeyValueStore, IDurableL2Key
     public bool CompareExchangeBatch(
         IEnumerable<(ReadOnlyMemory<byte> Key, ReadOnlyMemory<byte>? ExpectedValue)> conditions,
         IEnumerable<(ReadOnlyMemory<byte> Key, ReadOnlyMemory<byte>? Value)> mutations)
+        => CompareExchangeCore(default, null, conditions, mutations);
+
+    bool IRevisionCheckedStore.CompareExchangeAtRevision(
+        ReadOnlySpan<byte> prefix, long revision,
+        IEnumerable<(ReadOnlyMemory<byte> Key, ReadOnlyMemory<byte>? ExpectedValue)> conditions,
+        IEnumerable<(ReadOnlyMemory<byte> Key, ReadOnlyMemory<byte>? Value)> mutations)
+        => CompareExchangeCore(prefix, revision, conditions, mutations);
+
+    private bool CompareExchangeCore(
+        ReadOnlySpan<byte> prefix, long? revision,
+        IEnumerable<(ReadOnlyMemory<byte> Key, ReadOnlyMemory<byte>? ExpectedValue)> conditions,
+        IEnumerable<(ReadOnlyMemory<byte> Key, ReadOnlyMemory<byte>? Value)> mutations)
     {
         ThrowIfDisposed();
         var expected = AtomicBatchValidator.Materialize(conditions, nameof(conditions));
@@ -236,6 +316,8 @@ public sealed class RocksDbKeyValueStore : IAtomicL2KeyValueStore, IDurableL2Key
         try
         {
             ThrowIfDisposed();
+            if (revision.HasValue && _revisions.Observe(prefix) != revision.Value)
+                throw new InvalidOperationException("Store history changed before the conditional write");
             foreach (var condition in expected)
             {
                 var current = _db.Get(condition.Key);
@@ -250,9 +332,11 @@ public sealed class RocksDbKeyValueStore : IAtomicL2KeyValueStore, IDurableL2Key
                 }
             }
 
+            if (replacement.Count == 0) return true;
             using var batch = new WriteBatch();
             foreach (var mutation in replacement)
             {
+                _revisions.Changed(mutation.Key);
                 if (mutation.Value is null)
                     batch.Delete(mutation.Key);
                 else
@@ -280,13 +364,14 @@ public sealed class RocksDbKeyValueStore : IAtomicL2KeyValueStore, IDurableL2Key
             using var batch = new WriteBatch();
             using var iterator = _db.NewIterator();
             iterator.SeekToFirst();
-            while (iterator.Valid())
+            while (HasEntry(iterator))
             {
                 batch.Delete(iterator.Key());
                 iterator.Next();
             }
             foreach (var pair in replacement)
                 batch.Put(pair.Key, pair.Value);
+            _revisions.Replaced();
             _db.Write(batch, _durableWriteOptions);
         }
         finally
@@ -303,32 +388,57 @@ public sealed class RocksDbKeyValueStore : IAtomicL2KeyValueStore, IDurableL2Key
         ThrowIfDisposed();
         var expected = AtomicReplacementValidator.Materialize(expectedEntries);
         var replacement = AtomicReplacementValidator.Materialize(replacementEntries);
+        return CompareExchangeSnapshot(expected, replacement, CancellationToken.None);
+    }
+
+    // Both trees must be privately owned, stable and in canonical byte order.
+    // Prepare the delta without blocking readers. Even an empty delta must pass
+    // the full comparison under the writer lock before reporting success.
+    internal bool CompareExchangeSnapshot(
+        SortedDictionary<byte[], byte[]> expected,
+        SortedDictionary<byte[], byte[]> replacement,
+        CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        using var batch = new WriteBatch();
+        using var next = replacement.GetEnumerator();
+        var hasNext = next.MoveNext();
+        foreach (var (key, value) in expected)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            while (hasNext && next.Current.Key.AsSpan().SequenceCompareTo(key) < 0)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                batch.Put(next.Current.Key, next.Current.Value);
+                hasNext = next.MoveNext();
+            }
+            if (!hasNext || !next.Current.Key.AsSpan().SequenceEqual(key))
+            {
+                batch.Delete(key);
+                continue;
+            }
+            if (!next.Current.Value.AsSpan().SequenceEqual(value))
+                batch.Put(key, next.Current.Value);
+            hasNext = next.MoveNext();
+        }
+        while (hasNext)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            batch.Put(next.Current.Key, next.Current.Value);
+            hasNext = next.MoveNext();
+        }
+
         _lock.EnterWriteLock();
         try
         {
             ThrowIfDisposed();
-            if (!CurrentSnapshotEquals(expected)) return false;
-            using var batch = new WriteBatch();
-            var hasWrites = false;
-            foreach (var pair in expected)
+            if (!CurrentSnapshotEquals(expected, cancellationToken)) return false;
+            cancellationToken.ThrowIfCancellationRequested();
+            if (batch.Count() != 0)
             {
-                if (!replacement.ContainsKey(pair.Key))
-                {
-                    batch.Delete(pair.Key);
-                    hasWrites = true;
-                }
-            }
-            foreach (var pair in replacement)
-            {
-                if (!expected.TryGetValue(pair.Key, out var currentVal)
-                    || !currentVal.AsSpan().SequenceEqual(pair.Value))
-                {
-                    batch.Put(pair.Key, pair.Value);
-                    hasWrites = true;
-                }
-            }
-            if (hasWrites)
+                _revisions.Replaced();
                 _db.Write(batch, _durableWriteOptions);
+            }
             return true;
         }
         finally
@@ -343,6 +453,13 @@ public sealed class RocksDbKeyValueStore : IAtomicL2KeyValueStore, IDurableL2Key
         ThrowIfDisposed();
         var prefixArr = prefix.ToArray();
         return EnumerateInternal(prefixArr);
+    }
+
+    /// <inheritdoc />
+    public IEnumerable<byte[]> EnumeratePrefixKeys(ReadOnlySpan<byte> prefix)
+    {
+        ThrowIfDisposed();
+        return EnumerateInternal(prefix.ToArray(), keysOnly: true).Select(static pair => pair.Key);
     }
 
     /// <inheritdoc />
@@ -367,19 +484,9 @@ public sealed class RocksDbKeyValueStore : IAtomicL2KeyValueStore, IDurableL2Key
         try
         {
             ThrowIfDisposed();
-            lock (_iteratorGate)
-            {
-                if (_activeIterators++ == 0) _noActiveIterators.Reset();
-            }
-            try
-            {
-                return _db.NewIterator();
-            }
-            catch
-            {
-                EndIterator();
-                throw;
-            }
+            var iterator = _db.NewIterator();
+            Interlocked.Increment(ref _handleReferences);
+            return iterator;
         }
         finally
         {
@@ -387,15 +494,13 @@ public sealed class RocksDbKeyValueStore : IAtomicL2KeyValueStore, IDurableL2Key
         }
     }
 
-    private void EndIterator()
+    private void ReleaseHandle()
     {
-        lock (_iteratorGate)
-        {
-            if (--_activeIterators == 0) _noActiveIterators.Set();
-        }
+        if (Interlocked.Decrement(ref _handleReferences) == 0)
+            _db.Dispose();
     }
 
-    private IEnumerable<(byte[] Key, byte[] Value)> EnumerateInternal(byte[] prefix)
+    private IEnumerable<(byte[] Key, byte[] Value)> EnumerateInternal(byte[] prefix, bool keysOnly = false)
     {
         var iter = BeginIterator();
         try
@@ -404,19 +509,18 @@ public sealed class RocksDbKeyValueStore : IAtomicL2KeyValueStore, IDurableL2Key
             {
                 if (prefix.Length == 0) iter.SeekToFirst();
                 else iter.Seek(prefix);
-                while (iter.Valid())
+                while (HasEntry(iter))
                 {
-                    if (Volatile.Read(ref _disposed) != 0) yield break;
                     var key = iter.Key();
                     if (prefix.Length > 0 && !StartsWith(key, prefix)) yield break;
-                    yield return (key, iter.Value());
+                    yield return (key, keysOnly ? [] : iter.Value());
                     iter.Next();
                 }
             }
         }
         finally
         {
-            EndIterator();
+            ReleaseHandle();
         }
     }
 
@@ -431,9 +535,8 @@ public sealed class RocksDbKeyValueStore : IAtomicL2KeyValueStore, IDurableL2Key
             {
                 if (startInclusive.Length == 0) iter.SeekToFirst();
                 else iter.Seek(startInclusive);
-                while (iter.Valid())
+                while (HasEntry(iter))
                 {
-                    if (Volatile.Read(ref _disposed) != 0) yield break;
                     var key = iter.Key();
                     if (endExclusive.Length > 0 && key.AsSpan().SequenceCompareTo(endExclusive) >= 0)
                         yield break;
@@ -444,7 +547,7 @@ public sealed class RocksDbKeyValueStore : IAtomicL2KeyValueStore, IDurableL2Key
         }
         finally
         {
-            EndIterator();
+            ReleaseHandle();
         }
     }
 
@@ -457,9 +560,8 @@ public sealed class RocksDbKeyValueStore : IAtomicL2KeyValueStore, IDurableL2Key
             {
                 if (startInclusive.Length == 0) iter.SeekToLast();
                 else iter.SeekForPrev(startInclusive);
-                while (iter.Valid())
+                while (HasEntry(iter))
                 {
-                    if (Volatile.Read(ref _disposed) != 0) yield break;
                     var key = iter.Key();
                     yield return (key, iter.Value());
                     iter.Prev();
@@ -468,7 +570,7 @@ public sealed class RocksDbKeyValueStore : IAtomicL2KeyValueStore, IDurableL2Key
         }
         finally
         {
-            EndIterator();
+            ReleaseHandle();
         }
     }
 
@@ -481,19 +583,22 @@ public sealed class RocksDbKeyValueStore : IAtomicL2KeyValueStore, IDurableL2Key
         return true;
     }
 
-    private bool CurrentSnapshotEquals(SortedDictionary<byte[], byte[]> expected)
+    private bool CurrentSnapshotEquals(
+        SortedDictionary<byte[], byte[]> expected, CancellationToken cancellationToken)
     {
         using var iterator = _db.NewIterator();
         iterator.SeekToFirst();
         foreach (var pair in expected)
         {
-            if (!iterator.Valid()
-                || !iterator.Key().AsSpan().SequenceEqual(pair.Key)
-                || !iterator.Value().AsSpan().SequenceEqual(pair.Value))
+            cancellationToken.ThrowIfCancellationRequested();
+            // The native spans are valid only at the current iterator position.
+            if (!HasEntry(iterator)
+                || !iterator.GetKeySpan().SequenceEqual(pair.Key)
+                || !iterator.GetValueSpan().SequenceEqual(pair.Value))
                 return false;
             iterator.Next();
         }
-        return !iterator.Valid();
+        return !HasEntry(iterator);
     }
 
     private void ThrowIfDisposed()
@@ -506,12 +611,12 @@ public sealed class RocksDbKeyValueStore : IAtomicL2KeyValueStore, IDurableL2Key
     public void Dispose()
     {
         if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
+        // Drain operations and iterator creation. Waiting for active enumerators
+        // here could deadlock if the caller owns one of them.
         _lock.EnterWriteLock();
         _lock.ExitWriteLock();
-        _noActiveIterators.Wait();
-        _db.Dispose();
+        ReleaseHandle();
         _lock.Dispose();
-        _noActiveIterators.Dispose();
     }
 
     // Internal methods for backup operations (used by RocksDbBackupExtensions)
@@ -522,7 +627,10 @@ public sealed class RocksDbKeyValueStore : IAtomicL2KeyValueStore, IDurableL2Key
         {
             ThrowIfDisposed();
             using var checkpoint = _db.Checkpoint();
-            checkpoint.Save(checkpointPath, 0);
+            // Use the same UTF-8 path marshalling as RocksDb.Open. Checkpoint.Save's
+            // string overload loses non-ANSI characters on Windows.
+            using var path = new RocksSafePath(checkpointPath);
+            Native.Instance.rocksdb_checkpoint_create(checkpoint.Handle, path.Handle, 0);
             return checkpointPath;
         }
         finally
@@ -604,8 +712,7 @@ internal static class RocksDbBackupExtensions
         {
             using var tempDir = new InternalTempDirectory();
             store.CreateCheckpoint(tempDir.DirectoryPath);
-            using var checkpointStore = new RocksDbKeyValueStore(tempDir.DirectoryPath);
-            _ = checkpointStore.Count;
+            _ = RocksDbKeyValueStore.VerifyCheckpoint(tempDir.DirectoryPath);
         }
         catch (RocksDbException ex)
         {

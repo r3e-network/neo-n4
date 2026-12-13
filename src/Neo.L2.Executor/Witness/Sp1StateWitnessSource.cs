@@ -118,10 +118,19 @@ public sealed class Sp1StateWitnessSource : IInitialStateRootProvider
         }
     }
 
-    /// <summary>
-    /// Validate and atomically commit the complete post-state emitted by the SP1 execution
-    /// runtime, returning its authenticated state root.
-    /// </summary>
+    /// <summary>Read the complete state once, skipping witness encoding for an already applied transition.</summary>
+    internal Sp1StateWitnessSnapshot? CaptureForReplay(UInt256 preRoot, UInt256 postRoot)
+    {
+        lock (_gate)
+        {
+            var (root, entries) = CaptureRootAndEntries(_state);
+            if (root.Equals(postRoot)) return null;
+            if (!root.Equals(preRoot))
+                throw new InvalidDataException("SP1 state root is neither the artifact pre-state nor post-state");
+            return EncodeSnapshot(root, entries, ReadContracts(_state));
+        }
+    }
+
     /// <summary>
     /// Compute only the current state root under the witness gate without serializing
     /// contract manifests or scripts.
@@ -169,8 +178,7 @@ public sealed class Sp1StateWitnessSource : IInitialStateRootProvider
             if (!ReadContracts(validationState).SequenceEqual(postState.Contracts))
                 throw new InvalidDataException(
                     "SP1 post-state contract metadata differs from ContractManagement state");
-            var projectedRoot = KeyedStateMerkleTree.ComputeRoot(
-                postState.Entries.Select(static entry => (entry.Key, entry.Value)));
+            var projectedRoot = KeyedStateMerkleTree.ComputeSortedRoot(postPairs);
             if (!projectedRoot.Equals(expectedPostStateRoot))
                 throw new InvalidDataException(
                     "SP1 post-state witness differs from the expected transition root");
@@ -212,8 +220,7 @@ public sealed class Sp1StateWitnessSource : IInitialStateRootProvider
                 .ToArray();
             using var validationState = new InMemoryKeyValueStore();
             validationState.ReplaceAll(targetPairs);
-            var projectedRoot = KeyedStateMerkleTree.ComputeRoot(
-                targetState.Entries.Select(static entry => (entry.Key, entry.Value)));
+            var projectedRoot = KeyedStateMerkleTree.ComputeSortedRoot(targetPairs);
             if (!ReadContracts(validationState).SequenceEqual(targetState.Contracts)
                 || !projectedRoot.Equals(targetStateRoot))
                 throw new InvalidDataException(
@@ -248,7 +255,7 @@ public sealed class Sp1StateWitnessSource : IInitialStateRootProvider
                 Value = pair.Value,
             })
             .ToArray();
-        var root = KeyedStateMerkleTree.ComputeRoot(
+        var root = KeyedStateMerkleTree.ComputeSortedRoot(
             entries.Select(static entry => (entry.Key, entry.Value)));
         return (root, entries);
     }
@@ -258,6 +265,12 @@ public sealed class Sp1StateWitnessSource : IInitialStateRootProvider
         IReadOnlyList<ContractWitnessV1> contracts)
     {
         var (root, entries) = CaptureRootAndEntries(state);
+        return EncodeSnapshot(root, entries, contracts);
+    }
+
+    private static Sp1StateWitnessSnapshot EncodeSnapshot(
+        UInt256 root, StateWitnessEntryV1[] entries, IReadOnlyList<ContractWitnessV1> contracts)
+    {
         var model = new StateWitnessV1
         {
             ProtocolConfig = new StateWitnessProtocolConfigV1(),

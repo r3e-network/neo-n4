@@ -333,8 +333,27 @@ public class UT_WireFormat_Fuzz
         }
     }
 
+    [TestMethod]
+    public void L2ChainConfigSerializer_RejectsIncompatibleDaAcrossFuzzedFields()
+    {
+        var rng = new Random(0x343f97);
+        for (var i = 0; i < 100; i++)
+        {
+            var config = FuzzConfig(rng);
+            var invalid = i % 2 == 0
+                ? config with { SecurityLevel = SecurityLevel.Validity, DAMode = (DAMode)rng.Next(1, 4) }
+                : config with { SecurityLevel = SecurityLevel.Validium, DAMode = DAMode.L1 };
+            Assert.ThrowsExactly<ArgumentException>(() => L2ChainConfigSerializer.Encode(invalid));
+            var bytes = L2ChainConfigSerializer.Encode(config);
+            bytes[84] = (byte)invalid.SecurityLevel;
+            bytes[85] = (byte)invalid.DAMode;
+            Assert.ThrowsExactly<ArgumentException>(() => L2ChainConfigSerializer.Decode(bytes));
+        }
+    }
+
     private static L2ChainConfig FuzzConfig(Random rng)
     {
+        var security = (SecurityLevel)rng.Next(0, 5);
         return new L2ChainConfig
         {
             ChainId = (uint)rng.Next(1, int.MaxValue),
@@ -342,8 +361,13 @@ public class UT_WireFormat_Fuzz
             Verifier = new UInt160(NonZeroBytes(rng, 20)),
             BridgeAdapter = new UInt160(NonZeroBytes(rng, 20)),
             MessageAdapter = new UInt160(NonZeroBytes(rng, 20)),
-            SecurityLevel = (SecurityLevel)rng.Next(0, 5),
-            DAMode = (DAMode)rng.Next(0, 4), // 0..3 are public DA modes
+            SecurityLevel = security,
+            DAMode = security switch
+            {
+                SecurityLevel.Validity => DAMode.L1,
+                SecurityLevel.Validium => (DAMode)rng.Next(1, 4),
+                _ => (DAMode)rng.Next(0, 4),
+            },
             GatewayEnabled = rng.Next(2) == 1,
             PermissionlessExit = rng.Next(2) == 1,
             Sequencer = (SequencerModel)rng.Next(0, 3),

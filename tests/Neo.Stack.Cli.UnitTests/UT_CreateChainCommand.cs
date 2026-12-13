@@ -236,26 +236,13 @@ public class UT_CreateChainCommand
             "--output", _tempDir,
         }));
         Assert.AreEqual(0, rc);
-        StringAssert.Contains(output, "Next: `neo-stack init-l2 --chain-id 9099`");
+        StringAssert.Contains(output, $"Next: `neo-stack init-l2 --chain-id 9099 --output {ArgUtil.QuotePath(_tempDir)}`");
     }
 
     [TestMethod]
-    [DataRow("rollup", DisplayName = "rollup → validate clean")]
-    [DataRow("zk-rollup", DisplayName = "zk-rollup → validate clean")]
-    [DataRow("validium", DisplayName = "validium → validate clean")]
-    [DataRow("sidechain", DisplayName = "sidechain → validate clean")]
+    [DynamicData(nameof(ShippedConfigWarningPolicy.Templates), typeof(ShippedConfigWarningPolicy))]
     public void CreateChain_EachTemplate_PassesValidateWithNoWarnings(string template)
     {
-        // Pin the create-chain ↔ validate contract: every template a user can
-        // pick via --template MUST produce a config the validate command accepts
-        // with no cross-field contradiction (see ShippedConfigWarningPolicy for the
-        // one documented caveat the sidechain template is allowed to carry). If a
-        // future commit adds a new validate warning that incidentally fires on a
-        // freshly-created template config, OR a template's defaults drift into a
-        // contradiction, this test catches it. Complements the samples-walk test in
-        // UT_ValidateChainConfigCommand which checks the hand-maintained
-        // samples/*.config.json files; this test exercises the actual
-        // CreateChainCommand JSON-emission path.
         var rc = CreateChainCommand.Run(new[]
         {
             "--chain-id", "1099",

@@ -5,6 +5,445 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Fixed
+
+- L2 RPC argument errors now return JSON-RPC `Invalid params` (`-32602`) over
+  HTTP instead of a CLR HRESULT. The plugin adapter returns faulted tasks, so
+  RpcServer maps the original `ArgumentException`. This covers wrong chain IDs,
+  numeric `u64` values, missing arguments, invalid hashes, a non-Boolean third
+  `getl2batchstatus` argument and extra positional arguments.
+- The SDK conformance runner's unit tests expect four live tests per language,
+  matching the N3, N4, typed RPC and commitment finality groups. On 2026-12-13
+  the isolated N3/N4 run with the native executor and RISC-V host enabled passed
+  49 of the 51 script tests (the two private-network harness tests require
+  PowerShell 7 on `PATH`), 4,471 tests across 38 assemblies with no skips, and
+  16 live SDK tests across four languages. This is local loopback evidence with
+  seeded RPC data, not an operator deployment or release acceptance.
+- `scripts/ci/verify_riscv_zkvm_local.ps1` resolves the repository root when
+  `$PSScriptRoot` is empty, which happens when the script is invoked without a
+  file path. It falls back to the invoking command's path and then the working
+  directory, and still rejects a root that has no `Neo.L2.sln`. The gate
+  previously failed at parameter binding, so it neither built nor staged
+  `neo_riscv_host.dll` and a full regression ran the RISC-V suite without its
+  native host. The Windows host library also imports `libunwind.dll`, which
+  Cargo does not emit beside it, so a run whose `PATH` lacked a toolchain copy
+  failed with `DllNotFoundException`. The gate now stages that dependency and
+  proves the staged library loads before the .NET suites run, failing with the
+  Win32 error when it cannot be resolved.
+- The public-inputs wire layouts now have an oracle that shares no code with the
+  encoder. `UT_MutationTesting_Examples` described its cross-check as independent
+  while calling `BatchSerializer.EncodePublicInputs`, which is the same encoder
+  `HashPublicInputs` uses, so a field swap moved both sides of the comparison.
+  `UT_BatchSerializer` now hand-assembles the preimage at literal offsets with a
+  distinct value per field and compares it byte for byte against the production
+  encoder and its digest, for both the 384-byte V2 domain and the 352-byte V1
+  domain the legacy `submitBatch` entry point still hashes on chain; the mutation
+  example uses that oracle. Swapping `l2ToL1MessageRoot` with
+  `l2ToL2MessageRoot` in both the encoder and the decoder left all 52 other tests
+  in that suite green and failed only the two pinned-oracle tests, and a V1-only
+  drift failed only the new V1 test. The repo-wide defence is unchanged: the
+  third-language golden vectors in `tests/Shared/canonical_encoding_vectors.hex`
+  are what pin the layout across C#, Rust and the contracts.
+- A finality wait no longer reports a timeout when the node's reply already
+  contradicts the expected commitment. Rust and TypeScript discarded a protocol
+  error that arrived at or after the deadline; they now keep its cause. A late
+  successful reply is still discarded.
+- All four SDKs raise the typed `MismatchedChainId` error when a batch from
+  another chain is passed to a commitment method. .NET and Python previously
+  threw argument exceptions. The error carries both chain IDs and is raised
+  before any request is sent.
+- Corrected the SDK live fixture's conflicting security levels and missing
+  proof type name. All four SDKs can run against isolated N3 and N4 nodes.
+  The runner now checks response identities before launch and rejects changes
+  to the shared fixture during execution.
+- Atomic witness stores retain the full L1 commitment hash with finality so a
+  restart without an RPC index can detect proof changes. Rollback clears the
+  reverted hashes. A stale publisher cannot advance the replacement branch's
+  watermark. Settlement and Gateway hash canonical commitments using reusable
+  buffers for large proofs.
+- Settlement now publishes the exact L1 proof on finalization, retry, checkpoint
+  restore and DA recovery. It preserves the local proof manifest and rejects
+  proof changes across finalization and at the reconciled height. A persisted
+  finalized RPC digest extends this check across restarts. Publication and
+  rollback isolate mutable inputs between receivers.
+- The SDK conformance runner now checks the twelve shared commitment
+  finality scenarios, derives both expected hashes and fails the report
+  if the vector file changes during the run.
+- Both built-in message routers publish a finalized batch's L2→L1 proofs
+  together. A later conflict cannot expose earlier proofs from a failed
+  write. Retries repair missing records and rollback detects concurrent
+  repairs of absent keys. Custom stores need atomic multi-key writes for
+  these operations. Single-proof publication keeps the previous interface.
+- The ZK settlement host now commits the finalized RPC batch, message
+  proofs and withdrawal proofs in one transaction. A rejected batch no
+  longer leaves partially published proofs. Single-proof repairs check
+  the indexed batch and root. Rollback checks for concurrent proof repairs
+  and prevents stale readers from deleting replacement proofs.
+- All four SDKs can now check or wait for the original batch even if a
+  replacement finalizes between polls. Pass the typed batch to the new
+  [commitment methods](sdk/README.md#check-a-specific-batch). The explorer
+  uses these checks for batch details and withdrawals. The RPC plugin reads
+  status and the optional full commitment hash from one snapshot. Existing
+  two-argument status queries retain their response shape. Extra positional
+  arguments and explicit null heights now produce errors.
+- The RPC store now distinguishes previously published batches removed by
+  governance from unknown heights. Finality polling can stop on `Reverted`.
+  A replacement removes the marker atomically. Batch, root and asset reads
+  return independent values. The built-in RPC formatter reuses the stored
+  canonical bytes without copying the proof into a second commitment.
+
+- Production reconciliation can now finish a matching ZK or multisig batch
+  already pending on RollupHub. A guarded transaction uses the recorded
+  proof and a fresh snapshot confirms finality. An outstanding transaction
+  alone continues to be polled. The in-memory client also keeps pending
+  batches out of window expiry and rejects atomic optimistic finalization.
+
+- Settlement and DA recovery now use one read-only RollupHub execution per
+  batch to check status and commitment together. Invalid pairs stop progress.
+  Older clients recheck status after reading a commitment and cannot detect
+  a replacement that keeps the same status. In-memory reads return detached
+  commitments, roots and transaction IDs. The N3 test host publishes its
+  loopback endpoint only after binding it.
+
+- Queue discovery, overdue checks and explicit confirmations verify the L1
+  head before dropping consumed nonces. Incomplete discovery results no longer
+  populate the batch cache. RPC Boolean reads reject values outside zero and one.
+- Forced-inclusion settlement snapshots proof inputs before RPC. RollupHub
+  confirms batch identity, head and consumption flags in one read-only script.
+  The finalizer verifies the recovered witness and rejects a branch change
+  during submission even when the replacement has the same transaction root.
+
+- Forced-inclusion batch reads check pending and consumed nonces against the
+  RollupHub head before publishing a refreshed prefix. Missing transactions,
+  cancellation and conflicting scanner records leave tracking data available
+  for retry. Built-in stores apply queue recovery and confirmation in batches.
+- Forced-inclusion sources isolate mutable transaction buffers and hashes.
+  The batcher now captures custom source entries before checking reservations
+  and rejects inconsistent entry counts even when the adapter reports zero.
+
+- Interrupted settlement rollback validates the retained prefix and archived
+  batches before restoring execution state or retracting RPC records. Missing
+  witnesses and invalid ranges leave the rollback pending. The built-in
+  memory and RocksDB stores check the witness revision atomically when
+  clearing the rollback marker and descendant list.
+- Forced queue ranges must advance across committed batches. Submission,
+  DA recovery, restart and rollback reject reused or earlier nonces. Exact
+  retries can still reuse the original artifact.
+- On Windows the native SP1 executor retries temporary directory cleanup
+  if the copied executable is still in use after exit. Execution and replay
+  use the same bounded cleanup without rerunning the batch.
+- Checkpoint recovery discards a scan if a versioned store changes while
+  reading the history or L1 root. A retry rebuilds the tip, deposits and L1
+  messages together. Pending rollbacks block recovery even on stores without
+  revision tracking. A detected change during state repair stops publication
+  and requires a new recovery call. Memory and RocksDB also check the
+  scanned revision inside the atomic write that archives a reverted tail.
+- RPC deposit recovery now checks the last restored history revision. A
+  second recovery can pick up deposits committed by another writer.
+- Settlement now rejects L1 messages already used by another committed
+  batch before execution or DA publication. Independent DA recovery checks
+  the same history before replay. Exact retries reuse the existing artifact.
+  The built-in memory and RocksDB stores check the history revision inside
+  the atomic witness write so a stale branch cannot append after a rollback.
+- Startup validates inbox messages while scanning committed settlement
+  artifacts, including duplicate slots when no router is configured. Built-in
+  routers keep verified call digests. Custom routers still receive full
+  snapshots. Incomplete histories and mismatched RPC chains fail before
+  confirmation. Deleting absent RocksDB markers leaves the write-ahead log
+  and tracked prefix revisions unchanged.
+- Batch providers can no longer recursively submit a block, acknowledge the
+  same batch twice or replace the sink during recovery. Async callbacks that
+  would wait for their own operation fail immediately. Independent submissions
+  still serialize. An invalid rollback target leaves open batches and inbox
+  reservations intact. Startup rejects inbox history without a checkpoint
+  and checkpoints outside the Neo block range.
+- L1 inbox wiring retains both sources when configured in separate calls.
+  Each selection is copied before polling the next source. A failed release
+  surfaces alongside the original error and blocks fresh reservations until
+  cleanup succeeds. After a successful sink return, retrying a pending batch
+  resumes confirmation on the same branch. Startup checks the entire recovered
+  message history before confirming either source.
+- Batch construction captures each input on append and isolates sealed bytes,
+  proofs and hashes from readers. A failed continuation leaves earlier blocks
+  and inbox reservations available for retry. Rejected checkpoints can be corrected.
+  Forced transactions share one proof tree at sealing. Batches without withdrawals
+  or messages avoid allocating unused effect trees.
+
+- Batch execution now snapshots custom transaction buffers and context before
+  inbox processing. NeoVM and RISC-V check the transaction ID after extension
+  callbacks before committing state or consuming sender nonces. Transaction
+  and receipt roots now accumulate in execution order with logarithmic hash
+  storage, preserving canonical receipt bytes and odd-leaf duplication.
+
+- Devnet checks every saved execution root against the demo workload and
+  rejects unexpected transaction withdrawals before sealing. It publishes
+  withdrawal proofs only for finalized batches and restores missing proofs
+  on a verified writable restart. Read-only checks leave all stores intact.
+
+- The bridge plugin now binds both processors when the first L2 settings
+  arrive after startup. Reloading the same chain preserves in-flight work.
+  A conflicting prewired deposit source leaves the current binding intact.
+
+- Custom executor withdrawals now bind to the batch L2 and reject a sender's
+  reused nonce across transactions. Withdrawal trees and typed proof publication
+  reject zero addresses, zero assets and invalid payout amounts. Bridge staging
+  and sealing use the same snapshots. Hashing and encoding write the unsigned
+  amount directly into the canonical buffer, preserving existing bytes.
+
+- Message and withdrawal proof publication and rollback now use the exact
+  leaf and bytes verified. Trusted raw imports through routers and the RPC
+  store can no longer overwrite a different proof at the same key. A retry
+  with identical bytes remains valid, including after a RocksDB restart.
+
+- Both message routers now stage an outbound selection atomically. Rejected
+  messages and cancellation before commit leave counts, roots and proof
+  positions intact. Write through `L2Outbox.Add` or `AddRange` and use
+  `GetSnapshot()` for a consistent read. The outbox trees now reject direct
+  writes. Duplicate or mismatched hashes fail on insertion. Typed finalized
+  proofs reject zero senders, receivers and nonces. Identical valid proofs
+  can still be republished.
+
+- Repeated deposit preparation now skips previously handled records without
+  copying them. The RPC host fetches only the missing records needed for new
+  instructions. Concurrent confirmations during a read can no longer make
+  the batcher skip a lower deposit nonce in favor of a cached higher one.
+- Inbound queues keep private copies of reservations, restored records and
+  confirmation hashes. Reusing a message buffer can no longer change a
+  pending deposit or prevent release of the original call. Event scanners
+  keep the contract address associated with their durable cursor.
+- Message hashing and encoding now enforce the decoder's 1 MiB payload
+  limit and message types. Message builders, Merkle trees and finalized
+  proofs isolate caller-owned buffers, addresses and hashes.
+- Local deposit preparation now checks the L1 envelope and canonical hash
+  and leaves the whole selection retryable if any deposit fails validation.
+  Deposit and withdrawal processors retain replay marks for their lifetime
+  even beyond one million records. Asset lookups return independent copies.
+  Callers can no longer alter a sealed withdrawal tree through shared objects.
+- Sealing now reads the required prefix of SharedBridge deposits and calls.
+  Each router limits concurrent record reads to eight. An invalid record
+  leaves the selection unreserved, and a fault beyond the quota waits for
+  its own batch. Combined drains reject conflicting calls at the same slot.
+- A late event scan no longer restores a consumed call to the durable index
+  or reoffers deposits after the recent hash cache fills. Invalid router
+  configuration releases the event database so startup can be retried.
+- The in-memory L1 inbox now keeps ready messages in source and nonce
+  order. Small reservations and confirmations no longer copy or sort
+  the whole backlog. Enqueue now maintains the ordered index.
+- Offline batcher startup reads the tip and L1 inbox together. A broken
+  history or duplicate inbox slot stops recovery before execution state
+  is committed. Local health checks reuse a verified tip on unchanged
+  history and take pending counts directly from the recovery status.
+- A migration marker can no longer hide a missing witness index entry
+  after restart. Ordered reads and rollback check canonical keys, validate
+  each witness before restoring a missing entry and reject orphaned indexes.
+  Cancelling a history read stops the index scan before it reaches the end.
+- The batcher can check forced reservations without replaying all witnesses
+  after each append. The built-in stores invalidate the in-memory snapshot
+  on competing writes, rollback and database replacement. Restoring an older
+  witness database now rechecks the on-disk migration marker.
+- The devnet now identifies the configured security label as a preview and
+  prints the actual DA mode, receipt kind and storage. A NeoFS label can
+  appear alongside a Local RocksDB writer when using `--data-dir`.
+- Retrying a witness commit or migrating a legacy database can no longer
+  recreate an index entry removed by concurrent rollback. Quarantine uses
+  one payload read per batch for both checkpoint validation and archival.
+- Forced inclusion now reads up to 256 pending entries per batch and checks
+  the live RollupHub queue head before prepending transactions. A rollback
+  during this check discards the stale result. An unreserved head blocks batching
+  if any later nonce is reserved, even beyond the requested page. Overdue
+  detection requests up to 1,000 pending entries in one call. Larger reads
+  refresh partial caches.
+- Updated the architecture specification and Chinese mirror to match the
+  compiled contract interfaces for DA, forced inclusion and governance.
+  A manifest test checks the names and argument order of 13 methods.
+- After L1 confirms forced consumption, settlement now updates the queue
+  before marking the proof manifest complete. A retry can finish the update
+  after a restart without resending the batch. The operator guides distinguish
+  public overdue reports from separately authorized pauses and penalties.
+- Settlement rollback restores the forced queue before clearing its checkpoint.
+  RPC discovery keeps its L1 cursor and verifies the restored transaction hashes,
+  including after restart. Stale consumption reads cannot erase a restored nonce.
+  Forced-only batchers now use the supplied L1 height and committee hash. An
+  empty forced queue no longer triggers a scan of all committed witnesses.
+- The devnet settlement client now accepts repeated atomic submissions and
+  replacement batches at reverted heights. It tracks the finalized height,
+  state root and transaction status directly. Challenge deadlines retain
+  their full timestamp, and a failed deadline calculation leaves no batch.
+- Settlement rechecks the finalized tip even when the batcher is idle.
+  Governance reverts now trigger recovery before the next submission.
+  A replacement can reuse a vacated height while the previous L1 status
+  still reads `Reverted`. Forced-inclusion retries verify the commitment
+  again before consuming the transaction.
+- Governance rollback restores deposits and calls from the reverted L2
+  branch, releases reservations in the unfinished batch and rewinds the
+  batcher to the surviving checkpoint. A stale block feed reports the next
+  block to replay. Durable scanners keep their existing L1 cursors.
+- Settlement now publishes consumed L1 deposits to RPC after durable execution
+  and rebuilds the index during offline startup. Governance rollback removes
+  the affected batch records, deposit inclusions and matching message and
+  withdrawal proofs before clearing the recovery checkpoint.
+- The Web Explorer now uses the TypeScript SDK, verifies withdrawal paths
+  locally, checks deposit destinations, and stops incomplete continuity
+  audits without reporting success. It prepares CLI commands for deposits
+  and faucet requests. Changes to connection settings clear stale results.
+- TypeScript, Rust and Python now check all structured batch fields against
+  the canonical commitment before returning a batch, matching the .NET SDK.
+  All four suites cover nonuniform hash byte order and inconsistent results.
+- All four typed SDKs reject contradictory batch status codes and names.
+  They derive a missing name from the code and fail on unknown codes during
+  finality polling. The offline conformance vectors cover each case.
+- Successful `neo-bridge deposit` and `withdraw` commands now both print the
+  unsigned script on the final line, after the review instructions.
+- `neo-bridge withdraw` now checks L2 batch finality and verifies the Merkle
+  path against the batch withdrawal root before printing a wallet script.
+  The proof supplies the leaf index. Explicit indices must match. Operators
+  can pin a root with `--withdrawal-root` and request unsigned L1 simulation
+  with `--l1-rpc` and `--l1-expected-network`.
+- `audit-withdrawal` distinguishes structure checks from verified inclusion.
+  It and `query-deposit` check the destination L2 when the response omits
+  the chain ID. Both wallet guides now describe the available signing adapters.
+- SharedBridge rejects deposits that cannot be minted exactly within the N4
+  genesis V1 per-operation bound before calling the token or assigning a nonce.
+  `neo-bridge deposit --mapping <hex>` checks the amount offline. The withdrawal
+  processor checks the equivalent burn, rejects zero sender and emitter hashes,
+  and returns the leaf already computed by the tree.
+- SharedBridge now applies the §11.2 asset type, flag and decimal rules to
+  direct registration and governance actions. The 50-byte encoding is unchanged.
+  The off-chain serializer and registry enforce the same platform precision.
+  The registry rejects merges of two existing mappings and limits cross-chain
+  activation updates to chains using the selected token.
+- RollupHub now exposes the §3.2 `updateChain(chainId, configBytes)` method.
+  It checks the embedded chain ID and retains `updateChain(configBytes)` for
+  existing callers. Both entry points respect governance lock. The ABI check
+  distinguishes overloads and validates all three registration reads.
+- RollupHub rejects unknown sequencer and exit model bytes during registration
+  and configuration updates. The wire layout stays at 91 bytes. Regenerating
+  the typed VM fixture also refreshes its standalone RollupHub NEF.
+- The registration codec rejects the reserved L1 ID and enforces RollupHub's
+  public DA rules. The CLI checks those rules before preparing a registration.
+  After confirmation one read-only script checks active status, genesis root
+  and the exact configuration. A configuration mismatch returns exit code 18.
+- Cross-version integration tests run the N3 host selected by the current
+  build even when other runtime-specific host builds are present.
+
+- `deploy-bridge-adapter` now validates selected sides, platform IDs, decimals
+  and complete mapping fields during preview. Both chains preflight before
+  signing and sign before the first submission. L1 readback gates the L2
+  transaction. Mismatches report the affected transaction and recovery step.
+  Bridge deployment and registration now honor shutdown during RPC calls.
+- `register-chain --dry-run` leaves the chain directory unchanged even with a
+  live deployment report. Registration rejects incomplete hash sets and
+  contradictions between the report and network or contract options before import.
+- Operator commands reject orphaned external signer options and numeric
+  witness scopes before selecting a signer.
+
+- The RPC sender now uses the same script for simulation and signing, rejects
+  changes to the unsigned transaction or witness length and confirms the exact
+  submitted transaction. The confirmation timeout also covers RPC waits and
+  poll delays. Live confirmation and restart reconciliation reject incomplete
+  execution logs and conflicting transaction identifiers.
+
+- Batch submission now checks canonical V2 inputs against the commitment before
+  calling the RPC signer. Audit and proof dispatch share this check. The CLI
+  accepts a 384-byte `--public-inputs` file for offline verification or broadcast.
+  The four-argument V2 call is unchanged. Hashing uses a caller-owned buffer,
+  and encoders reject reversed block ranges before writing.
+
+- The offline NeoHub plan now lists all 19 default post-deployment calls in
+  live execution order. Invalid wiring leaves the previous bundle intact.
+  Deployment commands reject duplicate, missing and unknown options, including
+  misspelled dry-run switches, before file writes or network activity.
+
+- Aligned proof guidance with the default NeoHub deployment. The CLI recognizes
+  Multisig and SP1, distinguishes an Optimistic label from an Optimistic proof,
+  and checks the selected proof before launching the SP1 daemon. Offline batch
+  inspection shows the chosen method or rejection reason. Both the CLI and RPC
+  client reject unsupported proof types, empty proofs and commitments over
+  65,535 bytes before signing. The canonical encoding is unchanged.
+
+- Background settlement remembers the highest queued batch across overlapping wakeups and restarts. A fresh submission with a waiting successor gets one status check. Progress requires verified finality.
+
+- DA recovery resumes from a durable batch after a state, proof or output failure. It verifies the L1 commitment, preserves submitted transaction IDs and reads back the observed or finalized proof manifest before publishing finalized outputs and acknowledging proof retention.
+- Startup checks the full local history, L1 commitments and canonical finalized root before changing settlement flags or publishing finalized results. A rejected checkpoint leaves earlier batches untouched.
+- A first-batch retry after finality checks the recorded L1 commitment. Initial submission still checks the registered genesis root. Offline batch startup finishes interrupted local rollback without querying L1.
+- Disabling settlement telemetry skips pending-proof scans. Explicit status queries and enabled gauges still inspect the unreconciled history.
+
+- Managed NeoVM and RISC-V batches with a state-backed oracle now validate the full pre-state, stage inbox updates and transactions together, freeze the post-state before hashing and publish atomically. Aborts release provisional nonces. A conflicting in-flight nonce stops a competing batch.
+- The in-memory backend shares immutable bytes across private trees and replaces validated snapshots under its lock. The managed path requires the actual genesis root and `IBatchStateBinding<T>` on state-backed oracles and active inbox processors.
+
+- Fixed UTF-8 punctuation in generated executor documentation and sample test comments.
+- Built-in NeoVM and RISC-V executors validate the entire batch and its timeline before inbox writes. N4 transaction hashing rejects trailing data and non-minimal VarInts, including witness lengths. Receipt identity and native FAULT effects are checked before sealing.
+- Cancellation before commit discards staged writes and releases the sender nonce. Only completed receipts enter the local retention queue. Storage commit errors now stop the batch and propagate to the caller.
+
+- Execution overlays bind conditional writes to the exact value observed and validate writes that cancel out, while emitting only net changes. Non-atomic stores attempt every compensating write and report all failures.
+- Prefix, range and reverse scans merge staged changes with the ordered backing snapshot. Returned data stays isolated without a second copy of every stored value.
+
+- Ordered state snapshots now compute roots and single-key proofs in one pass. The SP1 state witness and native execution output checks use the same ordered reduction. State proof verification checks duplicated nodes on the right edge against the declared tree width. Existing roots and proof bytes are unchanged.
+- Active RocksDB scans finish their original snapshot after store disposal. Closing the store rejects new work and defers native handle release until the last iterator finishes, avoiding truncated scans and shutdown waits on caller-owned iterators.
+
+- RocksDB scans propagate native iterator errors. Damaged tables cannot pass checkpoint verification as empty stores or authorize a full-state replacement. Checkpoint creation uses UTF-8 paths on Windows.
+- `rocksdb-backup` and `rocksdb-restore` accept exact store paths with `--database-dir`. Backups publish SHA-256 digests, restore checks them before extraction and legacy ZIPs retain native verification. Retention is metadata only, as documented. The CLI no longer removes archives by filename pattern.
+
+- Deployment imports validate the report and one chain configuration snapshot before installing files. Equivalent JSON retains its timestamps, conflicting settings stop the import, and retries fill missing files. Dry-run reports allow registration previews only. Legacy registration uses the report's ChainRegistry target, with RollupHub as the fallback.
+
+- Chain creation preserves edited configs. Initialization follows the configured DA mode. Executor scaffolds support custom paths and print commands for the actual projects. Template descriptions now distinguish application responsibilities from configuration.
+- Genesis bootstrap checks the chain before writing, protects manifested state and checkpoints unmanifested RocksDB data before a forced replacement. Registration and both settlement factories reject mismatched or unidentified manifests. Registration previews show the resolved root and paths. Incomplete broadcast requests return an error.
+
+- The SP1 executor checks the complete native effects against the sealed transactions and all receipt, gas, withdrawal and message commitments. State changes replay from the durable artifact with a freshly verified executable copy. Already committed states remain idempotent.
+- The native CI gate checks both RET and mixed RET/ABORT batches. Cargo wrapper tests run through Git Bash on Windows.
+
+- Persistent devnet runs verify all saved proofs, local DA, deposits and state continuity before resuming interrupted writes or appending blocks. A zero count requires `--data-dir` and opens stores read-only. The runner records the executor and effective labels in `rpc-proofs` and rejects missing or inconsistent NeoVM state. Batch proofs bind the consumed deposit and actual block range. The CLI rejects invalid arguments and unreadable explicit configuration before opening stores. Demo transactions must succeed.
+- The devnet HTTP smoke test checks the metrics snapshot and requires a finalized, audited head for readiness. Seal latency covers execution through local finalization.
+- Concurrent RPC stores reject stale batch publication and finalization. Local DA publication verifies existing content on retries.
+
+- The RPC store tracks sealed and finalized batch numbers over the entire unsigned 64-bit range, including after a restart. It snapshots submitted proofs, validates persisted batch keys and deposit flags, and commits asset reassignments atomically. Reassigning a token between L1 assets requires a backing store with atomic batch support.
+- The explorer stops at the final requested batch even at the maximum batch number. Tail reports gaps on stderr and exits with code 4. Missing batch zero remains valid on one-based chains.
+- All four SDKs distinguish a missing latest-batch field from an empty chain and enforce finality deadlines across polls. The .NET request timeout covers response bodies. Rust clients can set default headers with `L2RpcClient::with_headers`.
+- Chain commands reject duplicate JSON properties and mismatched chain IDs before initialization, startup or planning. Configuration readers require single named enum values. The devnet CLI rejects invalid explicit labels and applies defaults to omitted fields. Reviewed node configurations retain their UTF-8 preamble when copied.
+- `AGENTS.md` no longer describes `neo-stack` as 12 subcommands that only print plans.
+  The shipped CLI has 15 subcommands — `bootstrap-genesis`, `rocksdb-backup` and
+  `rocksdb-restore` were missing from the list — and `register-chain`,
+  `deploy-bridge-adapter` and `submit-batch` sign and submit with `--broadcast` while the
+  operator plan stays the default. The note now also records that
+  `neo-stack <subcommand> --help` prints the global manual instead of a per-subcommand
+  option list. A fresh isolated N3/N4 run on 2026-12-13, with the native RISC-V host and
+  the ZKVM executor enabled, passed 4,473 tests across 38 assemblies with no failures and
+  no skips, plus 16 live SDK tests across four languages.
+- The operator runbooks no longer tell on-call to watch metrics the code never emits.
+  `docs/INCIDENT_RESPONSE.md` section 5 pointed at `l2.da.pending_batches`,
+  `l2.da.neofs_replica_count`, `l2.da.neofs_read_after_write_failures` and
+  `l2.da.l1_confirmation_blocks`, which `docs/telemetry.md` marks as reserved and
+  not-yet-emitted; it now uses `l2.da.published`, `l2.da.is_available_checks`,
+  `l2.da.is_available_results` and `l2.da.publish_failures`, sends the replica and L1
+  confirmation checks to the NeoFS gateway and L1, and says the reserved names return
+  nothing. Both disaster-recovery runbooks showed `l2_settlement_pending_batches`; the
+  gauge is `l2.settlement.pending`, exported as `l2_settlement_pending`.
+- The formal-verification docs no longer overstate the model inventory.
+  `scripts/formal/README.md` said "twenty Z3 models and two CTL models" and listed only 22 of
+  the 23 runner commands; there are 19 Z3 models, 2 CTL models and 2 manifest-correspondence
+  models, and the missing command is `verify_end_to_end_conservation.py` (CI already runs it).
+  `docs/QUICKSTART.md`, `docs/QUICKSTART.zh.md`, `docs/ARCHITECTURE_VISUAL.md` and
+  `docs/ARCHITECTURE_VISUAL.zh.md` claimed "23 Z3 models" and "91 tests (100% pass)"; the
+  suite now has 109 self-tests, and the docs state the requirement instead of a stale pass
+  rate. Three models (`verify_batch_length`, `verify_preimage`, `verify_pipeline_liveness`)
+  currently fail closed against this working tree because their reviewed-source anchors or
+  SHA-256 pins predate the uncommitted `BatchSerializer`, `MessageHasher` and
+  `InMemoryForcedInclusionSource` changes; the pins were deliberately left untouched.
+
+### Changed
+
+- The shared conformance vectors pin the `getlatestbatchnumber` extension with
+  an empty chain and a batch number above `2^53`, so `offlineRpcCases` is 16.
+  The `MismatchedChainId` constructors accept an optional subject so a
+  caller-supplied batch is not reported as a server reply.
+- Managed RocksDB batches reuse privately owned snapshot bytes and prepare an ordered delta before taking the writer lock. Publication still checks the entire live snapshot, even for an empty delta.
+- Both state root oracles check cancellation while scanning. Storage and witness roots share the canonical leaf encoder while retaining their distinct size limits.
+
+- Witness, proof artifact and native result encoders now write to exact-size buffers and append checksums in place. Replay captures the pre-state in one scan before the atomic commit check.
+
+- `BatchSerializer.WriteTo` writes the canonical commitment directly into caller-owned storage. The compatibility serializer and RPC persistence path share the same encoder.
+- Added Chinese release and audit documentation and updated the SDK examples for latest-batch queries and finality polling.
+
 ## [1.1.0] - 2026-12-12
 
 ### Audit, UX, Efficiency & Parity — Elastic Chain full pass — 2026-12-12

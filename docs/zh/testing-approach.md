@@ -117,7 +117,12 @@ Homebrew LLVM 的 `lib` 目录。SP1 6.2.1 发布的 gnark 容器仅支持 amd64
 Linux 或 macOS 可运行 `scripts/ci/verify_riscv_zkvm_local.sh`，Windows PowerShell 可运行
 `.\scripts\ci\verify_riscv_zkvm_local.ps1`，复验等价的非资金本地门禁。Windows 入口会从
 `PATH` 或标准安装位置定位 Cargo 和 .NET（也可用 `-CargoPath`、`-DotnetPath` 指定），构建
-原生工件、把 RISC-V DLL 复制到测试程序集目录并提供原生测试环境变量。退出时恢复调用者的
+原生工件、把 RISC-V DLL 复制到测试程序集目录并提供原生测试环境变量。在 Windows 上该宿主库还链接
+Cargo 不会放在其旁边的工具链运行时 DLL，因此入口会从 `PATH` 暂存 `libunwind.dll`，并在运行
+.NET 套件前验证暂存后的库可以加载；缺少依赖时会以 Win32 错误失败，而不是表现为难以定位的
+`RealNative` 测试失败。其他任何设置 `NEO_RISCV_NATIVE_TESTS=1` 的运行器（包括
+`dotnet test Neo.L2.sln`）都需要 `neo_riscv_host.dll` 及这些依赖运行时 DLL 可在测试输出目录
+或 `PATH` 中解析。退出时恢复调用者的
 `PATH`、`NEO_RISCV_NATIVE_TESTS`、`NEO_ZKVM_EXECUTOR`，成功时输出两个二进制的 SHA-256。
 Windows 的 .NET 命令通过 `--no-restore` 使用仓库已有还原资产；新检出仍需先完成正常的依赖还原。
 两个入口都不执行 `cargo prove`、真实 SP1／Gateway 证明、实时 SDK 测试或有资金部署。

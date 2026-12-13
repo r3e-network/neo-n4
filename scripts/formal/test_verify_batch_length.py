@@ -2,6 +2,8 @@
 source, a broken bitvector model must be caught, and the report must stay machine
 readable. These tests do not verify BatchSerializer itself."""
 import importlib.util
+import io
+from contextlib import redirect_stdout
 import shutil
 import tempfile
 import unittest
@@ -37,7 +39,11 @@ class VerifyBatchLengthSelfTests(unittest.TestCase):
             drifted_module = importlib.util.module_from_spec(spec)
             drifted_module.__file__ = str(script)
             spec.loader.exec_module(drifted_module)
-            self.assertEqual(1, drifted_module.main())
+            output = io.StringIO()
+            with redirect_stdout(output):
+                self.assertEqual(1, drifted_module.main())
+            self.assertIn("decoder source anchor changed", output.getvalue())
+            self.assertEqual(output.getvalue(), drifted_module.REPORT.read_text(encoding="utf-8"))
 
     def test_weakened_guard_is_detected_by_solver(self):
         import z3

@@ -14,7 +14,7 @@
 #      `NeoHub.<Name>` (not a valid C# identifier) to `NeoHub<Name>`, and normalising to LF.
 #
 # Usage: scripts/contracts/regenerate-testing-artifacts.sh [Name ...]
-#   Names default to all NeoHub contracts. Set NCCS to override the compiler path.
+#   Names default to all NeoHub contracts. Override NCCS or PYTHON for local tool paths.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
@@ -77,12 +77,16 @@ for name in "${CONTRACTS[@]}"; do
     dest="$TESTING_ARTIFACTS/NeoHub$name.artifacts.cs"
     tmp="$dest.tmp"
     # Strip a UTF-8 BOM and CRs portably (works on both GNU and BSD/macOS), then fix the identifier.
-    python3 -c 'import pathlib, sys; text = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8-sig").replace("\r\n", "\n"); text = text.replace(f"public abstract class NeoHub.{sys.argv[2]}(", f"public abstract class NeoHub{sys.argv[2]}("); pathlib.Path(sys.argv[3]).write_text(text, encoding="utf-8")' "$raw" "$name" "$tmp"
+    "${PYTHON:-python3}" -c 'import pathlib, sys; text = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8-sig").replace("\r\n", "\n"); text = text.replace(f"public abstract class NeoHub.{sys.argv[2]}(", f"public abstract class NeoHub{sys.argv[2]}("); pathlib.Path(sys.argv[3]).write_bytes(text.encode("utf-8"))' "$raw" "$name" "$tmp"
     if ! grep -q "public abstract class NeoHub$name(" "$tmp"; then
         rm -f "$tmp"
         echo "generated artifact for NeoHub.$name does not declare class NeoHub.$name" >&2
         exit 1
     fi
     mv "$tmp" "$dest"
+    # Keep any tracked standalone NEF identical to the bytecode embedded in the typed fixture.
+    if [ "$name" = RollupHub ] || [ -f "$TESTING_ARTIFACTS/NeoHub.$name.nef" ]; then
+        cp "$out_dir/NeoHub.$name.nef" "$TESTING_ARTIFACTS/NeoHub.$name.nef"
+    fi
     echo "    wrote ${dest#"$ROOT"/}"
 done

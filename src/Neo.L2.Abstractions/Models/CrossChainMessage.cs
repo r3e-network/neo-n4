@@ -32,6 +32,21 @@ public sealed record CrossChainMessage
     /// <summary>Hash committing to all the other fields, used for inclusion proofs.</summary>
     public required UInt256 MessageHash { get; init; }
 
+    /// <summary>Copy the addresses, payload and hash without changing the message identity.</summary>
+    public CrossChainMessage Snapshot()
+    {
+        ArgumentNullException.ThrowIfNull(Sender);
+        ArgumentNullException.ThrowIfNull(Receiver);
+        ArgumentNullException.ThrowIfNull(MessageHash);
+        return this with
+        {
+            Sender = new UInt160(Sender.GetSpan()),
+            Receiver = new UInt160(Receiver.GetSpan()),
+            Payload = Payload.ToArray(),
+            MessageHash = new UInt256(MessageHash.GetSpan()),
+        };
+    }
+
     /// <inheritdoc />
     public bool Equals(CrossChainMessage? other)
     {

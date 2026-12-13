@@ -150,7 +150,7 @@ public sealed record Sp1SettlementExecutionStack
                 "CreateFromChainDirectory requires ProofType=Zk settlement config — "
                 + "use ProofWitnessPipelineProfile.LegacyFromChainDirectory for Multisig/Optimistic");
 
-        var genesis = L2GenesisManifest.ReadInitialStateRootFromChainDirectory(root);
+        var genesis = L2GenesisManifest.ReadInitialStateRootFromChainDirectory(root, settings.ChainId);
         var scratch = System.IO.Path.Combine(root, RelativeExecutorScratchDir);
         var queue = System.IO.Path.Combine(root, RelativeProverQueueDir);
         Directory.CreateDirectory(scratch);

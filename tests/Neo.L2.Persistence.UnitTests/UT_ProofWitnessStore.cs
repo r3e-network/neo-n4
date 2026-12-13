@@ -221,6 +221,101 @@ public class UT_ProofWitnessStore
     }
 
     [TestMethod]
+    [DataRow(true)]
+    [DataRow(false)]
+    public async Task CheckpointConsistency_QuarantineRejectsAnUnobservedSuccessor(bool rocks)
+    {
+        var directory = Directory.CreateTempSubdirectory("neo-witness-rollback-");
+        try
+        {
+            using IL2KeyValueStore backend = rocks
+                ? new RocksDbKeyValueStore(directory.FullName) : new InMemoryKeyValueStore();
+            using var store = new KeyValueProofWitnessStore(backend);
+            var first = SampleArtifact(1);
+            var second = SampleArtifact(2);
+            await store.CommitAsync(first);
+            await foreach (var artifact in store.EnumerateCommittedAsync(first.ChainId))
+                Assert.AreEqual(first, artifact);
+            var validated = store.CanonicalHistoryRevision!.Value;
+            await store.CommitAsync(second);
+            await store.PutProofAsync(SampleManifest(second));
+            var updated = store.CanonicalHistoryRevision!.Value;
+            await Assert.ThrowsExactlyAsync<InvalidOperationException>(() =>
+                store.QuarantineRevertedTailAtRevisionAsync(
+                    first.ChainId, 1, first.ContentHash, validated, CancellationToken.None).AsTask());
+
+            Assert.AreEqual(updated, store.CanonicalHistoryRevision);
+            Assert.IsNull(await store.GetSettlementRollbackAsync(first.ChainId));
+            Assert.IsNull(await store.GetQuarantinedArtifactAsync(first.ContentHash));
+            Assert.AreEqual(first, await store.GetAsync(first.ChainId, 1));
+            Assert.AreEqual(second, await store.GetAsync(first.ChainId, 2));
+            Assert.IsNotNull(await store.GetProofAsync(second.ContentHash));
+            var rollback = await store.QuarantineRevertedTailAtRevisionAsync(
+                first.ChainId, 1, first.ContentHash, updated, CancellationToken.None);
+            Assert.AreEqual(2UL, rollback.LastBatchNumber);
+            Assert.AreEqual(second, await store.GetQuarantinedArtifactAsync(second.ContentHash));
+            Assert.IsNull(await store.GetAsync(first.ChainId, 2));
+        }
+        finally { directory.Delete(recursive: true); }
+    }
+
+    [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public async Task RollbackValidation_CompletionChecksArchiveAndClearsOnlyTheVerifiedBranch(bool rocks)
+    {
+        var directory = Directory.CreateTempSubdirectory("n4-rollback-completion-");
+        try
+        {
+            using IL2KeyValueStore backend = rocks
+                ? new RocksDbKeyValueStore(directory.FullName) : new InMemoryKeyValueStore();
+            using var store = new KeyValueProofWitnessStore(backend);
+            var first = SampleArtifact(1);
+            var second = SampleArtifact(2);
+            await store.CommitAsync(first);
+            await store.CommitAsync(second);
+            var pending = await store.QuarantineRevertedTailAsync(first.ChainId, 1, first.ContentHash);
+            var revision = store.BeginRollbackValidation(first.ChainId, CancellationToken.None);
+            var archive = backend.EnumeratePrefix("PWRD"u8).Single();
+            backend.Put(archive.Key, archive.Value);
+
+            await Assert.ThrowsExactlyAsync<InvalidOperationException>(() =>
+                store.CompleteSettlementRollbackAtRevisionAsync(pending, revision, CancellationToken.None).AsTask());
+            Assert.AreEqual(pending, await store.GetSettlementRollbackAsync(first.ChainId));
+            CollectionAssert.AreEqual(new[] { first.ContentHash, second.ContentHash },
+                (await store.GetRollbackArtifactHashesAsync(pending)).ToArray());
+
+            var current = store.BeginRollbackValidation(first.ChainId, CancellationToken.None);
+            backend.Put("unrelated"u8, [1]);
+            await store.CompleteSettlementRollbackAtRevisionAsync(pending, current, CancellationToken.None);
+            Assert.IsNull(await store.GetSettlementRollbackAsync(first.ChainId));
+            Assert.IsFalse(backend.Contains(archive.Key));
+            Assert.AreEqual(second, await store.GetQuarantinedArtifactAsync(second.ContentHash));
+            await store.CompleteSettlementRollbackAsync(pending);
+        }
+        finally { directory.Delete(recursive: true); }
+    }
+
+    [TestMethod]
+    public async Task RollbackHashes_RecoversLegacyArchiveButRejectsTruncatedIdentities()
+    {
+        using var backend = new InMemoryKeyValueStore();
+        using var store = new KeyValueProofWitnessStore(backend);
+        var first = SampleArtifact(1);
+        var second = SampleArtifact(2);
+        await store.CommitAsync(first);
+        await store.CommitAsync(second);
+        var checkpoint = await store.QuarantineRevertedTailAsync(first.ChainId, 1, first.ContentHash);
+        var key = backend.EnumeratePrefix("PWRD"u8).Single().Key;
+        backend.Put(key, [0xff]);
+        await Assert.ThrowsExactlyAsync<InvalidDataException>(
+            () => store.GetRollbackArtifactHashesAsync(checkpoint).AsTask());
+        backend.Delete(key);
+        CollectionAssert.AreEqual(new[] { first.ContentHash, second.ContentHash },
+            (await store.GetRollbackArtifactHashesAsync(checkpoint)).ToArray());
+    }
+
+    [TestMethod]
     public async Task QuarantineRevertedTail_AtomicallyArchivesTailAndAllowsResubmissionAfterCompletion()
     {
         using var backend = new InMemoryKeyValueStore();
@@ -262,6 +357,9 @@ public class UT_ProofWitnessStore
         Assert.AreEqual(2, backend.EnumeratePrefix("PWQA"u8).Count());
         Assert.AreEqual(2, backend.EnumeratePrefix("PWQP"u8).Count());
         Assert.AreEqual(1, backend.EnumeratePrefix("PWRB"u8).Count());
+        CollectionAssert.AreEqual(new[] { first.ContentHash, second.ContentHash },
+            (await store.GetRollbackArtifactHashesAsync(checkpoint)).ToArray());
+        Assert.AreEqual(1, backend.EnumeratePrefix("PWRD"u8).Count());
         await Assert.ThrowsExactlyAsync<InvalidOperationException>(
             () => store.CommitAsync(first).AsTask());
         var mismatchedCheckpoint = checkpoint with
@@ -276,8 +374,161 @@ public class UT_ProofWitnessStore
         await store.CompleteSettlementRollbackAsync(checkpoint);
 
         Assert.IsNull(await store.GetSettlementRollbackAsync(first.ChainId));
+        Assert.AreEqual(0, backend.EnumeratePrefix("PWRD"u8).Count());
         await store.CommitAsync(first);
         Assert.AreEqual(first, await store.GetAsync(first.ChainId, first.BatchNumber));
+    }
+
+    [TestMethod]
+    public async Task QuarantinedHeight_RejectsIndexPointingAtAnotherBatch()
+    {
+        using var backend = new InMemoryKeyValueStore();
+        using var store = new KeyValueProofWitnessStore(backend);
+        var first = SampleArtifact(1);
+        var second = SampleArtifact(2);
+        await store.CommitAsync(first);
+        await store.CommitAsync(second);
+        Assert.IsFalse(await store.HasQuarantinedBatchAsync(first.ChainId, 1));
+        var checkpoint = await store.QuarantineRevertedTailAsync(first.ChainId, 1, first.ContentHash);
+        await store.CompleteSettlementRollbackAsync(checkpoint);
+        using var reopened = new KeyValueProofWitnessStore(backend);
+        Assert.IsTrue(await reopened.HasQuarantinedBatchAsync(first.ChainId, 1));
+        Assert.IsTrue(await reopened.HasQuarantinedBatchAsync(first.ChainId, 2));
+        var index = backend.EnumeratePrefix("PWQH"u8).Single(pair =>
+            pair.Value.AsSpan().SequenceEqual(first.ContentHash.GetSpan()));
+        backend.Delete(index.Key);
+        Assert.IsTrue(await reopened.HasQuarantinedBatchAsync(first.ChainId, 1));
+        CollectionAssert.AreEqual(index.Value, backend.Get(index.Key));
+        backend.Put(index.Key, second.ContentHash.GetSpan());
+        await Assert.ThrowsExactlyAsync<InvalidDataException>(
+            () => reopened.HasQuarantinedBatchAsync(first.ChainId, 1).AsTask());
+    }
+
+    [TestMethod]
+    [DataRow(true)]
+    [DataRow(false)]
+    public async Task FinalizedIdentity_RacingPublicationAcceptsOnlyTheSameHash(bool identical)
+    {
+        using var backend = new InMemoryKeyValueStore();
+        using var observer = new UnversionedCountingStore(backend);
+        using var writer = new KeyValueProofWitnessStore(backend);
+        using var reader = new KeyValueProofWitnessStore(observer);
+        var artifact = SampleArtifact(1);
+        var id = artifact.ContentHash;
+        await writer.CommitAsync(artifact);
+        await writer.PutProofAsync(SampleManifest(artifact));
+        Task? publication = null;
+        observer.AfterProofRead = () =>
+            publication = writer.MarkSettlementFinalizedWithCommitmentAsync(id, H(1)).AsTask();
+        if (identical)
+            await reader.MarkSettlementFinalizedWithCommitmentAsync(id, H(1));
+        else
+            await Assert.ThrowsExactlyAsync<InvalidDataException>(() =>
+                reader.MarkSettlementFinalizedWithCommitmentAsync(id, H(2)).AsTask());
+        Assert.IsNotNull(publication);
+        await publication;
+        Assert.AreEqual(H(1), await reader.GetFinalizedCommitmentHashAsync(id));
+        Assert.IsTrue((await reader.GetProofAsync(id))!.SettlementFinalized);
+    }
+
+    [TestMethod]
+    public async Task FinalizedIdentity_QuarantineWinsAgainstAnInflightFinalization()
+    {
+        using var backend = new InMemoryKeyValueStore();
+        using var observer = new UnversionedCountingStore(backend);
+        using var writer = new KeyValueProofWitnessStore(backend);
+        using var reader = new KeyValueProofWitnessStore(observer);
+        var artifact = SampleArtifact(1);
+        var id = artifact.ContentHash;
+        await writer.CommitAsync(artifact);
+        await writer.PutProofAsync(SampleManifest(artifact));
+        Task? rollback = null;
+        observer.AfterProofRead = () =>
+            rollback = writer.QuarantineRevertedTailAsync(artifact.ChainId, 1, id).AsTask();
+        await Assert.ThrowsExactlyAsync<InvalidOperationException>(() =>
+            reader.MarkSettlementFinalizedWithCommitmentAsync(id, H(1)).AsTask());
+        Assert.IsNotNull(rollback);
+        await rollback;
+        Assert.IsNull(await reader.GetProofAsync(id));
+        Assert.IsNull(await reader.GetFinalizedCommitmentHashAsync(id));
+    }
+
+    [TestMethod]
+    public async Task FinalizedIdentity_QuarantineOnlyClearsRevertedHashesAndAllowsReusedArtifact()
+    {
+        using var backend = new InMemoryKeyValueStore();
+        using var store = new KeyValueProofWitnessStore(backend);
+        var first = SampleArtifact(1);
+        var second = SampleArtifact(2);
+        var third = SampleArtifact(3);
+        foreach (var artifact in new[] { first, second, third })
+        {
+            await store.CommitAsync(artifact);
+            await store.PutProofAsync(SampleManifest(artifact));
+            await store.MarkSettlementFinalizedWithCommitmentAsync(artifact.ContentHash, H(1));
+        }
+        var rollback = await store.QuarantineRevertedTailAsync(second.ChainId, 2, second.ContentHash);
+        Assert.AreEqual(H(1), await store.GetFinalizedCommitmentHashAsync(first.ContentHash));
+        Assert.IsNull(await store.GetFinalizedCommitmentHashAsync(second.ContentHash));
+        Assert.IsNull(await store.GetFinalizedCommitmentHashAsync(third.ContentHash));
+        await store.CompleteSettlementRollbackAsync(rollback);
+        await store.CommitAsync(second);
+        await store.PutProofAsync(SampleManifest(second));
+        await store.MarkSettlementFinalizedWithCommitmentAsync(second.ContentHash, H(2));
+        Assert.AreEqual(H(2), await store.GetFinalizedCommitmentHashAsync(second.ContentHash));
+    }
+
+    [TestMethod]
+    public async Task FinalizedIdentity_LegacyBindingPreservesManifestAndRejectsMalformedHash()
+    {
+        using var backend = new InMemoryKeyValueStore();
+        using var store = new KeyValueProofWitnessStore(backend);
+        var artifact = SampleArtifact(1);
+        var id = artifact.ContentHash;
+        await store.CommitAsync(artifact);
+        await store.PutProofAsync(SampleManifest(artifact));
+        await store.MarkSettlementFinalizedAsync(id);
+        var before = backend.EnumeratePrefix("PWRF"u8).Single().Value;
+        Assert.IsNull(await store.GetFinalizedCommitmentHashAsync(id));
+        await store.MarkSettlementFinalizedWithCommitmentAsync(id, H(1));
+        await store.MarkSettlementFinalizedWithCommitmentAsync(id, H(1));
+        CollectionAssert.AreEqual(before, backend.EnumeratePrefix("PWRF"u8).Single().Value);
+        var (key, value) = backend.EnumeratePrefix("PWFC"u8).Single();
+        CollectionAssert.AreEqual(id.GetSpan().ToArray(), key[4..]);
+        CollectionAssert.AreEqual(H(1).GetSpan().ToArray(), value);
+        backend.Put(key, [0]);
+        await Assert.ThrowsExactlyAsync<InvalidDataException>(() => store.GetFinalizedCommitmentHashAsync(id).AsTask());
+        await Assert.ThrowsExactlyAsync<InvalidDataException>(() =>
+            store.MarkSettlementFinalizedWithCommitmentAsync(id, H(1)).AsTask());
+        CollectionAssert.AreEqual(new byte[] { 0 }, backend.Get(key));
+    }
+
+    [TestMethod]
+    public async Task FinalizedIdentity_WatermarkCommitRejectsIdenticalRecreatedArtifact()
+    {
+        using var backend = new InMemoryKeyValueStore();
+        using var other = new KeyValueProofWitnessStore(backend);
+        var artifact = SampleArtifact(1);
+        await other.CommitAsync(artifact);
+        using var hook = new RevisionCheckedCountingStore(backend);
+        using var store = new KeyValueProofWitnessStore(hook);
+        async Task Replace()
+        {
+            var checkpoint = await other.QuarantineRevertedTailAsync(artifact.ChainId, 1, artifact.ContentHash);
+            await other.CompleteSettlementRollbackAsync(checkpoint);
+            await other.CommitAsync(artifact);
+        }
+        Task? replacement = null;
+        hook.BeforeGuardedWrite = () => replacement = Replace();
+        var revision = store.CanonicalHistoryRevision;
+        await Assert.ThrowsExactlyAsync<InvalidOperationException>(() => store.SetFullyReconciledWatermarkAtRevisionAsync(
+            artifact.ChainId, 1, revision, default).AsTask());
+        Assert.IsNotNull(replacement);
+        await replacement;
+        Assert.AreEqual(1, hook.GuardedWrites);
+        Assert.AreNotEqual(revision, store.CanonicalHistoryRevision);
+        Assert.AreEqual(artifact, await store.GetAsync(artifact.ChainId, 1));
+        Assert.AreEqual(0UL, await store.GetFullyReconciledWatermarkAsync(artifact.ChainId));
     }
 
     [TestMethod]
@@ -651,7 +902,8 @@ public class UT_ProofWitnessStore
 
     private static ProofWitnessArtifactV1 SampleArtifact(
         ulong batchNumber = 257,
-        bool forcedInclusion = false)
+        bool forcedInclusion = false,
+        ulong nonce = 42)
     {
         // Decode-time validation re-derives forced-inclusion leaves from the transaction bytes
         // (TransactionHasher), so a forced artifact must carry a parseable transaction and its
@@ -689,7 +941,7 @@ public class UT_ProofWitnessStore
                 {
                     new()
                     {
-                        Nonce = 42,
+                        Nonce = nonce,
                         LeafIndex = 0,
                         TxHash = transactionHash,
                         Siblings = Array.Empty<UInt256>(),
@@ -787,6 +1039,527 @@ public class UT_ProofWitnessStore
     }
 
     [TestMethod]
+    public async Task Reservations_RepeatedReadsAndAppendsAvoidHistoryReplay()
+    {
+        using var inner = new InMemoryKeyValueStore();
+        var counted = new RangeCountingStore(inner);
+        using var store = new KeyValueProofWitnessStore(counted);
+        const int history = 512;
+        var first = SampleArtifact(1, forcedInclusion: true);
+        await store.CommitAsync(first);
+        for (ulong batch = 2; batch <= history; batch++)
+            await store.CommitAsync(SampleArtifact(batch));
+        var original = await store.GetTrackedForcedInclusionNoncesAsync(first.ChainId);
+        CollectionAssert.AreEqual(new ulong[] { 42 }, original.ToArray());
+
+        await store.PutProofAsync(SampleManifest(first));
+        counted.ResetCounters();
+        for (ulong i = 1; i <= 8; i++)
+        {
+            await store.CommitAsync(SampleArtifact(history + i, forcedInclusion: i == 8, nonce: 43));
+            var nonces = await store.GetTrackedForcedInclusionNoncesAsync(first.ChainId);
+            Assert.AreEqual(i == 8 ? 2 : 1, nonces.Count);
+            Assert.IsTrue(nonces.Contains(42UL));
+            if (i == 8) Assert.IsTrue(nonces.Contains(43UL));
+        }
+        CollectionAssert.AreEqual(new ulong[] { 42 }, original.ToArray());
+        Assert.AreEqual(0, counted.WitnessReads, "appends must not replay historical payloads");
+        Assert.AreEqual(0, counted.EnumerateRangeCalls);
+        Assert.AreEqual(0, counted.EnumeratePrefixCalls);
+        Assert.AreEqual(0, counted.KeyScanCalls);
+    }
+
+    [TestMethod]
+    public async Task Reservations_ConcurrentAppendDuringScanCannotPublishStaleSnapshot()
+    {
+        using var inner = new InMemoryKeyValueStore();
+        using var competing = new KeyValueProofWitnessStore(inner);
+        var first = SampleArtifact(1);
+        await competing.CommitAsync(first);
+        var second = SampleArtifact(2, forcedInclusion: true);
+        var observer = new RangeCountingStore(inner)
+        {
+            AfterWitnessRead = () => competing.CommitAsync(second).AsTask().GetAwaiter().GetResult(),
+        };
+        using var store = new KeyValueProofWitnessStore(observer);
+
+        var snapshot = await store.GetTrackedForcedInclusionNoncesAsync(first.ChainId);
+
+        CollectionAssert.AreEqual(new ulong[] { 42 }, snapshot.ToArray());
+        observer.ResetCounters();
+        CollectionAssert.AreEqual(new ulong[] { 42 },
+            (await store.GetTrackedForcedInclusionNoncesAsync(first.ChainId)).ToArray());
+        Assert.AreEqual(0, observer.WitnessReads);
+    }
+
+    [TestMethod]
+    public async Task Reservations_ConcurrentRollbackInvalidatesCacheBeforeReplacement()
+    {
+        using var inner = new InMemoryKeyValueStore();
+        using var store = new KeyValueProofWitnessStore(inner);
+        using var competing = new KeyValueProofWitnessStore(inner);
+        var first = SampleArtifact(1, forcedInclusion: true);
+        await store.CommitAsync(first);
+        var snapshot = await store.GetTrackedForcedInclusionNoncesAsync(first.ChainId);
+        Assert.AreEqual(1, snapshot.Count);
+        var checkpoint = await competing.QuarantineRevertedTailAsync(first.ChainId, 1, first.ContentHash);
+        Assert.AreEqual(0, (await store.GetTrackedForcedInclusionNoncesAsync(first.ChainId)).Count);
+        await competing.CompleteSettlementRollbackAsync(checkpoint);
+        await competing.CommitAsync(SampleArtifact(1, forcedInclusion: true, nonce: 88));
+        CollectionAssert.AreEqual(new ulong[] { 88 },
+            (await store.GetTrackedForcedInclusionNoncesAsync(first.ChainId)).ToArray());
+        CollectionAssert.AreEqual(new ulong[] { 42 }, snapshot.ToArray());
+    }
+
+    [TestMethod]
+    public async Task Reservations_WarmReadStillHonorsCancellationAndDetectsCorruption()
+    {
+        using var inner = new InMemoryKeyValueStore();
+        using var store = new KeyValueProofWitnessStore(inner);
+        var first = SampleArtifact(1, forcedInclusion: true);
+        await store.CommitAsync(first);
+        await store.GetTrackedForcedInclusionNoncesAsync(first.ChainId);
+        await Assert.ThrowsExactlyAsync<OperationCanceledException>(() =>
+            store.GetTrackedForcedInclusionNoncesAsync(first.ChainId, new CancellationToken(true)).AsTask());
+
+        var (key, bytes) = inner.EnumeratePrefix("PWIT"u8).Single();
+        bytes[^1] ^= 1;
+        inner.Put(key, bytes);
+        await Assert.ThrowsExactlyAsync<InvalidDataException>(() =>
+            store.GetTrackedForcedInclusionNoncesAsync(first.ChainId).AsTask());
+    }
+
+    [TestMethod]
+    public async Task Reservations_RocksDbReopenAndLegacyReplacementRebuildCanonicalNonces()
+    {
+        var directory = Directory.CreateTempSubdirectory("neo-witness-nonces-");
+        var artifact = SampleArtifact(1, forcedInclusion: true);
+        try
+        {
+            using (var database = new RocksDbKeyValueStore(directory.FullName))
+            using (var store = new KeyValueProofWitnessStore(database))
+            {
+                Assert.AreEqual(0, (await store.GetTrackedForcedInclusionNoncesAsync(artifact.ChainId)).Count);
+                await store.CommitAsync(artifact);
+                await store.CommitAsync(SampleArtifact(2, forcedInclusion: true, nonce: 43));
+                CollectionAssert.AreEqual(new ulong[] { 42, 43 },
+                    (await store.GetTrackedForcedInclusionNoncesAsync(artifact.ChainId)).ToArray());
+            }
+            using var reopened = new RocksDbKeyValueStore(directory.FullName);
+            using var reader = new KeyValueProofWitnessStore(reopened);
+            var recovered = await reader.GetTrackedForcedInclusionNoncesAsync(artifact.ChainId);
+            CollectionAssert.AreEqual(new ulong[] { 42, 43 }, recovered.ToArray());
+            var key = reopened.EnumeratePrefix("PWIT"u8).First().Key;
+            var replacement = SampleArtifact(1, forcedInclusion: true, nonce: 99);
+            reopened.ReplaceAll([(key, ProofWitnessArtifactSerializer.Encode(replacement))]);
+
+            CollectionAssert.AreEqual(new ulong[] { 99 },
+                (await reader.GetTrackedForcedInclusionNoncesAsync(artifact.ChainId)).ToArray());
+            Assert.AreEqual(1, reopened.EnumeratePrefix("PWI2"u8).Count());
+            CollectionAssert.AreEqual(new ulong[] { 42, 43 }, recovered.ToArray());
+        }
+        finally
+        {
+            directory.Delete(recursive: true);
+        }
+    }
+
+    [TestMethod]
+    public async Task Reservations_ConflictsAndStaleAppendsCannotReplaceNewerNonces()
+    {
+        using var inner = new InMemoryKeyValueStore();
+        using var store = new KeyValueProofWitnessStore(inner);
+        using var competing = new KeyValueProofWitnessStore(inner);
+        var first = SampleArtifact(1, forcedInclusion: true);
+        await store.CommitAsync(first);
+        var original = await store.GetTrackedForcedInclusionNoncesAsync(first.ChainId);
+        await store.CommitAsync(first);
+        await Assert.ThrowsExactlyAsync<InvalidOperationException>(() =>
+            store.CommitAsync(SampleArtifact(1, forcedInclusion: true, nonce: 99)).AsTask());
+        await competing.CommitAsync(SampleArtifact(2, forcedInclusion: true, nonce: 43));
+        await store.CommitAsync(SampleArtifact(3, forcedInclusion: true, nonce: 44));
+
+        CollectionAssert.AreEqual(new ulong[] { 42, 43, 44 },
+            (await store.GetTrackedForcedInclusionNoncesAsync(first.ChainId)).ToArray());
+        Assert.AreEqual(0, (await store.GetTrackedForcedInclusionNoncesAsync(first.ChainId + 1)).Count);
+        CollectionAssert.AreEqual(new ulong[] { 42 }, original.ToArray());
+    }
+
+    [TestMethod]
+    public async Task Reservations_UnversionedBackendRechecksCanonicalWitnesses()
+    {
+        using var inner = new InMemoryKeyValueStore();
+        var counted = new UnversionedCountingStore(inner);
+        using var store = new KeyValueProofWitnessStore(counted);
+        var first = SampleArtifact(1, forcedInclusion: true);
+        await store.CommitAsync(first);
+        Assert.AreEqual(1, (await store.GetTrackedForcedInclusionNoncesAsync(first.ChainId)).Count);
+        counted.ResetCounters();
+        var (key, _) = inner.EnumeratePrefix("PWIT"u8).Single();
+        inner.Put(key, ProofWitnessArtifactSerializer.Encode(SampleArtifact(1)));
+
+        Assert.AreEqual(0, (await store.GetTrackedForcedInclusionNoncesAsync(first.ChainId)).Count);
+        Assert.AreEqual(1, counted.WitnessReads);
+    }
+
+    [TestMethod]
+    public async Task Commit_IdempotentRetryRepairsMissingIndexForUnchangedWitness()
+    {
+        using var inner = new InMemoryKeyValueStore();
+        using var store = new KeyValueProofWitnessStore(inner);
+        var artifact = SampleArtifact(1, forcedInclusion: true);
+        await store.CommitAsync(artifact);
+        await store.GetTrackedForcedInclusionNoncesAsync(artifact.ChainId);
+        var index = inner.EnumeratePrefix("PWI2"u8).Single().Key;
+        Assert.IsTrue(inner.Delete(index));
+
+        await store.CommitAsync(artifact);
+
+        Assert.IsTrue(inner.Contains(index));
+        CollectionAssert.AreEqual(new ulong[] { 42 },
+            (await store.GetTrackedForcedInclusionNoncesAsync(artifact.ChainId)).ToArray());
+    }
+
+    [TestMethod]
+    public async Task Commit_ConcurrentQuarantineCannotRecreateOrderedIndex()
+    {
+        using var inner = new InMemoryKeyValueStore();
+        using var competing = new KeyValueProofWitnessStore(inner);
+        var artifact = SampleArtifact(1);
+        await competing.CommitAsync(artifact);
+
+        var observer = new RangeCountingStore(inner)
+        {
+            AfterWitnessRead = () => competing.QuarantineRevertedTailAsync(
+                artifact.ChainId, artifact.BatchNumber, artifact.ContentHash).AsTask().GetAwaiter().GetResult(),
+        };
+        using var store = new KeyValueProofWitnessStore(observer);
+        await Assert.ThrowsExactlyAsync<InvalidOperationException>(() => store.CommitAsync(artifact).AsTask());
+
+        Assert.IsNotNull(await competing.GetSettlementRollbackAsync(artifact.ChainId));
+        Assert.AreEqual(0, inner.EnumeratePrefix("PWI2"u8).Count());
+        Assert.IsNull(await store.GetAsync(artifact.ChainId, artifact.BatchNumber));
+    }
+
+    [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public async Task OrderedIndex_CancellationStopsRangeSnapshotImmediately(bool fromBatch)
+    {
+        using var inner = new InMemoryKeyValueStore();
+        using var cancellation = new CancellationTokenSource();
+        var rows = 0;
+        var counted = new RangeCountingStore(inner)
+        {
+            AfterRangeEntry = () =>
+            {
+                rows++;
+                cancellation.Cancel();
+            },
+        };
+        using var store = new KeyValueProofWitnessStore(counted);
+        for (ulong batch = 1; batch <= 32; batch++)
+            await store.CommitAsync(SampleArtifact(batch));
+
+        var history = fromBatch
+            ? store.EnumerateCommittedFromAsync(SampleChainId, 3, cancellation.Token)
+            : store.EnumerateCommittedAsync(SampleChainId, cancellation.Token);
+        await Assert.ThrowsExactlyAsync<OperationCanceledException>(async () =>
+        {
+            await foreach (var _ in history) { }
+        });
+
+        Assert.AreEqual(1, rows);
+        Assert.AreEqual(0, counted.WitnessReads);
+    }
+
+    [TestMethod]
+    public async Task OrderedIndex_HealthyTailSeekAvoidsCopyingHistoricalPayloadsAfterAppend()
+    {
+        using var inner = new InMemoryKeyValueStore();
+        var counted = new RangeCountingStore(inner);
+        using var store = new KeyValueProofWitnessStore(counted);
+        for (ulong batch = 1; batch <= 256; batch++)
+            await store.CommitAsync(SampleArtifact(batch));
+
+        async Task ReadTail(ulong start)
+        {
+            var batches = new List<ulong>();
+            await foreach (var artifact in store.EnumerateCommittedFromAsync(SampleChainId, start))
+                batches.Add(artifact.BatchNumber);
+            CollectionAssert.AreEqual(new[] { start }, batches);
+        }
+
+        await ReadTail(256);
+        Assert.AreEqual(1, counted.WitnessReads);
+        Assert.AreEqual(1, counted.KeyScanCalls);
+        Assert.AreEqual(0, counted.WitnessValueScans);
+        counted.ResetCounters();
+        await store.CommitAsync(SampleArtifact(257));
+        await ReadTail(257);
+        Assert.AreEqual(1, counted.WitnessReads);
+        Assert.AreEqual(0, counted.KeyScanCalls);
+        Assert.AreEqual(0, counted.EnumeratePrefixCalls);
+        Assert.AreEqual(1, counted.EnumerateRangeCalls);
+    }
+
+    [TestMethod]
+    public async Task OrderedIndex_ConcurrentRollbackDuringRepairDoesNotReinsertRemovedIndex()
+    {
+        using var inner = new InMemoryKeyValueStore();
+        using var competing = new KeyValueProofWitnessStore(inner);
+        var first = SampleArtifact(1, forcedInclusion: true);
+        await competing.CommitAsync(first);
+        await competing.GetTrackedForcedInclusionNoncesAsync(first.ChainId);
+        Assert.IsTrue(inner.Delete(inner.EnumeratePrefix("PWI2"u8).Single().Key));
+        var counted = new RangeCountingStore(inner)
+        {
+            AfterWitnessRead = () => competing.QuarantineRevertedTailAsync(
+                first.ChainId, first.BatchNumber, first.ContentHash).AsTask().GetAwaiter().GetResult(),
+        };
+        using var reader = new KeyValueProofWitnessStore(counted);
+
+        var tracked = await reader.GetTrackedForcedInclusionNoncesAsync(first.ChainId);
+
+        Assert.AreEqual(0, tracked.Count);
+        Assert.AreEqual(0, inner.EnumeratePrefix("PWI2"u8).Count());
+        Assert.AreEqual(first, await reader.GetQuarantinedArtifactAsync(first.ContentHash));
+    }
+
+    [TestMethod]
+    public async Task Commit_OrphanedIndexCannotBeOverwrittenByFreshSubmission()
+    {
+        using var inner = new InMemoryKeyValueStore();
+        using var store = new KeyValueProofWitnessStore(inner);
+        await store.CommitAsync(SampleArtifact(1));
+        var key = inner.EnumeratePrefix("PWIT"u8).Single().Key;
+        Assert.IsTrue(inner.Delete(key));
+
+        await Assert.ThrowsExactlyAsync<InvalidDataException>(() =>
+            store.CommitAsync(SampleArtifact(1, forcedInclusion: true)).AsTask());
+        Assert.IsFalse(inner.Contains(key));
+    }
+
+    [TestMethod]
+    public async Task Commit_RetryAndEnumerationRejectMalformedOrderedValue()
+    {
+        using var inner = new InMemoryKeyValueStore();
+        using var store = new KeyValueProofWitnessStore(inner);
+        var first = SampleArtifact(1);
+        await store.CommitAsync(first);
+        var key = inner.EnumeratePrefix("PWI2"u8).Single().Key;
+        inner.Put(key, [1]);
+        await Assert.ThrowsExactlyAsync<InvalidDataException>(() =>
+            store.GetTrackedForcedInclusionNoncesAsync(first.ChainId).AsTask());
+        await Assert.ThrowsExactlyAsync<InvalidDataException>(() => store.CommitAsync(first).AsTask());
+        CollectionAssert.AreEqual(new byte[] { 1 }, inner.Get(key));
+    }
+
+    [TestMethod]
+    public async Task OrderedIndex_ReadyMarkerCannotHideMissingForcedReservation()
+    {
+        using var inner = new InMemoryKeyValueStore();
+        using var store = new KeyValueProofWitnessStore(inner);
+        var first = SampleArtifact(1, forcedInclusion: true);
+        await store.CommitAsync(first);
+        await store.CommitAsync(SampleArtifact(2, forcedInclusion: true, nonce: 43));
+        Assert.AreEqual(2, (await store.GetTrackedForcedInclusionNoncesAsync(first.ChainId)).Count);
+        var missing = inner.EnumeratePrefix("PWI2"u8).First().Key;
+        Assert.IsTrue(inner.Delete(missing));
+        Assert.AreEqual(1, inner.EnumeratePrefix("PWIM"u8).Count());
+
+        var actual = await store.GetTrackedForcedInclusionNoncesAsync(first.ChainId);
+
+        CollectionAssert.AreEqual(new ulong[] { 42, 43 }, actual.ToArray());
+        Assert.IsTrue(inner.Contains(missing));
+    }
+
+    [TestMethod]
+    public async Task OrderedIndex_RocksDbRestartRepairsMissingTailDespiteReadyMarker()
+    {
+        var directory = Directory.CreateTempSubdirectory("neo-witness-order-");
+        var tail = SampleArtifact(256, forcedInclusion: true);
+        try
+        {
+            using (var database = new RocksDbKeyValueStore(directory.FullName))
+            using (var store = new KeyValueProofWitnessStore(database))
+            {
+                await store.CommitAsync(SampleArtifact(255));
+                await store.CommitAsync(tail);
+                await store.GetTrackedForcedInclusionNoncesAsync(tail.ChainId);
+                Assert.IsTrue(database.Delete(database.EnumeratePrefix("PWI2"u8).Last().Key));
+            }
+            using var reopened = new RocksDbKeyValueStore(directory.FullName);
+            using var reader = new KeyValueProofWitnessStore(reopened);
+            var actual = new List<ProofWitnessArtifactV1>();
+            await foreach (var artifact in reader.EnumerateCommittedFromAsync(tail.ChainId, 256))
+                actual.Add(artifact);
+
+            Assert.AreEqual(tail, actual.Single());
+            Assert.AreEqual(2, reopened.EnumeratePrefix("PWI2"u8).Count());
+        }
+        finally
+        {
+            directory.Delete(recursive: true);
+        }
+    }
+
+    [TestMethod]
+    public async Task OrderedIndex_QuarantineChecksBeyondMissingTailEntry()
+    {
+        using var inner = new InMemoryKeyValueStore();
+        using var store = new KeyValueProofWitnessStore(inner);
+        var first = SampleArtifact(1);
+        var second = SampleArtifact(2, forcedInclusion: true);
+        await store.CommitAsync(first);
+        await store.CommitAsync(second);
+        await store.GetTrackedForcedInclusionNoncesAsync(first.ChainId);
+        Assert.IsTrue(inner.Delete(inner.EnumeratePrefix("PWI2"u8).Last().Key));
+
+        var checkpoint = await store.QuarantineRevertedTailAsync(first.ChainId, 1, first.ContentHash);
+
+        Assert.AreEqual(2UL, checkpoint.LastBatchNumber);
+        Assert.AreEqual(second, await store.GetQuarantinedArtifactAsync(second.ContentHash));
+        Assert.AreEqual(0, inner.EnumeratePrefix("PWIT"u8).Count());
+    }
+
+    [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public async Task OrderedIndex_RejectsInvalidWitnessBeforeRestoringItsEntry(bool wrongIdentity)
+    {
+        using var inner = new InMemoryKeyValueStore();
+        using var store = new KeyValueProofWitnessStore(inner);
+        var first = SampleArtifact(1, forcedInclusion: true);
+        await store.CommitAsync(first);
+        await store.GetTrackedForcedInclusionNoncesAsync(first.ChainId);
+        var ordered = inner.EnumeratePrefix("PWI2"u8).Single().Key;
+        var key = inner.EnumeratePrefix("PWIT"u8).Single().Key;
+        Assert.IsTrue(inner.Delete(ordered));
+        inner.Put(key, wrongIdentity ? ProofWitnessArtifactSerializer.Encode(SampleArtifact(2)) : [0xff]);
+
+        await Assert.ThrowsExactlyAsync<InvalidDataException>(() =>
+            store.GetTrackedForcedInclusionNoncesAsync(first.ChainId).AsTask());
+        Assert.IsFalse(inner.Contains(ordered));
+    }
+
+    [TestMethod]
+    public async Task OrderedIndex_RejectsOrphanOutsideRequestedRangeBeforeRestoringAnything()
+    {
+        using var inner = new InMemoryKeyValueStore();
+        using var store = new KeyValueProofWitnessStore(inner);
+        await store.CommitAsync(SampleArtifact(1));
+        await store.CommitAsync(SampleArtifact(2));
+        await store.GetTrackedForcedInclusionNoncesAsync(SampleChainId);
+        var ordered = inner.EnumeratePrefix("PWI2"u8).Last().Key;
+        Assert.IsTrue(inner.Delete(ordered));
+        Assert.IsTrue(inner.Delete(inner.EnumeratePrefix("PWIT"u8).First().Key));
+
+        await Assert.ThrowsExactlyAsync<InvalidDataException>(async () =>
+        {
+            await foreach (var _ in store.EnumerateCommittedFromAsync(SampleChainId, 2)) { }
+        });
+        Assert.IsFalse(inner.Contains(ordered));
+    }
+
+    [TestMethod]
+    public async Task OrderedIndex_RechecksMigrationAfterRestoringLegacyDatabase()
+    {
+        using var inner = new InMemoryKeyValueStore();
+        using var store = new KeyValueProofWitnessStore(inner);
+        var first = SampleArtifact(1);
+        await store.CommitAsync(first);
+        await store.GetTrackedForcedInclusionNoncesAsync(first.ChainId);
+        var key = inner.EnumeratePrefix("PWIT"u8).Single().Key;
+        var replacement = SampleArtifact(1, forcedInclusion: true);
+        inner.ReplaceAll([(key, ProofWitnessArtifactSerializer.Encode(replacement))]);
+
+        var batches = new List<ProofWitnessArtifactV1>();
+        await foreach (var item in store.EnumerateCommittedAsync(first.ChainId)) batches.Add(item);
+
+        Assert.AreEqual(replacement, batches.Single());
+        Assert.AreEqual(1, inner.EnumeratePrefix("PWI2"u8).Count());
+        Assert.AreEqual(1, inner.EnumeratePrefix("PWIM"u8).Count());
+    }
+
+    [TestMethod]
+    public async Task OrderedIndex_MalformedReadyMarkerCannotHideMissingHistory()
+    {
+        using var inner = new InMemoryKeyValueStore();
+        using var store = new KeyValueProofWitnessStore(inner);
+        var first = SampleArtifact(1, forcedInclusion: true);
+        await store.CommitAsync(first);
+        await store.GetTrackedForcedInclusionNoncesAsync(first.ChainId);
+        var key = inner.EnumeratePrefix("PWIM"u8).Single().Key;
+        inner.Put(key, [0]);
+
+        await Assert.ThrowsExactlyAsync<InvalidDataException>(() =>
+            store.GetTrackedForcedInclusionNoncesAsync(first.ChainId).AsTask());
+    }
+
+    [TestMethod]
+    public async Task Reservations_CancelledMigrationLeavesNoReadyMarkerAndResumes()
+    {
+        using var inner = new InMemoryKeyValueStore();
+        using var cancel = new CancellationTokenSource();
+        var counted = new RangeCountingStore(inner) { AfterWitnessScan = cancel.Cancel };
+        using var store = new KeyValueProofWitnessStore(counted);
+        var first = SampleArtifact(1, forcedInclusion: true);
+        await store.CommitAsync(first);
+        inner.Delete(inner.EnumeratePrefix("PWI2"u8).Single().Key);
+
+        await Assert.ThrowsExactlyAsync<OperationCanceledException>(() =>
+            store.GetTrackedForcedInclusionNoncesAsync(first.ChainId, cancel.Token).AsTask());
+
+        Assert.AreEqual(0, inner.EnumeratePrefix("PWIM"u8).Count());
+        Assert.AreEqual(0, inner.EnumeratePrefix("PWI2"u8).Count());
+        CollectionAssert.AreEqual(new ulong[] { 42 },
+            (await store.GetTrackedForcedInclusionNoncesAsync(first.ChainId)).ToArray());
+    }
+
+    [TestMethod]
+    public async Task OrderedIndex_LegacyBackfillIgnoresConcurrentlyQuarantinedWitness()
+    {
+        using var inner = new InMemoryKeyValueStore();
+        using var competing = new KeyValueProofWitnessStore(inner);
+        var artifact = SampleArtifact(1);
+        await competing.CommitAsync(artifact);
+        inner.Delete(inner.EnumeratePrefix("PWI2"u8).Single().Key);
+        var observer = new RangeCountingStore(inner)
+        {
+            AfterWitnessScan = () => competing.QuarantineRevertedTailAsync(
+                artifact.ChainId, artifact.BatchNumber, artifact.ContentHash).AsTask().GetAwaiter().GetResult(),
+        };
+        using var store = new KeyValueProofWitnessStore(observer);
+
+        var reservations = await store.GetTrackedForcedInclusionNoncesAsync(artifact.ChainId);
+
+        Assert.AreEqual(0, reservations.Count);
+        Assert.IsNotNull(await competing.GetSettlementRollbackAsync(artifact.ChainId));
+        Assert.AreEqual(0, inner.EnumeratePrefix("PWI2"u8).Count());
+        Assert.IsNull(await store.GetAsync(artifact.ChainId, artifact.BatchNumber));
+    }
+
+    [TestMethod]
+    public async Task QuarantineRevertedTail_ReadsEachCanonicalPayloadOnce()
+    {
+        using var inner = new InMemoryKeyValueStore();
+        var observer = new RangeCountingStore(inner);
+        using var store = new KeyValueProofWitnessStore(observer);
+        var first = SampleArtifact(1);
+        var second = SampleArtifact(2, forcedInclusion: true);
+        await store.CommitAsync(first);
+        await store.CommitAsync(second);
+
+        observer.ResetCounters();
+        await store.QuarantineRevertedTailAsync(first.ChainId, first.BatchNumber, first.ContentHash);
+
+        Assert.AreEqual(2, observer.WitnessReads);
+        Assert.AreEqual(first, await store.GetQuarantinedArtifactAsync(first.ContentHash));
+        Assert.AreEqual(second, await store.GetQuarantinedArtifactAsync(second.ContentHash));
+    }
+
+    [TestMethod]
     public async Task EnumerateCommittedFromAsync_UsesRangeSeekAndBackfillsLegacyKeys()
     {
         using var inner = new InMemoryKeyValueStore();
@@ -813,7 +1586,8 @@ public class UT_ProofWitnessStore
         await foreach (var item in store.EnumerateCommittedFromAsync(b1.ChainId, 1))
             all.Add(item.BatchNumber);
         CollectionAssert.AreEqual(new ulong[] { 1, 2, 3 }, all);
-        Assert.AreEqual(1, counting.EnumeratePrefixCalls, "legacy backfill scans PWIT once");
+        Assert.AreEqual(1, counting.KeyScanCalls, "legacy backfill checks PWIT keys once");
+        Assert.AreEqual(1, counting.EnumeratePrefixCalls, "ordered index verification scans PWI2 once");
         Assert.AreEqual(1, counting.EnumerateRangeCalls);
 
         counting.ResetCounters();
@@ -821,18 +1595,92 @@ public class UT_ProofWitnessStore
         await foreach (var item in store.EnumerateCommittedFromAsync(b1.ChainId, 3))
             tail.Add(item.BatchNumber);
         CollectionAssert.AreEqual(new ulong[] { 3 }, tail);
+        Assert.AreEqual(0, counting.KeyScanCalls);
         Assert.AreEqual(0, counting.EnumeratePrefixCalls, "subsequent queries must seek via EnumerateRange only");
         Assert.AreEqual(1, counting.EnumerateRangeCalls);
     }
 
-    private sealed class RangeCountingStore(InMemoryKeyValueStore inner) : IAtomicL2KeyValueStore
+    [TestMethod]
+    public async Task CheckpointConsistency_AppendDuringQuarantineCannotExpandValidatedTail()
     {
+        using var backend = new InMemoryKeyValueStore();
+        using var writer = new KeyValueProofWitnessStore(backend);
+        var first = SampleArtifact(1);
+        var second = SampleArtifact(2);
+        await writer.CommitAsync(first);
+        var append = false;
+        var counting = new RevisionCheckedCountingStore(backend)
+        {
+            AfterRangeEntry = () =>
+            {
+                if (!append) return;
+                append = false;
+                writer.CommitAsync(second).GetAwaiter().GetResult();
+            },
+        };
+        using var reader = new KeyValueProofWitnessStore(counting);
+        await foreach (var item in reader.EnumerateCommittedAsync(first.ChainId))
+            Assert.AreEqual(first, item);
+        var revision = reader.CanonicalHistoryRevision!.Value;
+        append = true;
+        await Assert.ThrowsExactlyAsync<InvalidOperationException>(() =>
+            reader.QuarantineRevertedTailAtRevisionAsync(
+                first.ChainId, 1, first.ContentHash, revision, CancellationToken.None).AsTask());
+        Assert.IsFalse(append);
+        Assert.AreEqual(1, counting.GuardedWrites);
+        Assert.IsNull(await reader.GetSettlementRollbackAsync(first.ChainId));
+        Assert.AreEqual(first, await reader.GetAsync(first.ChainId, 1));
+        Assert.AreEqual(second, await reader.GetAsync(second.ChainId, 2));
+    }
+
+    private sealed class RevisionCheckedCountingStore(InMemoryKeyValueStore inner)
+        : RangeCountingStore(inner), IRevisionCheckedStore
+    {
+        public int GuardedWrites { get; private set; }
+        public Action? BeforeGuardedWrite { get; set; }
+
+        public bool CompareExchangeAtRevision(ReadOnlySpan<byte> prefix, long revision,
+            IEnumerable<(ReadOnlyMemory<byte> Key, ReadOnlyMemory<byte>? ExpectedValue)> conditions,
+            IEnumerable<(ReadOnlyMemory<byte> Key, ReadOnlyMemory<byte>? Value)> mutations)
+        {
+            GuardedWrites++;
+            BeforeGuardedWrite?.Invoke();
+            return ((IRevisionCheckedStore)Backend).CompareExchangeAtRevision(prefix, revision, conditions, mutations);
+        }
+    }
+
+    private class RangeCountingStore(InMemoryKeyValueStore inner) : UnversionedCountingStore(inner), IKeyPrefixRevisionSource
+    {
+        public long GetPrefixRevision(ReadOnlySpan<byte> prefix)
+            => ((IKeyPrefixRevisionSource)Backend).GetPrefixRevision(prefix);
+    }
+
+    private class UnversionedCountingStore(InMemoryKeyValueStore inner) : IAtomicL2KeyValueStore
+    {
+        protected InMemoryKeyValueStore Backend => inner;
+        public Action? AfterRangeEntry { get; init; }
+        public Action? AfterWitnessRead { get; init; }
+        public Action? AfterProofRead { get; set; }
+        public Action? AfterWitnessScan { get; init; }
+        public int WitnessReads { get; private set; }
+        public int WitnessValueScans { get; private set; }
+        public int KeyScanCalls { get; private set; }
         public int EnumeratePrefixCalls { get; private set; }
         public int EnumerateRangeCalls { get; private set; }
-        public void ResetCounters() { EnumeratePrefixCalls = 0; EnumerateRangeCalls = 0; }
+        public void ResetCounters() { WitnessValueScans = 0; KeyScanCalls = 0; WitnessReads = 0; EnumeratePrefixCalls = 0; EnumerateRangeCalls = 0; }
         public long Count => inner.Count;
         public bool Contains(ReadOnlySpan<byte> key) => inner.Contains(key);
-        public byte[]? Get(ReadOnlySpan<byte> key) => inner.Get(key);
+        public byte[]? Get(ReadOnlySpan<byte> key)
+        {
+            var result = inner.Get(key);
+            if (key.StartsWith("PWRF"u8) && AfterProofRead is { } callback)
+            {
+                AfterProofRead = null;
+                callback();
+            }
+            if (key.StartsWith("PWIT"u8) && ++WitnessReads == 1) AfterWitnessRead?.Invoke();
+            return result;
+        }
         public void Put(ReadOnlySpan<byte> key, ReadOnlySpan<byte> value) => inner.Put(key, value);
         public bool TryPut(ReadOnlySpan<byte> key, ReadOnlySpan<byte> value) => inner.TryPut(key, value);
         public bool CompareExchange(ReadOnlySpan<byte> key, ReadOnlySpan<byte> expectedValue, ReadOnlySpan<byte> newValue)
@@ -848,17 +1696,31 @@ public class UT_ProofWitnessStore
         public void ReplaceAll(IEnumerable<(ReadOnlyMemory<byte> Key, ReadOnlyMemory<byte> Value)> entries)
             => inner.ReplaceAll(entries);
         public bool Delete(ReadOnlySpan<byte> key) => inner.Delete(key);
+        public IEnumerable<byte[]> EnumeratePrefixKeys(ReadOnlySpan<byte> prefix)
+        {
+            KeyScanCalls++;
+            var keys = inner.EnumeratePrefixKeys(prefix).ToArray();
+            if (prefix.StartsWith("PWIT"u8)) AfterWitnessScan?.Invoke();
+            return keys;
+        }
         public IEnumerable<(byte[] Key, byte[] Value)> EnumeratePrefix(ReadOnlySpan<byte> prefix)
         {
             EnumeratePrefixCalls++;
-            return inner.EnumeratePrefix(prefix);
+            if (prefix.StartsWith("PWIT"u8)) WitnessValueScans++;
+            var snapshot = inner.EnumeratePrefix(prefix).ToArray();
+            if (prefix.StartsWith("PWIT"u8)) AfterWitnessScan?.Invoke();
+            return snapshot;
         }
         public IEnumerable<(byte[] Key, byte[] Value)> EnumerateRange(
             ReadOnlySpan<byte> startInclusive,
             ReadOnlySpan<byte> endExclusive)
         {
             EnumerateRangeCalls++;
-            return inner.EnumerateRange(startInclusive, endExclusive);
+            return inner.EnumerateRange(startInclusive, endExclusive).Select(pair =>
+            {
+                AfterRangeEntry?.Invoke();
+                return pair;
+            });
         }
         public void Dispose() { }
     }

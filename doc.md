@@ -245,11 +245,17 @@ securityLevel              接受的 proofType
 #### 3. 数据可用性与强制入列
 
 ```text
-setDaRecord(chainId, batchNumber, daCommitment)
-getDaRecord(chainId, batchNumber)
-enqueueForcedInclusion(chainId, rawTx)
-getForcedInclusion(chainId, index)
-getForcedInclusionCount(chainId)
+recordBatchDA(chainId, batchNumber, daCommitment, firstBlock, lastBlock)
+getBatchDACommitment(chainId, batchNumber)
+isBatchDAAvailable(chainId, batchNumber)
+enqueueForcedTransaction(chainId, transactionBytes, transactionHash)
+getForcedInclusion(chainId, nonce)
+getNextForcedNonce(chainId)
+getPendingForcedCount(chainId)
+isConsumed(chainId, nonce)
+consume(chainId, batchNumber, nonce, siblings, leafIndex)
+reportCensorship(chainId, nonce)
+isCensorshipReported(chainId, nonce)
 ```
 
 #### 4. 提款 Merkle 包含证明验证
@@ -712,7 +718,20 @@ Mode 3: DAC / external DA
 ```
 
 生产恢复必须显式接入独立运行的 `IProductionDAReader`，不能把 writer 自身或 LocalDA 读面当作独立恢复来源。
-`CanonicalSettlementPipeline.RecoverFromDaAsync(receipt, reader)` 必须核对 reader 与 writer 的 DA mode／receipt kind、receipt 元数据和内容 commitment，严格解码并 round-trip 验证 canonical `ExecutionPayloadV1` 及 chainId；batch 0、非连续前序和 L1 `Reverted` 批次一律 fail closed。L1 状态为 Pending／Challengeable／Finalized 时，还必须通过 `ISettlementBatchCommitmentClient.GetBatchCommitmentAsync` 读取指定批次，逐项核对全部承诺字段（proof bytes 本身除外，但 proof type 必须一致），不得只凭状态或 DA bytes 承认恢复结果。Unknown 批次恢复后进入正常 Reconcile 提交流程，已有本地 artifact 只允许精确匹配，不得覆盖。
+`CanonicalSettlementPipeline.RecoverFromDaAsync(receipt, reader)` 必须核对 reader 与 writer 的 DA mode／receipt kind、receipt 元数据和内容 commitment，严格解码并 round-trip 验证 canonical `ExecutionPayloadV1` 及 chainId；batch 0、非连续前序和 L1 `Reverted` 批次一律 fail closed。L1 状态为 Pending／Challengeable／Finalized 时，还必须读取指定批次的链上承诺，逐项核对全部承诺字段（proof bytes 本身除外，但 proof type 必须一致），不得只凭状态或 DA bytes 承认恢复结果。Unknown 批次恢复后进入正常 Reconcile 提交流程，已有本地 artifact 只允许精确匹配，不得覆盖。
+
+内置结算客户端通过 `ISettlementBatchSnapshotClient.GetBatchSnapshotAsync` 在同一存储或 NeoVM 快照中读取一个批次的状态与承诺。
+RollupHub 客户端在一次只读 `invokescript` 调用中返回 `[getBatchStatus, getBatchCommitment]`。
+Unknown 与 Reverted 对应空承诺。Pending、Challengeable 与 Finalized 必须返回链 ID、批次号均匹配的规范承诺。
+缺少快照能力的旧客户端必须在调用 `ISettlementBatchCommitmentClient.GetBatchCommitmentAsync` 前后读取状态，
+若状态改变则本轮失败并保留进度。分次读取不能排除同一高度在两次读取间被替换且状态相同的情况。
+
+对账时，提交交易仍在等待确认且链上尚无批次记录，应继续等待。RollupHub 已记录的 ZK 或多签
+`Pending` 批次经本地承诺核验后，生产结算插件应使用链上原始承诺（含证明字节）完成终局化。
+在同一笔 L1 交易内先断言该高度仍为 `Pending`，再调用 `submitAndFinalizeBatchV2`，
+由 RollupHub 逐字节核对已存承诺。已撤销或未知的批次不得通过此路径重新提交。
+交易执行后须重新读取批次快照，只有状态为 `Finalized` 且承诺匹配才能推进终局进度。
+`Reverted` 进入现有回滚流程。乐观证明和 `Challengeable` 批次不适用此路径。
 
 这里实现的是单批次 canonical artifact／state 恢复原语，不等于完整历史灾备；funded DA、独立检索和真实网络灾难恢复演练仍是生产验收条件。
 
@@ -1358,7 +1377,7 @@ Policy:
 
 ```text
 getl2batch(chainId, batchNumber)
-getl2batchstatus(chainId, batchNumber)
+getl2batchstatus(chainId, batchNumber, includeCommitmentHash?)
 getl2stateroot(chainId, batchNumber?)
 getl2withdrawalproof(chainId, withdrawalLeafHash)
 getl2messageproof(chainId, messageHash)
@@ -1379,6 +1398,39 @@ getsecuritylabel(chainId)
 所有请求与响应使用 JSON-RPC 2.0；响应必须原样回显请求的数值 `id`。需要 L2
 上下文的方法必须携带 `chainId` 并由节点拒绝跨链请求。`getsecuritylabel` 是
 §16.2 五维安全标签的规范 RPC；`getsecuritylevel` 作为单维兼容接口保留。
+
+本节各方法及扩展 `getlatestbatchnumber(chainId)` 拒绝多余参数。可选参数只能省略，不能传 `null`。
+`includeCommitmentHash` 为 JSON 布尔值。省略或为 `false` 时沿用原响应格式。
+为 `true` 时，`getl2batchstatus` 必须从同一批次快照读取状态与 `commitmentHash`。
+对 `Pending`、`Challengeable`、`Finalized`，该值为完整 `BatchSerializer.Encode` 字节
+（含证明，不含存储状态字节）的 Hash256，按 Neo UInt256 字符串格式输出（`0x` 加逆序摘要十六进制）。
+对 `Unknown` 和 `Reverted`，该字段必须显式为 `null`。无法保证快照一致的存储应拒绝此查询。
+等待指定承诺的客户端必须核对链 ID、高度和对应状态的哈希字段。缺失或不匹配时应报错，禁止自动降级为按高度等待。
+
+内置消息路由器接收终局批次的完整 L2→L1 消息证明集，按执行顺序验证链、批次号、
+叶子位置、证明字节和完整消息根，在路由器库内一次提交。已存在的相同证明允许保留，缺项可补齐，
+任一冲突均不得发布本批其他新证明。回滚时须在提交前核对已读证明及缺失键，若发生并发变更则停止并重试。
+
+本地证明清单和 L1 可以为同一执行结果保留不同的证明。结算宿主必须核对执行字段和证明类型，
+以 L1 终局承诺中的原始证明字节发布批次，不得覆盖本地证明清单。
+若 DA 恢复读到的终局承诺中证明长度为零且本地没有清单，应重新生成本地证明，
+发布的承诺仍保留原字段长度，以免改变承诺哈希。发起终局确认前后须比对完整承诺。
+推进下一批前须复核已对账高度的完整承诺。内置原子见证库按工件内容哈希保存完整 L1 承诺的 Hash256，
+与终局标记在同一事务写入，早于输出发布。重启后按此摘要核对，若有已发布的 RPC 终局摘要也须核对。
+旧记录缺少两种摘要时，首次通过执行字段核对的 L1 终局承诺作为基准。治理回滚原子移除被撤销分支的摘要。
+发布期间若规范历史发生变化，原任务不得继续推进对账高度。
+检查点恢复和 DA 恢复遵循相同规则。若完整承诺冲突，应在写入前停止。
+发布和撤销时，各接收方不得通过共享可变数据改变后续接收方看到的内容。
+
+内置 ZK 结算宿主向 RPC 存储发布终局输出时，必须核对批次身份、两类叶子的顺序与完整性，
+在同一事务写入终局批次、L2→L1 消息证明和提款证明，并清除该高度原有的撤销标记。
+任一证明或批次冲突时，整个事务不得改变存储。重试可补齐同一终局批次缺失的证明。
+充值消费索引仍在执行持久化后更新。消息路由器使用独立存储，各接收方成功前不得确认归档。
+
+内置 RPC 存储只为当前有效批次提供承诺和指定高度的状态根。治理回滚移除已发布的批次时，
+`getl2batchstatus` 应返回 `Reverted`（4），直到同一高度发布替代批次。对此高度，
+`getl2batch` 和指定批次的 `getl2stateroot` 返回 `null`，最新批次和最新终局根只计入保留分支。
+撤销标记和批次移除、后续替换均需原子持久化。未曾发布且没有撤销标记的高度返回 `Unknown`（0）。
 
 ## 14.2 Neo Stack CLI
 
@@ -1500,16 +1552,20 @@ Canonical confirmation:
 ```text
 1. User submits tx directly to NeoHub forced inclusion queue
 2. L2 sequencer must include it before deadline
-3. If not included, anyone may submit an unattributed (zero-address) overdue report
-4. NeoHub records the report; only owner/governance may escalate it to pause finalization
-5. While paused, a fallback sequencer can include the tx; governance independently verifies finalized dBFT block/view evidence
-6. Only governance may name and slash the responsible sequencer in a separate action
+3. Anyone may report an unconsumed entry at or after its deadline
+4. RollupHub records the first report without naming a sequencer or pausing the chain
+5. A fallback sequencer may include the entry in FIFO order once settlement is active
+6. Governance independently verifies finalized dBFT evidence before any separate penalty
 ```
 
-权限开放的 `ReportCensorship` 只接受零地址归因；调用者提供的 sequencer 地址绝不能进入
-处罚事件或作为 slash 授权。链下 `ICensorshipAttributionProvider` 仅能为运营者生成基于已终局
-dBFT 证据的候选归因，governance 必须独立复核后调用 owner-gated
-`SlashReportedCensorship`。没有充分归因证据时，链保持暂停/后备包含状态而不自动处罚任何成员。
+`RollupHub.reportCensorship(chainId, nonce)` 不接收排序器地址。对于尚未消费且未上报的条目，
+期限前调用返回 false，到达期限后首次成功调用记录事件并返回 true。已消费或已上报的条目会触发合约错误。
+上报不改变队列顺序，也不授予暂停或罚没权限。需要紧急暂停时，所有者或紧急理事会必须
+另行授权调用 `GovernanceController.pauseChain(chainId)`。暂停期间不能提交或终局化批次。
+
+链下 `ICensorshipAttributionProvider` 仅提供候选归因。治理方必须独立复核已终局的 dBFT
+区块和视图证据，证据不足时不得处罚任何成员。治理锁定后，罚没需要通过对应的治理提案，
+再调用 `GovernanceController.slashSequencerViaProposal(chainId, sequencer, amount, recipient, proposalId)`。
 
 生产 spam control 由合并后的 `RollupHub` 使用 `setFee` / `getFee` 管理，费用 token 固定为
 Neo N3 L1 原生 GAS，不存在 `SetGasToken`、`SetFeeRecipient` 或 `IsProductionReady` 配置面。
@@ -1517,9 +1573,7 @@ Neo N3 L1 原生 GAS，不存在 `SetGasToken`、`SetFeeRecipient` 或 `IsProduc
 enqueue 以 `Runtime.Transaction.Sender` 作为经过 `CheckWitness` 的 submitter 与 GAS 付款账户，
 不能把入口 invocation script 的 `Runtime.CallingScriptHash` 误当作 EOA。GAS `Transfer` 必须成功，
 `OnNEP17Payment` 再独立验证调用合约为原生 GAS、金额恰为当前正数 fee 且付款人是交易 sender；
-费用留存在 RollupHub，不再设置可配置 recipient。任何人都能记录逾期报告，但只有 owner/governance 的
-`CheckWitness` 能把报告升级为暂停；无权限调用不会暂停链。这是防止任意报告者造成链停摆的明确
-安全取舍，不能再写成“任何人报告后自动暂停”。强制交易编码上限为 Neo core 的 102400 字节。
+费用留存在 RollupHub，不再设置可配置 recipient。强制交易编码上限为 Neo core 的 102400 字节。
 
 链上存储和解析均有额外资源边界。直接检查交易长度，避免将最大 102400 字节的数组与 null 比较而
 触发 NeoVM 的 65536 字节 comparable-item 限制。完整 forced entry 为 `60 + txLen` 字节；超过

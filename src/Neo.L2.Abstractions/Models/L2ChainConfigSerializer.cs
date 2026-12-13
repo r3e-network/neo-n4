@@ -4,17 +4,17 @@ namespace Neo.L2;
 
 /// <summary>
 /// Canonical encoder/decoder for the 91-byte wire format that
-/// <c>NeoHub.ChainRegistry.RegisterChain</c> consumes. Pinning the layout off-chain
+/// <c>NeoHub.RollupHub.RegisterChain</c> consumes. Pinning the layout off-chain
 /// gives the CLI + deploy planner + operator wallets a single source of truth — any
 /// future <c>ConfigSize</c> bump in the contract that's not mirrored here surfaces as
 /// the "config size mismatch" assertion at registration time, not as a silent
 /// mis-parse later.
 /// </summary>
 /// <remarks>
-/// See doc.md §3.2 (ChainRegistry) + §16.2 (security label).
+/// See doc.md §3.2 (RollupHub) + §16.2 (security label).
 ///
 /// Layout (91 bytes total — must match
-/// <c>NeoHub.ChainRegistry.ChainRegistryContract.ConfigSize</c>):
+/// <c>NeoHub.RollupHub.RollupHubContract.ConfigSize</c>):
 /// <list type="table">
 ///   <item><description>0..3   — chainId (4B little-endian uint)</description></item>
 ///   <item><description>4..23  — operatorManager (20B UInt160)</description></item>
@@ -33,7 +33,7 @@ namespace Neo.L2;
 public static class L2ChainConfigSerializer
 {
     /// <summary>
-    /// On-chain <c>ChainRegistry.ConfigSize</c> mirror. Off-chain encoders + on-chain
+    /// On-chain <c>RollupHub.ConfigSize</c> mirror. Off-chain encoders + on-chain
     /// parser must agree on this value byte-for-byte.
     /// </summary>
     public const int ConfigSize = 4 + 20 * 4 + 7;
@@ -53,7 +53,7 @@ public static class L2ChainConfigSerializer
 
     /// <summary>
     /// Encode an <see cref="L2ChainConfig"/> into the 91-byte wire format
-    /// <c>ChainRegistry.RegisterChain</c> expects as its <c>configBytes</c> argument.
+    /// <c>RollupHub.RegisterChain</c> expects as its <c>configBytes</c> argument.
     /// </summary>
     public static byte[] Encode(L2ChainConfig config)
     {
@@ -64,12 +64,8 @@ public static class L2ChainConfigSerializer
         ArgumentNullException.ThrowIfNull(config.Verifier);
         ArgumentNullException.ThrowIfNull(config.BridgeAdapter);
         ArgumentNullException.ThrowIfNull(config.MessageAdapter);
-        if (!config.DAMode.IsPublic())
-            throw new ArgumentException(
-                $"DAMode {config.DAMode} is local-only and cannot be encoded for ChainRegistry",
-                nameof(config));
-        if (!Enum.IsDefined(config.SecurityLevel))
-            throw new ArgumentException($"Invalid SecurityLevel {config.SecurityLevel}", nameof(config));
+        ChainIdValidator.ValidateL2(config.ChainId);
+        config.DAMode.RequireRegistrableFor(config.SecurityLevel);
         if (!Enum.IsDefined(config.Sequencer))
             throw new ArgumentException($"Invalid SequencerModel {config.Sequencer}", nameof(config));
         if (!Enum.IsDefined(config.Exit))
@@ -98,7 +94,8 @@ public static class L2ChainConfigSerializer
     /// <summary>
     /// Decode a 91-byte wire encoding back into an <see cref="L2ChainConfig"/> record.
     /// </summary>
-    /// <exception cref="ArgumentException">Length is not exactly <see cref="ConfigSize"/>.</exception>
+    /// <exception cref="ArgumentException">Length, label, enum or boolean is invalid.</exception>
+    /// <exception cref="System.IO.InvalidDataException">The chain ID is reserved for L1.</exception>
     public static L2ChainConfig Decode(ReadOnlySpan<byte> bytes)
     {
         if (bytes.Length != ConfigSize)
@@ -107,18 +104,10 @@ public static class L2ChainConfigSerializer
                 nameof(bytes));
 
         var chainId = BinaryPrimitives.ReadUInt32LittleEndian(bytes.Slice(OffsetChainId, 4));
-        var op = new UInt160(bytes.Slice(OffsetOperator, 20));
-        var verifier = new UInt160(bytes.Slice(OffsetVerifier, 20));
-        var bridge = new UInt160(bytes.Slice(OffsetBridge, 20));
-        var msg = new UInt160(bytes.Slice(OffsetMessage, 20));
-
-        // Range-check enum bytes so a stored-but-corrupt config doesn't silently
-        // Range-check enum bytes so a stored-but-corrupt config doesn't silently
-        // round-trip as a `(SecurityLevel)99` cast that misleads downstream code.
-        var securityByte = bytes[OffsetSecurityLevel];
-        if (securityByte > 4) throw new ArgumentException($"securityLevel byte out of range: {securityByte}");
-        var daByte = bytes[OffsetDAMode];
-        if (daByte > 3) throw new ArgumentException($"daMode byte out of range: {daByte}");
+        ChainIdValidator.ValidateL2(chainId);
+        var security = (SecurityLevel)bytes[OffsetSecurityLevel];
+        var da = (DAMode)bytes[OffsetDAMode];
+        da.RequireRegistrableFor(security);
         var sequencerByte = bytes[OffsetSequencerModel];
         if (sequencerByte > 2) throw new ArgumentException($"sequencerModel byte out of range: {sequencerByte}");
         var exitByte = bytes[OffsetExitModel];
@@ -136,12 +125,12 @@ public static class L2ChainConfigSerializer
         return new L2ChainConfig
         {
             ChainId = chainId,
-            OperatorManager = op,
-            Verifier = verifier,
-            BridgeAdapter = bridge,
-            MessageAdapter = msg,
-            SecurityLevel = (SecurityLevel)securityByte,
-            DAMode = (DAMode)daByte,
+            OperatorManager = new UInt160(bytes.Slice(OffsetOperator, 20)),
+            Verifier = new UInt160(bytes.Slice(OffsetVerifier, 20)),
+            BridgeAdapter = new UInt160(bytes.Slice(OffsetBridge, 20)),
+            MessageAdapter = new UInt160(bytes.Slice(OffsetMessage, 20)),
+            SecurityLevel = security,
+            DAMode = da,
             GatewayEnabled = gwByte == 1,
             PermissionlessExit = exitPermByte == 1,
             Sequencer = (SequencerModel)sequencerByte,

@@ -78,6 +78,78 @@ public class UT_L2SettlementPlugin_Metrics
     }
 
     [TestMethod]
+    public async Task DurableSubmit_RestartDrainsAlreadyPersistedBatchesWithoutAnotherEnqueue()
+    {
+        using var backend = new InMemoryKeyValueStore();
+        using var store = new KeyValueProofWitnessStore(backend);
+        var client = new MetricsSettlementClient();
+        using (var producer = new CanonicalSettlementPipeline(
+            new MetricsExecutor(), new MetricsDaWriter(), store, new MetricsProver(), client,
+            ProofWitnessPipelineProfile.Legacy(ChainId, ProofType.Multisig, H(0x11))))
+        {
+            for (ulong number = 1; number <= 4; number++)
+                await producer.PersistAsync(BuildBatch(number));
+        }
+
+        using var batch = new L2BatchPlugin();
+        using var settlement = new L2SettlementPlugin();
+        Wire(settlement, batch, store, client);
+        Assert.AreEqual(4UL, batch.LastAcknowledgedBatchNumber);
+        await WaitUntilAsync(() => client.SubmitCount == 4);
+        await settlement.SubmitNextAsync();
+        Assert.AreEqual(0, await settlement.GetPendingCountAsync());
+        Assert.AreEqual(4, client.SubmitCount);
+        Assert.AreEqual(1, client.MaxConcurrent);
+    }
+
+    [TestMethod]
+    [DataRow(BatchStatus.Unknown)]
+    [DataRow(BatchStatus.Pending)]
+    [DataRow(BatchStatus.Challengeable)]
+    public async Task DurableSubmit_BlockedHeadStopsBacklogAfterOneProbe(BatchStatus status)
+    {
+        using var backend = new InMemoryKeyValueStore();
+        using var store = new KeyValueProofWitnessStore(backend);
+        var client = new MetricsSettlementClient { StatusAfterSubmit = status };
+        using var pipeline = new CanonicalSettlementPipeline(
+            new MetricsExecutor(), new MetricsDaWriter(), store, new MetricsProver(), client,
+            ProofWitnessPipelineProfile.Legacy(ChainId, ProofType.Multisig, H(0x11)));
+        await pipeline.PersistAsync(BuildBatch(1));
+        await pipeline.PersistAsync(BuildBatch(2));
+
+        await pipeline.ReconcileCoreAsync(int.MaxValue, 2, CancellationToken.None);
+        Assert.AreEqual(1, client.SubmitCount);
+        Assert.AreEqual(status == BatchStatus.Unknown ? 2 : 3, client.StatusReads,
+            "A visible batch requires a second status read around the split commitment lookup.");
+        var first = (await store.GetAsync(ChainId, 1))!;
+        var second = (await store.GetAsync(ChainId, 2))!;
+        var manifest = (await store.GetProofAsync(first.ContentHash))!;
+        Assert.IsFalse(manifest.SettlementFinalized);
+        Assert.AreEqual(status != BatchStatus.Unknown, manifest.SettlementObserved);
+        Assert.IsNull(await store.GetProofAsync(second.ContentHash));
+    }
+
+    [TestMethod]
+    public async Task DurableSubmit_ImmediateFinalityStillChecksRecordedCommitmentBeforeSuccessor()
+    {
+        using var backend = new InMemoryKeyValueStore();
+        using var store = new KeyValueProofWitnessStore(backend);
+        var client = new MetricsSettlementClient { MismatchCommitment = true };
+        using var pipeline = new CanonicalSettlementPipeline(
+            new MetricsExecutor(), new MetricsDaWriter(), store, new MetricsProver(), client,
+            ProofWitnessPipelineProfile.Legacy(ChainId, ProofType.Multisig, H(0x11)));
+        await pipeline.PersistAsync(BuildBatch(1));
+        await pipeline.PersistAsync(BuildBatch(2));
+
+        await Assert.ThrowsExactlyAsync<InvalidDataException>(async () =>
+            await pipeline.ReconcileCoreAsync(int.MaxValue, 2, CancellationToken.None));
+        Assert.AreEqual(1, client.SubmitCount);
+        var first = (await store.GetAsync(ChainId, 1))!;
+        Assert.IsFalse((await store.GetProofAsync(first.ContentHash))!.SettlementFinalized);
+        Assert.AreEqual(2, await pipeline.GetPendingCountAsync());
+    }
+
+    [TestMethod]
     public async Task DurableSubmit_ConcurrentReconcile_SerializesSubmission()
     {
         using var backend = new InMemoryKeyValueStore();
@@ -278,6 +350,9 @@ public class UT_L2SettlementPlugin_Metrics
         private int _submitCount;
 
         public bool ThrowOnSubmit { get; init; }
+        public BatchStatus StatusAfterSubmit { get; init; } = BatchStatus.Finalized;
+        public int StatusReads { get; private set; }
+        public bool MismatchCommitment { get; init; }
         public TimeSpan SubmitDelay { get; init; }
         public int SubmitCount => Volatile.Read(ref _submitCount);
         public int MaxConcurrent => Volatile.Read(ref _maxConcurrent);
@@ -296,10 +371,11 @@ public class UT_L2SettlementPlugin_Metrics
                     await Task.Delay(SubmitDelay, cancellationToken);
                 if (ThrowOnSubmit)
                     throw new InvalidOperationException("simulated settlement failure");
-                _commitments[(commitment.ChainId, commitment.BatchNumber)] = commitment;
-                _statuses[(commitment.ChainId, commitment.BatchNumber)] = BatchStatus.Finalized;
-                _canonicalStateRoots[commitment.ChainId] =
-                    new UInt256(commitment.PostStateRoot.GetSpan());
+                _commitments[(commitment.ChainId, commitment.BatchNumber)] =
+                    MismatchCommitment ? commitment with { PostStateRoot = H(0xff) } : commitment;
+                _statuses[(commitment.ChainId, commitment.BatchNumber)] = StatusAfterSubmit;
+                if (StatusAfterSubmit == BatchStatus.Finalized)
+                    _canonicalStateRoots[commitment.ChainId] = new UInt256(commitment.PostStateRoot.GetSpan());
                 return H(checked((byte)(0x80 + commitment.BatchNumber)));
             }
             finally
@@ -317,8 +393,11 @@ public class UT_L2SettlementPlugin_Metrics
             uint chainId,
             ulong batchNumber,
             CancellationToken cancellationToken = default)
-            => ValueTask.FromResult(
+        {
+            StatusReads++;
+            return ValueTask.FromResult(
                 _statuses.GetValueOrDefault((chainId, batchNumber), BatchStatus.Unknown));
+        }
 
         public ValueTask<L2BatchCommitment> GetBatchCommitmentAsync(
             uint chainId,

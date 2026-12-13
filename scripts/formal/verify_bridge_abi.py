@@ -21,19 +21,33 @@ SHARED_BRIDGE_ARTIFACTS = ROOT / "tests/NeoHub.Contracts.VmTests/TestingArtifact
 SPEC = ROOT / "doc.md"
 L2_BRIDGE = ROOT / "external/neo/src/Neo/SmartContract/Native/L2NativeContracts.cs"
 
-# doc.md §10/§11 declared method -> (implemented location, implemented name, implemented arity
-# or None for long-tail existence check). Locations: "shared-bridge" (parsed from the deployed
-# manifest) or "l2-native-bridge" (source-anchored).
+# doc.md §10/§11 method -> (implemented location, SharedBridge name, SharedBridge arity).
+# Native method signatures are anchored separately in L2BridgeContract.
 BRIDGE_SURFACE = {
-    "registerMapping": ("shared-bridge", "registerMapping", 1),
+    "registerMapping": ("both", "registerMapping", 1),
     "getL2Asset": ("both", "getL2Asset", 2),
-    "getL1Asset": ("l2-native-bridge", "GetL1Asset", None),
+    "getL1Asset": ("both", "getL1Asset", 2),
     "deposit": ("shared-bridge", "deposit", 4),
     "finalizeWithdrawal": ("shared-bridge", "finalizeWithdrawal", 9),  # documented superset; At/WithProof/Emergency variants 10/12/12
     "publishMessageRoots": ("shared-bridge", "publishMessageRoots", 4),
     "sendMessage": ("shared-bridge", "sendMessage", 3),  # merged: routeMessage + enqueueL1ToL2Message
     "isL2ToL1MessageConsumed": ("shared-bridge", "isL2ToL1MessageConsumed", 1),  # renamed: isMessageConsumed
 }
+# Parameter order, result type and read-only flag used by registration and readback.
+ASSET_KEY = ("Hash160", "Integer")
+MAPPING_ABI = {
+    "registerMapping": (("ByteArray",), "Void", False),
+    "buildRegisterMappingAction": (("ByteArray",), "ByteArray", True),
+    "setActive": ((*ASSET_KEY, "Boolean"), "Void", False),
+    "buildSetMappingActiveAction": ((*ASSET_KEY, "Boolean"), "ByteArray", True),
+    "getMapping": (ASSET_KEY, "ByteArray", True),
+    "getL1Asset": (ASSET_KEY, "Hash160", True),
+    "getL2Asset": (ASSET_KEY, "Hash160", True),
+    "getL1Decimals": (ASSET_KEY, "Integer", True),
+    "getL2Decimals": (ASSET_KEY, "Integer", True),
+    "isActive": (ASSET_KEY, "Boolean", True),
+}
+
 # The exact documented renames/merges, pinned so the drift history is not lost.
 RENAME_MERGE_TABLE = {
     "isMessageConsumed": "isL2ToL1MessageConsumed",
@@ -51,50 +65,65 @@ def manifest_from_artifacts(path=SHARED_BRIDGE_ARTIFACTS):
 
 def l2_bridge_anchors_present(path=L2_BRIDGE):
     text = Path(path).read_text(encoding="utf-8-sig")
-    anchors = [
-        "public UInt160 GetL1Asset(IReadOnlyStore snapshot, UInt160 l2Asset)",
-        "public UInt160 GetL2Asset(IReadOnlyStore snapshot, UInt160 l1Asset)",
-    ]
-    return all(a in text for a in anchors)
+    bridge = re.search(r"^public sealed class L2BridgeContract : L2NativeContract\s*\{(.*?)^\}",
+                       text, re.MULTILINE | re.DOTALL)
+    if bridge is None:
+        return False
+    signatures = {
+        "private void RegisterMapping(ApplicationEngine engine, UInt160 l1Asset, UInt160 l2Asset, "
+        "byte l1Decimals, byte l2Decimals)": "States",
+        "public UInt160 GetL1Asset(IReadOnlyStore snapshot, UInt160 l2Asset)": "ReadStates",
+        "public UInt160 GetL2Asset(IReadOnlyStore snapshot, UInt160 l1Asset)": "ReadStates",
+        "public byte GetL1Decimals(IReadOnlyStore snapshot, UInt160 l1Asset)": "ReadStates",
+        "public byte GetL2Decimals(IReadOnlyStore snapshot, UInt160 l1Asset)": "ReadStates",
+    }
+    for signature, flag in signatures.items():
+        pattern = (r"^\s*\[ContractMethod\([^\]]*RequiredCallFlags\s*=\s*CallFlags\." + flag
+                   + r"\s*\)\]\s*" + re.escape(signature))
+        if not re.search(pattern, bridge[1], re.MULTILINE):
+            return False
+    return True
 
 
 def obligations(manifest):
-    methods = {m["name"]: len(m.get("parameters", [])) for m in manifest["abi"]["methods"]}
+    methods = {}
+    for method in manifest["abi"]["methods"]:
+        key = (method["name"], len(method["parameters"]))
+        methods.setdefault(key, []).append(method)
 
-    # Every doc-declared bridge method is implemented at its documented location with the
-    # documented arity.
-    for doc_name, (location, impl_name, arity) in BRIDGE_SURFACE.items():
-        if location in ("shared-bridge", "both"):
-            if impl_name not in methods:
-                yield f"bridge_method_implemented_{doc_name}", False, True
-                continue
-            if arity is not None:
-                yield f"bridge_method_implemented_{doc_name}", methods[impl_name] == arity, True
-            else:
-                yield f"bridge_method_implemented_{doc_name}", True, True
-        else:
-            # L2-native-bridge methods are source-anchored (separately, below).
-            yield f"bridge_method_implemented_{doc_name}", True, True
+    def resolve(name, arity):
+        matches = methods.get((name, arity), [])
+        return matches[0] if len(matches) == 1 else None
+
+    for doc_name, (_, impl_name, arity) in BRIDGE_SURFACE.items():
+        yield f"bridge_method_implemented_{doc_name}", resolve(impl_name, arity) is not None, True
+
+    for name, (types, result, safe) in MAPPING_ABI.items():
+        method = resolve(name, len(types))
+        matches = (method is not None
+                   and tuple(p.get("type") for p in method["parameters"]) == types
+                   and method.get("returntype") == result and method.get("safe") is safe)
+        yield f"mapping_abi_{name}", matches, True
 
     # The L2-side methods are anchored in the L2 native bridge source.
     yield "l2_native_bridge_anchors_present", l2_bridge_anchors_present(), True
 
     # The renames/merges are pinned: the implemented name exists and the doc-era name does not
     # (so a future re-introduction of the stale name is caught as drift).
+    names = {name for name, _ in methods}
     yield "renamed_message_consumed_pinned", (
-        "isL2ToL1MessageConsumed" in methods and "isMessageConsumed" not in methods), True
+        "isL2ToL1MessageConsumed" in names and "isMessageConsumed" not in names), True
     yield "merged_send_message_pinned", (
-        "sendMessage" in methods and "routeMessage" not in methods
-        and "enqueueL1ToL2Message" not in methods), True
+        "sendMessage" in names and "routeMessage" not in names
+        and "enqueueL1ToL2Message" not in names), True
 
-    # The finalizeWithdrawal superset family: all four variants exist.
-    for variant in ("finalizeWithdrawal", "finalizeWithdrawalAt",
-                    "finalizeWithdrawalWithProof", "emergencyFinalizeWithdrawalWithProof"):
-        yield f"finalize_variant_present_{variant}", variant in methods, True
+    for variant, arity in (("finalizeWithdrawal", 9), ("finalizeWithdrawalAt", 10),
+                           ("finalizeWithdrawalWithProof", 12), ("emergencyFinalizeWithdrawalWithProof", 12)):
+        yield f"finalize_variant_present_{variant}", resolve(variant, arity) is not None, True
 
     # Deposit arity: 4 (asset, amount, targetChainId, l2Recipient) — count matches doc; the
     # parameter ORDER differs (doc put targetChainId first) and is recorded in doc.md §10.
-    yield "deposit_arity_matches_doc", methods.get("deposit") == 4, True
+    yield "deposit_arity_matches_doc", resolve("deposit", 4) is not None, True
 
 
 def solve(name, fact, expected):

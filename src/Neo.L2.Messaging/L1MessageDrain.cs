@@ -12,12 +12,33 @@ namespace Neo.L2.Messaging;
 /// and MessageRouter inbox entries both arrive with <c>sourceChainId = 0</c> while advancing
 /// independent per-target-chain counters, and the L2 applies them through separate native
 /// contracts, so a combined drain may legitimately carry equal nonces from the two families.
-/// What it may not carry is the same message twice, two deposits claiming one
-/// <c>(sourceChainId, nonce)</c> slot, or an order that is not total — the merged sequence feeds
+/// What it may not carry is the same message twice, two messages claiming one
+/// <c>(sourceChainId, nonce, messageType)</c> slot, or an order that is not total — the merged sequence feeds
 /// <c>l1MessageHash</c>, so it must be reproducible across seal retries.
 /// </remarks>
 public static class L1MessageDrain
 {
+    private readonly record struct Source(
+        Func<int, IReadOnlyList<CrossChainMessage>> Drain,
+        Action<IReadOnlyList<CrossChainMessage>>? Rollback,
+        uint? Target = null, MessageType? Type = null);
+
+    // Release by source of reservation, even if the returned routing fields
+    // themselves are the reason the selection must be rejected.
+    internal static Func<int, IReadOnlyList<CrossChainMessage>> ForInbox(
+        uint chainId, ISharedBridgeDepositSource? deposits, IMessageRouter? router)
+    {
+        var sources = new List<Source>(2);
+        if (deposits is not null)
+            sources.Add(new(FromDeposits(deposits),
+                messages => deposits.ReleaseReservations(messages.Select(static m => m.Nonce)),
+                chainId, MessageType.Deposit));
+        if (router is not null)
+            sources.Add(new(FromRouter(router, chainId), router.ReleaseL1MessageReservations,
+                chainId, MessageType.Call));
+        return ReservingDrain(sources.ToArray());
+    }
+
     /// <summary>
     /// Combine one or more drains into a single <c>Func&lt;int, IReadOnlyList&lt;CrossChainMessage&gt;&gt;</c>
     /// suitable for <c>L2BatchPlugin.WithSealingInputs</c> / <c>BatchSealer</c>.
@@ -28,21 +49,23 @@ public static class L1MessageDrain
         ArgumentNullException.ThrowIfNull(drains);
         if (drains.Length == 0)
             throw new ArgumentException("at least one L1 message drain is required", nameof(drains));
-        var sources = new (Func<int, IReadOnlyList<CrossChainMessage>> Drain, Action<IReadOnlyList<CrossChainMessage>>? Rollback)[drains.Length];
+        var sources = new Source[drains.Length];
         for (var i = 0; i < drains.Length; i++)
         {
             var drain = drains[i]
                 ?? throw new ArgumentNullException(nameof(drains), $"drains[{i}] is null");
-            sources[i] = (drain, null);
+            sources[i] = new(drain, null);
         }
 
-        return max => DrainAll(sources, max);
+        return max => DrainAll(sources, max, new L1ReservationRollback());
     }
 
     /// <summary>
     /// Combine one or more reserving drains paired with per-source rollback callbacks. If any
     /// later drain or post-drain canonical check throws, every source that already reserved
     /// messages in the same call is rolled back in reverse order before rethrowing.
+    /// Independent calls are serialized. A source or release callback must finish
+    /// before invoking the same combined drain again, including from an async continuation.
     /// </summary>
     public static Func<int, IReadOnlyList<CrossChainMessage>> CombineWithRollback(
         params (Func<int, IReadOnlyList<CrossChainMessage>> Drain, Action<IReadOnlyList<CrossChainMessage>>? Rollback)[] sources)
@@ -50,24 +73,32 @@ public static class L1MessageDrain
         ArgumentNullException.ThrowIfNull(sources);
         if (sources.Length == 0)
             throw new ArgumentException("at least one L1 message drain is required", nameof(sources));
-        var snapshot = new (Func<int, IReadOnlyList<CrossChainMessage>> Drain, Action<IReadOnlyList<CrossChainMessage>>? Rollback)[sources.Length];
+        var snapshot = new Source[sources.Length];
         for (var i = 0; i < sources.Length; i++)
         {
             if (sources[i].Drain is null)
                 throw new ArgumentNullException(nameof(sources), $"sources[{i}].Drain is null");
-            snapshot[i] = sources[i];
+            snapshot[i] = new(sources[i].Drain, sources[i].Rollback);
         }
 
-        return max => DrainAll(snapshot, max);
+        return ReservingDrain(snapshot);
+    }
+
+    private static Func<int, IReadOnlyList<CrossChainMessage>> ReservingDrain(Source[] snapshot)
+    {
+        var rollback = new L1ReservationRollback();
+        var gate = new CallbackGate("L1 reservation drain");
+        return max =>
+        {
+            using var scope = gate.EnterScope();
+            return DrainAll(snapshot, max, rollback);
+        };
     }
 
     /// <summary>
     /// Adapter for SharedBridge deposits used from the sealer's sync drain boundary.
-    /// Calls <see cref="ISharedBridgeDepositSource.ScanAsync"/> then
-    /// <see cref="ISharedBridgeDepositSource.Drain"/> so newly finalized L1 deposits
-    /// are discovered at seal time without a separate operator poll loop — same pattern as
-    /// <c>RpcForcedInclusionSource.DrainAsync</c> scanning events before returning entries.
-    /// Optional proactive <c>ScanAsync</c> calls remain safe and idempotent.
+    /// Discover finalized events at seal time, limiting RPC materialization to
+    /// the available deposit quota. Proactive scans may still warm the full queue.
     /// </summary>
     public static Func<int, IReadOnlyList<CrossChainMessage>> FromDeposits(
         ISharedBridgeDepositSource deposits)
@@ -75,18 +106,15 @@ public static class L1MessageDrain
         ArgumentNullException.ThrowIfNull(deposits);
         return max =>
         {
-            // Scan discovers + materializes; Drain reserves. In-memory sources no-op Scan.
-            deposits.ScanAsync().AsTask().GetAwaiter().GetResult();
-            return deposits.Drain(max)
-                ?? throw new InvalidOperationException(
-                    "SharedBridge deposit Drain returned null");
+            ArgumentOutOfRangeException.ThrowIfNegative(max);
+            if (max == 0) return [];
+            return deposits.ScanAndDrainAsync(max).AsTask().GetAwaiter().GetResult()
+                ?? throw new InvalidOperationException("SharedBridge deposit drain returned null");
         };
     }
 
     /// <summary>
     /// Adapter for an async MessageRouter dequeue used from the sealer's sync drain boundary.
-    /// Blocks the sealer thread only for the awaited RPC fanout — same contract as other
-    /// production pollers called from commit-path composition.
     /// </summary>
     public static Func<int, IReadOnlyList<CrossChainMessage>> FromRouter(
         IMessageRouter router,
@@ -95,23 +123,26 @@ public static class L1MessageDrain
         ArgumentNullException.ThrowIfNull(router);
         if (chainId == 0)
             throw new ArgumentOutOfRangeException(nameof(chainId), "chain id 0 is reserved for L1");
-        return max => router.DequeueL1MessagesAsync(chainId, max)
-            .AsTask()
-            .GetAwaiter()
-            .GetResult();
+        return max =>
+        {
+            ArgumentOutOfRangeException.ThrowIfNegative(max);
+            if (max == 0) return [];
+            return router.DequeueL1MessagesAsync(chainId, max).AsTask().GetAwaiter().GetResult()
+                ?? throw new InvalidOperationException("MessageRouter drain returned null");
+        };
     }
 
     private static IReadOnlyList<CrossChainMessage> DrainAll(
-        (Func<int, IReadOnlyList<CrossChainMessage>> Drain, Action<IReadOnlyList<CrossChainMessage>>? Rollback)[] drains,
-        int max)
+        Source[] drains,
+        int max, L1ReservationRollback reservations)
     {
         if (max < 0)
             throw new ArgumentOutOfRangeException(nameof(max));
         if (max == 0)
             return Array.Empty<CrossChainMessage>();
 
-        var merged = new List<CrossChainMessage>(max);
-        var rollbackStack = new List<(Action<IReadOnlyList<CrossChainMessage>> Rollback, IReadOnlyList<CrossChainMessage> Items)>();
+        reservations.Release();
+        var merged = new List<CrossChainMessage>();
         var remaining = max;
         try
         {
@@ -124,18 +155,19 @@ public static class L1MessageDrain
             {
                 var sourcesLeft = drains.Length - d;
                 var quota = (int)Math.Min(remaining, Math.Max(1L, ((long)remaining + sourcesLeft - 1) / sourcesLeft));
-                var batch = drains[d].Drain(quota)
+                var selected = drains[d].Drain(quota)
                     ?? throw new InvalidOperationException($"L1 message drain[{d}] returned null");
-                if (drains[d].Rollback is { } rollback && batch.Count > 0)
-                    rollbackStack.Add((rollback, batch));
-                if (batch.Count > quota)
-                    throw new InvalidOperationException(
-                        $"L1 message drain[{d}] returned {batch.Count}, maximum is {quota}");
+                IReadOnlyList<CrossChainMessage> batch = reservations.Capture(selected, drains[d].Rollback, quota, d);
                 for (var i = 0; i < batch.Count; i++)
                 {
                     var message = batch[i]
                         ?? throw new InvalidOperationException(
                             $"L1 message drain[{d}] returned null at index {i}");
+                    if (drains[d].Target is uint target
+                        && (message.SourceChainId != 0 || message.TargetChainId != target
+                            || message.MessageType != drains[d].Type))
+                        throw new InvalidDataException(
+                            $"L1 message drain[{d}] expected {drains[d].Type} from L1 to chain {target}");
                     var expectedHash = MessageHasher.HashMessage(message);
                     if (!expectedHash.Equals(message.MessageHash))
                         throw new InvalidDataException(
@@ -146,41 +178,32 @@ public static class L1MessageDrain
             }
 
             if (merged.Count == 0)
+            {
+                reservations.Accept();
                 return Array.Empty<CrossChainMessage>();
+            }
 
             merged.Sort(Compare);
 
-            var seenMessages = new HashSet<CrossChainMessage>();
-            var seenDepositSlots = new HashSet<(uint, ulong)>();
-            for (var i = 0; i < merged.Count; i++)
+            var seen = new Dictionary<(uint Source, ulong Nonce, MessageType Type), CrossChainMessage>();
+            foreach (var message in merged)
             {
-                var message = merged[i];
-                if (!seenMessages.Add(message))
+                var key = (message.SourceChainId, message.Nonce, message.MessageType);
+                if (seen.TryAdd(key, message)) continue;
+                if (seen[key].Equals(message))
                     throw new InvalidOperationException(
                         $"duplicate L1 inbox message (sourceChainId={message.SourceChainId}, " +
                         $"nonce={message.Nonce}, type={message.MessageType}) returned by combined drains");
-
-                // SharedBridge deposits and MessageRouter inbox entries both carry sourceChainId=0 but
-                // advance independent per-target-chain counters, and the L2 applies them through
-                // separate native contracts. Only the deposit slot is claimed by (sourceChainId, nonce).
-                if (message.MessageType == MessageType.Deposit
-                    && !seenDepositSlots.Add((message.SourceChainId, message.Nonce)))
-                    throw new InvalidOperationException(
-                        $"two distinct SharedBridge deposits claim slot ({message.SourceChainId}, " +
-                        $"{message.Nonce}) across combined drains");
+                throw new InvalidOperationException(
+                    $"two distinct {message.MessageType} messages claim slot " +
+                    $"({message.SourceChainId}, {message.Nonce}) across combined drains");
             }
-
-            if (merged.Count <= max)
-                return merged;
-            return merged.GetRange(0, max);
+            reservations.Accept();
+            return merged;
         }
-        catch
+        catch (Exception error)
         {
-            for (var i = rollbackStack.Count - 1; i >= 0; i--)
-            {
-                try { rollbackStack[i].Rollback(rollbackStack[i].Items); }
-                catch { }
-            }
+            reservations.Release(error);
             throw;
         }
     }

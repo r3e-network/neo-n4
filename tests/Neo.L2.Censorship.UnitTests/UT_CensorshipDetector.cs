@@ -267,14 +267,58 @@ public class UT_CensorshipDetector
         StringAssert.Contains(ex.Message, "GetActiveCommitteeAsync");
     }
 
+    [TestMethod]
+    public async Task DetectOverdueAsync_UsesOneBoundedQueueReadWithoutFullPreflight()
+    {
+        var source = new BuggySource { Entries = [MkEntry(0, 1001)] };
+        var detector = new CensorshipDetector(source, new BuggyCommittee(), new FakeClock { NowUnixSeconds = 1_000 });
+        Assert.AreEqual(0, (await detector.DetectOverdueAsync()).Count);
+        Assert.AreEqual(0, source.OverdueChecks);
+        Assert.AreEqual(1000, source.Requested);
+    }
+
+    [TestMethod]
+    [DataRow(true)]
+    [DataRow(false)]
+    public async Task DetectOverdueAsync_RejectsInvalidEntriesBeforeCommitteeLookup(bool oversized)
+    {
+        var source = new BuggySource
+        {
+            Entries = oversized ? Enumerable.Repeat(MkEntry(0, 1000), 1001).ToArray() : [MkEntry(0, 1000), null!],
+        };
+        var detector = new CensorshipDetector(source, new BuggyCommittee(), new FakeClock { NowUnixSeconds = 1000 });
+        var error = await Assert.ThrowsExactlyAsync<InvalidOperationException>(
+            async () => await detector.DetectOverdueAsync());
+        StringAssert.Contains(error.Message, "DrainAsync");
+    }
+
+    [TestMethod]
+    public async Task DetectOverdueAsync_CancelledPassSkipsSource()
+    {
+        var source = new BuggySource();
+        var detector = new CensorshipDetector(source, new BuggyCommittee(), new FakeClock());
+        await Assert.ThrowsExactlyAsync<OperationCanceledException>(
+            async () => await detector.DetectOverdueAsync(new CancellationToken(true)));
+        Assert.AreEqual(0, source.Requested);
+    }
+
     private sealed class BuggySource : IForcedInclusionSource
     {
         public uint ChainId => 1001;
+        public IReadOnlyList<ForcedInclusionEntry> Entries { get; init; } = [];
         public bool ReturnsNullDrain { get; init; }
+        public int OverdueChecks { get; private set; }
+        public int Requested { get; private set; }
         public ValueTask<bool> HasOverdueEntryAsync(uint nowUnixSeconds, CancellationToken cancellationToken = default)
-            => new ValueTask<bool>(true);
+        {
+            OverdueChecks++;
+            return new ValueTask<bool>(true);
+        }
         public ValueTask<IReadOnlyList<ForcedInclusionEntry>> DrainAsync(int max, CancellationToken cancellationToken = default)
-            => new ValueTask<IReadOnlyList<ForcedInclusionEntry>>(ReturnsNullDrain ? null! : Array.Empty<ForcedInclusionEntry>());
+        {
+            Requested = max;
+            return new ValueTask<IReadOnlyList<ForcedInclusionEntry>>(ReturnsNullDrain ? null! : Entries);
+        }
         public ValueTask ConfirmConsumedAsync(ulong nonce, CancellationToken cancellationToken = default)
             => ValueTask.CompletedTask;
     }

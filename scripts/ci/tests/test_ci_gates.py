@@ -144,12 +144,26 @@ class CargoProveWrapperTests(unittest.TestCase):
             fake_cargo.write_text(
                 "#!/usr/bin/env bash\nprintf '%s\\n' \"$@\"\n",
                 encoding="utf-8",
+                newline="\n",
             )
             fake_cargo.chmod(0o755)
             environment = os.environ.copy()
-            environment["PATH"] = f"{temporary_directory}:{environment['PATH']}"
+            environment["PATH"] = os.pathsep.join([temporary_directory, environment["PATH"]])
+            command = [str(CI_ROOT / "cargo-prove-locked.sh"), *arguments]
+            if os.name == "nt":
+                # Windows cannot invoke a shebang directly. Git Bash preserves
+                # the Windows checkout and temp paths used by this test.
+                git = shutil.which("git")
+                self.assertIsNotNone(git, "Git for Windows is required to run the Cargo wrapper tests")
+                bash = next(
+                    (parent / "bin" / "bash.exe" for parent in Path(git).resolve().parents
+                     if (parent / "bin" / "bash.exe").is_file()),
+                    None,
+                )
+                self.assertIsNotNone(bash, "Could not locate Git Bash beside Git for Windows")
+                command.insert(0, str(bash))
             return subprocess.run(
-                [str(CI_ROOT / "cargo-prove-locked.sh"), *arguments],
+                command,
                 check=False,
                 capture_output=True,
                 text=True,
@@ -297,9 +311,9 @@ class CargoProveWrapperTests(unittest.TestCase):
         self.assertIn(
             "Verify production C# to native SP1 execution boundary", workflow
         )
-        self.assertIn(
-            "RealNativeExecutor_ExecutesBootstrappedNeoGenesisRetTransaction",
+        self.assertRegex(
             workflow,
+            r"RealNativeExecutor_ExecutesBootstrappedNeoGenesisRetTransaction[^\n]*\n\s*--minimum-tests 2\b",
         )
         self.assertIn(
             'NEO_ZKVM_EXECUTOR="$GITHUB_WORKSPACE/target/release/neo-zkvm-executor"',

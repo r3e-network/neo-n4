@@ -1038,8 +1038,9 @@ public sealed class UT_E2E_HostComposition_FromDeployReport
             Assert.AreEqual(hostProm, File.ReadAllText(hostPromPath));
 
             // Mock reconcile fails closed → SubmitNext escalates to Poisoned; local recover resets Retrying.
-            Assert.ThrowsExactly<OverflowException>(
+            var invalidBatch = Assert.ThrowsExactly<System.IO.InvalidDataException>(
                 () => host.ReconcileAsync().GetAwaiter().GetResult());
+            StringAssert.Contains(invalidBatch.Message, "RollupHub array");
             host.SubmitNextAsync().GetAwaiter().GetResult();
             var afterPoison = host.GetOperatorStatusAsync().AsTask().GetAwaiter().GetResult();
             Assert.IsTrue(afterPoison.IsSettlementPoisoned);
@@ -1378,8 +1379,9 @@ public sealed class UT_E2E_HostComposition_FromDeployReport
             Assert.AreEqual(hostProm, File.ReadAllText(hostPromPath));
 
             // Multisig E2E SoftSeal parity: mock reconcile → Poisoned → local RecoverPoisonedBatch.
-            Assert.ThrowsExactly<OverflowException>(
+            var invalidBatch = Assert.ThrowsExactly<System.IO.InvalidDataException>(
                 () => host.ReconcileAsync().GetAwaiter().GetResult());
+            StringAssert.Contains(invalidBatch.Message, "RollupHub array");
             host.SubmitNextAsync().GetAwaiter().GetResult();
             var afterPoison = host.GetOperatorStatusAsync().AsTask().GetAwaiter().GetResult();
             Assert.IsTrue(afterPoison.IsSettlementPoisoned);
@@ -3246,17 +3248,9 @@ public sealed class UT_E2E_HostComposition_FromDeployReport
             L2Recipient = Account(0x55),
             Amount = new BigInteger(1_000),
         };
-        var depositMsg = new CrossChainMessage
-        {
-            SourceChainId = 0,
-            TargetChainId = 20260716u,
-            Nonce = 1,
-            Sender = Account(0x66),
-            Receiver = Account(0x55),
-            MessageType = MessageType.Deposit,
-            Payload = depositPayload.Encode(),
-            MessageHash = UInt256.Zero,
-        };
+        var depositMsg = Neo.L2.Messaging.MessageBuilder.Build(
+            0, 20260716u, 1, Account(0x66), Account(0x55),
+            MessageType.Deposit, depositPayload.Encode());
         var mint = processDeposit(depositMsg);
         Assert.AreEqual(l2Asset, mint.L2Asset);
         Assert.IsTrue(hasConsumedDeposit(0, 1));

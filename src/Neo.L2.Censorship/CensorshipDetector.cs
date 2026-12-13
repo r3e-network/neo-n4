@@ -69,26 +69,28 @@ public sealed class CensorshipDetector
     private const int MaxEntriesPerScan = 1000;
 
     /// <summary>
-    /// Inspect the queue once and emit reports for every entry whose deadline has passed.
-    /// The detector does NOT consume the queue (that's the batcher's job once the sequencer
-    /// returns); reports are advisory until the operator submits them on L1.
+    /// Inspect up to 1,000 pending entries in FIFO order. Reports are advisory.
+    /// Only L1 settlement confirms consumption of a forced transaction.
     /// </summary>
     public async ValueTask<IReadOnlyList<CensorshipReport>> DetectOverdueAsync(CancellationToken cancellationToken = default)
     {
+        cancellationToken.ThrowIfCancellationRequested();
         var nowSeconds = _clock.NowUnixSeconds;
-        var hasOverdue = await _source.HasOverdueEntryAsync(nowSeconds, cancellationToken).ConfigureAwait(false);
-        if (!hasOverdue) return Array.Empty<CensorshipReport>();
-
-        // Drain up to a capped number of candidates so an attacker who enqueues
-        // thousands of entries can't cause unbounded memory allocation on every
-        // scan tick. The batcher drains the rest in the next block.
+        // A full-queue preflight would defeat the per-pass limit on RPC-backed sources.
         var entries = await _source.DrainAsync(MaxEntriesPerScan, cancellationToken).ConfigureAwait(false);
-        // Defensive: a buggy IForcedInclusionSource that returns null would NRE in the
-        // foreach below with no link to the source's contract violation. Same iter-171
-        // pattern: surface the bad return value as InvalidOperationException with the
-        // contract method name.
+        cancellationToken.ThrowIfCancellationRequested();
         if (entries is null)
             throw new InvalidOperationException("IForcedInclusionSource.DrainAsync returned null");
+        if (entries.Count > MaxEntriesPerScan)
+            throw new InvalidOperationException($"IForcedInclusionSource.DrainAsync exceeded {MaxEntriesPerScan} entries");
+        var overdue = false;
+        foreach (var entry in entries)
+        {
+            if (entry is null)
+                throw new InvalidOperationException("IForcedInclusionSource.DrainAsync returned a null entry");
+            if (nowSeconds >= entry.DeadlineUnixSeconds) overdue = true;
+        }
+        if (!overdue) return Array.Empty<CensorshipReport>();
         var reports = new List<CensorshipReport>();
 
         var committee = await _committee.GetActiveCommitteeAsync(cancellationToken).ConfigureAwait(false);
@@ -97,6 +99,7 @@ public sealed class CensorshipDetector
                 "ISequencerCommitteeProvider.GetActiveCommitteeAsync returned null");
         foreach (var e in entries)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             if (nowSeconds < e.DeadlineUnixSeconds) continue;
             var responsible = await ResolveResponsibleSequencerAsync(
                 e,

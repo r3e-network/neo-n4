@@ -22,24 +22,37 @@ const client = new L2RpcClient({
   chainId: 1099,
 });
 
-// Read methods (10 total, doc.md §14.1):
+// Core queries from doc.md §14.1
 const root = await client.getLatestStateRoot();
 const batch = await client.getBatch(7n);
 const label = await client.getSecurityLabel();
-const proof = await client.getWithdrawalProof("0x...");
+const latest = await client.getLatestBatchNumber();
+const selected = latest === null ? null : await client.getBatch(latest);
+if (selected !== null) {
+  const final = await client.waitForCommitmentFinality(selected, {
+    timeoutMs: 120_000,
+    pollIntervalMs: 500,
+    signal: AbortSignal.timeout(60_000),
+  });
+  console.log(final.statusName);
+}
 ```
+
+This example requires Web Crypto and a node with `commitmentHash` support.
+Use `getCommitmentStatus(selected)` for one check. Use `waitForBatchFinality(latest)`
+only if any finalized batch at that height is acceptable.
 
 ## Error handling
 
-Each call throws one of four classes; pick the right `catch` based on whether
-the operation is retry-safe:
+The optional abort signal can stop polling before its deadline. A sealed batch
+can still revert. Handle cancellation and timeout separately from a reverted batch.
 
 | Class | Retry? | When |
 |-------|:------:|------|
 | `L2RpcTransportError` | ✅ | HTTP timeout, connection refused, non-2xx |
 | `L2RpcProtocolError` | ❌ | Bad JSON, mismatched response id |
 | `L2RpcServerError` | conditional | Server returned `error` field with code |
-| `L2RpcMismatchedChainIdError` | ❌ | Server's chainId ≠ client's (config error) |
+| `L2RpcMismatchedChainIdError` | ❌ | A chainId other than the client's: returned by the server, or carried by a batch passed to a commitment method (config error) |
 
 ## Tests
 

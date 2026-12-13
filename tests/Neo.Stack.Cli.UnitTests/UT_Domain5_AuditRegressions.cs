@@ -1,4 +1,4 @@
-using System.Text.Json;
+using JsonSerializer = System.Text.Json.JsonSerializer;
 using Neo.Network.P2P.Payloads;
 using Neo.SmartContract;
 using Neo.Stack.Cli.Commands;
@@ -31,24 +31,28 @@ public class UT_Domain5_AuditRegressions
     }
 
     [TestMethod]
-    public void ValidateChainConfig_RejectsNumericEnumValues()
+    [DataRow("99")]
+    [DataRow("2")]
+    [DataRow("SidechainMode,L2RollupMode")]
+    public void ValidateChainConfig_RejectsNonLabelChainMode(string invalidMode)
     {
         var path = Path.Combine(_tempDir, "chain.config.json");
-        File.WriteAllText(path, """
-            {
-              "chainId": 1099,
-              "chainMode": "99",
-              "daMode": "NeoFS",
-              "proofType": "Zk",
-              "securityLevel": "Optimistic",
-              "sequencerModel": "DbftCommittee",
-              "exitModel": "Delayed",
-              "gatewayEnabled": false,
-              "permissionlessExit": true,
-              "milestonePerBlockMs": 5000,
-              "validators": []
-            }
-            """);
+        var valid = new
+        {
+            chainId = 1099,
+            vm = "neovm2-riscv",
+            chainMode = "L2RollupMode",
+            daMode = "NeoFS",
+            proofType = "Optimistic",
+            securityLevel = "Optimistic",
+            sequencerModel = "DbftCommittee",
+            exitModel = "Delayed",
+            gatewayEnabled = false,
+            permissionlessExit = true,
+        };
+        File.WriteAllText(path, JsonSerializer.Serialize(valid));
+        Assert.AreEqual(0, ValidateChainConfigCommand.Run([path]));
+        File.WriteAllText(path, JsonSerializer.Serialize(valid with { chainMode = invalidMode }));
         Assert.AreEqual(2, ValidateChainConfigCommand.Run([path]));
     }
 
@@ -125,5 +129,8 @@ public class UT_Domain5_AuditRegressions
 
         using var cleanCheck = new Neo.L2.Persistence.RocksDbKeyValueStore(stateDir);
         Assert.IsNull(cleanCheck.Get("dirty:leftover:key"u8));
+        var backup = Directory.GetDirectories(Path.Combine(_tempDir, "data"), "state.before-genesis-*").Single();
+        using var previous = new Neo.L2.Persistence.RocksDbKeyValueStore(backup);
+        CollectionAssert.AreEqual("value"u8.ToArray(), previous.Get("dirty:leftover:key"u8));
     }
 }

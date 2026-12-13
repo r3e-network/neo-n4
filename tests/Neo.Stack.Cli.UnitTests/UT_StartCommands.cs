@@ -52,6 +52,24 @@ public class UT_StartCommands
     }
 
     [TestMethod]
+    [DataRow("Multisig", 3)]
+    [DataRow("Optimistic", 3)]
+    [DataRow("None", 3)]
+    [DataRow("Zk", 0)]
+    public async Task StartProver_DryRun_RequiresSp1WhenProofTypeIsConfigured(string proof, int expected)
+    {
+        SeedOperatorLayout();
+        var path = Path.Combine(_tempDir, "chain.config.json");
+        var config = JsonNode.Parse(File.ReadAllText(path))!;
+        config["securityLevel"] = proof == "Multisig" ? "Sidechain" : "Optimistic";
+        config["proofType"] = proof;
+        File.WriteAllText(path, config.ToJsonString());
+        var result = await StartProverCommand.RunAsync(
+            ["--chain-id", "1099", "--output", _tempDir, "--prover", _prover, "--dry-run"]);
+        Assert.AreEqual(expected, result);
+    }
+
+    [TestMethod]
     public async Task StartProver_DryRun_UsesDurableQueueDirectories()
     {
         SeedOperatorLayout();

@@ -7,10 +7,8 @@ namespace Neo.Hub.Deploy;
 /// <summary>
 /// <c>neo-hub-deploy plan</c> — read a <see cref="DeployPlan"/> JSON, topologically
 /// sort + resolve <c>$step:&lt;name&gt;</c> placeholders against deterministic
-/// per-name stub hashes, and emit a <see cref="DeployBundle"/> JSON the operator's
-/// wallet feeds to <c>ContractManagement.Deploy</c> in order. Also surfaces
-/// post-deploy wiring actions (slasher registration, governance-controller wiring,
-/// per-fraud-verifier informational notes).
+/// per-name stub hashes, and emit a <see cref="DeployBundle"/> preview.
+/// Validate the post-deployment checklist before publishing the bundle.
 /// </summary>
 /// <remarks>
 /// Exit codes: 0 on success, 1 on caller error (missing/unparseable plan,
@@ -23,9 +21,11 @@ public static class PlanCommand
     public static int Run(string[] args)
     {
         ArgumentNullException.ThrowIfNull(args);
+        if (!ArgUtil.ValidateOptions(args, ["--plan", "--output"])) return 1;
         var planPath = ArgUtil.Get(args, "--plan", "deploy-plan.json");
         var output = ArgUtil.Get(args, "--output", "deploy-bundle.json");
 
+        if (!ArgUtil.HasDistinctOutput(planPath, output)) return 1;
         if (!File.Exists(planPath))
         {
             Console.Error.WriteLine($"plan file not found: {planPath}");
@@ -44,9 +44,11 @@ public static class PlanCommand
         }
 
         DeployBundle bundle;
+        string[] postActions;
         try
         {
-            bundle = DeployPlanner.Plan(plan, name => DeterministicStubHash(name));
+            bundle = DeployPlanner.Plan(plan, DeterministicStubHash);
+            postActions = ScaffoldPlan.PostDeployActions(bundle).ToArray();
         }
         catch (Exception ex)
         {
@@ -67,16 +69,10 @@ public static class PlanCommand
         Console.WriteLine($"Resolved {bundle.Invocations.Count} invocations → {output}");
         Console.WriteLine($"  network: {bundle.Network}");
         Console.WriteLine();
-        Console.WriteLine("⚠ Hashes are deterministic stubs — pass through a wallet-equipped signer to deploy.");
+        Console.WriteLine("⚠ Hashes are deterministic stubs — resolve actual contract hashes before signing any deployment.");
         Console.WriteLine();
 
-        // Surface required post-deploy actions. The bundle alone does not finish the
-        // wiring — SequencerBond's slashers list is intentionally minimal at deploy time
-        // to avoid a cycle. Without this hint, an operator who runs the bundle could
-        // think the deployment is "done" but be silently missing the Phase-3 slash
-        // payout path.
-        var postActions = ScaffoldPlan.PostDeployActions(bundle).ToList();
-        if (postActions.Count > 0)
+        if (postActions.Length > 0)
         {
             Console.WriteLine("Required post-deploy actions:");
             foreach (var a in postActions) Console.WriteLine($"  - {a}");

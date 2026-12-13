@@ -61,7 +61,7 @@ public class UT_ListTemplatesCommand
         // A template is copied verbatim by the next operator who runs create-chain, so
         // a template whose proofType its own securityLevel forbids ships a chain that
         // faults at the first submitBatch. ProofRouting is the off-chain mirror of
-        // SettlementManager.IsProofTypeCompatible (pinned pair-by-pair against the
+        // RollupHub.IsProofTypeCompatible (pinned pair-by-pair against the
         // contract by UT_SettlementManager_ProofRouting).
         foreach (var t in TemplateCatalog.All)
         {
@@ -74,26 +74,14 @@ public class UT_ListTemplatesCommand
     }
 
     [TestMethod]
-    public void Catalog_NonSidechainTemplates_NameARouteTheDeployerRegisters()
+    public void Catalog_AllTemplates_NameARouteTheDeployerRegisters()
     {
-        // Neo.Hub.Deploy writes only the Zk verifier route and then locks
-        // VerifierRegistry one-way, so any other proofType needs an operator-supplied
-        // route registered before that lock.
-        //
-        // The templates allowed to name an unserved route are the ones whose whole point
-        // is committee attestation rather than a ZK validity proof:
-        //   * `sidechain`  — securityLevel=Sidechain, committee attestation is the model.
-        //   * `enterprise` — securityLevel=Sidechain, consortium governance / audit-ready.
-        // Both caveats are documented in samples/README.md and pinned as a `validate`
-        // warning by UT_ValidateChainConfigCommand.
-        var committeeAttestationTemplates = new HashSet<string> { "sidechain", "enterprise" };
         foreach (var t in TemplateCatalog.All)
         {
-            if (committeeAttestationTemplates.Contains(t.Name)) continue;
             var proof = Enum.Parse<ProofType>(t.ProofType);
             Assert.IsTrue(ProofRouting.HasProductionVerifierRoute(proof),
                 $"template '{t.Name}' defaults to proofType={proof}, which has no verifier route "
-                + "in the bundle Neo.Hub.Deploy locks — the chain could not settle as created");
+                + "in the default Neo.Hub.Deploy plan");
         }
     }
 

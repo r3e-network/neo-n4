@@ -146,7 +146,7 @@ public sealed record ProofWitnessPipelineProfile
                 "LegacyFromChainDirectory does not support ProofType=Zk — use "
                 + "Sp1SettlementExecutionStack.CreateFromChainDirectory (or Create) with "
                 + "OpenStateFromChainDirectory after bootstrap-genesis for the validity path");
-        var genesis = L2GenesisManifest.ReadInitialStateRootFromChainDirectory(chainDirectory);
+        var genesis = L2GenesisManifest.ReadInitialStateRootFromChainDirectory(chainDirectory, settings.ChainId);
         return Legacy(settings.ChainId, proofType, genesis, requireProductionDA);
     }
 
@@ -197,12 +197,17 @@ public sealed partial class CanonicalSettlementPipeline : IDisposable
     private readonly ISettlementWindowFinalizer? _settlementWindowFinalizer;
     private readonly IReadOnlyList<IFinalizedMessageProofSink> _finalizedMessageProofSinks;
     private readonly IReadOnlyList<IFinalizedBatchSink> _finalizedBatchSinks;
+    internal L2BatchPlugin? Batcher { get; init; }
+    internal uint ChainId => _profile.ChainId;
+
+    private readonly ISettlementProjection[] _projections;
+    private readonly IRevertibleMessageProofSink[] _proofRollbackSinks;
+    private long? _restoredDepositRevision;
     private readonly ProofWitnessPipelineProfile _profile;
     private readonly int _maxAutomaticRetries;
     private readonly SemaphoreSlim _reconcileGate = new(1, 1);
-    private readonly Lock _checkpointCacheGate = new();
-    private SealedBatchCheckpoint? _cachedDurableCheckpoint;
-    private bool _hasCachedDurableCheckpoint;
+    private sealed record VerifiedCheckpoint(long Revision, SealedBatchCheckpoint? Checkpoint);
+    private VerifiedCheckpoint? _verifiedCheckpoint;
     private IL2Metrics _metrics;
     private bool _disposed;
 
@@ -266,6 +271,8 @@ public sealed partial class CanonicalSettlementPipeline : IDisposable
             }
         }
         _finalizedBatchSinks = combinedBatchSinks;
+        _projections = combinedBatchSinks.OfType<ISettlementProjection>().ToArray();
+        _proofRollbackSinks = _finalizedMessageProofSinks.OfType<IRevertibleMessageProofSink>().ToArray();
 
         _profile = profile;
         _maxAutomaticRetries = maxAutomaticRetries;
@@ -294,6 +301,7 @@ public sealed partial class CanonicalSettlementPipeline : IDisposable
         try
         {
             await EnsurePendingRollbackCompletedAsync(cancellationToken).ConfigureAwait(false);
+            Batcher?.ValidateHandoff(batch);
             return await PersistUnderGateAsync(batch, cancellationToken).ConfigureAwait(false);
         }
         finally
@@ -310,6 +318,7 @@ public sealed partial class CanonicalSettlementPipeline : IDisposable
             throw new InvalidOperationException(
                 $"sealed batch chain {batch.ChainId} does not match pipeline chain {_profile.ChainId}");
         ValidateBlockContext(batch.BlockContext);
+        var history = await GetInboxHistoryAsync(cancellationToken).ConfigureAwait(false);
         await ValidateBatchContinuityAsync(batch, cancellationToken).ConfigureAwait(false);
 
         var existing = await _store.GetAsync(
@@ -324,20 +333,30 @@ public sealed partial class CanonicalSettlementPipeline : IDisposable
             if (!existing.ExecutionPayload.Equals(batch.ToExecutionPayload()))
                 throw new InvalidOperationException(
                     "persisted artifact payload conflicts with the sealed batch");
+        }
+        if (batch.BatchNumber == 1)
+            await ValidateFirstBatchAnchorAsync(existing, cancellationToken).ConfigureAwait(false);
+
+        CheckInboxAdmission(history, batch, existing is not null);
+        if (existing is not null)
+        {
             await EnsureExecutionStateCommittedAsync(existing, cancellationToken)
                 .ConfigureAwait(false);
+            PublishCommittedDeposits(existing);
             return existing.ExecutionResult.PostStateRoot;
         }
 
+        // Canonical encoding checks routing, hashes and queue bindings. Do
+        // this before executing, and publish the same bytes after execution.
+        var payloadBytes = ExecutionPayloadSerializer.Encode(batch.ToExecutionPayload());
         var execution = await _executor
             .ApplyBatchWithWitnessAsync(batch, cancellationToken)
             .ConfigureAwait(false)
             ?? throw new InvalidOperationException(
                 "IProofWitnessBatchExecutor returned null");
         ValidateExecution(batch, execution);
+        EnsureHistoryCurrent(history);
 
-        var payload = batch.ToExecutionPayload();
-        var payloadBytes = ExecutionPayloadSerializer.Encode(payload);
         var expectedDaCommitment = ExecutionPayloadSerializer.ComputeCommitment(payloadBytes);
         var receipt = await _daWriter.PublishAsync(new DAPublishRequest
         {
@@ -350,56 +369,157 @@ public sealed partial class CanonicalSettlementPipeline : IDisposable
             receipt, expectedDaCommitment, cancellationToken).ConfigureAwait(false);
 
         var artifact = CreateCanonicalArtifact(batch, execution, receipt);
-        ValidateCommittedArtifact(artifact);
-        var artifactBytes = ProofWitnessArtifactSerializer.Encode(artifact);
-        if (artifactBytes.Length == 0)
-            throw new InvalidOperationException("canonical artifact bytes are empty");
-
-        await _store.CommitAsync(artifact, cancellationToken).ConfigureAwait(false);
-        var persisted = await _store.GetAsync(
-            artifact.ChainId, artifact.BatchNumber, cancellationToken).ConfigureAwait(false)
-            ?? throw new InvalidOperationException(
-                "proof witness store did not return the committed artifact");
-        ValidateCommittedArtifact(persisted);
-        if (!persisted.ContentHash.Equals(artifact.ContentHash)
-            || !ProofWitnessArtifactSerializer.Encode(persisted).AsSpan().SequenceEqual(artifactBytes))
-            throw new InvalidOperationException(
-                "persisted artifact differs from the canonical committed bytes");
+        var persisted = await CommitCanonicalArtifactAsync(
+            artifact, ValidateCommittedArtifact(artifact), history, cancellationToken).ConfigureAwait(false);
         await EnsureExecutionStateCommittedAsync(persisted, cancellationToken)
             .ConfigureAwait(false);
-        UpdateCachedDurableCheckpoint(new SealedBatchCheckpoint(
-            persisted.BatchNumber,
-            persisted.LastBlock,
-            new UInt256(persisted.ExecutionResult.PostStateRoot.GetSpan())));
+        PublishCommittedDeposits(persisted);
         await EmitRecoveryMetricsAsync(cancellationToken).ConfigureAwait(false);
         return persisted.ExecutionResult.PostStateRoot;
     }
 
-    private void UpdateCachedDurableCheckpoint(SealedBatchCheckpoint? checkpoint)
+    private async ValueTask ValidateFirstBatchAnchorAsync(
+        ProofWitnessArtifactV1? existing, CancellationToken cancellationToken)
     {
-        lock (_checkpointCacheGate)
+        // Local continuity already binds the payload to the authenticated genesis.
+        // An acknowledged first batch can finish on L1 before the caller retries.
+        if (existing is not null)
         {
-            _cachedDurableCheckpoint = checkpoint;
-            _hasCachedDurableCheckpoint = true;
+            var view = await ReadSettlementBatchAsync(
+                existing.ChainId, existing.BatchNumber, cancellationToken).ConfigureAwait(false);
+            if (view.Status == BatchStatus.Reverted)
+            {
+                var manifest = await _store.GetProofAsync(existing.ContentHash, cancellationToken).ConfigureAwait(false);
+                (view, _) = await ResolveRevertedHeightAsync(existing, manifest, cancellationToken).ConfigureAwait(false);
+                if (view.Status == BatchStatus.Reverted)
+                    throw new InvalidDataException("cannot resume a reverted first settlement batch");
+            }
+            var recorded = ValidateRecordedBatchCommitment(existing, view);
+            if (view.Status == BatchStatus.Finalized)
+            {
+                await ValidateFinalizedIdentityAsync(existing, recorded!, cancellationToken).ConfigureAwait(false);
+                return;
+            }
+        }
+
+        var canonicalRoot = await _client.GetCanonicalStateRootAsync(_profile.ChainId, cancellationToken)
+            .ConfigureAwait(false);
+        ArgumentNullException.ThrowIfNull(canonicalRoot);
+        if (!canonicalRoot.Equals(_profile.GenesisStateRoot))
+            throw new InvalidDataException(
+                "L1 canonical state root differs from the settlement profile genesis root");
+    }
+
+    // Owned by the reconciliation gate. An unversioned backend cannot tell
+    // us whether another writer has changed a previously inspected prefix.
+    private sealed record InboxHistory(long? Revision, ulong Tip, InboxIndex Index);
+
+    private sealed class InboxIndex(ValidatedL1Calls.Slots? slots = null)
+    {
+        private readonly ValidatedL1Calls.Slots _slots = slots ?? new();
+        private ulong? _lastForcedNonce;
+
+        internal void CheckAvailable(SealedBatch batch)
+        {
+            CheckForcedRange(batch.ForcedInclusions);
+            foreach (var message in batch.L1Messages) _slots.CheckAvailable(message);
+        }
+
+        // Called only after canonical payload validation. ForcedQueueBinding
+        // already checks each range internally. Across batches the queue head
+        // can only advance until a rollback invalidates this entire index.
+        internal void Record(ExecutionPayloadV1 payload, ValidatedL1Calls.Recovery? recovery = null,
+            List<CrossChainMessage>? messages = null)
+        {
+            var forced = payload.ForcedInclusions;
+            CheckForcedRange(forced);
+            if (forced.Count != 0) _lastForcedNonce = forced[^1].Nonce;
+            foreach (var message in payload.L1Messages)
+            {
+                if (recovery is not null) recovery.Capture(message);
+                else _slots.Add(message);
+                messages?.Add(message);
+            }
+        }
+
+        private void CheckForcedRange(IReadOnlyList<ForcedInclusionConsumptionProof> forced)
+        {
+            if (_lastForcedNonce is not ulong last || forced.Count == 0) return;
+            var first = forced[0].Nonce;
+            if (first <= last)
+                throw new InvalidDataException(
+                    $"Forced queue range must advance beyond committed nonce {last}, got {first}");
         }
     }
 
-    private void InvalidateCachedDurableCheckpoint()
+    private InboxHistory? _inboxHistory;
+
+    private async ValueTask<InboxHistory> GetInboxHistoryAsync(CancellationToken cancellationToken)
     {
-        lock (_checkpointCacheGate)
-        {
-            _cachedDurableCheckpoint = null;
-            _hasCachedDurableCheckpoint = false;
-        }
+        cancellationToken.ThrowIfCancellationRequested();
+        var revision = _store.CanonicalHistoryRevision;
+        if (revision.HasValue && _inboxHistory is { } history && history.Revision == revision)
+            return history;
+
+        var read = await ReadDurableCheckpointAsync(cancellationToken, restoreState: false).ConfigureAwait(false);
+        if (read.History.Revision.HasValue) _inboxHistory = read.History;
+        return read.History;
     }
 
-    private bool TryGetCachedDurableCheckpoint(out SealedBatchCheckpoint? checkpoint)
+    private void CheckInboxAdmission(InboxHistory history, SealedBatch batch, bool alreadyCommitted)
     {
-        lock (_checkpointCacheGate)
+        // The predecessor and candidate point reads must describe the same
+        // prefix as the index, including across an external rollback.
+        EnsureHistoryCurrent(history);
+        if (alreadyCommitted)
         {
-            checkpoint = _cachedDurableCheckpoint;
-            return _hasCachedDurableCheckpoint;
+            // The caller also compares the entire immutable execution payload.
+            if (batch.BatchNumber > history.Tip)
+                throw new InvalidDataException("Existing batch is absent from committed history");
+            return;
         }
+        if (batch.BatchNumber != history.Tip + 1)
+            throw new InvalidDataException("New batch does not extend the committed tip");
+        history.Index.CheckAvailable(batch);
+    }
+
+    private void EnsureHistoryCurrent(InboxHistory history)
+    {
+        if (history.Revision != _store.CanonicalHistoryRevision)
+            throw new InvalidOperationException("Canonical history changed after batch validation");
+    }
+
+    private async ValueTask<ProofWitnessArtifactV1> CommitCanonicalArtifactAsync(
+        ProofWitnessArtifactV1 artifact, byte[] artifactBytes, InboxHistory history, CancellationToken cancellationToken)
+    {
+        if (artifactBytes.Length == 0)
+            throw new InvalidOperationException("canonical artifact bytes are empty");
+
+        long? committedRevision = null;
+        if (history.Revision is long revision && _store is KeyValueProofWitnessStore { SupportsRevisionCheckedCommits: true } kv)
+            committedRevision = kv.CommitAtRevision(artifact, revision, cancellationToken);
+        else
+        {
+            EnsureHistoryCurrent(history);
+            await _store.CommitAsync(artifact, cancellationToken).ConfigureAwait(false);
+        }
+        var persisted = await _store.GetAsync(
+            artifact.ChainId, artifact.BatchNumber, cancellationToken).ConfigureAwait(false)
+            ?? throw new InvalidOperationException(
+                "proof witness store did not return the committed artifact");
+        var persistedBytes = ValidateCommittedArtifact(persisted);
+        if (!persisted.ContentHash.Equals(artifact.ContentHash)
+            || !persistedBytes.AsSpan().SequenceEqual(artifactBytes))
+            throw new InvalidOperationException(
+                "persisted artifact differs from the canonical committed bytes");
+        if (committedRevision is not null)
+        {
+            if (committedRevision != _store.CanonicalHistoryRevision)
+                throw new InvalidOperationException("Canonical history changed while verifying the committed artifact");
+            history.Index.Record(persisted.ExecutionPayload);
+            _inboxHistory = new(committedRevision, persisted.BatchNumber, history.Index);
+        }
+        return persisted;
     }
 
     private void ReleaseReconcileGate()

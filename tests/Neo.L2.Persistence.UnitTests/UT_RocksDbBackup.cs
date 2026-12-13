@@ -59,6 +59,71 @@ public sealed class UT_RocksDbBackup
     }
 
     [TestMethod]
+    public void OpenReadOnly_RequiresExistingStoreAndRejectsWrites()
+    {
+        var path = Path.Combine(_tempDir, "offline");
+        Assert.ThrowsExactly<RocksDbSharp.RocksDbException>(() => RocksDbKeyValueStore.OpenReadOnly(path));
+        Assert.IsFalse(Directory.Exists(path));
+        using (var store = new RocksDbKeyValueStore(path))
+            store.Put("key"u8, "value"u8);
+        using var inspect = RocksDbKeyValueStore.OpenReadOnly(path);
+        Assert.ThrowsExactly<RocksDbSharp.RocksDbException>(() => inspect.Put("key"u8, "other"u8));
+        CollectionAssert.AreEqual("value"u8.ToArray(), inspect.Get("key"u8));
+    }
+
+    [TestMethod]
+    public void VerifyCheckpoint_MissingPathDoesNotCreateDatabase()
+    {
+        var missing = Path.Combine(_tempDir, "absent");
+        Assert.ThrowsExactly<RocksDbSharp.RocksDbException>(() => RocksDbKeyValueStore.VerifyCheckpoint(missing));
+        Assert.IsFalse(Directory.Exists(missing));
+    }
+
+    [TestMethod]
+    public async Task VerifyCheckpoint_ReadOnlyVerificationKeepsFilesIntact()
+    {
+        var path = Path.Combine(_tempDir, "checkpoint & 快照");
+        using var source = new RocksDbKeyValueStore(Path.Combine(_tempDir, "source"));
+        source.Put("key"u8, "value"u8);
+        await source.CreateSnapshotAsync(path);
+        var files = Directory.GetFiles(path).ToDictionary(p => p, File.ReadAllBytes);
+        Assert.AreEqual(1L, RocksDbKeyValueStore.VerifyCheckpoint(path));
+        Assert.AreEqual(files.Count, Directory.GetFiles(path).Length);
+        foreach (var (file, bytes) in files)
+            CollectionAssert.AreEqual(bytes, File.ReadAllBytes(file), file);
+    }
+
+    [TestMethod]
+    public async Task CorruptTable_ScansAndFullStateWritesFailInsteadOfAcceptingTruncatedSnapshot()
+    {
+        var path = Path.Combine(_tempDir, "damaged");
+        using (var source = new RocksDbKeyValueStore(path))
+        {
+            var random = new Random(42);
+            var value = new byte[512];
+            random.NextBytes(value);
+            source.Put("original"u8, value);
+            await source.CompactRangeAsync();
+        }
+        var table = Directory.GetFiles(path, "*.sst").Single();
+        var bytes = File.ReadAllBytes(table);
+        bytes[100] ^= 0x55;
+        File.WriteAllBytes(table, bytes);
+
+        Assert.ThrowsExactly<RocksDbSharp.RocksDbException>(() => RocksDbKeyValueStore.VerifyCheckpoint(path));
+        using var damaged = new RocksDbKeyValueStore(path);
+        Assert.ThrowsExactly<RocksDbSharp.RocksDbException>(() => _ = damaged.Count);
+        Assert.ThrowsExactly<RocksDbSharp.RocksDbException>(() => damaged.EnumeratePrefix([]).ToArray());
+        Assert.ThrowsExactly<RocksDbSharp.RocksDbException>(() => damaged.EnumerateRange([], []).ToArray());
+        Assert.ThrowsExactly<RocksDbSharp.RocksDbException>(() => damaged.EnumerateReverse([]).ToArray());
+        (ReadOnlyMemory<byte> Key, ReadOnlyMemory<byte> Value)[] replacement =
+            [("replacement"u8.ToArray(), "value"u8.ToArray())];
+        Assert.ThrowsExactly<RocksDbSharp.RocksDbException>(() => damaged.CompareExchangeAll([], replacement));
+        Assert.ThrowsExactly<RocksDbSharp.RocksDbException>(() => damaged.ReplaceAll(replacement));
+        Assert.IsNull(damaged.Get("replacement"u8));
+    }
+
+    [TestMethod]
     public async Task VerifyConsistencyAsync_CheckpointCanBeOpenedAndRead()
     {
         var sourcePath = Path.Combine(_tempDir, "source");

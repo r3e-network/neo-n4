@@ -12,12 +12,13 @@ internal static class RocksdbRestoreCommand
 {
     public static int Run(string[] args)
     {
+        if (!ArgUtil.ValidateOptions(args, ["--target-dir", "--database-dir", "--snapshot-file", "--expected-sha256"]))
+            return 1;
         var snapshotFile = ArgUtil.Get(args, "--snapshot-file", "");
-        var targetDir = ArgUtil.Get(args, "--target-dir", "");
 
-        if (string.IsNullOrWhiteSpace(snapshotFile) || string.IsNullOrWhiteSpace(targetDir))
+        if (string.IsNullOrWhiteSpace(snapshotFile))
         {
-            Console.Error.WriteLine("Usage: neo-stack rocksdb-restore --snapshot-file <path> --target-dir <path>");
+            Console.Error.WriteLine("Usage: neo-stack rocksdb-restore --snapshot-file <zip> (--target-dir <node> | --database-dir <database>) [--expected-sha256 <hash>]");
             return 1;
         }
 
@@ -31,14 +32,28 @@ internal static class RocksdbRestoreCommand
         string? stagedDatabaseDir = null;
         try
         {
-            var fullTargetDir = Path.GetFullPath(targetDir);
-            Directory.CreateDirectory(fullTargetDir);
-            tempExtractDir = Path.Combine(fullTargetDir, $".rocksdb-restore-{Guid.NewGuid():N}");
-            Directory.CreateDirectory(tempExtractDir);
-
+            var databasePath = RocksdbArchive.DatabasePath(args, "--target-dir");
+            var fullTargetDir = Path.GetDirectoryName(databasePath)!;
+            snapshotFile = Path.GetFullPath(snapshotFile);
+            RocksdbArchive.RequireSeparatePath(databasePath, snapshotFile);
+            CheckDestination(databasePath);
             Console.WriteLine("Restoring from ZIP archive...");
-            Console.WriteLine("  extracting archive...");
-            ExtractArchiveSafely(snapshotFile, tempExtractDir);
+            Console.WriteLine($"  destination: {databasePath}");
+            Console.WriteLine("  The node must remain stopped throughout the restore.");
+            long archiveLength;
+            using (var input = File.OpenRead(snapshotFile))
+            {
+                archiveLength = input.Length;
+                RocksdbArchive.VerifyDigest(input, ArgUtil.Get(args, "--expected-sha256", ""));
+                Directory.CreateDirectory(fullTargetDir);
+                tempExtractDir = Path.Combine(fullTargetDir, $".rocksdb-restore-{Guid.NewGuid():N}");
+                if (OperatingSystem.IsWindows()) Directory.CreateDirectory(tempExtractDir);
+                else Directory.CreateDirectory(tempExtractDir,
+                    UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+
+                Console.WriteLine("  extracting archive...");
+                ExtractArchiveSafely(input, tempExtractDir, RocksdbArchive.MaxEntries, RocksdbArchive.MaxBytes);
+            }
 
             var extractedDatabaseDir = LocateCheckpoint(tempExtractDir);
             Console.WriteLine("  verifying extracted checkpoint...");
@@ -48,24 +63,23 @@ internal static class RocksdbRestoreCommand
             Directory.Move(extractedDatabaseDir, stagedDatabaseDir);
 
             Console.WriteLine("  installing restored database...");
-            Console.WriteLine("  The node must remain stopped throughout the restore.");
-            var preRestoreBackup = InstallDatabase(stagedDatabaseDir, fullTargetDir);
+            var preRestoreBackup = InstallAtPath(stagedDatabaseDir, databasePath);
             stagedDatabaseDir = null;
 
-            var sizeMB = new FileInfo(snapshotFile).Length / (1024.0 * 1024.0);
+            var sizeMB = archiveLength / (1024.0 * 1024.0);
             Console.WriteLine();
             Console.WriteLine("✓ Restore completed successfully");
             Console.WriteLine($"  source: {snapshotFile} ({sizeMB:F2} MB)");
-            Console.WriteLine($"  target: {fullTargetDir}");
+            Console.WriteLine($"  target: {databasePath}");
             Console.WriteLine($"  backup: {preRestoreBackup ?? "(none)"}");
             Console.WriteLine();
-            Console.WriteLine("Start the node to begin serving requests.");
+            Console.WriteLine("Check that all related stores are at a consistent height before restarting the node.");
             return 0;
         }
         catch (Exception ex)
         {
             Console.Error.WriteLine($"Restore failed: {ex.Message}");
-            if (ex.InnerException != null)
+            if (ex.InnerException is not null && !ex.Message.Contains(ex.InnerException.Message, StringComparison.Ordinal))
             {
                 Console.Error.WriteLine($"  inner: {ex.InnerException.Message}");
             }
@@ -81,8 +95,14 @@ internal static class RocksdbRestoreCommand
     internal static void ExtractArchiveSafely(
         string archivePath,
         string destinationDir,
-        int maxEntries = 100_000,
-        long maxTotalBytes = 64L * 1024 * 1024 * 1024)
+        int maxEntries = RocksdbArchive.MaxEntries,
+        long maxTotalBytes = RocksdbArchive.MaxBytes)
+    {
+        using var input = File.OpenRead(archivePath);
+        ExtractArchiveSafely(input, destinationDir, maxEntries, maxTotalBytes);
+    }
+
+    private static void ExtractArchiveSafely(Stream source, string destinationDir, int maxEntries, long maxTotalBytes)
     {
         var destRoot = Path.GetFullPath(destinationDir);
         var destRootWithSep = destRoot.EndsWith(Path.DirectorySeparatorChar)
@@ -92,7 +112,7 @@ internal static class RocksdbRestoreCommand
             ? StringComparison.OrdinalIgnoreCase
             : StringComparison.Ordinal;
 
-        using var archive = ZipFile.OpenRead(archivePath);
+        using var archive = new ZipArchive(source, ZipArchiveMode.Read, leaveOpen: true);
         if (archive.Entries.Count > maxEntries)
             throw new InvalidDataException(
                 $"Archive contains {archive.Entries.Count} entries, exceeding maximum allowed {maxEntries}.");
@@ -128,8 +148,10 @@ internal static class RocksdbRestoreCommand
             if (!string.IsNullOrEmpty(parentDir))
                 Directory.CreateDirectory(parentDir);
 
+            if (entry.Length > maxTotalBytes - totalBytes)
+                throw new InvalidDataException($"Archive decompressed size exceeds maximum allowed {maxTotalBytes} bytes.");
             using var input = entry.Open();
-            using var output = new FileStream(targetPath, FileMode.CreateNew, FileAccess.Write, FileShare.None);
+            using var output = RocksdbArchive.CreatePrivateFile(targetPath);
             while (true)
             {
                 var read = input.Read(buffer, 0, buffer.Length);
@@ -140,34 +162,35 @@ internal static class RocksdbRestoreCommand
                         $"Archive decompressed size exceeds maximum allowed {maxTotalBytes} bytes.");
                 output.Write(buffer, 0, read);
             }
+            if (output.Position != entry.Length)
+                throw new InvalidDataException($"Length mismatch for archive entry '{entry.FullName}'.");
         }
     }
 
     private static string LocateCheckpoint(string extractDir)
     {
-        if (HasCheckpointMetadata(extractDir)) return extractDir;
-
         var nestedPath = Path.Combine(extractDir, "rocksdb");
-        if (HasCheckpointMetadata(nestedPath)) return nestedPath;
+        var atRoot = RocksdbArchive.HasMetadata(extractDir);
+        var nested = RocksdbArchive.HasMetadata(nestedPath);
+        if (atRoot && nested)
+            throw new InvalidDataException("Archive contains multiple RocksDB checkpoints. Select a single database.");
+        if (atRoot) return extractDir;
+        if (nested) return nestedPath;
 
         throw new InvalidDataException(
             "Archive does not contain a RocksDB checkpoint with CURRENT and MANIFEST files " +
             "at its root or under 'rocksdb'.");
     }
 
-    private static bool HasCheckpointMetadata(string path)
-        => File.Exists(Path.Combine(path, "CURRENT"))
-            && Directory.GetFiles(path, "MANIFEST-*", SearchOption.TopDirectoryOnly).Length > 0;
-
     private static void VerifyDatabase(string databasePath)
     {
-        if (!HasCheckpointMetadata(databasePath))
+        if (!RocksdbArchive.HasMetadata(databasePath))
             throw new InvalidDataException($"RocksDB checkpoint metadata is missing at '{databasePath}'.");
 
         try
         {
-            using var store = new RocksDbKeyValueStore(databasePath);
-            _ = store.Count;
+            var count = RocksDbKeyValueStore.VerifyCheckpoint(databasePath);
+            Console.WriteLine($"  verified entries: {count}");
         }
         catch (Exception ex)
         {
@@ -176,11 +199,36 @@ internal static class RocksdbRestoreCommand
     }
 
     internal static string? InstallDatabase(string stagedDatabaseDir, string targetDir)
-    {
-        var targetDatabaseDir = Path.Combine(targetDir, "rocksdb");
-        if (File.Exists(targetDatabaseDir))
-            throw new IOException($"Cannot restore over a file at '{targetDatabaseDir}'.");
+        => InstallAtPath(stagedDatabaseDir, Path.Combine(targetDir, "rocksdb"));
 
+    private static void CheckDestination(string path)
+    {
+        if (File.Exists(path))
+            throw new IOException($"Cannot restore over a file at '{path}'.");
+        if (!Directory.Exists(path)) return;
+        if ((File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0 ||
+            (!File.Exists(Path.Combine(path, "CURRENT")) &&
+             !Directory.EnumerateFiles(path, "MANIFEST-*").Any() &&
+             Directory.EnumerateFileSystemEntries(path).Any()))
+            throw new IOException($"Refusing to replace an unrecognized directory at '{path}'. Choose a fresh database path.");
+
+        var lockPath = Path.Combine(path, "LOCK");
+        if (OperatingSystem.IsMacOS() || !File.Exists(lockPath)) return;
+        try
+        {
+            using var file = new FileStream(lockPath, FileMode.Open, FileAccess.ReadWrite, FileShare.ReadWrite);
+            file.Lock(0, 1);
+            file.Unlock(0, 1);
+        }
+        catch (IOException ex)
+        {
+            throw new IOException($"Cannot obtain the database lock at '{path}'. Stop the node before restoring.", ex);
+        }
+    }
+
+    private static string? InstallAtPath(string stagedDatabaseDir, string targetDatabaseDir)
+    {
+        CheckDestination(targetDatabaseDir);
         string? preRestoreBackup = null;
         var existingMoved = false;
         var restoredInstalled = false;
@@ -188,9 +236,7 @@ internal static class RocksdbRestoreCommand
         {
             if (Directory.Exists(targetDatabaseDir))
             {
-                preRestoreBackup = Path.Combine(
-                    targetDir,
-                    $"rocksdb.pre-restore-backup-{DateTime.UtcNow:yyyyMMdd-HHmmss-fffffff}-{Guid.NewGuid():N}");
+                preRestoreBackup = $"{targetDatabaseDir}.pre-restore-backup-{DateTime.UtcNow:yyyyMMdd-HHmmss-fffffff}-{Guid.NewGuid():N}";
                 Console.WriteLine($"  backing up existing database to {preRestoreBackup}");
                 Directory.Move(targetDatabaseDir, preRestoreBackup);
                 existingMoved = true;
@@ -207,7 +253,7 @@ internal static class RocksdbRestoreCommand
             try
             {
                 if (restoredInstalled && Directory.Exists(targetDatabaseDir))
-                    Directory.Delete(targetDatabaseDir, recursive: true);
+                    Directory.Move(targetDatabaseDir, stagedDatabaseDir);
                 if (existingMoved
                     && preRestoreBackup is not null
                     && Directory.Exists(preRestoreBackup)

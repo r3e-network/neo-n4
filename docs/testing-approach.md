@@ -132,7 +132,13 @@ Run the equivalent non-funded local gates with `scripts/ci/verify_riscv_zkvm_loc
 or macOS, or with `.\scripts\ci\verify_riscv_zkvm_local.ps1` on Windows PowerShell. The Windows
 entry locates Cargo and .NET on `PATH` or in standard install locations (with `-CargoPath` and
 `-DotnetPath` overrides), builds the native artifacts, copies the RISC-V DLL beside its test
-assembly, and supplies the native-test environment variables. It restores the caller's `PATH`,
+assembly, and supplies the native-test environment variables. On Windows the host library also
+links against toolchain runtime DLLs that Cargo does not emit beside it, so the entry stages
+`libunwind.dll` from `PATH` and proves the staged library loads before the .NET suites run; a
+missing dependency then fails with the Win32 error instead of as opaque `RealNative` test
+failures. Any other runner that sets `NEO_RISCV_NATIVE_TESTS=1`, including
+`dotnet test Neo.L2.sln`, needs `neo_riscv_host.dll` and those dependent runtime DLLs resolvable
+in the test output directory or on `PATH`. It restores the caller's `PATH`,
 `NEO_RISCV_NATIVE_TESTS`, and `NEO_ZKVM_EXECUTOR` on exit and prints both binary SHA-256 hashes
 on success. The Windows .NET commands reuse existing restore assets via `--no-restore`; a new
 checkout still needs the repository's normal dependency restore first. Neither entry runs

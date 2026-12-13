@@ -32,16 +32,17 @@ public static class MessageBuilder
             throw new ArgumentException(
                 $"sourceChainId == targetChainId == {sourceChainId} — self-routed messages have no cross-chain transport",
                 nameof(targetChainId));
-        // Build a temporary message with placeholder hash, then compute the real hash.
+        ArgumentOutOfRangeException.ThrowIfGreaterThan(payload.Length, MessageHasher.MaxMessagePayloadBytes);
+        // Hash the same private snapshot that will be published to the caller.
         var unhashed = new CrossChainMessage
         {
             SourceChainId = sourceChainId,
             TargetChainId = targetChainId,
             Nonce = nonce,
-            Sender = sender,
-            Receiver = receiver,
+            Sender = new UInt160(sender.GetSpan()),
+            Receiver = new UInt160(receiver.GetSpan()),
             MessageType = messageType,
-            Payload = payload,
+            Payload = payload.ToArray(),
             MessageHash = UInt256.Zero,
         };
         var hash = MessageHasher.HashMessage(unhashed);

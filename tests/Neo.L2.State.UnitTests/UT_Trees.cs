@@ -1,4 +1,7 @@
 using System.Numerics;
+using System.Runtime.InteropServices;
+using System.Threading.Tasks;
+using Neo.IO;
 
 namespace Neo.L2.State.UnitTests;
 
@@ -17,17 +20,96 @@ public class UT_Trees
         Nonce = nonce,
     };
 
-    private static CrossChainMessage Message(uint targetChainId, ulong nonce) => new()
+    private static CrossChainMessage Message(uint targetChainId, ulong nonce)
     {
-        SourceChainId = 1001,
-        TargetChainId = targetChainId,
-        Nonce = nonce,
-        Sender = UInt160.Parse("0x" + new string('e', 40)),
-        Receiver = UInt160.Parse("0x" + new string('f', 40)),
-        MessageType = MessageType.Call,
-        Payload = new byte[] { 1, 2, 3 },
-        MessageHash = UInt256.Parse("0x" + new string('1', 64).Replace('1', (char)('0' + (int)(nonce % 10)))),
-    };
+        var message = new CrossChainMessage
+        {
+            SourceChainId = 1001,
+            TargetChainId = targetChainId,
+            Nonce = nonce,
+            Sender = UInt160.Parse("0x" + new string('e', 40)),
+            Receiver = UInt160.Parse("0x" + new string('f', 40)),
+            MessageType = MessageType.Call,
+            Payload = new byte[] { 1, 2, 3 },
+            MessageHash = UInt256.Zero,
+        };
+        return message with { MessageHash = MessageHasher.HashMessage(message) };
+    }
+
+    [TestMethod]
+    public async Task WithdrawalTree_BatchConcurrentWritersReturnStableProofIndices()
+    {
+        var tree = new WithdrawalTree(1);
+        var start = new TaskCompletionSource(
+            TaskCreationOptions.RunContinuationsAsynchronously);
+        var writers = Enumerable.Range(1, 64).Select(async i =>
+        {
+            var request = Withdrawal((ulong)i);
+            await start.Task;
+            var index = tree.Add(request, out var leaf);
+            ClearHash(leaf);
+            return (index, request);
+        }).ToArray();
+        start.SetResult();
+        var added = await Task.WhenAll(writers);
+        var root = tree.Seal();
+        Assert.AreEqual(64, tree.Count);
+        CollectionAssert.AreEquivalent(Enumerable.Range(0, 64).ToArray(), added.Select(a => a.index).ToArray());
+        foreach (var (index, request) in added)
+        {
+            Assert.AreEqual(request, tree.GetWithdrawal(index));
+            Assert.IsTrue(tree.GetProof(index).Verify(root));
+        }
+        Assert.ThrowsExactly<InvalidOperationException>(() => tree.Add(Withdrawal(65)));
+    }
+
+    [TestMethod]
+    public void WithdrawalTree_BatchRejectsMixedChainsAndNonceConflictsWithoutChangingProofs()
+    {
+        var tree = new WithdrawalTree();
+        var first = Withdrawal(0);
+        Assert.ThrowsExactly<System.IO.InvalidDataException>(() => tree.Add(first with { ChainId = 0 }));
+        Assert.ThrowsExactly<System.IO.InvalidDataException>(() => tree.Add(first with { ChainId = 2, Amount = 0 }));
+        Assert.AreEqual(0, tree.Add(first));
+        var root = tree.Root;
+        var proof = tree.GetProof(0);
+        Assert.ThrowsExactly<System.IO.InvalidDataException>(() => tree.Add(Withdrawal(1) with { ChainId = 2 }));
+        Assert.ThrowsExactly<System.IO.InvalidDataException>(() => tree.Add(first));
+        Assert.ThrowsExactly<System.IO.InvalidDataException>(() => tree.Add(first with { Amount = first.Amount + 1 }));
+        Assert.AreEqual(1, tree.Count);
+        Assert.AreEqual(root, tree.Root);
+        Assert.IsTrue(proof.Verify(tree.Root));
+        Assert.AreEqual(1, tree.Add(Withdrawal(1)));
+        Assert.IsTrue(tree.GetProof(1).Verify(tree.Seal()));
+    }
+
+    [TestMethod]
+    public void WithdrawalTree_BatchRejectsInvalidAmountWithoutReservingNonce()
+    {
+        var tree = new WithdrawalTree();
+        var request = Withdrawal(5);
+        Assert.ThrowsExactly<System.IO.InvalidDataException>(() =>
+            tree.Add(request with { Amount = BigInteger.One << 512 }));
+        var max = request with { Amount = (BigInteger.One << 512) - 1 };
+        Assert.AreEqual(0, tree.Add(max, out var leaf));
+        Assert.AreEqual(MessageHasher.HashWithdrawal(max), leaf);
+        Assert.AreEqual(leaf, tree.Seal());
+    }
+
+    [TestMethod]
+    public void MessageTree_RejectsStaleHashesAndDuplicatesWithoutMovingTheIndex()
+    {
+        var tree = new MessageTree();
+        var first = Message(0, 1);
+        tree.Add(first);
+        Assert.ThrowsExactly<System.IO.InvalidDataException>(() => tree.Add(first with { Nonce = 2 }));
+        Assert.ThrowsExactly<System.IO.InvalidDataException>(() => tree.Add(first));
+        Assert.AreEqual(1, tree.Count);
+        Assert.AreEqual(first.MessageHash, tree.Root);
+        Assert.IsTrue(tree.TryGetIndex(first.MessageHash, out var index));
+        Assert.AreEqual(0, index);
+        Assert.IsTrue(tree.GetProof(0).Verify(first.MessageHash));
+    }
 
     [TestMethod]
     public void WithdrawalTree_CountsAndHasRoot()
@@ -48,6 +130,114 @@ public class UT_Trees
             var proof = tree.GetProof(i);
             Assert.IsTrue(MerkleTree.Verify(proof, tree.Root), $"index {i} proof failed");
         }
+    }
+
+    private static void ClearHash(UInt256 hash)
+    {
+        var reader = new MemoryReader(new byte[UInt256.Length]);
+        hash.Deserialize(ref reader);
+    }
+
+    private static void ChangeMessage(CrossChainMessage message)
+    {
+        var sender = new MemoryReader(new byte[UInt160.Length]);
+        message.Sender.Deserialize(ref sender);
+        var receiver = new MemoryReader(new byte[UInt160.Length]);
+        message.Receiver.Deserialize(ref receiver);
+        MemoryMarshal.AsMemory(message.Payload).Span.Clear();
+        ClearHash(message.MessageHash);
+    }
+
+    [TestMethod]
+    public void MessageTree_AddSnapshotsPayloadAddressesAndIndexKey()
+    {
+        var tree = new MessageTree();
+        var message = Message(0, 1);
+        var expected = Message(0, 1);
+        tree.Add(message);
+        ChangeMessage(message);
+
+        Assert.AreEqual(expected, tree.GetMessage(0));
+        Assert.IsTrue(tree.TryGetIndex(expected.MessageHash, out var index));
+        Assert.AreEqual(0, index);
+        Assert.AreEqual(expected.MessageHash, tree.Root);
+    }
+
+    [TestMethod]
+    public void MessageTree_EditingPublishedMessageCannotChangeNextProof()
+    {
+        var tree = new MessageTree();
+        var expected = Message(2002, 1);
+        tree.Add(Message(2002, 1));
+        var proof = tree.GetProof(0);
+        ChangeMessage(tree.GetMessage(0));
+        Assert.AreEqual(expected, tree.GetMessage(0));
+        Assert.AreEqual(expected.MessageHash, proof.Leaf);
+        Assert.IsTrue(tree.GetProof(0).Verify(expected.MessageHash));
+    }
+
+    [TestMethod]
+    public void MerkleTree_InputAndReturnedRootAreIndependent()
+    {
+        var hash = Message(0, 3).MessageHash;
+        var tree = new MerkleTree([hash]);
+        var root = MerkleTree.ComputeRoot([hash]);
+        ClearHash(hash);
+        Assert.AreEqual(Message(0, 3).MessageHash, root);
+        Assert.AreEqual(root, tree.Root);
+        ClearHash(tree.Root);
+        Assert.IsTrue(tree.GetProof(0).Verify(root));
+        Assert.AreEqual(root, tree.Root);
+    }
+
+    [TestMethod]
+    public void MerkleTree_OddLeafAndUpperSiblingsSurviveProofMutation()
+    {
+        var tree = new MerkleTree([Message(0, 1).MessageHash, Message(0, 2).MessageHash, Message(0, 3).MessageHash]);
+        var before = MerkleProofSerializer.Encode(tree.GetProof(2));
+        var published = tree.GetProof(2);
+        ClearHash(published.Leaf);
+        foreach (var hash in published.Siblings) ClearHash(hash);
+
+        CollectionAssert.AreEqual(before, MerkleProofSerializer.Encode(tree.GetProof(2)));
+        for (var i = 0; i < tree.LeafCount; i++)
+            Assert.IsTrue(tree.GetProof(i).Verify(tree.Root));
+    }
+
+    [TestMethod]
+    public void MerkleTree_EmptyRootNeverExposesSharedZero()
+    {
+        Assert.AreNotSame(UInt256.Zero, new MerkleTree([]).Root);
+        Assert.AreNotSame(UInt256.Zero, MerkleTree.ComputeRoot([]));
+        Assert.AreNotSame(UInt256.Zero, new MessageTree().Root);
+    }
+
+    [TestMethod]
+    public void MessageEncoding_AcceptsDecoderLimitAndRejectsExtraByte()
+    {
+        var bytes = new byte[MessageHasher.MaxMessagePayloadBytes + 1];
+        bytes[^2] = 42;
+        var message = Message(0, 1) with { Payload = bytes.AsMemory(0, bytes.Length - 1) };
+        message = message with { MessageHash = MessageHasher.HashMessage(message) };
+        Assert.AreEqual(message, MessageHasher.DecodeMessage(MessageHasher.EncodeMessage(message)));
+
+        var oversized = message with { Payload = bytes };
+        Assert.ThrowsExactly<ArgumentOutOfRangeException>(() => MessageHasher.EncodeMessage(oversized));
+        Assert.ThrowsExactly<ArgumentOutOfRangeException>(() => MessageHasher.HashMessage(oversized));
+        var tree = new MessageTree();
+        Assert.ThrowsExactly<ArgumentOutOfRangeException>(() => tree.Add(oversized));
+        Assert.AreEqual(0, tree.Count);
+    }
+
+    [TestMethod]
+    public void MessageEncoding_RejectsUnknownDiscriminatorBeforeHashing()
+    {
+        var invalid = Message(0, 1) with { MessageType = (MessageType)byte.MaxValue };
+        Assert.ThrowsExactly<ArgumentException>(() => MessageHasher.EncodeMessage(invalid));
+        Assert.ThrowsExactly<ArgumentException>(() => MessageHasher.HashMessage(invalid));
+        var tree = new MessageTree();
+        Assert.ThrowsExactly<ArgumentException>(() => tree.Add(invalid));
+        Assert.AreEqual(0, tree.Count);
     }
 
     [TestMethod]

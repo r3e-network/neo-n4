@@ -1,8 +1,8 @@
 using System.Globalization;
 using System.Security.Cryptography;
-using System.Diagnostics;
 using Neo.Extensions.IO;
 using Neo.Json;
+using Neo.Network.P2P;
 using Neo.Network.P2P.Payloads;
 using Neo.SmartContract;
 
@@ -58,6 +58,8 @@ public sealed class RpcTransactionSender
     private readonly JsonRpcClient _rpc;
     private readonly INeoTransactionSigner _signer;
     private readonly RpcTransactionSenderOptions _options;
+    private readonly UInt160 _account;
+    private readonly WitnessScope _scope;
 
     /// <summary>Constructs a transaction sender.</summary>
     public RpcTransactionSender(
@@ -74,16 +76,21 @@ public sealed class RpcTransactionSender
             throw new ArgumentOutOfRangeException(nameof(options), "SystemFeeMarginBasisPoints must not exceed 100000.");
         if (options.MinimumSystemFeeMargin < 0)
             throw new ArgumentOutOfRangeException(nameof(options), "MinimumSystemFeeMargin must not be negative.");
-        if (options.ConfirmationTimeout <= TimeSpan.Zero)
-            throw new ArgumentOutOfRangeException(nameof(options), "ConfirmationTimeout must be positive.");
-        if (options.ConfirmationPollInterval <= TimeSpan.Zero)
-            throw new ArgumentOutOfRangeException(nameof(options), "ConfirmationPollInterval must be positive.");
+        // Validate timer limits before broadcasting. CancelAfter and Task.Delay
+        // cannot schedule timers beyond UInt32.MaxValue - 1 milliseconds.
+        var maxDelay = TimeSpan.FromMilliseconds(uint.MaxValue - 1);
+        if (options.ConfirmationTimeout <= TimeSpan.Zero || options.ConfirmationTimeout > maxDelay)
+            throw new ArgumentOutOfRangeException(nameof(options), $"ConfirmationTimeout must be positive and at most {maxDelay}.");
+        if (options.ConfirmationPollInterval <= TimeSpan.Zero || options.ConfirmationPollInterval > maxDelay)
+            throw new ArgumentOutOfRangeException(nameof(options), $"ConfirmationPollInterval must be positive and at most {maxDelay}.");
         if (options.MaxSystemFee <= 0)
             throw new ArgumentOutOfRangeException(nameof(options), "MaxSystemFee must be positive.");
         if (options.MaxNetworkFee <= 0)
             throw new ArgumentOutOfRangeException(nameof(options), "MaxNetworkFee must be positive.");
         _rpc = rpc;
         _signer = signer;
+        _account = signer.Account;
+        _scope = signer.Scope;
         _options = options;
     }
 
@@ -92,10 +99,40 @@ public sealed class RpcTransactionSender
         ReadOnlyMemory<byte> script,
         CancellationToken cancellationToken = default)
     {
+        var prepared = await PrepareInvocationAsync(script, cancellationToken).ConfigureAwait(false);
+        return await prepared.SignAsync(cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>One invocation with a fixed script, signer, network and fee estimate.</summary>
+    /// <remarks>See doc.md §14.2. Keep the sender and signer alive through signing.</remarks>
+    public sealed class PreparedInvocation
+    {
+        private Func<CancellationToken, ValueTask<Transaction>>? _sign;
+
+        internal PreparedInvocation(Func<CancellationToken, ValueTask<Transaction>> sign) => _sign = sign;
+
+        /// <summary>Signs once. Repeat preflight after a failed or cancelled signing attempt.</summary>
+        public ValueTask<Transaction> SignAsync(CancellationToken cancellationToken = default)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var sign = Interlocked.Exchange(ref _sign, null)
+                ?? throw new InvalidOperationException("Invocation already consumed. Repeat preflight.");
+            return sign(cancellationToken);
+        }
+    }
+
+    /// <summary>Simulate and estimate fees without signing, so all chains can preflight before signing starts.</summary>
+    public async ValueTask<PreparedInvocation> PrepareInvocationAsync(
+        ReadOnlyMemory<byte> script,
+        CancellationToken cancellationToken = default)
+    {
         if (script.IsEmpty) throw new ArgumentException("Invocation script must not be empty.", nameof(script));
 
+        cancellationToken.ThrowIfCancellationRequested();
+        // ReadOnlyMemory can still reference a buffer the caller reuses during RPC.
+        var invocation = script.ToArray();
         var network = await GetNetworkAsync(cancellationToken).ConfigureAwait(false);
-        var invoke = await InvokeScriptAsync(script, cancellationToken).ConfigureAwait(false);
+        var invoke = await InvokeScriptAsync(invocation, cancellationToken).ConfigureAwait(false);
         var systemFee = AddSystemFeeMargin(NeoGas.ParseRpcValue(GetRequiredString(invoke, "gasconsumed")));
         if (systemFee > _options.MaxSystemFee)
             throw new InvalidOperationException(
@@ -113,25 +150,37 @@ public sealed class RpcTransactionSender
             [
                 new Signer
                 {
-                    Account = _signer.Account,
-                    Scopes = _signer.Scope,
+                    Account = _account,
+                    Scopes = _scope,
                 },
             ],
             Attributes = [],
-            Script = script.ToArray(),
+            Script = invocation,
             Witnesses = [_signer.CreatePlaceholderWitness()],
         };
 
         ValidateWitness(transaction.Witnesses[0]);
+        var placeholderLength = transaction.Witnesses[0].InvocationScript.Length;
         transaction.NetworkFee = await CalculateNetworkFeeAsync(transaction, cancellationToken).ConfigureAwait(false);
         if (transaction.NetworkFee > _options.MaxNetworkFee)
             throw new InvalidOperationException(
                 $"Calculated network fee {transaction.NetworkFee} datoshi exceeds MaxNetworkFee ceiling {_options.MaxNetworkFee}");
-        transaction.Witnesses =
-        [
-            await _signer.SignAsync(transaction, network, cancellationToken).ConfigureAwait(false),
-        ];
-        ValidateWitness(transaction.Witnesses[0]);
+        var expectedHash = transaction.Hash;
+        return new PreparedInvocation(ct => SignPreparedAsync(transaction, network, expectedHash, placeholderLength, ct));
+    }
+
+    private async ValueTask<Transaction> SignPreparedAsync(
+        Transaction transaction, uint network, UInt256 expectedHash, int placeholderLength, CancellationToken cancellationToken)
+    {
+        var signed = await _signer.SignAsync(transaction, network, cancellationToken).ConfigureAwait(false);
+        ValidateWitness(signed);
+        if (signed.InvocationScript.Length != placeholderLength)
+            throw new InvalidOperationException("Signer invocation length differs from the fee-estimation witness.");
+        // Recompute from the unsigned fields. A signer can change a nested array
+        // without invalidating Transaction.Hash's cached value.
+        if (transaction.CalculateHash() != expectedHash)
+            throw new InvalidOperationException("Signer changed the transaction after fee estimation.");
+        transaction.Witnesses = [signed];
         return transaction;
     }
 
@@ -141,38 +190,46 @@ public sealed class RpcTransactionSender
         CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(transaction);
-        if (transaction.Witnesses is null || transaction.Witnesses.Length == 0)
-            throw new ArgumentException("Transaction must contain at least one witness.", nameof(transaction));
+        if (transaction.Witnesses is not { Length: 1 })
+            throw new ArgumentException("Transaction must contain exactly one witness.", nameof(transaction));
         if (transaction.Signers is null
             || transaction.Signers.Length != 1
-            || transaction.Signers[0].Account != _signer.Account)
+            || transaction.Signers[0].Account != _account
+            || transaction.Signers[0].Scopes != _scope)
         {
             throw new ArgumentException(
-                "Transaction must contain exactly the configured account signer.",
+                "Transaction must contain exactly the configured account signer and scope.",
                 nameof(transaction));
         }
         ValidateWitness(transaction.Witnesses[0]);
+        cancellationToken.ThrowIfCancellationRequested();
+        // Keep the submitted bytes, receipt fees and confirmation key from the
+        // same snapshot, even if the caller reuses the transaction object.
+        var payload = Convert.ToBase64String(transaction.ToArray());
+        var hash = transaction.Hash;
+        var systemFee = transaction.SystemFee;
+        var networkFee = transaction.NetworkFee;
         await GetNetworkAsync(cancellationToken).ConfigureAwait(false);
 
         try
         {
             var result = await _rpc.CallAsync(
                 "sendrawtransaction",
-                new JArray { Convert.ToBase64String(transaction.ToArray()) },
+                new JArray { payload },
                 cancellationToken).ConfigureAwait(false);
-            ValidateBroadcastResult(result, transaction.Hash);
+            ValidateBroadcastResult(result, hash);
         }
         catch (JsonRpcException exception) when (IsAlreadyKnownTransaction(exception))
         {
         }
 
-        var execution = await WaitForApplicationLogAsync(transaction.Hash, cancellationToken).ConfigureAwait(false);
+        var execution = await WaitForApplicationLogAsync(hash, cancellationToken).ConfigureAwait(false);
         var receipt = new RpcTransactionReceipt(
-            transaction.Hash,
+            hash,
             execution.VmState,
             execution.Exception,
-            transaction.SystemFee,
-            transaction.NetworkFee);
+            systemFee,
+            networkFee);
         if (!string.Equals(receipt.VmState, "HALT", StringComparison.Ordinal))
             throw new InvalidOperationException(
                 $"transaction {receipt.TransactionHash} faulted: {receipt.Exception ?? "unknown VM fault"}");
@@ -188,15 +245,39 @@ public sealed class RpcTransactionSender
         return await BroadcastAndWaitAsync(transaction, cancellationToken).ConfigureAwait(false);
     }
 
-    private async ValueTask<uint> GetNetworkAsync(CancellationToken cancellationToken)
+    /// <summary>
+    /// Run the exact script through the expected network's invokescript RPC without a signer
+    /// or submission. Intended for permissionless calls such as §15.3 withdrawal claims.
+    /// </summary>
+    public static async ValueTask SimulateUnsignedAsync(JsonRpcClient rpc, uint expectedNetwork,
+        ReadOnlyMemory<byte> script, CancellationToken cancellationToken = default)
     {
-        var result = await _rpc.CallAsync("getversion", new JArray(), cancellationToken).ConfigureAwait(false);
+        ArgumentNullException.ThrowIfNull(rpc);
+        if (script.IsEmpty) throw new ArgumentException("Invocation script must not be empty.", nameof(script));
+        cancellationToken.ThrowIfCancellationRequested();
+        var encoded = Convert.ToBase64String(script.Span);
+        await GetNetworkAsync(rpc, expectedNetwork, cancellationToken).ConfigureAwait(false);
+        var result = await rpc.CallAsync("invokescript", new JArray { encoded }, cancellationToken).ConfigureAwait(false);
+        var invoke = RequireHalt(result);
+        if (invoke["script"] is not JString echoed || echoed.AsString() != encoded)
+            throw new InvalidOperationException("invokescript did not return the submitted script.");
+        if (invoke["exception"] is not null)
+            throw new InvalidOperationException("invokescript reported an exception despite HALT.");
+    }
+
+    private ValueTask<uint> GetNetworkAsync(CancellationToken cancellationToken) =>
+        GetNetworkAsync(_rpc, _options.ExpectedNetwork, cancellationToken);
+
+    private static async ValueTask<uint> GetNetworkAsync(JsonRpcClient rpc, uint expectedNetwork,
+        CancellationToken cancellationToken)
+    {
+        var result = await rpc.CallAsync("getversion", new JArray(), cancellationToken).ConfigureAwait(false);
         if (result is not JObject version || version["protocol"] is not JObject protocol)
             throw new InvalidOperationException("getversion returned no protocol object");
         var network = ParseUInt32(protocol["network"], "getversion.protocol.network");
-        if (network != _options.ExpectedNetwork)
+        if (network != expectedNetwork)
             throw new InvalidOperationException(
-                $"RPC network mismatch: expected {_options.ExpectedNetwork}, endpoint reports {network}");
+                $"RPC network mismatch: expected {expectedNetwork}, endpoint reports {network}");
         return network;
     }
 
@@ -205,8 +286,8 @@ public sealed class RpcTransactionSender
         CancellationToken cancellationToken)
     {
         var signer = new JObject();
-        signer["account"] = _signer.Account.ToString();
-        signer["scopes"] = _signer.Scope.ToString();
+        signer["account"] = _account.ToString();
+        signer["scopes"] = _scope.ToString();
         var result = await _rpc.CallAsync(
             "invokescript",
             new JArray
@@ -215,6 +296,11 @@ public sealed class RpcTransactionSender
                 new JArray { signer },
             },
             cancellationToken).ConfigureAwait(false);
+        return RequireHalt(result);
+    }
+
+    private static JObject RequireHalt(JToken? result)
+    {
         if (result is not JObject invoke)
             throw new InvalidOperationException("invokescript returned non-object");
         var state = GetRequiredString(invoke, "state");
@@ -250,30 +336,58 @@ public sealed class RpcTransactionSender
         UInt256 transactionHash,
         CancellationToken cancellationToken)
     {
-        var started = Stopwatch.GetTimestamp();
-        while (Stopwatch.GetElapsedTime(started) < _options.ConfirmationTimeout)
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        deadline.CancelAfter(_options.ConfirmationTimeout);
+        var token = deadline.Token;
+        try
         {
-            cancellationToken.ThrowIfCancellationRequested();
-            try
+            while (true)
             {
-                var result = await _rpc.CallAsync(
-                    "getapplicationlog",
-                    new JArray { transactionHash.ToString() },
-                    cancellationToken).ConfigureAwait(false);
-                if (result is not JObject log || log["executions"] is not JArray executions || executions.Count == 0)
-                    throw new InvalidOperationException("getapplicationlog returned no executions");
-                if (executions[0] is not JObject execution)
-                    throw new InvalidOperationException("getapplicationlog returned an invalid execution");
-                return (
-                    GetRequiredString(execution, "vmstate"),
-                    execution["exception"]?.AsString());
-            }
-            catch (JsonRpcException ex) when (IsPendingTransaction(ex))
-            {
-                await Task.Delay(_options.ConfirmationPollInterval, cancellationToken).ConfigureAwait(false);
+                token.ThrowIfCancellationRequested();
+                JToken? result;
+                try
+                {
+                    result = await _rpc.CallAsync(
+                        "getapplicationlog", new JArray { transactionHash.ToString() }, token).ConfigureAwait(false);
+                }
+                catch (JsonRpcException ex) when (IsPendingTransaction(ex))
+                {
+                    await Task.Delay(_options.ConfirmationPollInterval, token).ConfigureAwait(false);
+                    continue;
+                }
+                token.ThrowIfCancellationRequested();
+                return ParseApplicationLog(result, transactionHash);
             }
         }
-        throw new TimeoutException($"timed out waiting for application log for {transactionHash}");
+        catch (OperationCanceledException ex) when (deadline.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
+        {
+            throw new TimeoutException($"timed out waiting for application log for {transactionHash}", ex);
+        }
+    }
+
+    // Broadcast confirmation and restart reconciliation must interpret the
+    // same application log identically. Missing VM states are inconclusive.
+    internal static (string VmState, string? Exception) ParseApplicationLog(JToken? result, UInt256 transactionHash)
+    {
+        if (result is not JObject log || log["executions"] is not JArray executions || executions.Count == 0)
+            throw new InvalidOperationException("getapplicationlog returned no executions");
+        if (log.ContainsProperty("txid") && (log["txid"] is not JString id ||
+            !UInt256.TryParse(id.AsString(), out var hash) || hash != transactionHash))
+            throw new InvalidOperationException($"getapplicationlog returned a different txid for {transactionHash}");
+
+        var faulted = false;
+        string? reason = null;
+        foreach (var item in executions)
+        {
+            if (item is not JObject execution || execution["vmstate"] is not JString state)
+                throw new InvalidOperationException("getapplicationlog returned an execution without vmstate");
+            if (string.Equals(state.AsString(), "HALT", StringComparison.OrdinalIgnoreCase)) continue;
+            if (!string.Equals(state.AsString(), "FAULT", StringComparison.OrdinalIgnoreCase))
+                throw new InvalidOperationException($"getapplicationlog returned an unexpected vmstate for {transactionHash}");
+            faulted = true;
+            reason ??= execution["exception"]?.AsString();
+        }
+        return faulted ? ("FAULT", reason) : ("HALT", null);
     }
 
     private static bool IsPendingTransaction(JsonRpcException exception)
@@ -296,10 +410,10 @@ public sealed class RpcTransactionSender
         ArgumentNullException.ThrowIfNull(witness);
         if (witness.VerificationScript.IsEmpty)
             throw new InvalidOperationException("Signer returned an empty verification script.");
-        var account = witness.VerificationScript.ToArray().ToScriptHash();
-        if (account != _signer.Account)
+        var account = witness.VerificationScript.Span.ToScriptHash();
+        if (account != _account)
             throw new InvalidOperationException(
-                $"Signer witness account {account} does not match configured account {_signer.Account}.");
+                $"Signer witness account {account} does not match configured account {_account}.");
     }
 
     private long AddSystemFeeMargin(long fee)

@@ -45,28 +45,14 @@ public sealed class PublicInputHashConsistencyCheck : IAuditCheck
             var inputs = _resolver(batch)
                 ?? throw new InvalidOperationException(
                     $"publicInputsResolver returned null for batch {batch.BatchNumber}");
-            if (!InputsMatchCommitment(batch, inputs))
+            if (StateRootCalculator.GetPublicInputError(batch, inputs) is { } error)
             {
                 findings.Add(new AuditFinding
                 {
                     Check = Name,
                     Passed = false,
                     BatchNumber = batch.BatchNumber,
-                    Detail = $"batch {batch.BatchNumber} commitment fields disagree with resolved PublicInputs",
-                });
-                failed++;
-                continue;
-            }
-            var expected = StateRootCalculator.HashPublicInputs(inputs);
-
-            if (!batch.PublicInputHash.Equals(expected))
-            {
-                findings.Add(new AuditFinding
-                {
-                    Check = Name,
-                    Passed = false,
-                    BatchNumber = batch.BatchNumber,
-                    Detail = $"batch {batch.BatchNumber} PublicInputHash mismatch: stored {Truncate(batch.PublicInputHash)}, expected {Truncate(expected)}",
+                    Detail = $"batch {batch.BatchNumber} {error}",
                 });
                 failed++;
             }
@@ -84,20 +70,4 @@ public sealed class PublicInputHashConsistencyCheck : IAuditCheck
         }
         return new ValueTask<IReadOnlyList<AuditFinding>>(findings);
     }
-
-    private static string Truncate(UInt256 root) => AuditFormatting.Truncate(root);
-
-    private static bool InputsMatchCommitment(L2BatchCommitment c, PublicInputs p) =>
-        c.ChainId == p.ChainId
-        && c.BatchNumber == p.BatchNumber
-        && c.FirstBlock == p.FirstBlock
-        && c.LastBlock == p.LastBlock
-        && Equals(c.PreStateRoot, p.PreStateRoot)
-        && Equals(c.PostStateRoot, p.PostStateRoot)
-        && Equals(c.TxRoot, p.TxRoot)
-        && Equals(c.ReceiptRoot, p.ReceiptRoot)
-        && Equals(c.WithdrawalRoot, p.WithdrawalRoot)
-        && Equals(c.L2ToL1MessageRoot, p.L2ToL1MessageRoot)
-        && Equals(c.L2ToL2MessageRoot, p.L2ToL2MessageRoot)
-        && Equals(c.DACommitment, p.DACommitment);
 }

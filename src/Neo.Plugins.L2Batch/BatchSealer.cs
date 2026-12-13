@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using Neo.L2;
 using Neo.L2.Batch;
+using Neo.L2.Messaging;
 using Neo.L2.Telemetry;
 
 namespace Neo.Plugins.L2;
@@ -13,10 +14,29 @@ namespace Neo.Plugins.L2;
 /// without standing up a Neo node.
 /// </summary>
 /// <remarks>
-/// See doc.md §7.2 (Batcher) and §15.1 (transaction flow).
+/// See doc.md §7.2 (Batcher) and §15.1 (transaction flow). Direct callers must
+/// serialize access. Overlapping transitions, including callback reentry, throw
+/// <see cref="InvalidOperationException"/>.
 /// </remarks>
 public sealed class BatchSealer
 {
+    // The plugin serializes independent callers. Direct sealer users must
+    // also finish a transition before entering another, including from an
+    // iterator, metric sink, clock or async provider running on another thread.
+    private int _mutating;
+
+    private Mutation EnterMutation()
+    {
+        if (Interlocked.CompareExchange(ref _mutating, 1, 0) != 0)
+            throw new InvalidOperationException("A batch sealer transition is already in progress.");
+        return new Mutation(this);
+    }
+
+    private readonly ref struct Mutation(BatchSealer owner)
+    {
+        public void Dispose() => Volatile.Write(ref owner._mutating, 0);
+    }
+
     private readonly L2BatchSettings _settings;
     private IL2Metrics _metrics;
     private readonly Func<long> _nowUtcMillis;
@@ -27,12 +47,13 @@ public sealed class BatchSealer
 
     /// <summary>Maximum forced-inclusion entries prepended to a single batch — bounds batch size so a
     /// flooded L1 forced-inclusion queue cannot produce an unbounded batch.</summary>
-    public const int MaxForcedTransactionsPerBatch = 256;
+    public const int MaxForcedTransactionsPerBatch = ForcedQueueBinding.MaxEntriesPerBatch;
 
     /// <summary>Maximum L1 inbox messages consumed by one batch.</summary>
     public const int MaxL1MessagesPerBatch = 1024;
 
     private BatchBuilder? _builder;
+    internal L1ReservationRollback FreshRollback { get; init; } = new();
     private readonly Action<IReadOnlyList<CrossChainMessage>>? _onFreshBatchRollback;
     private long _batchStartedAtUtcMillis;
     private ulong _firstBlockTimestamp;
@@ -43,9 +64,16 @@ public sealed class BatchSealer
     private SealedBatch? _pendingBatch;
     private bool _checkpointRestoreApplied;
 
+    internal uint ChainId => _settings.ChainId;
+
+    // A successful sink return commits this pending batch even if a source
+    // confirmation subsequently fails. Only the branch owning it may retry.
+    internal UInt256? PersistedPostStateRoot { get; set; }
+
     /// <summary>Swap the metrics sink in-place. Preserves all batch-numbering + builder state, unlike re-constructing.</summary>
     public void WithMetrics(IL2Metrics metrics)
     {
+        using var mutation = EnterMutation();
         ArgumentNullException.ThrowIfNull(metrics);
         _metrics = metrics;
     }
@@ -157,6 +185,9 @@ public sealed class BatchSealer
     /// <summary>Immutable sealed batch awaiting durable persistence and acknowledgement.</summary>
     public SealedBatch? PendingBatch => _pendingBatch;
 
+    internal IReadOnlyList<CrossChainMessage> UnacknowledgedMessages =>
+        _pendingBatch?.L1Messages ?? _builder?.Batch.L1MessagesConsumed ?? [];
+
     /// <summary>
     /// Last batch number that completed durable persist + acknowledgement (0 before any).
     /// </summary>
@@ -195,12 +226,26 @@ public sealed class BatchSealer
     /// </summary>
     public void RestoreCheckpoint(SealedBatchCheckpoint? checkpoint)
     {
+        using var mutation = EnterMutation();
         if (_builder is not null || _pendingBatch is not null
             || _lastAcknowledgedBatchNumber != 0 || _checkpointRestoreApplied)
             throw new InvalidOperationException(
                 "batch checkpoint must be restored before accepting blocks");
+        if (checkpoint is null)
+        {
+            _checkpointRestoreApplied = true;
+            return;
+        }
+        ValidateCheckpoint(checkpoint);
+        _lastAcknowledgedBatchNumber = checkpoint.BatchNumber;
+        _lastAcknowledgedBlock = checkpoint.LastBlock;
+        _lastPostStateRoot = new UInt256(checkpoint.PostStateRoot.GetSpan());
+        _nextBatchNumber = checkpoint.BatchNumber + 1;
         _checkpointRestoreApplied = true;
-        if (checkpoint is null) return;
+    }
+
+    internal static void ValidateCheckpoint(SealedBatchCheckpoint checkpoint)
+    {
         ArgumentNullException.ThrowIfNull(checkpoint.PostStateRoot);
         if (checkpoint.BatchNumber == 0)
             throw new ArgumentException(
@@ -209,10 +254,12 @@ public sealed class BatchSealer
             throw new ArgumentException(
                 "batch checkpoint cannot advance beyond the maximum batch number",
                 nameof(checkpoint));
-        _lastAcknowledgedBatchNumber = checkpoint.BatchNumber;
-        _lastAcknowledgedBlock = checkpoint.LastBlock;
-        _lastPostStateRoot = new UInt256(checkpoint.PostStateRoot.GetSpan());
-        _nextBatchNumber = checkpoint.BatchNumber + 1;
+        // The Neo block feed uses uint indexes. Even a feed starting at
+        // block zero cannot have more than one nonempty batch per block.
+        if (checkpoint.LastBlock > uint.MaxValue)
+            throw new ArgumentException("batch checkpoint exceeds the Neo block index range", nameof(checkpoint));
+        if (checkpoint.BatchNumber > checkpoint.LastBlock + 1)
+            throw new ArgumentException("batch checkpoint has more batches than blocks", nameof(checkpoint));
     }
 
     /// <summary>
@@ -226,22 +273,23 @@ public sealed class BatchSealer
     /// <param name="rawTransactions">Raw bytes of every transaction in the block, in order.</param>
     public SealedBatch? OnBlockCommit(uint blockIndex, ulong blockTimestamp, uint network, IEnumerable<byte[]> rawTransactions)
     {
+        using var mutation = EnterMutation();
         ArgumentNullException.ThrowIfNull(rawTransactions);
         if (_pendingBatch is not null)
             throw new InvalidOperationException(
                 $"sealed batch {_pendingBatch.BatchNumber} must be durably acknowledged before accepting block {blockIndex}");
 
         ValidateNextBlock(blockIndex);
+        FreshRollback.Release();
 
-        var transactions = rawTransactions as IReadOnlyList<byte[]> ?? rawTransactions.ToArray();
-        for (var i = 0; i < transactions.Count; i++)
+        // An iterator may reuse its byte array at the next MoveNext. Capture
+        // each item immediately, before any clock or inbox callbacks.
+        var transactions = new List<ReadOnlyMemory<byte>>();
+        foreach (var entry in rawTransactions)
         {
-            // The implicit byte[] → ReadOnlyMemory<byte> conversion silently turns null
-            // into Empty, so a null entry would be folded into the batch's tx tree as an
-            // empty leaf — a deterministic-replay nightmare since the commitment would
-            // not match what re-execution produces. Surface the null at the source.
-            if (transactions[i] is null)
-                throw new ArgumentException($"rawTransactions[{i}] is null", nameof(rawTransactions));
+            if (entry is null)
+                throw new ArgumentException($"rawTransactions[{transactions.Count}] is null", nameof(rawTransactions));
+            transactions.Add(entry.AsSpan().ToArray());
         }
 
         var isFreshBatch = _builder is null;
@@ -256,15 +304,19 @@ public sealed class BatchSealer
             candidateStartedAt = _nowUtcMillis();
             candidateFirstTimestamp = blockTimestamp;
             var candidate = new BatchBuilder(_settings.ChainId, _nextBatchNumber, blockIndex, _lastPostStateRoot);
+            IReadOnlyList<CrossChainMessage>? selected = null;
             try
             {
                 // Prepend pending L1 forced-inclusion transactions at the START of each batch (before any
                 // block txs) so a censoring sequencer cannot exclude them. Done once per batch, oldest-first.
-                DrainL1Messages(candidate);
+                selected = _l1MessageDrain is null ? [] :
+                    _l1MessageDrain(MaxL1MessagesPerBatch)
+                    ?? throw new InvalidOperationException("L1 message drain returned null");
+                AppendL1Messages(candidate, selected);
+                selected = candidate.Batch.L1MessagesConsumed;
                 DrainForcedTransactions(candidate);
                 candidate.AddBlock(blockIndex, blockTimestamp);
-                for (var i = 0; i < transactions.Count; i++)
-                    candidate.AddTransaction(transactions[i]);
+                candidate.Batch.AppendOwnedTransactions(transactions);
 
                 if (ShouldSeal(candidate, candidateStartedAt))
                 {
@@ -272,12 +324,12 @@ public sealed class BatchSealer
                     artifact = SealBatch(candidate, candidateFirstTimestamp, blockTimestamp, network);
                 }
             }
-            catch
+            catch (Exception error)
             {
-                if (_onFreshBatchRollback is not null && candidate.Batch.L1MessagesConsumed.Count > 0)
+                if (_onFreshBatchRollback is not null && selected is not null)
                 {
-                    try { _onFreshBatchRollback(candidate.Batch.L1MessagesConsumed); }
-                    catch { }
+                    FreshRollback.Track(selected, _onFreshBatchRollback);
+                    FreshRollback.Release(error);
                 }
                 throw;
             }
@@ -291,11 +343,17 @@ public sealed class BatchSealer
         {
             builder = _builder!;
             builder.AddBlock(blockIndex, blockTimestamp);
-            for (var i = 0; i < transactions.Count; i++)
-                builder.AddTransaction(transactions[i]);
-
-            if (ShouldSeal(builder, _batchStartedAtUtcMillis))
-                artifact = SealBatch(builder, _firstBlockTimestamp, blockTimestamp, network);
+            try
+            {
+                builder.Batch.AppendOwnedTransactions(transactions);
+                if (ShouldSeal(builder, _batchStartedAtUtcMillis))
+                    artifact = SealBatch(builder, _firstBlockTimestamp, blockTimestamp, network);
+            }
+            catch
+            {
+                builder.Batch.UndoContinuation();
+                throw;
+            }
         }
 
         if (artifact is null) return null;
@@ -319,7 +377,9 @@ public sealed class BatchSealer
     /// </summary>
     public void AcknowledgeExecution(ulong batchNumber, UInt256 postStateRoot)
     {
+        using var mutation = EnterMutation();
         ArgumentNullException.ThrowIfNull(postStateRoot);
+        ArgumentOutOfRangeException.ThrowIfZero(batchNumber);
         if (batchNumber == _lastAcknowledgedBatchNumber)
         {
             if (!_lastPostStateRoot.Equals(postStateRoot))
@@ -347,6 +407,7 @@ public sealed class BatchSealer
         _lastAcknowledgedBlock = _pendingBatch.LastBlock;
         _lastPostStateRoot = new UInt256(postStateRoot.GetSpan());
         _nextBatchNumber = nextBatchNumber;
+        PersistedPostStateRoot = null;
         _pendingBatch = null;
         _builder = null;
     }
@@ -360,11 +421,8 @@ public sealed class BatchSealer
             $"{kind} L2 block {blockIndex}; expected {expected.Value}");
     }
 
-    private void DrainL1Messages(BatchBuilder builder)
+    private static void AppendL1Messages(BatchBuilder builder, IReadOnlyList<CrossChainMessage> messages)
     {
-        if (_l1MessageDrain is null) return;
-        var messages = _l1MessageDrain(MaxL1MessagesPerBatch)
-            ?? throw new InvalidOperationException("L1 message drain returned null");
         if (messages.Count > MaxL1MessagesPerBatch)
             throw new InvalidOperationException(
                 $"L1 message drain returned {messages.Count}, maximum is {MaxL1MessagesPerBatch}");
@@ -387,11 +445,15 @@ public sealed class BatchSealer
         // silently disappear under a flaky source.
         var forced = _forcedDrain(MaxForcedTransactionsPerBatch)
             ?? throw new InvalidOperationException("forced-inclusion drain returned null");
-        if (forced.Count > MaxForcedTransactionsPerBatch)
+        var count = forced.Count;
+        if ((uint)count > MaxForcedTransactionsPerBatch)
             throw new InvalidOperationException(
-                $"forced-inclusion drain returned {forced.Count}, maximum is {MaxForcedTransactionsPerBatch}");
+                $"forced-inclusion drain returned {count}, maximum is {MaxForcedTransactionsPerBatch}");
+        var seen = 0;
         foreach (var entry in forced)
         {
+            if (++seen > count)
+                throw new InvalidOperationException("forced-inclusion drain exceeded its reported count");
             // An empty forced tx would fold into the tx tree as an empty leaf and break
             // deterministic replay (same guard as the block-tx path). Surface it.
             if (entry.SerializedTx.IsEmpty)
@@ -399,6 +461,8 @@ public sealed class BatchSealer
                     $"forced-inclusion entry nonce {entry.Nonce} has an empty transaction");
             builder.AddForcedTransaction(entry.Nonce, entry.TxHash, entry.SerializedTx);
         }
+        if (seen != count)
+            throw new InvalidOperationException("forced-inclusion drain returned fewer entries than reported");
     }
 
     private bool ShouldSeal(BatchBuilder builder, long batchStartedAtUtcMillis)

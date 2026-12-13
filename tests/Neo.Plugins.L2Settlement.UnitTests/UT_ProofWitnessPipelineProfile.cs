@@ -39,6 +39,16 @@ public class UT_ProofWitnessPipelineProfile
     }
 
     [TestMethod]
+    public void LegacyFromChainDirectory_RejectsManifestForAnotherChain()
+    {
+        WriteSettlementConfig(ProofType.Optimistic);
+        var root = new UInt256(Enumerable.Repeat((byte)0x11, 32).ToArray());
+        File.WriteAllText(Path.Combine(_tempDir, L2GenesisManifest.RelativePath),
+            $$"""{"chainId":1099,"initialStateRoot":"{{root}}"}""");
+        Assert.ThrowsExactly<InvalidDataException>(() => ProofWitnessPipelineProfile.LegacyFromChainDirectory(_tempDir));
+    }
+
+    [TestMethod]
     public void LegacyFromChainDirectory_Optimistic_Supported()
     {
         var genesis = new UInt256(Enumerable.Repeat((byte)0x22, 32).ToArray());

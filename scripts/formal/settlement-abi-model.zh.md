@@ -19,11 +19,16 @@ spec-to-implementation 对应性模型。这是手写抽象，**不是** C#/NeoV
   （见 batch-spec 模型）。
 - revert/lock 不变量：`revertBatch` 取 (chainId, batchNumber)；`lockGovernance` 无参；
   `isGovernanceLocked` 可查询。
-- 注册表面存在性（`registerChain`/`updateChain`/`pauseChain`/`resumeChain`）：本合约的
-  锁后授权守卫是唯一权威路径，owner 无法经由缺失入口绕过。
+- 注册接口应提供 `registerChain(chainId, configBytes, genesisStateRoot)`、
+  `updateChain(chainId, configBytes)`、`pauseChain(chainId)` 和 `resumeChain(chainId)`。
+  保留单参数 `updateChain(configBytes)` 供已有调用方使用。模型校验参数类型和顺序、返回类型，
+  拒绝同名同参数数量的重复入口。三项注册查询 `isActive`、`getChainConfig` 和
+  `getGenesisStateRoot` 均须标记为只读。
 
-`verify_settlement_abi.py` 共 19 项义务，全部通过。`settlement-abi-result.json` 记录
-规范/脚本哈希和信任假设。三项自测：全绿、缺方法 fail-closed、缺 manifest fail-closed。
+模型检查 23 项义务。`settlement-abi-result.json` 记录结果、规范和脚本哈希及信任假设。
+检查方法前会核对独立 NEF 与类型化测试文件中内嵌的字节码是否完全一致。
+八项自测覆盖字节码不符、当前清单、缺少方法、重载顺序变化与缺失、参数顺序错误、签名重复、
+查询未标为只读和清单缺失。
 
 ## 边界与限制
 

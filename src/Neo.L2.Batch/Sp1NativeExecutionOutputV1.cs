@@ -92,10 +92,8 @@ public static class Sp1NativeExecutionOutputSerializer
         writer.WriteLengthPrefixedBytes(output.Effects.Span);
         writer.WriteLengthPrefixedBytes(output.PostStateWitness.Span);
         writer.WriteUInt256(output.PublicInputHash);
-        var body = writer.ToArray();
-        var encoded = new byte[checked(body.Length + UInt256.Length)];
-        body.CopyTo(encoded, 0);
-        ComputeContentHash(body).GetSpan().CopyTo(encoded.AsSpan(body.Length));
+        writer.WriteUInt256(ComputeContentHash(writer.WrittenSpan));
+        var encoded = writer.Finish();
         if (encoded.Length > MaxEncodedBytes)
             throw new ArgumentException(
                 $"Native execution output exceeds {MaxEncodedBytes} bytes", nameof(output));
@@ -164,14 +162,16 @@ public static class Sp1NativeExecutionOutputSerializer
         if (output.ExecutionResult.GasConsumed < 0)
             throw new ArgumentException(
                 "Native execution output gas must be non-negative", nameof(output));
+        if (output.Effects.Length > MaxEffectsBytes)
+            throw new ArgumentException($"Native execution effects exceed {MaxEffectsBytes} bytes", nameof(output));
         ValidateEffectsHeader(output.Effects.Span);
         var postState = StateWitnessV1Serializer.Decode(output.PostStateWitness.Span);
         var canonicalPostState = StateWitnessV1Serializer.Encode(postState);
         if (!canonicalPostState.AsSpan().SequenceEqual(output.PostStateWitness.Span))
             throw new ArgumentException(
                 "Native execution post-state is not canonical", nameof(output));
-        var postStateRoot = KeyedStateMerkleTree.ComputeRoot(postState.Entries.Select(
-            static entry => (entry.Key.ToArray(), entry.Value.ToArray())));
+        var postStateRoot = KeyedStateMerkleTree.ComputeSortedRoot(postState.Entries.Select(
+            static entry => (entry.Key, entry.Value)));
         if (!postStateRoot.Equals(output.ExecutionResult.PostStateRoot))
             throw new ArgumentException(
                 "Native execution post-state root differs from the execution result",

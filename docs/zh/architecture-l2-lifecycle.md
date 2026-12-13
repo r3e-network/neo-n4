@@ -218,9 +218,9 @@ compatibility/reference 路径。
   <img src="../figures/architecture/deployment-flow.svg" alt="L2 部署流 —— 4 步有序:每网络一次性经 neo-hub-deploy 部署 NeoHub、经 neo-stack register-chain 注册一条 L2 链、经 neo-stack deploy-bridge-adapter 配置 Neo Core 原生 L2 桥 adapter,以及可选地经 MessageRouter.RegisterAdapter 接好消息传递 adapter" width="900">
 </p>
 
-每条命令输出结构化计划而非直接提交 —— 框架永不持有私钥。运维者把生成的 hex /
-UInt160 参数粘进自己挑的钱包(NeoLine、Neon、NEP-6、Ledger、KMS 驱动的自研签
-名器)。模式见 [`docs/wallet-integration.md`](./wallet-integration.md)。
+`neo-stack` 注册链和部署映射时默认输出计划。显式使用 `--broadcast` 可通过
+外部签名适配器或开发网本地密钥提交交易。`neo-bridge` 输出供钱包审核的
+未签名脚本。详见[钱包集成](./wallet-integration.md)。
 
 ### L2 需要知道的合约地址
 

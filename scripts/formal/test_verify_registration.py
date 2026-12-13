@@ -14,11 +14,21 @@ class RegistrationModelTests(unittest.TestCase):
         self.assertEqual("passed", report["status"])
         self.assertEqual(0, report["exitCode"])
         self.assertFalse(report["wholeSystemVerified"])
-        self.assertEqual(21, len(report["obligations"]))
+        self.assertEqual(25, len(report["obligations"]))
         negative = [item for item in report["obligations"]
                     if item["name"].startswith("negative_control_")]
-        self.assertEqual(3, len(negative))
+        self.assertEqual(4, len(negative))
         self.assertTrue(all(item["actual"] == "sat" and item.get("witness") for item in negative))
+
+    def test_missing_id_check_exposes_a_mismatched_update(self):
+        def unchecked(state, active_in, target, embedded):
+            return state.registered, verification.replace(state, active=active_in)
+
+        with patch.object(verification, "update_chain", unchecked):
+            report = verification.run()
+        self.assertEqual(1, report["exitCode"])
+        failed = [item["name"] for item in report["obligations"] if not item["passed"]]
+        self.assertEqual(["update_rejects_mismatched_chain"], failed)
 
     def test_changed_source_requires_review(self):
         source = verification.CONTRACT.read_text(encoding="utf-8-sig")

@@ -1,6 +1,7 @@
+import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
-import { L2RpcClient, L2RpcServerError } from "../src/index.js";
+import { BatchStatus, L2RpcClient, L2RpcProtocolError, L2RpcServerError, ProofType } from "../src/index.js";
 
 const requiredVariables = [
   "NEO_SDK_LIVE",
@@ -104,6 +105,7 @@ async function assertTypedCase(client: L2RpcClient, testCase: Record<string, any
         daCommitment: batch!.daCommitment,
         publicInputHash: batch!.publicInputHash,
         proofType: batch!.proofType,
+        proofTypeName: ProofType[batch!.proofType],
         proof: batch!.proof,
         encoded: batch!.encoded,
       }).toEqual(expected);
@@ -181,6 +183,38 @@ describe("live SDK conformance", () => {
     const current = configuration();
     await assertBaseNode(current.n4, current.n4Fixture);
   });
+
+  liveIt("binds commitment status and finality to the exact proof bytes", async () => {
+    const { n4, chainId, n4Fixture } = configuration();
+    const client = new L2RpcClient({endpoint: n4, chainId});
+    const sample = n4Fixture.cases.find((item: { name: string }) => item.name === "batch");
+    const height = readU64(sample.params[1]);
+    const batch = await client.getBatch(height);
+    if (!batch) throw new Error(`missing fixture batch ${height}`);
+    expect(batch.encoded).toBe(sample.result.encoded);
+    const encoded = Buffer.from(batch.encoded, "hex");
+    const sha256 = (bytes: Buffer) => createHash("sha256").update(bytes).digest();
+    const digest = sha256(sha256(encoded)).reverse().toString("hex");
+    const raw = await rawRpc(n4, "getl2batchstatus", [chainId, height.toString(), true]) as Record<string, unknown>;
+    expect(raw).toMatchObject({ chainId, batchNumber: height.toString(), commitmentHash: `0x${digest}` });
+    const status = await client.getCommitmentStatus(batch);
+    const active = [BatchStatus.Pending, BatchStatus.Challengeable, BatchStatus.Finalized];
+    expect(active).toContain(raw.status);
+    expect(active).toContain(status.status);
+    const options = {timeoutMs: 5000, pollIntervalMs: 50};
+    if (status.status === BatchStatus.Finalized)
+      expect((await client.waitForCommitmentFinality(batch, options)).status).toBe(BatchStatus.Finalized);
+
+    const proof = Buffer.from(batch.proof, "hex");
+    proof[proof.length - 1] = proof[proof.length - 1]! ^ 1;
+    encoded[encoded.length - 1] = encoded[encoded.length - 1]! ^ 1;
+    const other = {...batch, proof: proof.toString("hex").toUpperCase(), encoded: encoded.toString("hex").toUpperCase()};
+    for (const query of [() => client.getCommitmentStatus(other), () => client.waitForCommitmentFinality(other, options)]) {
+      const response = query();
+      await expect(response).rejects.toBeInstanceOf(L2RpcProtocolError);
+      await expect(response).rejects.toThrow("commitmentHash mismatch");
+    }
+  }, 15_000);
 
   liveIt("matches every typed N4 query and fails closed for the wrong chain", async () => {
     const current = configuration();

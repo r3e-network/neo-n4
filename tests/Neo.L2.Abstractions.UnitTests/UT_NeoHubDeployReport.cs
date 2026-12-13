@@ -595,6 +595,116 @@ public class UT_NeoHubDeployReport
     }
 
     [TestMethod]
+    [DataRow("\"network\": 894710606", "\"network\": 1, \"network\": 894710606")]
+    [DataRow("\"status\": \"reused\"", "\"status\": \"dry-run\", \"status\": \"reused\"")]
+    public void Parse_RejectsDuplicateProperties(string original, string invalid)
+    {
+        var json = MinimalReportJson().Replace(original, invalid);
+        Assert.ThrowsExactly<JsonException>(() => NeoHubDeployReport.Parse(json));
+    }
+
+    [TestMethod]
+    [DataRow("relative-path")]
+    [DataRow("file:///tmp/example")]
+    public void Parse_RejectsUnusableSettlementEndpoint(string rpc)
+    {
+        var json = MinimalReportJson().Replace("https://n3seed1.ngd.network:20332/", rpc);
+        var ex = Assert.ThrowsExactly<ArgumentException>(() => NeoHubDeployReport.Parse(json));
+        StringAssert.Contains(ex.Message, "rpc");
+    }
+
+    [TestMethod]
+    public void Parse_RejectsAmbiguousDeploymentHeights()
+    {
+        var json = MinimalReportJson().Replace("MessageRouter", "SharedBridge");
+        var ex = Assert.ThrowsExactly<ArgumentException>(() => NeoHubDeployReport.Parse(json));
+        StringAssert.Contains(ex.Message, "duplicate deploy record for 'SharedBridge'");
+    }
+
+    [TestMethod]
+    [DataRow("-1")]
+    [DataRow("4294967296")]
+    [DataRow("\"123\"")]
+    public void Parse_RejectsMalformedBlockIndex(string invalid)
+    {
+        var json = MinimalReportJson().Replace("17729307", invalid);
+        var ex = Assert.ThrowsExactly<ArgumentException>(() => NeoHubDeployReport.Parse(json));
+        StringAssert.Contains(ex.Message, "blockIndex");
+    }
+
+    [TestMethod]
+    public void Parse_NullBlockIndexPreservesUnknownHeight()
+    {
+        var report = NeoHubDeployReport.Parse(MinimalReportJson().Replace("17729307", "null"));
+        Assert.IsFalse(report.DeployHeights.ContainsKey("SharedBridge"));
+    }
+
+    [TestMethod]
+    [DataRow("""{"chainId":123}""")]
+    [DataRow("""{"proofType":null}""")]
+    [DataRow("""{"proofType":"1"}""")]
+    [DataRow("""{"proofType":"Optimistic, Multisig"}""")]
+    [DataRow("""{"daMode":0}""")]
+    [DataRow("""{"daMode":"L1, NeoFS"}""")]
+    [DataRow("""{"gatewayEnabled":"false"}""")]
+    [DataRow("""{"gatewayEnabled":false,"gatewayEnabled":true}""")]
+    public void WriteOperatorArtifacts_RejectsInvalidConfigBeforeInstallingFiles(string json)
+    {
+        var dir = Directory.CreateTempSubdirectory("neo-n4-invalid-");
+        try
+        {
+            File.WriteAllText(Path.Combine(dir.FullName, "chain.config.json"), json);
+            var report = NeoHubDeployReport.Parse(MinimalReportJson());
+            Assert.ThrowsExactly<ArgumentException>(() => report.WriteOperatorArtifacts(dir.FullName));
+            Assert.AreEqual(1, dir.GetFileSystemInfos().Length);
+        }
+        finally { dir.Delete(recursive: true); }
+    }
+
+    [TestMethod]
+    public void WriteOperatorArtifacts_RerunPreservesEquivalentFilesAndRepairsMissingFiles()
+    {
+        var dir = Directory.CreateTempSubdirectory("neo-n4-resume-");
+        try
+        {
+            var report = NeoHubDeployReport.Parse(MinimalReportJson());
+            var paths = report.WriteOperatorArtifacts(dir.FullName);
+            var bridge = Path.Combine(dir.FullName, "Plugins", "Neo.Plugins.L2Bridge", "config.json");
+            var compact = """{"PluginConfiguration":{"ChainId":20260716}}""";
+            File.WriteAllText(bridge, compact);
+            var deployed = Path.Combine(dir.FullName, "l1.deployed.json");
+            File.SetLastWriteTimeUtc(deployed, new DateTime(2020, 1, 1, 0, 0, 0, DateTimeKind.Utc));
+            var time = File.GetLastWriteTimeUtc(deployed);
+            var notes = Path.Combine(dir.FullName, "l1.wireproduction-notes.json");
+            File.Delete(notes);
+            var verified = report.WriteOperatorArtifacts(dir.FullName);
+            CollectionAssert.AreEqual(paths.ToArray(), verified.ToArray());
+            Assert.IsTrue(File.Exists(notes));
+            Assert.AreEqual(time, File.GetLastWriteTimeUtc(deployed));
+            Assert.AreEqual(compact, File.ReadAllText(bridge));
+            Assert.AreEqual(0, dir.GetFiles("*.tmp-*", SearchOption.AllDirectories).Length);
+        }
+        finally { dir.Delete(recursive: true); }
+    }
+
+    [TestMethod]
+    public void WriteOperatorArtifacts_StagingFailureDoesNotPublishEarlierFiles()
+    {
+        var dir = Directory.CreateTempSubdirectory("neo-n4-staging-");
+        try
+        {
+            var plugins = dir.CreateSubdirectory("Plugins");
+            var collision = Path.Combine(plugins.FullName, "Neo.Plugins.L2Gateway");
+            File.WriteAllText(collision, "preserve");
+            var report = NeoHubDeployReport.Parse(MinimalReportJson());
+            Assert.ThrowsExactly<IOException>(() => report.WriteOperatorArtifacts(dir.FullName));
+            Assert.AreEqual("preserve", File.ReadAllText(collision));
+            Assert.AreEqual(1, dir.GetFiles("*", SearchOption.AllDirectories).Length);
+        }
+        finally { dir.Delete(recursive: true); }
+    }
+
+    [TestMethod]
     public void Parse_MissingChainRegistry_FailsClosed()
     {
         var json = MinimalReportJson().Replace("ChainRegistry", "NotChainRegistry");

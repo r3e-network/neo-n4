@@ -83,6 +83,9 @@ public static class BatchSerializer
         1 +              // ProofType
         4;               // proof length prefix
 
+    /// <summary>Maximum encoded size accepted by Decode, including the proof.</summary>
+    public const int MaxCommitmentSize = CommitmentFixedSize + ProofMaxBytes;
+
     /// <summary>Historical 352-byte public-input domain without queue identity.</summary>
     public const int LegacyPublicInputsSize = PublicInputsSerializer.LegacySize;
 
@@ -115,6 +118,8 @@ public static class BatchSerializer
         ArgumentNullException.ThrowIfNull(commitment.L2ToL2MessageRoot);
         ArgumentNullException.ThrowIfNull(commitment.DACommitment);
         ArgumentNullException.ThrowIfNull(commitment.PublicInputHash);
+        if (commitment.LastBlock < commitment.FirstBlock)
+            throw new ArgumentException("LastBlock must be at least FirstBlock.", nameof(commitment));
         if (commitment.Proof.Length > ProofMaxBytes)
             throw new ArgumentException($"Proof bytes exceed maximum {ProofMaxBytes}", nameof(commitment));
         // Encode/Decode symmetry: Decode rejects ProofType bytes > Zk (iter 103). Refuse
@@ -126,17 +131,50 @@ public static class BatchSerializer
                 nameof(commitment));
     }
 
+    /// <summary>Compute Hash256 of the complete canonical commitment, including its proof bytes.</summary>
+    public static UInt256 ComputeCommitmentHash(L2BatchCommitment commitment)
+    {
+        Validate(commitment);
+        var length = checked(CommitmentFixedSize + commitment.Proof.Length);
+        byte[]? rented = null;
+        Span<byte> buffer = length <= 1024 ? stackalloc byte[length]
+            : (rented = System.Buffers.ArrayPool<byte>.Shared.Rent(length)).AsSpan(0, length);
+        try
+        {
+            WriteValidated(commitment, buffer);
+            return new UInt256(Neo.Cryptography.Crypto.Hash256(buffer));
+        }
+        finally
+        {
+            if (rented is not null) System.Buffers.ArrayPool<byte>.Shared.Return(rented);
+        }
+    }
+
     /// <summary>Encode <paramref name="commitment"/> to its canonical byte form.</summary>
     public static byte[] Encode(L2BatchCommitment commitment)
     {
         Validate(commitment);
+        var buffer = new byte[checked(CommitmentFixedSize + commitment.Proof.Length)];
+        WriteValidated(commitment, buffer);
+        return buffer;
+    }
 
-        // checked: a Proof.Length near int.MaxValue (caught later by ProofMaxBytes, but
-        // not here at allocation time) wraps. Surface as OverflowException at the sum
-        // site so the cause is visible.
-        var bufferSize = checked(CommitmentFixedSize + commitment.Proof.Length);
-        var buffer = new byte[bufferSize];
-        var span = buffer.AsSpan();
+    /// <summary>
+    /// Write the canonical commitment into caller-owned storage and return the number
+    /// of bytes written. Invalid inputs and short destinations leave the buffer untouched.
+    /// </summary>
+    public static int WriteTo(L2BatchCommitment commitment, Span<byte> destination)
+    {
+        Validate(commitment);
+        int length = checked(CommitmentFixedSize + commitment.Proof.Length);
+        if (destination.Length < length)
+            throw new ArgumentException($"Commitment requires {length} bytes", nameof(destination));
+        WriteValidated(commitment, destination[..length]);
+        return length;
+    }
+
+    private static void WriteValidated(L2BatchCommitment commitment, Span<byte> span)
+    {
         var pos = 0;
 
         BinaryPrimitives.WriteUInt32LittleEndian(span.Slice(pos, 4), commitment.ChainId); pos += 4;
@@ -160,14 +198,19 @@ public static class BatchSerializer
         commitment.Proof.Span.CopyTo(span.Slice(pos));
         pos += commitment.Proof.Length;
 
-        if (pos != buffer.Length)
-            throw new InvalidOperationException($"BatchSerializer.Encode internal length mismatch: pos={pos}, buf={buffer.Length}");
-
-        return buffer;
+        if (pos != span.Length)
+            throw new InvalidOperationException($"BatchSerializer internal length mismatch: pos={pos}, buf={span.Length}");
     }
 
     /// <summary>Decode a canonical byte form back to <see cref="L2BatchCommitment"/>.</summary>
     public static L2BatchCommitment Decode(ReadOnlySpan<byte> data)
+        => DecodeCore(data, default);
+
+    // Only for privately owned immutable records. The proof borrows its backing bytes.
+    internal static L2BatchCommitment DecodeView(ReadOnlyMemory<byte> data)
+        => DecodeCore(data.Span, data);
+
+    private static L2BatchCommitment DecodeCore(ReadOnlySpan<byte> data, ReadOnlyMemory<byte> owner)
     {
         if (data.Length < CommitmentFixedSize)
             throw new ArgumentException($"Buffer too small: {data.Length} < {CommitmentFixedSize}", nameof(data));
@@ -214,7 +257,9 @@ public static class BatchSerializer
             throw new InvalidDataException(
                 $"Buffer length mismatch: expected {pos + proofLen}, have {data.Length}");
 
-        var proof = data.Slice(pos, proofLen).ToArray();
+        ReadOnlyMemory<byte> proof = owner.IsEmpty
+            ? data.Slice(pos, proofLen).ToArray()
+            : owner.Slice(pos, proofLen);
 
         return new L2BatchCommitment
         {

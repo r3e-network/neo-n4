@@ -340,7 +340,7 @@ jobs:
             python3 scripts/ci/run_dotnet_filtered_tests.py \
               --project tests/Neo.L2.Executor.UnitTests/Neo.L2.Executor.UnitTests.csproj \
               --filter FullyQualifiedName~RealNativeExecutor_ExecutesBootstrappedNeoGenesisRetTransaction \
-              --minimum-tests 1 \
+              --minimum-tests 2 \
               -- /p:NuGetAudit=false --nologo
 
       # Rust app-developer SDK - the typed-client mirror of src/Neo.L2.Sdk
@@ -841,6 +841,7 @@ jobs:
           npm ci --no-audit --no-fund
           npm test
           npm run build
+          npm run explorer:check
           npm pack --dry-run
           npm --fetch-retries=5 --fetch-retry-mintimeout=20000 --fetch-retry-maxtimeout=120000 audit --audit-level=moderate
 

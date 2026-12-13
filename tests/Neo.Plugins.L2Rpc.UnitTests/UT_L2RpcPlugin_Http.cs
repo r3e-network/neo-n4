@@ -55,6 +55,29 @@ public sealed class UT_L2RpcPlugin_Http
             await AssertCanonicalMethodsAsync(client);
             await AssertErrorBoundariesAsync(client);
 
+            ((Neo.L2.Messaging.ISettlementProjection)store).RevertBatches(ChainId, LargeBatch + 1, LargeBatch + 1, [], []);
+            var number = (LargeBatch + 1).ToString();
+            var reverted = await CallAsync(client, "getl2batchstatus", [ChainId, number, true]);
+            Assert.IsTrue(((JObject)reverted["result"]!).ContainsProperty("commitmentHash"));
+            Assert.IsNull(reverted["result"]!["commitmentHash"]);
+            Assert.AreEqual(number, reverted["result"]!["batchNumber"]!.AsString());
+            Assert.AreEqual("Reverted", reverted["result"]!["statusName"]!.AsString());
+            Assert.AreEqual((byte)BatchStatus.Reverted, (byte)reverted["result"]!["status"]!.AsNumber());
+            foreach (var method in new[] { "getl2batch", "getl2stateroot" })
+            {
+                var removed = await CallAsync(client, method, [ChainId, number]);
+                Assert.IsTrue(removed.ContainsProperty("result"));
+                Assert.IsNull(removed["result"]);
+            }
+            store.AddBatch(SampleBatch(LargeBatch + 1), BatchStatus.Finalized);
+            var active = await CallAsync(client, "getl2batchstatus", [ChainId, number, true]);
+            var encoded = Neo.L2.Batch.BatchSerializer.Encode(SampleBatch(LargeBatch + 1));
+            Assert.AreEqual(new UInt256(Neo.Cryptography.Crypto.Hash256(encoded)).ToString(),
+                active["result"]!["commitmentHash"]!.AsString());
+            var invalid = await CallAsync(client, "getl2stateroot", [ChainId, null]);
+            Assert.IsNotNull(invalid["error"]);
+            Assert.AreEqual("Finalized", active["result"]!["statusName"]!.AsString());
+
             using var replacement = new InMemoryL2RpcStore(2002, SecurityLevel.Sidechain);
             system.AddService(replacement);
 
@@ -143,6 +166,10 @@ public sealed class UT_L2RpcPlugin_Http
         Assert.AreEqual(LargeBatch.ToString(), batch["result"]!["firstBlock"]!.AsString());
         Assert.AreEqual((LargeBatch + 1).ToString(), batch["result"]!["lastBlock"]!.AsString());
 
+        var latest = await CallAsync(client, "getlatestbatchnumber", [ChainId]);
+        Assert.AreEqual((LargeBatch + 1).ToString(), latest["result"]!["latestBatchNumber"]!.AsString());
+        Assert.AreEqual(ChainId, (uint)latest["result"]!["chainId"]!.AsNumber());
+
         var status = await CallAsync(client, "getl2batchstatus", [ChainId, LargeBatch.ToString()]);
         Assert.AreEqual(LargeBatch.ToString(), status["result"]!["batchNumber"]!.AsString());
         Assert.AreEqual("Challengeable", status["result"]!["statusName"]!.AsString());
@@ -190,22 +217,31 @@ public sealed class UT_L2RpcPlugin_Http
         Assert.AreEqual(JToken.Null, nullBatch["result"]);
 
         var chainMismatch = await CallAsync(client, "getl2batchstatus", [9999U, "1"]);
-        Assert.IsNotNull(chainMismatch["error"]);
+        AssertRpcError(chainMismatch, RpcError.InvalidParams.Code);
+
+        foreach (var parameters in new object?[][]
+        {
+            [ChainId, "1", null],
+            [ChainId, "1", 1],
+            [ChainId, "1", "true"],
+            [ChainId, "1", true, false],
+        })
+            AssertRpcError(await CallAsync(client, "getl2batchstatus", parameters), RpcError.InvalidParams.Code);
 
         var bridgedChainMismatch = await CallAsync(
             client,
             "getbridgedasset",
             ["0x" + new string('1', 40), 9999U]);
-        Assert.IsNotNull(bridgedChainMismatch["error"]);
+        AssertRpcError(bridgedChainMismatch, RpcError.InvalidParams.Code);
 
         var numericU64 = await CallAsync(client, "getl2batch", [ChainId, 1UL]);
-        Assert.IsNotNull(numericU64["error"]);
+        AssertRpcError(numericU64, RpcError.InvalidParams.Code);
 
         var missing = await CallAsync(client, "getl2batch", [ChainId]);
-        Assert.IsNotNull(missing["error"]);
+        AssertRpcError(missing, RpcError.InvalidParams.Code);
 
         var invalidHash = await CallAsync(client, "getl2messageproof", [ChainId, "not-a-hash"]);
-        Assert.IsNotNull(invalidHash["error"]);
+        AssertRpcError(invalidHash, RpcError.InvalidParams.Code);
     }
 
     private static async Task<JObject> CallAsync(

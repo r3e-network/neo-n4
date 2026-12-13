@@ -54,6 +54,188 @@ public sealed class UT_RocksdbBackupRestoreCommands
     }
 
     [TestMethod]
+    public void BackupRestore_ExactStoreWithUnicodePathRetainsPreviousDatabase()
+    {
+        var source = Path.Combine(_tempDir, "链 & data", "state");
+        var backup = Path.Combine(_tempDir, "archives & 备份");
+        var target = Path.Combine(_tempDir, "还原", "state");
+        Directory.CreateDirectory(source);
+        Directory.CreateDirectory(target);
+        using (var db = new RocksDbKeyValueStore(source))
+            db.Put("key"u8, "source"u8);
+        using (var db = new RocksDbKeyValueStore(target))
+            db.Put("key"u8, "previous"u8);
+        Assert.AreEqual(0, RocksdbBackupCommand.Run(
+            ["--database-dir", source, "--backup-dir", backup, "--retention-days", "4294967295"]));
+        var zip = Directory.GetFiles(backup, "backup-*.zip").Single();
+        var digest = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(File.ReadAllBytes(zip)));
+        Assert.AreEqual(digest.ToLowerInvariant(), File.ReadAllText(zip + ".sha256").Trim());
+        using var manifest = System.Text.Json.JsonDocument.Parse(File.ReadAllText(Path.Combine(backup, "manifest.json")));
+        Assert.AreEqual(uint.MaxValue, manifest.RootElement.GetProperty("RetentionDays").GetUInt32());
+        Assert.AreEqual(source, manifest.RootElement.GetProperty("SourceDirectory").GetString());
+
+        Assert.AreEqual(0, RocksdbRestoreCommand.Run(
+            ["--database-dir", target + Path.DirectorySeparatorChar, "--snapshot-file", zip, "--expected-sha256", digest]));
+        Assert.IsFalse(Directory.Exists(Path.Combine(target, "rocksdb")));
+        using var restored = new RocksDbKeyValueStore(target);
+        CollectionAssert.AreEqual("source"u8.ToArray(), restored.Get("key"u8));
+        var previous = Directory.GetDirectories(Path.GetDirectoryName(target)!, "state.pre-restore-backup-*").Single();
+        using var original = new RocksDbKeyValueStore(previous);
+        CollectionAssert.AreEqual("previous"u8.ToArray(), original.Get("key"u8));
+    }
+
+    [TestMethod]
+    public void Backup_LeavesOldArchivesAndUnrelatedManifestsAlone()
+    {
+        var source = Path.Combine(_tempDir, "source");
+        var backup = Directory.CreateDirectory(Path.Combine(_tempDir, "archives")).FullName;
+        WriteEntry(source, [1], [2]);
+        var old = Path.Combine(backup, "backup-other-service.zip");
+        File.WriteAllText(old, "keep");
+        var time = DateTime.UtcNow.AddYears(-1);
+        if (OperatingSystem.IsWindows()) File.SetCreationTimeUtc(old, time);
+        File.SetLastWriteTimeUtc(old, time);
+        string[] args = ["--node-data-dir", source, "--backup-dir", backup, "--retention-days", "1"];
+        Assert.AreEqual(0, RocksdbBackupCommand.Run(args));
+        Assert.AreEqual("keep", File.ReadAllText(old));
+        var manifest = Path.Combine(backup, "manifest.json");
+        File.WriteAllText(manifest, """{"otherService":true}""");
+        Assert.AreEqual(1, RocksdbBackupCommand.Run(args));
+        Assert.AreEqual(2, Directory.GetFiles(backup, "*.zip").Length);
+        Assert.AreEqual("""{"otherService":true}""", File.ReadAllText(manifest));
+    }
+
+    [TestMethod]
+    public void BackupRestore_RejectsAmbiguousOrOverlappingPathsBeforeChangingData()
+    {
+        var source = Path.Combine(_tempDir, "node");
+        WriteEntry(source, [1], [2]);
+        var database = Path.Combine(source, "rocksdb");
+        var backup = Path.Combine(_tempDir, "archives");
+        string[] args = ["--node-data-dir", source, "--backup-dir", backup];
+        Assert.AreEqual(1, RocksdbBackupCommand.Run([.. args, "--database-dir", database]));
+        Assert.AreEqual(1, RocksdbBackupCommand.Run([.. args, "--backup-dir", backup]));
+        Assert.AreEqual(1, RocksdbBackupCommand.Run([.. args, "--retention-days"]));
+        Assert.AreEqual(1, RocksdbBackupCommand.Run([.. args, "--retain-days", "10"]));
+        Assert.AreEqual(1, RocksdbBackupCommand.Run(["--database-dir", database, "--backup-dir", database]));
+        Assert.AreEqual(1, RocksdbBackupCommand.Run(
+            ["--database-dir", database, "--backup-dir", Path.Combine(database, "subdir")]));
+        Assert.IsFalse(Directory.Exists(Path.Combine(database, "subdir")));
+        Assert.IsFalse(Directory.Exists(backup));
+
+        var zip = Path.Combine(database, "accidental.zip");
+        File.WriteAllText(zip, "preserve");
+        Assert.AreEqual(1, RocksdbRestoreCommand.Run(["--snapshot-file", zip, "--database-dir", database]));
+        Assert.AreEqual(1, RocksdbRestoreCommand.Run(["--snapshot-file", zip, "--target-dir", database]));
+        Assert.AreEqual(1, RocksdbRestoreCommand.Run(
+            ["--snapshot-file", zip, "--database-dir", database, "--target-dir", source]));
+        Assert.IsFalse(Directory.Exists(Path.Combine(database, "rocksdb")));
+        Assert.AreEqual("preserve", File.ReadAllText(zip));
+    }
+
+    [TestMethod]
+    [DataRow("digest")]
+    [DataRow("explicit")]
+    [DataRow("malformed")]
+    [DataRow("archive")]
+    public void Restore_DigestFailureDoesNotReplaceTarget(string damage)
+    {
+        var source = Path.Combine(_tempDir, "node");
+        var backup = Path.Combine(_tempDir, "backup");
+        var target = Path.Combine(_tempDir, "target");
+        WriteEntry(source, [1], [2]);
+        WriteEntry(target, [1], [3]);
+        Assert.AreEqual(0, RocksdbBackupCommand.Run(["--node-data-dir", source, "--backup-dir", backup]));
+        var zip = Directory.GetFiles(backup, "*.zip").Single();
+        string[] args = ["--snapshot-file", zip, "--target-dir", target];
+        switch (damage)
+        {
+            case "digest": File.WriteAllText(zip + ".sha256", new string('a', 64)); break;
+            case "explicit": args = [.. args, "--expected-sha256", new string('b', 64)]; break;
+            case "malformed": File.WriteAllText(zip + ".sha256", "unknown"); break;
+            case "archive": File.AppendAllText(zip, "changed"); break;
+        }
+        Assert.AreEqual(1, RocksdbRestoreCommand.Run(args));
+        Assert.AreEqual(1, Directory.GetFileSystemEntries(target).Length);
+        using var db = new RocksDbKeyValueStore(Path.Combine(target, "rocksdb"));
+        CollectionAssert.AreEqual(new byte[] { 3 }, db.Get([1]));
+    }
+
+    [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public void Restore_LegacyNestedCheckpointChecksTableIntegrity(bool damage)
+    {
+        var src = Path.Combine(_tempDir, "src");
+        var target = Path.Combine(_tempDir, "target");
+        var archive = Path.Combine(_tempDir, "legacy.zip");
+        var payload = new byte[512];
+        new Random(42).NextBytes(payload);
+        var folder = Path.Combine(_tempDir, "original");
+        var backup = Path.Combine(_tempDir, "backup");
+        WriteEntry(folder, [1], payload);
+        Assert.AreEqual(0, RocksdbBackupCommand.Run(["--node-data-dir", folder, "--backup-dir", backup]));
+        ZipFile.ExtractToDirectory(Directory.GetFiles(backup, "*.zip").Single(), Path.Combine(src, "rocksdb"));
+        if (damage)
+        {
+            var table = Directory.GetFiles(src, "*.sst", SearchOption.AllDirectories).Single();
+            var bytes = File.ReadAllBytes(table);
+            bytes[100] ^= 0x55;
+            File.WriteAllBytes(table, bytes);
+        }
+        ZipFile.CreateFromDirectory(src, archive);
+        WriteEntry(target, [1], [3]);
+        var result = RocksdbRestoreCommand.Run(["--snapshot-file", archive, "--target-dir", target]);
+        Assert.AreEqual(damage ? 1 : 0, result);
+        Assert.AreEqual(damage ? 1 : 2, Directory.GetFileSystemEntries(target).Length);
+        using var db = new RocksDbKeyValueStore(Path.Combine(target, "rocksdb"));
+        CollectionAssert.AreEqual(damage ? new byte[] { 3 } : payload, db.Get([1]));
+    }
+
+    [TestMethod]
+    public void Restore_RejectsUnrelatedDirectTargetAndAmbiguousCheckpoint()
+    {
+        var source = Path.Combine(_tempDir, "source");
+        var target = Path.Combine(_tempDir, "target");
+        var backup = Path.Combine(_tempDir, "backup");
+        WriteEntry(source, [1], [2]);
+        Assert.AreEqual(0, RocksdbBackupCommand.Run(["--node-data-dir", source, "--backup-dir", backup]));
+        var zip = Directory.GetFiles(backup, "*.zip").Single();
+        Directory.CreateDirectory(target);
+        var unrelated = Path.Combine(target, "valuable.txt");
+        File.WriteAllText(unrelated, "keep");
+        Assert.AreEqual(1, RocksdbRestoreCommand.Run(["--snapshot-file", zip, "--database-dir", target]));
+        Assert.AreEqual("keep", File.ReadAllText(unrelated));
+        Assert.AreEqual(1, Directory.GetFileSystemEntries(target).Length);
+
+        var layout = Path.Combine(_tempDir, "ambiguous");
+        ZipFile.ExtractToDirectory(zip, layout);
+        ZipFile.ExtractToDirectory(zip, Path.Combine(layout, "rocksdb"));
+        var ambiguous = Path.Combine(_tempDir, "two.zip");
+        ZipFile.CreateFromDirectory(layout, ambiguous);
+        Assert.AreEqual(1, RocksdbRestoreCommand.Run(["--snapshot-file", ambiguous, "--target-dir", target]));
+        Assert.AreEqual(1, Directory.GetFileSystemEntries(target).Length);
+    }
+
+    [TestMethod]
+    public void Restore_RefusesHeldDatabaseLockOnWindows()
+    {
+        // POSIX advisory locks are per-process, so this same-process test is Windows-only.
+        if (!OperatingSystem.IsWindows()) return;
+        var source = Path.Combine(_tempDir, "source");
+        var target = Path.Combine(_tempDir, "target");
+        var backup = Path.Combine(_tempDir, "backup");
+        WriteEntry(source, [1], [2]);
+        WriteEntry(target, [1], [3]);
+        Assert.AreEqual(0, RocksdbBackupCommand.Run(["--node-data-dir", source, "--backup-dir", backup]));
+        var zip = Directory.GetFiles(backup, "*.zip").Single();
+        using var live = new RocksDbKeyValueStore(Path.Combine(target, "rocksdb"));
+        Assert.AreEqual(1, RocksdbRestoreCommand.Run(["--snapshot-file", zip, "--target-dir", target]));
+        CollectionAssert.AreEqual(new byte[] { 3 }, live.Get([1]));
+        Assert.AreEqual(1, Directory.GetFileSystemEntries(target).Length);
+    }
+
+    [TestMethod]
     public void Restore_InvalidArchivePreservesExistingDatabase()
     {
         var targetNodeDir = Path.Combine(_tempDir, "target-node");

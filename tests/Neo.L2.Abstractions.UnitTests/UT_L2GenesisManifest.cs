@@ -47,6 +47,32 @@ public class UT_L2GenesisManifest
     }
 
     [TestMethod]
+    [DataRow("""{"initialStateRoot":"ROOT"}""")]
+    [DataRow("""{"chainId":77,"initialStateRoot":"ROOT"}""")]
+    [DataRow("""{"chainId":0,"initialStateRoot":"ROOT"}""")]
+    [DataRow("""{"chainId":1099,"ChainId":1099,"initialStateRoot":"ROOT"}""")]
+    [DataRow("""{"chainId":1099,"chainId":1099,"initialStateRoot":"ROOT"}""")]
+    [DataRow("""{"chainId":1099,"initialStateRoot":"ROOT","InitialStateRoot":"ROOT"}""")]
+    [DataRow("""{"schemaVersion":2,"chainId":1099,"initialStateRoot":"ROOT"}""")]
+    [DataRow("[]")]
+    public void ReadInitialStateRoot_RejectsUnboundOrAmbiguousManifest(string json)
+    {
+        File.WriteAllText(Path.Combine(_tempDir, L2GenesisManifest.RelativePath),
+            json.Replace("ROOT", "0x" + new string('1', 64)));
+        Assert.ThrowsExactly<InvalidDataException>(() =>
+            L2GenesisManifest.ReadInitialStateRootFromChainDirectory(_tempDir, 1099));
+    }
+
+    [TestMethod]
+    public void ReadInitialStateRoot_ValidatesPascalCaseChainIdentity()
+    {
+        var root = new UInt256(Enumerable.Repeat((byte)0x25, 32).ToArray());
+        var path = Path.Combine(_tempDir, L2GenesisManifest.RelativePath);
+        File.WriteAllText(path, $$"""{"SchemaVersion":1,"ChainId":1099,"InitialStateRoot":"{{root}}"}""");
+        Assert.AreEqual(root, L2GenesisManifest.ReadInitialStateRoot(path, 1099));
+    }
+
+    [TestMethod]
     public void ReadInitialStateRoot_ZeroRoot_FailsClosed()
     {
         File.WriteAllText(Path.Combine(_tempDir, "genesis-manifest.json"), """

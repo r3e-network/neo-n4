@@ -473,6 +473,43 @@ describe("L2RpcClient — numeric precision and enum safety", () => {
     expect(cancelled).toBe(true);
   });
 
+  it("requires an explicit nullable latestBatchNumber field", async () => {
+    const client = new L2RpcClient({
+      endpoint: ENDPOINT, chainId: CHAIN_ID,
+      fetch: stubFetch(() => ({ chainId: CHAIN_ID })),
+    });
+    await expect(client.getLatestBatchNumber()).rejects.toThrow(L2RpcProtocolError);
+  });
+
+  it("cancels an in-flight status request at the finality deadline", async () => {
+    let aborted = false;
+    const client = new L2RpcClient({
+      endpoint: ENDPOINT, chainId: CHAIN_ID, timeoutMs: 1000,
+      fetch: (_, init) => new Promise<Response>((_, reject) => {
+        init!.signal!.addEventListener("abort", () => {
+          aborted = true;
+          reject(new DOMException("cancelled", "AbortError"));
+        });
+      }),
+    });
+    await expect(client.waitForBatchFinality(7n, { timeoutMs: 50 })).rejects.toThrow(/did not reach Finalized/);
+    expect(aborted).toBe(true);
+  });
+
+  it("does not poll again at the finality deadline", async () => {
+    let polls = 0;
+    const client = new L2RpcClient({
+      endpoint: ENDPOINT, chainId: CHAIN_ID,
+      fetch: stubFetch(() => ({
+        chainId: CHAIN_ID, batchNumber: "7",
+        status: ++polls === 1 ? BatchStatus.Pending : BatchStatus.Finalized,
+      })),
+    });
+    await expect(client.waitForBatchFinality(7n, { timeoutMs: 50, pollIntervalMs: 500 }))
+      .rejects.toThrow(/did not reach Finalized/);
+    expect(polls).toBe(1);
+  });
+
   it("supports custom headers, getLatestBatchNumber, and waitForBatchFinality", async () => {
     const seenHeaders: string[] = [];
     let pollCount = 0;

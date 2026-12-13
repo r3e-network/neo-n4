@@ -14,11 +14,25 @@ class BridgeConservationModelTests(unittest.TestCase):
         self.assertEqual("passed", report["status"])
         self.assertEqual(0, report["exitCode"])
         self.assertFalse(report["wholeSystemVerified"])
-        self.assertEqual(14, len(report["obligations"]))
+        self.assertEqual(53, len(report["obligations"]))
         negative = [item for item in report["obligations"]
                     if item["name"].startswith("negative_control_")]
-        self.assertEqual(3, len(negative))
+        self.assertEqual(5, len(negative))
         self.assertTrue(all(item["actual"] == "sat" and item.get("witness") for item in negative))
+
+    def test_all_decimal_pairs_accept_largest_amount_and_reject_next_step(self):
+        for source in range(19):
+            for target in range(19):
+                with self.subTest(source=source, target=target):
+                    delta = target - source
+                    step = 10 ** max(-delta, 0)
+                    largest = ((1 << 128) * 10 ** source) // 10 ** target
+                    for amount, expected in ((0, False), (step, True), (largest, True), (largest + step, False)):
+                        result = z3.simplify(verification.mintable(z3.IntVal(amount), delta))
+                        self.assertEqual(expected, z3.is_true(result))
+                    if step > 1:
+                        self.assertTrue(z3.is_false(z3.simplify(
+                            verification.mintable(z3.IntVal(step + 1), delta))))
 
     def test_changed_source_requires_review(self):
         source = verification.CONTRACT.read_text(encoding="utf-8-sig")

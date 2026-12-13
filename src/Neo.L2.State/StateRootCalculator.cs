@@ -89,8 +89,58 @@ public static class StateRootCalculator
         PublicInputsSerializer.Encode(inputs);
 
     /// <summary>Hash of the canonical 384-byte V2 public-input preimage.</summary>
-    public static UInt256 HashPublicInputs(PublicInputs inputs) =>
-        new(Crypto.Hash256(EncodePublicInputs(inputs)));
+    public static UInt256 HashPublicInputs(PublicInputs inputs)
+    {
+        Span<byte> encoded = stackalloc byte[PublicInputsSerializer.Size];
+        PublicInputsSerializer.WriteTo(inputs, encoded);
+        return new UInt256(Crypto.Hash256(encoded));
+    }
+
+    /// <summary>
+    /// Check that the supplied V2 inputs describe this commitment. RollupHub
+    /// independently checks non-empty ranges against the live queue (doc.md §8.3).
+    /// </summary>
+    public static string? GetPublicInputError(L2BatchCommitment commitment, PublicInputs inputs)
+    {
+        ArgumentNullException.ThrowIfNull(commitment);
+        ArgumentNullException.ThrowIfNull(inputs);
+        if (commitment.LastBlock < commitment.FirstBlock)
+            return "commitment LastBlock precedes FirstBlock";
+        if (FirstMismatchedField(commitment, inputs) is { } field)
+            return $"Commitment and public inputs disagree on {field}.";
+        if (inputs.L1MessageHash is null || inputs.BlockContextHash is null)
+            return "L1MessageHash and BlockContextHash are required.";
+        if (inputs.ForcedQueueBinding is null)
+            return "V2 public inputs require a ForcedQueueBinding.";
+        if (inputs.ForcedInclusionCount > ForcedQueueBinding.MaxEntriesPerBatch)
+            return $"ForcedInclusionCount exceeds {ForcedQueueBinding.MaxEntriesPerBatch}.";
+
+        var empty = ForcedQueueBinding.Compute(inputs.ChainId, 0, []);
+        if (inputs.ForcedQueueBinding.Equals(empty) != (inputs.ForcedInclusionCount == 0))
+            return $"ForcedQueueBinding is inconsistent with ForcedInclusionCount={inputs.ForcedInclusionCount}.";
+
+        var expected = HashPublicInputs(inputs);
+        return expected.Equals(commitment.PublicInputHash)
+            ? null
+            : $"PublicInputHash mismatch. Stored {commitment.PublicInputHash}, computed {expected}.";
+    }
+
+    private static string? FirstMismatchedField(L2BatchCommitment c, PublicInputs p)
+    {
+        if (c.ChainId != p.ChainId) return nameof(p.ChainId);
+        if (c.BatchNumber != p.BatchNumber) return nameof(p.BatchNumber);
+        if (c.FirstBlock != p.FirstBlock) return nameof(p.FirstBlock);
+        if (c.LastBlock != p.LastBlock) return nameof(p.LastBlock);
+        if (c.PreStateRoot is null || !c.PreStateRoot.Equals(p.PreStateRoot)) return nameof(p.PreStateRoot);
+        if (c.PostStateRoot is null || !c.PostStateRoot.Equals(p.PostStateRoot)) return nameof(p.PostStateRoot);
+        if (c.TxRoot is null || !c.TxRoot.Equals(p.TxRoot)) return nameof(p.TxRoot);
+        if (c.ReceiptRoot is null || !c.ReceiptRoot.Equals(p.ReceiptRoot)) return nameof(p.ReceiptRoot);
+        if (c.WithdrawalRoot is null || !c.WithdrawalRoot.Equals(p.WithdrawalRoot)) return nameof(p.WithdrawalRoot);
+        if (c.L2ToL1MessageRoot is null || !c.L2ToL1MessageRoot.Equals(p.L2ToL1MessageRoot)) return nameof(p.L2ToL1MessageRoot);
+        if (c.L2ToL2MessageRoot is null || !c.L2ToL2MessageRoot.Equals(p.L2ToL2MessageRoot)) return nameof(p.L2ToL2MessageRoot);
+        if (c.DACommitment is null || !c.DACommitment.Equals(p.DACommitment)) return nameof(p.DACommitment);
+        return null;
+    }
 
     private static void WriteRoot(Span<byte> buffer, ref int pos, UInt256 root)
     {

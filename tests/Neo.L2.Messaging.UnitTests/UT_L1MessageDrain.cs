@@ -27,6 +27,129 @@ public class UT_L1MessageDrain
     }
 
     [TestMethod]
+    public async Task Callback_AsyncSourceCannotWaitForItsOwnDrain()
+    {
+        Func<int, IReadOnlyList<CrossChainMessage>>? drain = null;
+        Task<bool>? nested = null;
+        var finished = false;
+        var calls = 0;
+        drain = L1MessageDrain.CombineWithRollback((_ =>
+        {
+            if (++calls == 1)
+            {
+                nested = Task.Run(() =>
+                {
+                    try { drain!(1); return false; }
+                    catch (InvalidOperationException) { return true; }
+                });
+                finished = nested.Wait(TimeSpan.FromSeconds(2));
+            }
+            return [Msg(0, 1)];
+        }, null));
+        Assert.AreEqual(1, drain(1).Count);
+        Assert.IsNotNull(nested);
+        var rejected = await nested.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.IsTrue(finished, "Source waited for the blocked draining thread");
+        Assert.IsTrue(rejected);
+        Assert.AreEqual(1, calls);
+        Assert.AreEqual(1, drain(1).Count);
+        Assert.AreEqual(2, calls);
+    }
+
+    private sealed class BrokenSelection(CrossChainMessage item, int count) : IReadOnlyList<CrossChainMessage>
+    {
+        public int Count => count;
+        public CrossChainMessage this[int index] => throw new IOException("index unavailable");
+        public IEnumerator<CrossChainMessage> GetEnumerator() { yield return item; }
+        System.Collections.IEnumerator System.Collections.IEnumerable.GetEnumerator() => GetEnumerator();
+    }
+
+    [TestMethod]
+    public void CombinedDrain_RegistersReleaseBeforeReadingSourceItems()
+    {
+        var item = Msg(0, 1);
+        var released = new List<CrossChainMessage>();
+        var count = int.MaxValue;
+        var drain = L1MessageDrain.CombineWithRollback(
+            (_ => new BrokenSelection(item, count), released.AddRange));
+        Assert.ThrowsExactly<InvalidOperationException>(() => drain(1));
+        count = 1;
+        Assert.ThrowsExactly<IOException>(() => drain(1));
+        CollectionAssert.AreEqual(new[] { item, item }, released);
+    }
+
+    [TestMethod]
+    public void FromRouter_ValidatesQuotaBeforePolling()
+    {
+        var router = new InMemoryMessageRouter();
+        var drain = L1MessageDrain.FromRouter(router, 1001);
+        router.Dispose();
+        Assert.AreEqual(0, drain(0).Count);
+        Assert.ThrowsExactly<ArgumentOutOfRangeException>(() => drain(-1));
+        Assert.ThrowsExactly<ObjectDisposedException>(() => drain(1));
+    }
+
+    [TestMethod]
+    public void CombinedDrain_SnapshotsEachSourceBeforePollingNext()
+    {
+        var first = Msg(0, 4);
+        var drain = L1MessageDrain.Combine(
+            _ => [first],
+            _ =>
+            {
+                System.Runtime.InteropServices.MemoryMarshal.AsMemory(first.Payload).Span.Clear();
+                return [Msg(0, 5)];
+            });
+        var messages = drain(4);
+        Assert.AreEqual(Msg(0, 4), messages[0]);
+        Assert.AreEqual(MessageHasher.HashMessage(messages[0]), messages[0].MessageHash);
+    }
+
+    [TestMethod]
+    public void CombinedDrain_RollbackUsesIndependentReservationIdentities()
+    {
+        var batch = new[] { Msg(0, 4) };
+        CrossChainMessage? released = null;
+        var drain = L1MessageDrain.CombineWithRollback(
+            (_ => batch, messages => released = messages.Single()),
+            (_ =>
+            {
+                System.Runtime.InteropServices.MemoryMarshal.AsMemory(batch[0].Payload).Span.Clear();
+                batch[0] = Msg(0, 8);
+                throw new InvalidOperationException("reader");
+            }, null));
+        Assert.ThrowsExactly<InvalidOperationException>(() => drain(2));
+        Assert.AreEqual(Msg(0, 4), released);
+    }
+
+    [TestMethod]
+    public void CombinedDrain_RetriesOnlyFailedReleasesBeforeReservingAgain()
+    {
+        var calls = new List<string>();
+        var fail = true;
+        var drain = L1MessageDrain.CombineWithRollback(
+            (_ => { calls.Add("first"); return [Msg(0, 1)]; }, _ => calls.Add("released-first")),
+            (_ => { calls.Add("second"); return [Msg(0, 2)]; }, items =>
+            {
+                calls.Add($"release-{items[0].Payload.Span[0]}");
+                System.Runtime.InteropServices.MemoryMarshal.AsMemory(items[0].Payload).Span.Clear();
+                if (fail) throw new System.IO.IOException("release");
+            }),
+            (_ => fail ? throw new InvalidDataException("poll") : [], null));
+
+        var error = Assert.ThrowsExactly<AggregateException>(() => drain(6));
+        CollectionAssert.AreEqual(new[] { "poll", "release" },
+            error.InnerExceptions.Select(e => e.Message).ToArray());
+        Assert.ThrowsExactly<AggregateException>(() => drain(6));
+        Assert.AreEqual(0, drain(0).Count);
+        fail = false;
+        Assert.AreEqual(2, drain(6).Count);
+        CollectionAssert.AreEqual(
+            new[] { "first", "second", "release-1", "released-first", "release-1", "release-1", "first", "second" },
+            calls);
+    }
+
+    [TestMethod]
     public void Combine_NeverOverfetchesReservedCapacity()
     {
         var requested = new List<int>();
@@ -94,6 +217,17 @@ public class UT_L1MessageDrain
     }
 
     [TestMethod]
+    public void Combine_RejectsConflictingCallSlotsAndReleasesBothSources()
+    {
+        var released = new List<byte>();
+        var drain = L1MessageDrain.CombineWithRollback(
+            (_ => [Msg(0, 7, tag: 1, type: MessageType.Call)], items => released.Add(items[0].Payload.Span[0])),
+            (_ => [Msg(0, 7, tag: 2, type: MessageType.Call)], items => released.Add(items[0].Payload.Span[0])));
+        Assert.ThrowsExactly<InvalidOperationException>(() => drain(10));
+        CollectionAssert.AreEqual(new byte[] { 2, 1 }, released);
+    }
+
+    [TestMethod]
     public void Combine_RejectsSameMessageFromTwoDrains()
     {
         var drain = L1MessageDrain.Combine(
@@ -143,6 +277,17 @@ public class UT_L1MessageDrain
         Assert.AreEqual(1, drained.Count);
         Assert.AreEqual(9UL, drained[0].Nonce);
         Assert.AreEqual(0, source.Peek(10).Count, "drain reserves after scan");
+    }
+
+    [TestMethod]
+    public void FromDeposits_ZeroQuotaSkipsScanning()
+    {
+        var source = new ScanGatedDepositSource(1001);
+        var drain = L1MessageDrain.FromDeposits(source);
+        Assert.AreEqual(0, drain(0).Count);
+        Assert.AreEqual(0, source.ScanCount);
+        Assert.ThrowsExactly<ArgumentOutOfRangeException>(() => drain(-1));
+        Assert.AreEqual(0, source.ScanCount);
     }
 
     [TestMethod]

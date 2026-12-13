@@ -2,7 +2,7 @@
 
 Typed Python client for the Neo Elastic Network L2 RPC surface
 (`doc.md` §14.1). It mirrors the .NET, TypeScript, and Rust SDKs: same
-10 JSON-RPC methods, same four-way error taxonomy, same chain-id
+10 core RPC methods and latest-batch extension, same four-way error taxonomy, same chain-id
 cross-checks.
 
 The runtime uses only Python's standard library so operators can embed it in
@@ -33,12 +33,21 @@ client = L2RpcClient("http://node.example:30332", 1099)
 root = client.get_latest_state_root()
 batch = client.get_batch(7)
 label = client.get_security_label()
-proof = client.get_withdrawal_proof("0x...")
+latest = client.get_latest_batch_number()
+selected = client.get_batch(latest) if latest is not None else None
+if selected is not None:
+    final = client.wait_for_commitment_finality(selected, timeout_seconds=120, poll_interval_seconds=0.5)
 ```
+
+Use `client.get_commitment_status(selected)` for a single check.
+Both methods require a node with `commitmentHash` support. Use
+`client.wait_for_batch_finality(latest)` only if a replacement is acceptable.
 
 ## RPC surface
 
-All methods are synchronous and map directly to `doc.md` §14.1:
+The synchronous client supports the core methods in `doc.md` §14.1 and one extension.
+
+- `get_latest_batch_number()` → `getlatestbatchnumber` (extension, returns `None` on an empty chain)
 
 - `get_batch(batch_number)` → `getl2batch`
 - `get_batch_status(batch_number)` → `getl2batchstatus`
@@ -57,14 +66,18 @@ wire format.
 
 ## Error handling
 
-Each call raises one of four classes:
+Finality polling raises `TimeoutError` when its deadline expires. The built-in
+transport caps the socket timeout by the remaining time. Synchronous I/O and
+custom transports may finish late. Late confirmations are discarded.
+
+RPC failures use four exception classes.
 
 | Class | Retry? | When |
 |-------|:------:|------|
 | `L2RpcTransportError` | yes | HTTP timeout, connection refused, non-2xx |
 | `L2RpcProtocolError` | no | Bad JSON, bad envelope, mismatched response id |
 | `L2RpcServerError` | conditional | Server returned a JSON-RPC `error` field |
-| `L2RpcMismatchedChainIdError` | no | Server returned another chain's data |
+| `L2RpcMismatchedChainIdError` | no | A chainId other than the client's: returned by the server, or carried by a batch passed to a commitment method |
 
 Tests inject a callable transport, so production HTTP behavior and in-process
 unit tests use the same JSON-RPC envelope validation path.

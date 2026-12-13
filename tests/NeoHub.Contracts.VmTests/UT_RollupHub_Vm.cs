@@ -262,6 +262,68 @@ public class UT_RollupHub_Vm
     }
 
     [TestMethod]
+    [DataRow(88, 3)]
+    [DataRow(88, 255)]
+    [DataRow(89, 3)]
+    [DataRow(89, 255)]
+    public void RegisterChain_RejectsUnknownModelsWithoutWritingState(int offset, int value)
+    {
+        var (_, hub, _) = Deploy();
+        var invalid = BuildChainConfig(ChainId);
+        invalid[offset] = (byte)value;
+        Assert.ThrowsExactly<TestException>(() => hub.RegisterChain(ChainId, invalid, GenesisStateRoot));
+        Assert.IsEmpty(hub.GetChainConfig(ChainId)!);
+        Assert.AreEqual(UInt256.Zero, hub.GetGenesisStateRoot(ChainId));
+        Assert.IsFalse(hub.IsActive(ChainId));
+
+        var valid = BuildChainConfig(ChainId);
+        valid[88] = valid[89] = 2;
+        hub.RegisterChain(ChainId, valid, GenesisStateRoot);
+        Assert.ThrowsExactly<TestException>(() => hub.UpdateChain(invalid));
+        Assert.ThrowsExactly<TestException>(() => hub.UpdateChain(ChainId, invalid));
+        Assert.ThrowsExactly<TestException>(() => hub.BuildUpdateChainAction(invalid));
+        Assert.ThrowsExactly<TestException>(() => hub.RegisterChain(ChainId, invalid, GenesisStateRoot));
+        CollectionAssert.AreEqual(valid, hub.GetChainConfig(ChainId));
+        Assert.AreEqual(GenesisStateRoot, hub.GetGenesisStateRoot(ChainId));
+        Assert.IsTrue(hub.IsActive(ChainId));
+    }
+
+    [TestMethod]
+    [DataRow(0)]
+    [DataRow(1)]
+    [DataRow(2)]
+    [DataRow(3)]
+    [DataRow(4)]
+    public void RegisterChain_EnforcesPublicDaForEverySecurityLevel(int security)
+    {
+        var (_, hub, _) = Deploy();
+        for (var da = 0; da <= 4; da++)
+        {
+            var chainId = ChainId + (uint)da;
+            var config = BuildChainConfig(chainId, (byte)security);
+            config[85] = (byte)da;
+            var accepted = security switch
+            {
+                3 => da == 0,
+                4 => da is >= 1 and <= 3,
+                _ => da <= 3,
+            };
+            if (accepted)
+            {
+                hub.RegisterChain(chainId, config, GenesisStateRoot);
+                CollectionAssert.AreEqual(config, hub.GetChainConfig(chainId));
+                Assert.IsTrue(hub.IsActive(chainId));
+            }
+            else
+            {
+                Assert.ThrowsExactly<TestException>(() => hub.RegisterChain(chainId, config, GenesisStateRoot));
+                Assert.IsEmpty(hub.GetChainConfig(chainId)!);
+                Assert.AreEqual(UInt256.Zero, hub.GetGenesisStateRoot(chainId));
+            }
+        }
+    }
+
+    [TestMethod]
     public void RegisterChain_Atomic_Success()
     {
         var (_, hub, _) = Deploy();
@@ -272,6 +334,32 @@ public class UT_RollupHub_Vm
         Assert.AreEqual((BigInteger)3, hub.GetSecurityLevel(ChainId));
         Assert.AreEqual(GenesisStateRoot, hub.GetGenesisStateRoot(ChainId));
         Assert.AreEqual(GenesisStateRoot, hub.GetCanonicalStateRoot(ChainId));
+    }
+
+    [TestMethod]
+    public void UpdateChain_ExplicitIdMatchesConfigAndPreservesGenesisAndLegacyCall()
+    {
+        var (_, hub, _) = Deploy();
+        var first = BuildChainConfig(ChainId);
+        var second = BuildChainConfig(ChainId + 1);
+        var otherRoot = new UInt256(R(0x75));
+        hub.RegisterChain(ChainId, first, GenesisStateRoot);
+        hub.RegisterChain(ChainId + 1, second, otherRoot);
+        var changed = BuildChainConfig(ChainId, active: false);
+        Assert.ThrowsExactly<TestException>(() => hub.UpdateChain(ChainId + 1, changed));
+        Assert.ThrowsExactly<TestException>(() => hub.UpdateChain(ChainId, changed[..^1]));
+        Assert.ThrowsExactly<TestException>(() => hub.UpdateChain(ChainId + 2, BuildChainConfig(ChainId + 2)));
+        Assert.ThrowsExactly<TestException>(() => hub.BuildUpdateChainAction(BuildChainConfig(0)));
+        CollectionAssert.AreEqual(first, hub.GetChainConfig(ChainId));
+        CollectionAssert.AreEqual(second, hub.GetChainConfig(ChainId + 1));
+        hub.UpdateChain(ChainId, changed);
+        Assert.IsFalse(hub.IsActive(ChainId));
+        Assert.IsTrue(hub.IsActive(ChainId + 1));
+        CollectionAssert.AreEqual(changed, hub.GetChainConfig(ChainId));
+        hub.UpdateChain(first);
+        Assert.IsTrue(hub.IsActive(ChainId));
+        Assert.AreEqual(GenesisStateRoot, hub.GetGenesisStateRoot(ChainId));
+        Assert.AreEqual(otherRoot, hub.GetGenesisStateRoot(ChainId + 1));
     }
 
     [TestMethod]
@@ -374,6 +462,36 @@ public class UT_RollupHub_Vm
             ChainId, transaction.Bytes, transaction.Hash));
         StringAssert.Contains(exception.Message, "duplicate transaction signer");
         Assert.AreEqual((BigInteger)0, hub.GetPendingForcedCount(ChainId));
+    }
+
+    [TestMethod]
+    public void ReportCensorship_RecordsOnlyAtDeadlineWithoutPausingOrConsuming()
+    {
+        var (engine, hub, owner) = Deploy();
+        hub.RegisterChain(ChainId, BuildChainConfig(ChainId), GenesisStateRoot);
+        var tx = RealTransaction(73);
+        var deadline = (int)hub.DeadlineSeconds!.Value;
+        Assert.AreEqual((BigInteger)0, hub.EnqueueForcedTransaction(ChainId, tx.Bytes, tx.Hash));
+
+        engine.SetTransactionSigners(TestEngine.Bob);
+        engine.PersistingBlock.Advance(TimeSpan.FromSeconds(deadline - 1));
+        Assert.IsFalse(hub.ReportCensorship(ChainId, 0));
+        Assert.IsFalse(hub.IsCensorshipReported(ChainId, 0));
+
+        engine.PersistingBlock.Advance(TimeSpan.FromSeconds(1));
+        Assert.IsTrue(hub.ReportCensorship(ChainId, 0));
+        Assert.IsTrue(hub.IsCensorshipReported(ChainId, 0));
+        Assert.IsTrue(hub.IsActive(ChainId));
+        Assert.IsFalse(hub.IsConsumed(ChainId, 0));
+        Assert.AreEqual((BigInteger)0, hub.GetNextForcedNonce(ChainId));
+        Assert.AreEqual((BigInteger)1, hub.GetPendingForcedCount(ChainId));
+        Assert.ThrowsExactly<TestException>(() => hub.ReportCensorship(ChainId, 0));
+        Assert.ThrowsExactly<TestException>(() => hub.PauseChain(ChainId));
+        Assert.IsTrue(hub.IsActive(ChainId));
+
+        engine.SetTransactionSigners(owner);
+        hub.PauseChain(ChainId);
+        Assert.IsFalse(hub.IsActive(ChainId));
     }
 
     [TestMethod]
@@ -1454,6 +1572,7 @@ public class UT_RollupHub_Vm
 
         Assert.ThrowsExactly<TestException>(() => hub.RegisterChain(ChainId, config, GenesisStateRoot));
         Assert.ThrowsExactly<TestException>(() => hub.UpdateChain(config));
+        Assert.ThrowsExactly<TestException>(() => hub.UpdateChain(ChainId, config));
         Assert.ThrowsExactly<TestException>(() => hub.PauseChain(ChainId));
         Assert.ThrowsExactly<TestException>(() => hub.ResumeChain(ChainId));
         Assert.ThrowsExactly<TestException>(() => hub.Fee = 100);

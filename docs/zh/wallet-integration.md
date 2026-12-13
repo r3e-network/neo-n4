@@ -1,153 +1,111 @@
-# 钱包接入模式
+# 钱包集成
 
-本页讲清楚运维者如何把 Neo 钱包(NEP-6 keystore、Ledger 设备、NeoLine 浏览器扩展、自研
-HSM 工具链)接到 Neo Elastic Network 的 L1 交易接口上。
+存款和提款时，用 `neo-bridge` 生成 SharedBridge 调用脚本，再交给钱包审核。
+`neo-bridge` 不签名，也不广播。注册链、部署映射和提交批次请参阅[运营方签名](#运营方签名)。
 
-## 为什么这块属于运维侧
+## 准备存款
 
-钱包接入横跨数百种产品,各自的 UX、安全模型、密钥保管模型都互相矛盾。把框架钉死在某
-一款产品(NeoLine、Neon Wallet、NEP-6 纯 JSON、Ledger 硬件、AWS KMS 等)等于强迫所有
-下游运维者跟着选。所有 L2 框架 —— ZKsync、Polygon zkEVM、Optimism —— 都因为同样的原因
-把这一层留给上层。
+下面的 Bash 示例假设可以直接运行 `neo-bridge`，变量取自你的部署环境。
+从源码运行时，可用 `dotnet run --project tools/Neo.L2.Bridge.Cli -- withdraw --help`
+查看提款参数。将 `withdraw` 换成其他子命令即可查看对应帮助。
 
-`neo4` 给出的方案是:**为每一笔运维者会用到的 L1 调用都输出可粘贴进钱包的规范十六
-进制**,以及给生产环境热钱包流程的**委托签名模式**。
-
-## 模式 1 —— 粘贴进钱包(手动签名)
-
-仓库里所有 CLI 都会输出规范的 NeoVM 调用脚本(十六进制)。运维者把十六进制粘到自己挑
-的钱包里,钱包请求确认、签名、广播。
+合约、资产和账户均使用十六进制 `UInt160` 脚本哈希。`BRIDGE` 是 L1 上的
+SharedBridge 哈希，`CHAIN_ID` 是注册时分配的 L2 链 ID。金额均以 L1 资产的
+最小单位填写整数。将 SharedBridge 的 `getMapping` 返回的当前 50 字节映射
+转为十六进制 `MAPPING_HEX`，即可离线预览准确的 L2 铸造量。省略 `--mapping`
+会跳过这项检查。
 
 ```bash
-# Bridge: 把 GAS 从 L1 充值到 L2。
-neo-bridge deposit \
-  --bridge   0xaaaa...aaaa \
-  --asset    0xbbbb...bbbb \
-  --target-chain 1099 \
-  --recipient 0xcccc...cccc \
-  --amount   100000000
-
-# 输出:116 字节的 hex blob。
-# 粘进 NeoLine / Neon / 你的钱包的 "send invocation" 表单。
-
-# Bridge: 用 Merkle 证明完成提款。
-neo-bridge withdraw \
-  --bridge ... --chain-id 1099 --batch 7 \
-  --leaf-index 3 \
-  --emitting-contract 0x.... --l2-sender 0x.... \
-  --l2-asset 0x.... --withdrawal-nonce 42 \
-  --asset 0x.... --recipient 0x.... --amount 50000000 \
-  --proof-endpoint http://l2-rpc:30332
-
-# Faucet: 限速龙头,沿用同一套粘贴流程。
-neo-l2-faucet drip --bridge ... --asset ... --target-chain ... \
-                   --recipient ... --amount 100000000
-
-# Hub deploy: 完整的 L1 合约套件。
-neo-hub-deploy plan --plan ./deploy-plan.json --output ./bundle.json
-# 然后运维者在自己挑的钱包里逐步签名。
+neo-bridge deposit --bridge "$BRIDGE" --asset "$L1_ASSET" \
+  --target-chain "$CHAIN_ID" --recipient "$L2_RECIPIENT" \
+  --amount "$DEPOSIT_AMOUNT" --mapping "$MAPPING_HEX"
 ```
 
-这一模式对**冷密钥部署**最稳妥 —— L1 私钥永远不接触运维者的 CI、Web 应用、共享主机。
-签名由钱包的硬件或 KMS 完成,框架本身只看到规范的未签名调用十六进制。
+交易发送人就是存款人。请确认其签名范围覆盖 SharedBridge 和桥调用的资产合约。
+核对映射和目标账户后，按[钱包审核](#钱包审核)操作。L1 交易成功后，从存款事件
+中取得存款 nonce，到目标 L2 查询。来源链 ID `0` 表示 L1。
 
-## 模式 2 —— 委托签名(热钱包自动化)
-
-对于自动化流程(devnet 跑批器、批次结算服务、faucet 服务器)这类需要不经手动就能签名
-+ 广播的场景,框架的生产代码接受一个**签名委托**,由运维者来接线:
-
-```csharp
-using Neo.L2.Settlement.Rpc;
-
-// RpcSettlementClient 接受一个 SignAndSendAsync 委托。运维者怎么实现都行
-// (NEP-6 文件加载、KMS 签名器、Ledger HID 等)。框架本身永远看不到私钥。
-var settlement = new RpcSettlementClient(
-    rpc: new JsonRpcClient("http://l1-rpc:20332"),
-    settlementManagerHash: UInt160.Parse("0x..."),
-    signAndSend: async (contractHash, callData, ct) =>
-    {
-        // 用运维者的签名者 + witness 构造 Neo Transaction。
-        var tx = BuildAndSignTransaction(contractHash, callData);
-        // 经 Neo RPC 广播,返回 tx hash。
-        return await BroadcastViaJsonRpc(tx, ct);
-    });
+```bash
+neo-bridge query-deposit --endpoint "$L2_RPC" --chain-id "$CHAIN_ID" \
+  --source-chain 0 --nonce "$DEPOSIT_NONCE"
 ```
 
-`neo-stack` 运维命令通过 `--signer-command` 直接暴露同一边界：适配器从标准输入
-接收 canonical sign data，只返回 witness invocation script。CLI 固定 account 与
-verification script，计算费用、广播并确认结果。严格请求、响应、超时与失败协议见
-[Operator signer-command 协议](./operator-signer-command-protocol.md)。
+分别查看 `consumedOnL2` 和 `includedInBatch`。如果 L2 尚无记录，先核对 L1
+交易回执，避免重复存款。
 
-其它程序化调用方可直接使用 `INeoTransactionSigner`，让运维者接入自己偏好的签名
-路径（`AWS-KMS` / `Azure Key Vault` / `Ledger` / NEP-6 等），框架无需了解厂商细节。
+## 核对提款证明
 
-## 具体钱包产品
+从 L2 提款记录获取叶哈希和批次号。独立查询 L1 上该链、该批次已最终确认的
+承诺，取得提款根 `WITHDRAWAL_ROOT`。叶哈希和提款根均使用十六进制 `UInt256`。
 
-### NeoLine(浏览器扩展)
-
-把规范十六进制粘到 NeoLine 的 "Send" → "Smart Contract" 表单。NeoLine 负责构造
-witness 脚本并广播。
-
-### Neon Wallet(桌面)
-
-`File → Open invocation script → paste hex`。流程和 NeoLine 一样,签名 UX 由桌面客户端
-处理。
-
-### NEP-6(程序化)
-
-用 NEP-6 keystore 做自动签名:
-
-```csharp
-using Neo.Wallets.NEP6;
-
-var wallet = new NEP6Wallet("operator-keystore.json");
-wallet.Unlock(operatorPassword);
-var account = wallet.GetAccounts().First(a => a.IsDefault);
-
-// 通过上文的委托接进 RpcSettlementClient。
-async ValueTask<UInt256> SignAndSend(UInt160 hash, byte[] script, CancellationToken ct) {
-    var tx = BuildTransaction(account, hash, script);
-    var ctx = new ContractParametersContext(snapshot, tx, network);
-    if (account.Sign(ctx)) tx.Witnesses = ctx.GetWitnesses();
-    var rawTx = tx.ToArray();
-    return await rpc.CallAsync(
-        "sendrawtransaction",
-        new JArray { Convert.ToBase64String(rawTx) },
-        ct);
-}
+```bash
+neo-bridge audit-withdrawal --endpoint "$L2_RPC" --chain-id "$CHAIN_ID" \
+  --leaf "$LEAF" --batch "$BATCH" --withdrawal-root "$WITHDRAWAL_ROOT"
 ```
 
-### Ledger(硬件)
+- 仅指定 `--leaf` 和连接参数时，命令只核对叶哈希和证明结构。没有根就无法确认包含关系。
+- 指定 `--batch` 后，命令按 L2 批次根验证包含关系并报告批次状态。待确认批次也可能通过包含性验证。
+- 指定 `--withdrawal-root` 后，命令按给定根验证证明。若同时指定 `--batch`，两个根必须一致。仅凭根无法确认批次已最终结算。
 
-Ledger 的 Neo 应用支持同样的 `signTransaction` 流程。运维者把自己的 HID / WebHID
-transport 接好,套进同一种委托形态,框架其它地方原封不动。
+存款查询结果和证明字节中没有目标链 ID。查询存款或不指定批次审计提款时，
+命令还会调用 `getsecuritylevel` 核对 L2 身份。
 
-### 自研 HSM / KMS
+## 准备提款
 
-KMS 后备的密钥(AWS-KMS、GCP-KMS、Azure Key Vault、HashiCorp Vault)生产部署的接入完全
-一致:委托去调 KMS 的签名 API,返回广播后的 tx hash。其它地方都不用改。
+发出提款的合约、发送人、L2 资产和提款 nonce 必须来自同一笔提款。
+`L1_AMOUNT` 是换算精度后应在 L1 支付的金额。`L1_MAGIC` 填 N3 RPC 所属网络的
+魔数，`CHAIN_ID` 填 L2 链 ID。
 
-## 为什么不内置签名器
+```bash
+neo-bridge withdraw --bridge "$BRIDGE" --chain-id "$CHAIN_ID" --batch "$BATCH" \
+  --emitting-contract "$EMITTER" --l2-sender "$L2_SENDER" --l2-asset "$L2_ASSET" \
+  --withdrawal-nonce "$WITHDRAWAL_NONCE" --asset "$L1_ASSET" \
+  --recipient "$L1_RECIPIENT" --amount "$L1_AMOUNT" --proof-endpoint "$L2_RPC" \
+  --withdrawal-root "$WITHDRAWAL_ROOT" --l1-rpc "$L1_RPC" \
+  --l1-expected-network "$L1_MAGIC"
+```
 
-内置签名器会强迫所有运维者在以下互斥选项里选一个:
+命令要求 L2 RPC 报告批次为 `Finalized`，从提款字段重建叶哈希，核对整条
+Merkle 路径和批次提款根，并从证明中读取叶索引。可以额外传入 `--leaf` 和
+`--leaf-index`，传入的值必须一致。上面的示例还启用了两项可选检查。
 
-- 某个**具体的 keystore 格式**(NEP-6vs PKCS#11 vs 纯 JSON vs 自研)
-- 某个**具体的签名机制**(冷密钥粘贴 vs 硬件 vs KMS)
-- 某个**具体的钱包 UX**(CLI prompt vs 浏览器弹窗 vs 自动签名)
+1. `--withdrawal-root` 指定预期提款根。省略时，批次状态和根均来自 L2 RPC。
+   签名前请将输出的根与 L1 已最终确认的承诺核对。
+2. 同时传入 `--l1-rpc` 和 `--l1-expected-network` 后，命令通过 `getversion`
+   核对网络，然后调用 `invokescript` 模拟执行即将输出的未签名脚本。返回的脚本
+   必须相同，状态须为 `HALT` 且无异常。两项都省略时跳过模拟。证明有效的提款
+   可能已经兑付，模拟后到实际执行前链上状态也可能变化。
 
-框架刻意不内置任何一种,运维者随合规模型自由接线。每个 CLI 都输出可粘贴进钱包的十六
-进制;每条生产热路径都接受签名委托。
+## 钱包审核
 
-## 参考
+1. 命令成功后，只复制最后一行十六进制脚本到支持调用脚本的钱包。核对解码后的
+   方法、网络、桥合约、链 ID、资产、收款人、金额和费用。提款时还要核对批次与 nonce。
+2. 若钱包无法显示预期调用，先核实脚本内容再签名。提交后保留交易哈希，重试前查验执行结果和事件。
 
-每个 CLI 的可粘贴输出:
+| 退出码 | 处理方式 |
+| --- | --- |
+| 0 | 审核生成的脚本，或阅读查询和审计结果。 |
+| 1 | 用子命令的 `--help` 核对参数。 |
+| 2 | 核对记录、批次状态、叶哈希、路径和根。批次仍在确认时请等待。 |
+| 3 | 查看 RPC 或模拟错误，核对节点、网络和既往兑付状态。 |
 
-- **`neo-bridge deposit`** —— `SharedBridge.Deposit` 调用 hex。
-  粘进钱包 → 签名。
-- **`neo-bridge withdraw`** —— `SharedBridge.FinalizeWithdrawalWithProof`
-  调用 hex。粘 → 签名。
-- **`neo-l2-faucet drip`** —— `SharedBridge.Deposit`(限速版)。
-  粘 → 签名。
-- **`neo-hub-deploy plan`** —— Lean NeoHub 核心支柱合约部署调用。按拓扑顺序逐一签名。
-- **`neo-stack register-chain`** —— `RollupHub.RegisterChain` 调用 + 91
-  字节 configBytes hex。粘 → 签名。
+## 运营方签名
+
+`neo-stack register-chain`、`deploy-bridge-adapter` 和 `submit-batch` 支持显式
+`--broadcast` 广播。先审核计划。开发网可以用 `--wif-env` 指定环境变量名。
+外部签名使用 `--signer-command`、`--signer-account`、`--signer-verification-script`
+和 `--signer-placeholder-invocation-script`。部署双链映射时按链使用 `--l1-*`
+和 `--l2-*` 前缀。参数与网络检查见[运营方签名协议](./operator-signer-command-protocol.md)
+和[启动指南](./launching-an-l2.md)。
+
+两种进程接口的返回格式不同。
+
+| 调用方 | 适配器返回内容 |
+| --- | --- |
+| `neo-stack --signer-command` | Base64 字段 `invocationScript` 包含完整的见证调用脚本，序列化大小须与占位脚本一致。 |
+| `Neo.L2.Settlement.Rpc` 中的 `HsmCliTransactionSigner` | JSON 中的 `success` 和 Base64 字段 `signature`，后者编码 64 字节原始 P-256 签名。失败时返回 `success: false` 和 `error`。 |
+
+.NET HSM 客户端通过标准输入发送 `signData`（Base64）、`network` 和 `timestamp`
+（Unix 秒），并在本地验签。应用还可以使用 `LocalKeyTransactionSigner` 或实现
+`INeoTransactionSigner`。当前构建排除了 `AwsKmsTransactionSigner`，也未内置
+Azure Key Vault 签名器。云服务可通过实现运营方签名协议的适配器接入。

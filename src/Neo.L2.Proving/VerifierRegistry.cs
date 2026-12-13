@@ -73,44 +73,8 @@ public sealed class VerifierRegistry
                     ProofVerificationResult.Fail($"no verifier registered for {commitment.ProofType}"));
         }
 
-        if (commitment.LastBlock < commitment.FirstBlock)
-        {
-            return new ValueTask<ProofVerificationResult>(
-                ProofVerificationResult.Fail("commitment LastBlock precedes FirstBlock"));
-        }
-
-        if (commitment.ChainId != publicInputs.ChainId
-            || commitment.BatchNumber != publicInputs.BatchNumber
-            || commitment.FirstBlock != publicInputs.FirstBlock
-            || commitment.LastBlock != publicInputs.LastBlock
-            || !commitment.PreStateRoot.Equals(publicInputs.PreStateRoot)
-            || !commitment.PostStateRoot.Equals(publicInputs.PostStateRoot)
-            || !commitment.TxRoot.Equals(publicInputs.TxRoot)
-            || !commitment.ReceiptRoot.Equals(publicInputs.ReceiptRoot)
-            || !commitment.WithdrawalRoot.Equals(publicInputs.WithdrawalRoot)
-            || !commitment.L2ToL1MessageRoot.Equals(publicInputs.L2ToL1MessageRoot)
-            || !commitment.L2ToL2MessageRoot.Equals(publicInputs.L2ToL2MessageRoot)
-            || !commitment.DACommitment.Equals(publicInputs.DACommitment))
-        {
-            return new ValueTask<ProofVerificationResult>(
-                ProofVerificationResult.Fail("commitment ↔ public inputs disagree on at least one field"));
-        }
-
-        // Verify the commitment's claimed PublicInputHash matches the actual hash of
-        // the supplied publicInputs. The 10 field comparisons above only cover what's
-        // duplicated in the commitment; they don't cover L1MessageHash and BlockContextHash
-        // (which only live in publicInputs). Without this check, a malicious submission
-        // could supply a publicInputs that the verifier accepts while claiming a
-        // different PublicInputHash on-chain — an attacker uses the consensus-recorded
-        // hash to point at a forged future replay. The audit-time
-        // PublicInputHashConsistencyCheck (iter 96) catches this after-the-fact, but
-        // verify-time is the right boundary.
-        var expectedHash = StateRootCalculator.HashPublicInputs(publicInputs);
-        if (!commitment.PublicInputHash.Equals(expectedHash))
-        {
-            return new ValueTask<ProofVerificationResult>(
-                ProofVerificationResult.Fail("commitment.PublicInputHash != hash(publicInputs)"));
-        }
+        if (StateRootCalculator.GetPublicInputError(commitment, publicInputs) is { } error)
+            return new ValueTask<ProofVerificationResult>(ProofVerificationResult.Fail(error));
 
         return verifier.VerifyAsync(publicInputs, commitment.Proof, cancellationToken);
     }

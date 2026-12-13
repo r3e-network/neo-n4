@@ -64,6 +64,9 @@ public sealed class RpcMessageRouterEventScanner : IDisposable
             ownsStore);
     }
 
+    internal bool Matches(UInt160 contractHash, uint chainId)
+        => chainId == _chainId && _core.ContractHash.Equals(contractHash);
+
     /// <summary>Load all discovered, not-yet-confirmed-consumed nonces from durable state.</summary>
     public IReadOnlyList<ulong> LoadTrackedNonces()
         => _core.LoadTrackedNonces(_noncePrefix, "message-router L1→L2");

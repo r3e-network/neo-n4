@@ -1,5 +1,35 @@
 # neo-n4-sdk
 
+## Batch finality
+
+Use a custom header for all requests from the client and its clones. The request timeout is 30 seconds. The 120-second polling deadline includes requests and delays. An empty chain returns `None`.
+
+```rust
+use neo_n4_sdk::{L2RpcClient, Result};
+use reqwest::header::{HeaderMap, HeaderValue};
+use std::time::Duration;
+
+async fn check_latest() -> Result<()> {
+    let mut headers = HeaderMap::new();
+    headers.insert("x-client", HeaderValue::from_static("indexer"));
+    let rpc = L2RpcClient::with_headers(
+        "http://node.example:30332", 1099, Duration::from_secs(30), headers,
+    )?;
+    if let Some(height) = rpc.get_latest_batch_number().await? {
+        if let Some(batch) = rpc.get_batch(height).await? {
+            rpc.wait_for_commitment_finality(
+                &batch, Duration::from_secs(120), Duration::from_millis(500),
+            ).await?;
+        }
+    }
+    Ok(())
+}
+```
+
+Use `rpc.get_commitment_status(&batch).await?` for one check. Both methods
+require a node with `commitmentHash` support. Use `wait_for_batch_finality`
+only if any finalized batch at the selected height is acceptable.
+
 <!-- N4-CRATE-VISUAL-GUIDE:START -->
 ## Technical Visual Guide
 

@@ -1,5 +1,5 @@
 using System;
-using System.Collections.Concurrent;
+using System.Diagnostics;
 using System.Collections.Generic;
 using System.Linq;
 using System.Threading;
@@ -15,6 +15,7 @@ namespace Neo.L2.Messaging;
 /// finalized-event discovery, local inbound reservations, and a pluggable finalized-proof store.
 /// </summary>
 /// <remarks>
+/// See doc.md §10.1 and §15.1.
 /// <para>
 /// <strong>Inbound (L1→L2)</strong>: <see cref="DequeueL1MessagesAsync"/> scans finalized
 /// <c>L1ToL2Enqueued</c> events, reads <c>getL1ToL2Message</c>, validates the canonical message,
@@ -31,7 +32,7 @@ namespace Neo.L2.Messaging;
 /// from a caller-supplied <see cref="IL2KeyValueStore"/>.
 /// </para>
 /// </remarks>
-public sealed class RpcMessageRouter : IMessageRouter, IFinalizedMessageProofSink, IDisposable
+public sealed class RpcMessageRouter : IMessageRouter, IValidatedCallRouter, IRevertibleL1MessageSource, IRevertibleMessageProofSink, IAtomicMessageProofSink, IDisposable
 {
     private readonly JsonRpcClient _rpc;
     private readonly UInt160 _routerHash;
@@ -40,17 +41,19 @@ public sealed class RpcMessageRouter : IMessageRouter, IFinalizedMessageProofSin
     private readonly bool _ownsRpc;
     private readonly bool _ownsFinalized;
     private readonly RpcMessageRouterEventScanner? _eventScanner;
-    private readonly L2Outbox _outbox = new();
+    private readonly L2Outbox _outbox;
     private readonly IL2KeyValueStore _finalized;
-    private readonly ConcurrentDictionary<ulong, byte> _knownNonces = new();
-    private readonly ConcurrentDictionary<ulong, CrossChainMessage> _reservedInbound = new();
-    private readonly ConcurrentDictionary<ulong, UInt256> _consumedInbound = new();
+    private const int MaxConcurrentReads = 8;
+    private readonly SortedSet<ulong> _readyInbound = new();
+    private readonly Dictionary<ulong, CrossChainMessage> _reservedInbound = new();
+    private readonly Dictionary<ulong, UInt256> _consumedInbound = new();
     private readonly Lock _reservationGate = new();
-    private readonly Lock _cacheGate = new();
+    private readonly SemaphoreSlim _dequeueGate = new(1, 1);
     private readonly Lock _proofGate = new();
-    private List<CrossChainMessage>? _cachedInbound;
-    private DateTime _cacheUntilUtc = DateTime.MinValue;
-    private bool _disposed;
+    private readonly List<CrossChainMessage> _cachedInbound = new();
+    private long _cacheStarted;
+    private long _inboundRevision;
+    private volatile bool _disposed;
 
     /// <summary>Construct a SharedBridge message router.</summary>
     /// <param name="rpc">L1 JSON-RPC client.</param>
@@ -59,7 +62,7 @@ public sealed class RpcMessageRouter : IMessageRouter, IFinalizedMessageProofSin
     /// <param name="knownInboundNonces">Explicit recovery seed; normal discovery uses <paramref name="eventScanner"/>.</param>
     /// <param name="finalized">Finalized-proof store; null selects an in-memory store for devnet/tests.</param>
     /// <param name="ownsFinalized">If true, dispose <paramref name="finalized"/> with this router.</param>
-    /// <param name="cacheTtl">Inbound-cache TTL (default 5s).</param>
+    /// <param name="cacheTtl">TTL for validated reads retained during partial retries (default 5s).</param>
     /// <param name="ownsRpc">If true, dispose <paramref name="rpc"/> with this router.</param>
     /// <param name="eventScanner">Durable finalized-event scanner; production supplies one.</param>
     public RpcMessageRouter(
@@ -79,9 +82,12 @@ public sealed class RpcMessageRouter : IMessageRouter, IFinalizedMessageProofSin
         if (routerHash.Equals(UInt160.Zero))
             throw new ArgumentException("SharedBridge hash must not be zero", nameof(routerHash));
         ChainIdValidator.ValidateL2(chainId);
+        if (eventScanner is not null && !eventScanner.Matches(routerHash, chainId))
+            throw new ArgumentException("event scanner must match the router chain and SharedBridge", nameof(eventScanner));
         _rpc = rpc;
-        _routerHash = routerHash;
+        _routerHash = new UInt160(routerHash.GetSpan());
         _chainId = chainId;
+        _outbox = new L2Outbox(chainId);
         _cacheTtl = cacheTtl ?? TimeSpan.FromSeconds(5);
         _ownsRpc = ownsRpc;
         _eventScanner = eventScanner;
@@ -136,12 +142,13 @@ public sealed class RpcMessageRouter : IMessageRouter, IFinalizedMessageProofSin
         var eventPath = System.IO.Path.Combine(
             root, NeoHubDeployReport.RelativeMessageRouterEventStoreDir);
         System.IO.Directory.CreateDirectory(eventPath);
+        RocksDbKeyValueStore? eventStore = null;
         RpcMessageRouterEventScanner? scanner = null;
         IL2KeyValueStore? finalized = null;
         var ownsFinalized = false;
         try
         {
-            var eventStore = new RocksDbKeyValueStore(eventPath);
+            eventStore = new RocksDbKeyValueStore(eventPath);
             scanner = new RpcMessageRouterEventScanner(
                 rpc,
                 messageRouterHash,
@@ -174,7 +181,8 @@ public sealed class RpcMessageRouter : IMessageRouter, IFinalizedMessageProofSin
         catch
         {
             finalized?.Dispose();
-            scanner?.Dispose();
+            if (scanner is null) eventStore?.Dispose();
+            else scanner.Dispose();
             throw;
         }
     }
@@ -185,7 +193,7 @@ public sealed class RpcMessageRouter : IMessageRouter, IFinalizedMessageProofSin
         get
         {
             ThrowIfDisposed();
-            return _knownNonces.Count;
+            lock (_reservationGate) return _readyInbound.Count + _reservedInbound.Count;
         }
     }
 
@@ -195,7 +203,7 @@ public sealed class RpcMessageRouter : IMessageRouter, IFinalizedMessageProofSin
         get
         {
             ThrowIfDisposed();
-            return _reservedInbound.Count;
+            lock (_reservationGate) return _reservedInbound.Count;
         }
     }
 
@@ -205,7 +213,7 @@ public sealed class RpcMessageRouter : IMessageRouter, IFinalizedMessageProofSin
         get
         {
             ThrowIfDisposed();
-            return _consumedInbound.Count;
+            lock (_reservationGate) return _consumedInbound.Count;
         }
     }
 
@@ -225,11 +233,24 @@ public sealed class RpcMessageRouter : IMessageRouter, IFinalizedMessageProofSin
     public void InvalidateInboundCache()
     {
         ThrowIfDisposed();
-        lock (_cacheGate)
-        {
-            _cachedInbound = null;
-            _cacheUntilUtc = DateTime.MinValue;
-        }
+        lock (_reservationGate) InvalidateInboundCacheLocked();
+    }
+
+    private void InvalidateInboundCacheLocked()
+    {
+        _cachedInbound.Clear();
+        _inboundRevision++;
+    }
+
+    /// <inheritdoc />
+    public ValueTask PublishMessageProofsAsync(
+        uint chainId, ulong batchNumber, UInt256 messageRoot,
+        IReadOnlyList<FinalizedMessageProof> proofs, CancellationToken cancellationToken = default)
+    {
+        ThrowIfDisposed();
+        if (chainId != _chainId) throw new InvalidDataException("Finalized messages belong to another chain");
+        FinalizedMessageProofStore.PublishBatch(_finalized, _proofGate, chainId, batchNumber, messageRoot, proofs, cancellationToken);
+        return ValueTask.CompletedTask;
     }
 
     /// <inheritdoc />
@@ -240,33 +261,30 @@ public sealed class RpcMessageRouter : IMessageRouter, IFinalizedMessageProofSin
         ThrowIfDisposed();
         cancellationToken.ThrowIfCancellationRequested();
         ArgumentNullException.ThrowIfNull(proof);
-        proof.Validate(_chainId);
+        var (leaf, bytes) = proof.ValidateAndEncode(_chainId);
         lock (_proofGate)
         {
-            var key = proof.Message.MessageHash.GetSpan();
-            var existing = _finalized.Get(key);
-            if (existing is null)
-            {
-                _finalized.Put(key, proof.Proof.Span);
-            }
-            else if (!existing.AsSpan().SequenceEqual(proof.Proof.Span))
-            {
-                throw new InvalidDataException(
-                    "Finalized message proof conflicts with the immutable stored proof");
-            }
+            cancellationToken.ThrowIfCancellationRequested();
+            FinalizedMessageProofStore.Publish(_finalized, leaf, bytes);
         }
         return ValueTask.CompletedTask;
     }
 
-    /// <summary>Record a finalized message proof for later RPC retrieval.</summary>
+    void IRevertibleMessageProofSink.RevertMessageProofs(uint chainId, IReadOnlyList<FinalizedMessageProof> proofs)
+    {
+        ThrowIfDisposed();
+        if (chainId != _chainId) throw new InvalidDataException("Rollback belongs to another chain");
+        lock (_proofGate) FinalizedMessageProofStore.Revert(_finalized, chainId, proofs);
+    }
+
+    /// <summary>Import trusted proof bytes. Identical retries succeed and conflicting replacements fail.</summary>
+    /// <remarks>Use <see cref="PublishAsync"/> for full message and inclusion validation.</remarks>
     public void RecordFinalizedProof(UInt256 messageHash, ReadOnlyMemory<byte> proofBytes)
     {
         ThrowIfDisposed();
         ArgumentNullException.ThrowIfNull(messageHash);
-        lock (_proofGate)
-        {
-            _finalized.Put(messageHash.GetSpan(), proofBytes.ToArray());
-        }
+        var bytes = proofBytes.Span;
+        lock (_proofGate) FinalizedMessageProofStore.Publish(_finalized, messageHash, bytes);
     }
 
     /// <inheritdoc />
@@ -280,81 +298,157 @@ public sealed class RpcMessageRouter : IMessageRouter, IFinalizedMessageProofSin
         cancellationToken.ThrowIfCancellationRequested();
         if (maxMessages == 0) return Array.Empty<CrossChainMessage>();
 
-        if (_eventScanner is not null)
+        await _dequeueGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
         {
-            await _eventScanner.ScanAsync(
-                    nonce => { RegisterDiscoveredNonce(nonce); },
-                    cancellationToken)
-                .ConfigureAwait(false);
+            ThrowIfDisposed();
+            if (_eventScanner is not null)
+                await _eventScanner.ScanAsync(nonce => RegisterDiscoveredNonce(nonce), cancellationToken)
+                    .ConfigureAwait(false);
+            return await ReserveInboundAsync(maxMessages, cancellationToken).ConfigureAwait(false);
         }
+        finally
+        {
+            _dequeueGate.Release();
+        }
+    }
 
-        List<CrossChainMessage>? cached;
-        lock (_cacheGate)
+    // Keep RPC work outside the reservation lock. The async gate bounds total reads
+    // across callers, while confirmations and rollbacks can still change the prefix.
+    private async ValueTask<IReadOnlyList<CrossChainMessage>> ReserveInboundAsync(
+        int maxMessages, CancellationToken cancellationToken)
+    {
+        for (var attempt = 0; attempt < 8; attempt++)
         {
-            cached = _cachedInbound is not null && DateTime.UtcNow < _cacheUntilUtc
-                ? new List<CrossChainMessage>(_cachedInbound)
-                : null;
-        }
-        if (cached is null)
-        {
-            cached = await FetchInboundAsync(cancellationToken).ConfigureAwait(false);
-            lock (_cacheGate)
+            cancellationToken.ThrowIfCancellationRequested();
+            ulong[] nonces;
+            long revision;
+            int offset;
+            lock (_reservationGate)
             {
-                _cachedInbound = cached;
-                _cacheUntilUtc = DateTime.UtcNow + _cacheTtl;
+                ThrowIfDisposed();
+                if (_readyInbound.Count == 0) return [];
+                nonces = _readyInbound.Take(maxMessages).ToArray();
+                revision = _inboundRevision;
+                if (_cachedInbound.Count != 0 && Stopwatch.GetElapsedTime(_cacheStarted) >= _cacheTtl)
+                    _cachedInbound.Clear();
+                offset = Math.Min(_cachedInbound.Count, nonces.Length);
+            }
+
+            // Retain only fully verified windows for a retry. No reservation is
+            // published until every selected call has passed validation.
+            while (offset < nonces.Length)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                var length = Math.Min(MaxConcurrentReads, nonces.Length - offset);
+                var reads = new Task<CrossChainMessage>[length];
+                for (var i = 0; i < length; i++)
+                    reads[i] = FetchOneAsync(nonces[offset + i], cancellationToken);
+                var window = await Task.WhenAll(reads).ConfigureAwait(false);
+                lock (_reservationGate)
+                {
+                    if (revision != _inboundRevision) break;
+                    if (_cachedInbound.Count == 0) _cacheStarted = Stopwatch.GetTimestamp();
+                    _cachedInbound.AddRange(window);
+                    offset += length;
+                }
+            }
+
+            lock (_reservationGate)
+            {
+                ThrowIfDisposed();
+                cancellationToken.ThrowIfCancellationRequested();
+                if (revision != _inboundRevision) continue;
+                var result = _cachedInbound.GetRange(0, nonces.Length);
+                foreach (var message in result)
+                {
+                    _readyInbound.Remove(message.Nonce);
+                    _reservedInbound.Add(message.Nonce, message.Snapshot());
+                }
+                _cachedInbound.Clear();
+                return result;
             }
         }
-
-        lock (_reservationGate)
-        {
-            var dequeued = new List<CrossChainMessage>(Math.Min(maxMessages, cached.Count));
-            foreach (var message in cached.OrderBy(message => message.Nonce))
-            {
-                if (_consumedInbound.ContainsKey(message.Nonce)
-                    || _reservedInbound.ContainsKey(message.Nonce))
-                    continue;
-                if (!_reservedInbound.TryAdd(message.Nonce, message))
-                    throw new InvalidOperationException($"L1→L2 nonce {message.Nonce} changed during reservation");
-                dequeued.Add(message);
-                if (dequeued.Count == maxMessages) break;
-            }
-            return dequeued;
-        }
+        throw new InvalidOperationException("L1 inbox changed repeatedly while reserving calls");
     }
 
     /// <inheritdoc />
     public void ConfirmL1MessagesConsumed(IReadOnlyList<CrossChainMessage> messages)
     {
         ThrowIfDisposed();
-        var snapshot = ValidateMessageIdentities(messages);
+        ConfirmValidatedCalls(ValidatedL1Calls.Validate(_chainId, messages));
+    }
+
+    uint? IValidatedCallRouter.BoundChainId => _chainId;
+
+    void IValidatedCallRouter.ConfirmValidatedCalls(ValidatedL1Calls calls) => ConfirmValidatedCalls(calls);
+
+    private void ConfirmValidatedCalls(ValidatedL1Calls calls)
+    {
+        ThrowIfDisposed();
+        if (calls.ChainId != _chainId)
+            throw new InvalidDataException("Recovered calls belong to another chain");
+        var snapshot = calls.Items;
+        if (snapshot.IsEmpty) return;
+        lock (_reservationGate)
+        {
+            var additions = 0;
+            foreach (var (nonce, hash) in snapshot)
+            {
+                if (_consumedInbound.TryGetValue(nonce, out var consumedHash))
+                {
+                    if (!consumedHash.Equals(hash))
+                        throw new InvalidDataException($"L1→L2 nonce {nonce} conflicts with its consumed hash");
+                    continue;
+                }
+                // Reservations are private snapshots of canonically decoded RPC responses.
+                if (_reservedInbound.TryGetValue(nonce, out var reserved) && !reserved.MessageHash.Equals(hash))
+                    throw new InvalidDataException($"L1→L2 nonce {nonce} differs from its reservation");
+                additions++;
+            }
+            _consumedInbound.EnsureCapacity(checked(_consumedInbound.Count + additions));
+            if (_eventScanner is not null)
+                foreach (var (nonce, _) in snapshot) _eventScanner.ForgetNonce(nonce);
+            if (additions == 0) return;
+            InvalidateInboundCacheLocked();
+            foreach (var (nonce, hash) in snapshot)
+            {
+                _consumedInbound.TryAdd(nonce, hash);
+                _reservedInbound.Remove(nonce);
+                _readyInbound.Remove(nonce);
+            }
+        }
+    }
+
+    void IRevertibleL1MessageSource.RestoreRevertedMessages(uint chainId, IReadOnlyList<CrossChainMessage> messages)
+    {
+        ThrowIfDisposed();
+        if (chainId != _chainId) throw new InvalidDataException("Message rollback belongs to another chain");
+        var snapshot = ValidatedL1Calls.Validate(_chainId, messages).Items;
         lock (_reservationGate)
         {
             foreach (var message in snapshot)
             {
-                if (_consumedInbound.TryGetValue(message.Nonce, out var consumedHash)
-                    && !consumedHash.Equals(message.MessageHash))
-                    throw new InvalidDataException($"L1→L2 nonce {message.Nonce} conflicts with its consumed hash");
-                if (_reservedInbound.TryGetValue(message.Nonce, out var reserved)
-                    && !reserved.Equals(message))
-                    throw new InvalidDataException($"L1→L2 nonce {message.Nonce} differs from its reservation");
+                if ((_consumedInbound.TryGetValue(message.Nonce, out var hash) && !hash.Equals(message.MessageHash))
+                    || (_reservedInbound.TryGetValue(message.Nonce, out var reserved) && !reserved.MessageHash.Equals(message.MessageHash)))
+                    throw new InvalidDataException($"Reverted call {message.Nonce} conflicts with the router");
             }
+            foreach (var message in snapshot) _eventScanner?.TrackNonce(message.Nonce);
+            if (snapshot.Length != 0) InvalidateInboundCacheLocked();
             foreach (var message in snapshot)
             {
-                _consumedInbound[message.Nonce] = message.MessageHash;
-                _reservedInbound.TryRemove(message.Nonce, out _);
-                _knownNonces.TryRemove(message.Nonce, out _);
+                _consumedInbound.Remove(message.Nonce);
+                _reservedInbound.Remove(message.Nonce);
+                _readyInbound.Add(message.Nonce);
             }
         }
-        foreach (var message in snapshot)
-            _eventScanner?.ForgetNonce(message.Nonce);
-        InvalidateInboundCache();
     }
 
     /// <inheritdoc />
     public void ReleaseL1MessageReservations(IReadOnlyList<CrossChainMessage> messages)
     {
         ThrowIfDisposed();
-        var snapshot = ValidateMessageIdentities(messages);
+        var snapshot = ValidatedL1Calls.Validate(_chainId, messages).Items;
         lock (_reservationGate)
         {
             var toRelease = new List<ulong>();
@@ -367,28 +461,26 @@ public sealed class RpcMessageRouter : IMessageRouter, IFinalizedMessageProofSin
                     continue;
                 }
                 if (!_reservedInbound.TryGetValue(message.Nonce, out var reserved)) continue;
-                if (!reserved.Equals(message))
+                if (!reserved.MessageHash.Equals(message.MessageHash))
                     throw new InvalidDataException($"L1→L2 nonce {message.Nonce} differs from its reservation");
                 toRelease.Add(message.Nonce);
             }
 
+            if (toRelease.Count != 0) InvalidateInboundCacheLocked();
             foreach (var nonce in toRelease)
             {
-                if (!_reservedInbound.TryRemove(nonce, out _))
+                if (!_reservedInbound.Remove(nonce))
                     throw new InvalidOperationException($"L1→L2 nonce {nonce} disappeared during release");
-                _knownNonces.TryAdd(nonce, 1);
+                _readyInbound.Add(nonce);
             }
         }
-        InvalidateInboundCache();
     }
 
     /// <inheritdoc />
     public ValueTask EnqueueOutboundAsync(IReadOnlyList<CrossChainMessage> messages, CancellationToken cancellationToken = default)
     {
         ThrowIfDisposed();
-        cancellationToken.ThrowIfCancellationRequested();
-        ArgumentNullException.ThrowIfNull(messages);
-        foreach (var message in messages) _outbox.Add(message);
+        _outbox.AddRange(messages, cancellationToken);
         return ValueTask.CompletedTask;
     }
 
@@ -422,35 +514,30 @@ public sealed class RpcMessageRouter : IMessageRouter, IFinalizedMessageProofSin
     {
         lock (_reservationGate)
         {
+            // The scanner persisted the event before this callback. A restored
+            // cursor may rediscover a call already confirmed from durable batches.
+            if (_consumedInbound.ContainsKey(nonce))
+            {
+                _eventScanner?.ForgetNonce(nonce);
+                return false;
+            }
             return RegisterDiscoveredNonceLocked(nonce);
         }
     }
 
     private bool RegisterDiscoveredNonceLocked(ulong nonce)
     {
-        if (_consumedInbound.ContainsKey(nonce)) return false;
-        var added = _knownNonces.TryAdd(nonce, 1);
-        if (added) InvalidateInboundCache();
-        return added;
+        if (_reservedInbound.ContainsKey(nonce) || !_readyInbound.Add(nonce)) return false;
+        InvalidateInboundCacheLocked();
+        return true;
     }
 
-    private async Task<List<CrossChainMessage>> FetchInboundAsync(CancellationToken cancellationToken)
-    {
-        var snapshot = _knownNonces.Keys
-            .Where(nonce => !_consumedInbound.ContainsKey(nonce) && !_reservedInbound.ContainsKey(nonce))
-            .ToArray();
-        var fetchTasks = snapshot.Select(nonce => FetchOneAsync(nonce, cancellationToken)).ToArray();
-        var results = await Task.WhenAll(fetchTasks).ConfigureAwait(false);
-        return results.Where(result => result is not null).Cast<CrossChainMessage>().ToList();
-    }
-
-    private async Task<CrossChainMessage?> FetchOneAsync(ulong nonce, CancellationToken cancellationToken)
+    private async Task<CrossChainMessage> FetchOneAsync(ulong nonce, CancellationToken cancellationToken)
     {
         var raw = await RpcContractReader.InvokeReadAsync(
             _rpc, _routerHash, "getL1ToL2Message", new object[] { _chainId, nonce }, cancellationToken)
             .ConfigureAwait(false);
-        var bytes = RpcContractReader.ParseByteArray(raw);
-        if (bytes.Length == 0) return null;
+        var bytes = RpcContractReader.ParseStorageRecord(raw, $"getL1ToL2Message({_chainId},{nonce})");
         var message = DecodeMessage(bytes);
         if (message.SourceChainId != 0)
             throw new InvalidDataException($"L1→L2 message {nonce} has source chain {message.SourceChainId}");
@@ -463,25 +550,6 @@ public sealed class RpcMessageRouter : IMessageRouter, IFinalizedMessageProofSin
         if (message.Nonce != nonce)
             throw new InvalidDataException($"L1→L2 queue nonce {nonce} returned message nonce {message.Nonce}");
         return message;
-    }
-
-    private CrossChainMessage[] ValidateMessageIdentities(IReadOnlyList<CrossChainMessage> messages)
-    {
-        ArgumentNullException.ThrowIfNull(messages);
-        var snapshot = messages.ToArray();
-        var unique = new HashSet<ulong>();
-        foreach (var message in snapshot)
-        {
-            ArgumentNullException.ThrowIfNull(message);
-            if (message.SourceChainId != 0 || message.TargetChainId != _chainId
-                || message.MessageType != MessageType.Call)
-                throw new ArgumentException("message is not a SharedBridge L1→L2 call for this chain", nameof(messages));
-            if (message.MessageHash is null || !MessageHasher.HashMessage(message).Equals(message.MessageHash))
-                throw new InvalidDataException($"L1→L2 nonce {message.Nonce} has a non-canonical message hash");
-            if (!unique.Add(message.Nonce))
-                throw new ArgumentException($"duplicate L1→L2 nonce {message.Nonce}", nameof(messages));
-        }
-        return snapshot;
     }
 
     /// <summary>Decode through the canonical encoder/decoder used for message hashing.</summary>

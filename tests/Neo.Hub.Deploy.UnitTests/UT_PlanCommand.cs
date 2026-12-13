@@ -97,10 +97,6 @@ public class UT_PlanCommand
     [TestMethod]
     public void Plan_PrintsPostDeployActions()
     {
-        // The bundle's PostDeployActions are the cycle-break + governance-wiring +
-        // per-fraud-verifier informational notes. Pin that the operator sees them
-        // in stdout — without these, an operator who deploys the bundle without
-        // running the post-actions has a silently-broken deployment.
         var planPath = WriteDefaultPlan();
         var bundlePath = Path.Combine(_tempDir, "bundle.json");
         var (rc, output) = CaptureStdout(() => PlanCommand.Run(new[]
@@ -133,6 +129,57 @@ public class UT_PlanCommand
         Assert.AreEqual(0, rc);
         StringAssert.Contains(output, "⚠");
         StringAssert.Contains(output, "deterministic stubs");
+    }
+
+    [TestMethod]
+    public void Plan_InputAndOutputAliases_PreserveSource()
+    {
+        var plan = WriteDefaultPlan();
+        var original = File.ReadAllText(plan);
+        var alias = Path.Combine(_tempDir, ".", Path.GetFileName(plan));
+        Assert.AreEqual(1, PlanCommand.Run(["--plan", plan, "--output", alias]));
+        Assert.AreEqual(original, File.ReadAllText(plan));
+    }
+
+    [TestMethod]
+    [DataRow("--output")]
+    [DataRow("--outpt")]
+    [DataRow("--plan")]
+    public void Plan_AmbiguousArguments_PreservePriorBundle(string option)
+    {
+        var plan = WriteDefaultPlan();
+        var output = Path.Combine(_tempDir, "bundle.json");
+        File.WriteAllText(output, "previous bundle");
+        Assert.AreEqual(1, PlanCommand.Run(["--plan", plan, "--output", output, option, "extra"]));
+        Assert.AreEqual("previous bundle", File.ReadAllText(output));
+    }
+
+    [TestMethod]
+    public async System.Threading.Tasks.Task DeploymentCommands_RejectMalformedOptionsBeforeSideEffects()
+    {
+        var output = Path.Combine(_tempDir, "plan.json");
+        Assert.AreEqual(1, ScaffoldCommand.Run(["--output", output, "--typo"]));
+        Assert.IsFalse(File.Exists(output));
+        Assert.AreEqual(1, await VerifyCommand.RunAsync(["--rpc", "--live"]));
+        Assert.AreEqual(1, await LiveDeployCommand.RunAsync(["--dry-rnu"]));
+        Assert.AreEqual(1, await LiveDeployCommand.RunAsync(["--dry-run", "--dry-run"]));
+        Assert.AreEqual(1, await LiveDeployCommand.RunAsync(["--rpc", "--dry-run"]));
+        Assert.AreEqual(1, await LiveDeployCommand.RunAsync(["--plan", output, "--output", output, "--dry-run"]));
+    }
+
+    [TestMethod]
+    public void Plan_InvalidPostDeployActions_PreservesPriorBundle()
+    {
+        var plan = ScaffoldPlan.Default();
+        var invalid = plan with { Steps = [plan.Steps[0] with { Name = "OptimisticChallenge" }] };
+        var planPath = Path.Combine(_tempDir, "invalid.json");
+        File.WriteAllText(planPath, invalid.ToJson());
+        var output = Path.Combine(_tempDir, "bundle.json");
+        File.WriteAllText(output, "previous bundle");
+        var (rc, stdout) = CaptureStdout(() => PlanCommand.Run(["--plan", planPath, "--output", output]));
+        Assert.AreEqual(1, rc);
+        Assert.IsFalse(stdout.Contains("Resolved"));
+        Assert.AreEqual("previous bundle", File.ReadAllText(output));
     }
 
     [TestMethod]

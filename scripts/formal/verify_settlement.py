@@ -14,7 +14,7 @@ import z3
 
 ROOT = Path(__file__).resolve().parents[2]
 CONTRACT = ROOT / "contracts/NeoHub.RollupHub/RollupHubContract.Settlement.cs"
-REVIEWED_SOURCE_SHA256 = "f3561f3f13446a76628403f8e681a5619d3be085c54052888e3a6396df992ee6"
+REVIEWED_SOURCE_SHA256 = "cd9dbb8fb375a74b475f411ae51134779f21a6727bf5eefa53b92977be96b411"
 MAX_HEIGHT = 2**64 - 1
 
 

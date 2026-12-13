@@ -76,12 +76,22 @@ the transaction's fee-estimation shape.
 
 ## Failure behavior
 
-The adapter is fail-closed. A missing option, account/script-hash mismatch,
-invalid hex or JSON, empty response script, non-zero child exit, timeout, or
-caller cancellation stops before `sendrawtransaction`. The CLI still performs
-the normal `getversion` network check, `invokescript` preflight, exact
-network-fee calculation, broadcast, and HALT confirmation after the signer
-returns successfully.
+The sender takes a copy of the invocation script before the first RPC call.
+It verifies the network, simulates that script with `invokescript` and calculates
+fees with the placeholder witness before requesting a signature. A missing option,
+account mismatch, invalid script or JSON, empty response, non-zero exit, timeout,
+or cancellation during signing stops the operation before broadcast.
+
+After signing, the unsigned transaction must still match the one used for fee
+estimation and the invocation script must have the placeholder's exact length.
+The sender checks the account, scope and single witness, takes a snapshot of
+the signed transaction and rechecks the network before `sendrawtransaction`.
+
+Confirmation requires a non-empty execution log with HALT for every execution.
+If the log includes `txid`, it must match the submitted hash. The confirmation
+deadline includes both pending RPC calls and intervals between polls. A timeout
+after broadcast leaves the outcome unknown. Check the transaction hash from
+the timeout message before retrying.
 
 Do not log `signData`, serialized transactions, provider tokens, or response
 scripts in a shared shell history. The adapter process is an operator-owned

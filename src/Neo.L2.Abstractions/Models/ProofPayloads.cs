@@ -63,6 +63,38 @@ public sealed record PublicInputs
     /// Null is reserved for the historical 352-byte V1 decoder; production must provide V2.
     /// </summary>
     public required UInt256? ForcedQueueBinding { get; init; }
+
+    /// <summary>
+    /// Reconstruct the §8.3 V2 inputs from a batch and the fields absent from
+    /// its header. The caller must still check the resulting public-input hash.
+    /// </summary>
+    public static PublicInputs FromCommitment(L2BatchCommitment commitment, UInt256 l1MessageHash,
+        UInt256 blockContextHash, uint forcedInclusionCount, UInt256 forcedQueueBinding)
+    {
+        ArgumentNullException.ThrowIfNull(commitment);
+        ArgumentNullException.ThrowIfNull(l1MessageHash);
+        ArgumentNullException.ThrowIfNull(blockContextHash);
+        ArgumentNullException.ThrowIfNull(forcedQueueBinding);
+        return new PublicInputs
+        {
+            ChainId = commitment.ChainId,
+            BatchNumber = commitment.BatchNumber,
+            FirstBlock = commitment.FirstBlock,
+            LastBlock = commitment.LastBlock,
+            PreStateRoot = commitment.PreStateRoot,
+            PostStateRoot = commitment.PostStateRoot,
+            TxRoot = commitment.TxRoot,
+            ReceiptRoot = commitment.ReceiptRoot,
+            WithdrawalRoot = commitment.WithdrawalRoot,
+            L2ToL1MessageRoot = commitment.L2ToL1MessageRoot,
+            L2ToL2MessageRoot = commitment.L2ToL2MessageRoot,
+            DACommitment = commitment.DACommitment,
+            L1MessageHash = l1MessageHash,
+            BlockContextHash = blockContextHash,
+            ForcedInclusionCount = forcedInclusionCount,
+            ForcedQueueBinding = forcedQueueBinding,
+        };
+    }
 }
 
 /// <summary>

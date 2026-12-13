@@ -19,13 +19,23 @@ public static class PublicInputsSerializer
     /// <summary>Encode the current 384-byte V2 public-input domain.</summary>
     public static byte[] Encode(PublicInputs inputs)
     {
+        var bytes = new byte[Size];
+        WriteTo(inputs, bytes);
+        return bytes;
+    }
+
+    /// <summary>Write exactly one V2 preimage to a caller-owned buffer.</summary>
+    public static int WriteTo(PublicInputs inputs, Span<byte> destination)
+    {
         Validate(inputs);
         if (inputs.ForcedQueueBinding is null)
             throw new ArgumentException(
                 "V2 public inputs require an explicit forced-queue binding", nameof(inputs));
-        var bytes = EncodePrefix(inputs);
-        inputs.ForcedQueueBinding.GetSpan().CopyTo(bytes.AsSpan(LegacySize, 32));
-        return bytes;
+        if (destination.Length < Size)
+            throw new ArgumentException($"V2 public inputs require {Size} bytes.", nameof(destination));
+        WritePrefix(inputs, destination);
+        inputs.ForcedQueueBinding.GetSpan().CopyTo(destination.Slice(LegacySize, 32));
+        return Size;
     }
 
     /// <summary>
@@ -37,13 +47,13 @@ public static class PublicInputsSerializer
         if (inputs.ForcedQueueBinding is not null)
             throw new ArgumentException(
                 "V1 public inputs cannot carry a forced-queue binding", nameof(inputs));
-        return EncodePrefix(inputs);
+        var bytes = new byte[LegacySize];
+        WritePrefix(inputs, bytes);
+        return bytes;
     }
 
-    private static byte[] EncodePrefix(PublicInputs inputs)
+    private static void WritePrefix(PublicInputs inputs, Span<byte> span)
     {
-        var buffer = new byte[inputs.ForcedQueueBinding is null ? LegacySize : Size];
-        var span = buffer.AsSpan();
         var position = 0;
         BinaryPrimitives.WriteUInt32LittleEndian(span.Slice(position, 4), inputs.ChainId);
         position += 4;
@@ -65,12 +75,13 @@ public static class PublicInputsSerializer
         WriteRoot(span, ref position, inputs.BlockContextHash);
         BinaryPrimitives.WriteUInt32LittleEndian(
             span.Slice(position, 4), inputs.ForcedInclusionCount);
-        return buffer;
     }
 
     private static void Validate(PublicInputs inputs)
     {
         ArgumentNullException.ThrowIfNull(inputs);
+        if (inputs.LastBlock < inputs.FirstBlock)
+            throw new ArgumentException("LastBlock must be at least FirstBlock.", nameof(inputs));
         ArgumentNullException.ThrowIfNull(inputs.PreStateRoot);
         ArgumentNullException.ThrowIfNull(inputs.PostStateRoot);
         ArgumentNullException.ThrowIfNull(inputs.TxRoot);

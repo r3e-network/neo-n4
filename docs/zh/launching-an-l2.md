@@ -29,14 +29,60 @@ neo-stack new-l2 --name MyChain --chain-id 1099 --template rollup --output ./my-
 `ReferenceTransactionExecutor` 的链做执行器脚手架),用下面的
 [5 命令路径](#快速路径5-条命令拉起一条-l2)。
 
+### 复用链目录与核验创世状态
+
+在仓库根目录执行预览命令。预览使用内置参考执行器，生成的执行器项目有独立测试。
+要运行自定义逻辑，需把执行器接入宿主，并选择覆盖该逻辑的证明方案。模板配置本身不保证吞吐量或确认时间。
+
+- `new-l2` 要求执行器与测试目录为空。`create-chain` 会保留已有的相同配置，遇到不同内容时会拒绝覆盖。
+  修改配置后，使用 `validate` 和 `init-l2` 继续初始化。初始化会读取配置中的 `daMode`，
+  显式传入的 `--da` 必须与其一致。默认的 `rollup` 使用 NeoFS，`zk-rollup` 使用 L1。
+  `Local` 仅供本地存储。若填写 `milestonePerBlockMs`，须为正的 32 位无符号整数。
+  `validators` 应为公钥字符串数组，每项均不能为空。创建项目时可使用空数组，
+  启动排序器前需根据已审阅的节点配置核实公钥与委员会。
+- 核对配置后运行 `neo-stack bootstrap-genesis --chain-id 1099 --output ./my-l2`。
+  根据受信任的部署记录核对 `genesis-manifest.json`。注册时默认读取链目录内的清单，
+  也可用 `--genesis-manifest` 指定路径。显式提供的 `--genesis-state-root` 必须与所选清单一致。
+- 注册命令和两条结算构建路径都要求清单中的 `chainId` 非零且与目标链一致。
+  对仅含创世根的旧清单，先独立核实链身份和根，再补充链 ID。读取器接受 camelCase 或 PascalCase，
+  拒绝重复字段和同时使用两种名称的字段。若填写 `schemaVersion`，其值必须为 1。
+- 使用 `--force` 复核前先停机。已有清单时，命令会保留根已发生变化的数据库并报错。
+  若非空 RocksDB 没有清单，`--force` 会在 `data/state.before-genesis-<id>` 保存快照后替换原数据，
+  操作前请核对目录。`--ephemeral` 只写清单，状态保留在内存中，遇到非空的 `data/state` 目录会拒绝执行。
+
+### 导入部署报告
+
+`init-l2 --from-deploy-report` 和 `register-chain --from-deploy-report` 都可能安装配置文件，
+只读预览请用 `register-chain --dry-run --from-deploy-report <file>`。
+如果显式指定网络魔数、注册合约、验证器、桥或消息适配器，必须与报告一致。
+可以选用同一网络的其他 RPC。若需要单独配置合约，请省略报告并提供全部四个哈希。
+先核对目标网络和链。报告须包含匹配的 `l2ChainId`、
+HTTP(S) RPC 地址，每个合约只允许一条有效部署记录。`blockIndex` 缺失或为 null 表示部署高度未知。
+
+若报告标有 `dryRun: true`，或包含模拟部署记录，只能通过 `register-chain` 预览。
+这类预览不会写入部署文件。`init-l2` 和 `register-chain --broadcast` 会拒绝模拟报告。
+
+导入非模拟报告时，命令会先核对 `l1.deployed.json`、`l1.wireproduction-notes.json`，
+以及各插件的 `config.json` 和 `config.from-deploy.json`。JSON 内容等价的文件会原样保留。
+若发现差异，请将审阅过的 `chain.config.json` 复制到新链目录，在那里导入报告并比对配置。
+逐项核对指标端口、最终确认深度等定制设置，切勿为强制导入而删除在用配置。
+
+缺失的文件会先在目标目录暂存，再逐个原子安装。若发布过程中断，请保持节点停机，
+使用相同输入重新执行命令以补齐文件。原子性仅适用于单个文件。报告本身无法证明合约当前可用或注册交易已经成功。
+
 ## 快速路径:5 条命令拉起一条 L2
 
 ```bash
 # 1. 从模板生成 config(rollup / zk-rollup / validium / sidechain)。
 neo-stack create-chain --chain-id 1099 --template rollup --output ./my-l2
+# 每个枚举字段填写一个名称，例如 L2RollupMode。
+# 即使只生成计划，注册命令也会核对 --chain-id 和配置文件中的 chainId。
+neo-stack validate ./my-l2/chain.config.json
 
-# 2. 初始化节点工作目录(data/ logs/ Plugins/)。
-neo-stack init-l2 --chain-id 1099 --output ./my-l2
+# 2. 核对 Neo.CLI 配置的 ValidatorsCount 与创世 StandbyCommittee，使其与链配置中的 validators 一致。
+neo-stack init-l2 --chain-id 1099 --output ./my-l2 \
+    --node-config /secure/reviewed/sequencer-config.json \
+    --batcher-node-config /secure/reviewed/batcher-config.json
 
 # 3. 打印 L1 注册计划(在许可制准入阶段或治理批准的半许可 / 无许可模式下跑)。
 #    不带 --operator/--verifier/--bridge/--message:仅打印计划。
@@ -68,12 +114,119 @@ neo-stack start-batcher --chain-id 1099 --output ./my-l2 \
     --data-dir ./my-l2/batcher-data
 ```
 
-钱包把关步骤（#3、#4 和 `submit-batch`）保留确定性 plan 模式。显式传入
-`--broadcast --rpc <url> --expected-network <magic>` 后，命令通过共享 signer 边界
-签名，先执行 `invokescript` 预执行并计算精确费用，再广播并等待 HALT application
-log。内置 signer 从 `NEO_N4_OPERATOR_WIF` 读取 WIF；生产 HSM/KMS 使用 fail-closed
-的 `--signer-command`，不会改变交易构造。详见
-[Operator signer-command 协议](./operator-signer-command-protocol.md)。
+注册、桥接映射和批次提交都支持离线预览。显式指定 `--broadcast` 时，请提供
+`--rpc <url>` 和 `--expected-network <magic>`。桥接映射使用对应链的参数前缀。
+发送端先核对网络、预执行并估费，再签名、广播并等待所有执行记录返回 HALT。
+若确认超时，请先按交易哈希查询状态再决定是否重试。内置签名器从
+`NEO_N4_OPERATOR_WIF` 读取 WIF。生产 HSM/KMS 接入方式见
+[外部签名命令协议](./operator-signer-command-protocol.md)。
+
+#### 注册回读与数据可用性
+
+注册交易返回 HALT 后，CLI 用一次只读调用，在同一份 RollupHub 状态快照上核验
+`isActive`、`getGenesisStateRoot` 和 `getChainConfig` 的全部 91 字节。
+治理更新可以在保留创世根的同时改变配置。如果回读失败，请先查交易哈希和当前链上状态，再决定是否重试。
+
+| 退出码 | 注册回读结果 |
+| --- | --- |
+| 15 | 链未启用或尚未注册 |
+| 16 | 创世根与提交值不同 |
+| 17 | 回读失败或返回格式无效 |
+| 18 | 链上配置与提交的 91 字节不一致 |
+
+修改配置前先检查已部署合约的清单。支持 §3.2 接口的版本可调用
+`updateChain(chainId, configBytes)`，链 ID 必须与配置内的值一致。
+兼容入口 `updateChain(configBytes)` 从配置中读取链 ID。直接调用两种入口都需要所有者授权，
+治理锁定后两者均不可用。更新配置不会修改创世根。
+
+`validate` 和 `register-chain` 会拒绝 RollupHub 无法注册的数据可用性组合。
+Validity 只能使用 L1。Validium 可使用 NeoFS、External 或 DAC。
+Sidechain、Settled 和 Optimistic 可使用全部四种公开模式。Local 仅用于本地存储。
+证明类型还需按目标链已部署的验证器单独检查。
+
+#### 桥接资产映射
+
+运行 `neo-stack deploy-bridge-adapter --chain-id 1099` 可查看五种内置资产的 L2 标识与精度。
+
+普通资产可选 `Nep17`、`Stablecoin` 或 `Rwa`，两端精度均可在 0 到 18 之间独立设置。
+平台资产的两端精度须与 CLI 列出的数值一致。SharedBridge 在登记映射和构造治理动作时
+都会检查精度，三个布尔标志的编码只能是 0 或 1。升级前，请用 `getMapping` 读取
+现有记录并用 `AssetMappingSerializer.Decode` 检查。升级不会改写历史记录。
+同一条链上，重新登记已有 L1 资产只能更新标志，不能更改 L2 资产、资产类型或精度。
+
+填写五个映射参数后，离线预览会显示规范的 50 字节映射。以下示例中，
+`L1_USDT` 是目标 L1 上的 USDT 合约哈希。预览不访问 RPC，也不读取钱包。
+
+```bash
+neo-stack deploy-bridge-adapter --chain-id 1099 --side both --dry-run \
+    --l1-asset "$L1_USDT" --l2-asset 0x694b40fda0e039baced2037593504862d7724024 \
+    --asset-type PlatformUsdt --l1-decimals 6 --l2-decimals 6
+```
+
+开发网广播需指定 SharedBridge 哈希和两侧各自的 RPC、网络魔数与签名参数。
+`--l1-wif-env` 和 `--l2-wif-env` 的值是环境变量名。
+
+```bash
+neo-stack deploy-bridge-adapter --chain-id 1099 --side both --broadcast \
+    --bridge "$SHARED_BRIDGE" \
+    --l1-rpc "$L1_RPC" --l1-expected-network "$L1_MAGIC" --l1-wif-env L1_OPERATOR_WIF \
+    --l2-rpc "$L2_RPC" --l2-expected-network "$L2_MAGIC" --l2-wif-env L2_OPERATOR_WIF \
+    --l1-asset "$L1_USDT" --l2-asset 0x694b40fda0e039baced2037593504862d7724024 \
+    --asset-type PlatformUsdt --l1-decimals 6 --l2-decimals 6
+```
+
+仅在需要配置原生桥时同时传入 `--l2-owner` 和 `--l2-system-account`。
+两侧都通过预执行和费用检查后才请求签名，两份签名齐备后才发送 L1。
+L1 确认且 SharedBridge 的映射逐字节匹配、反向索引正确后，CLI 才发送 L2，并核验双向资产查询和两侧精度。
+
+**两笔交易独立结算。** 如果确认或回读失败，请先按输出的交易哈希检查链上记录。
+确认只有 L2 缺失时，保留五个映射参数，用 `--side l2` 和 L2 连接、签名参数单独补交，
+省略 `--bridge` 及 L1 的连接和签名参数。只操作 L1 时使用 `--side l1`。
+
+##### 签名前核对存款
+
+将 SharedBridge 当前 `getMapping` 返回的 50 字节记录转为十六进制，赋给 `MAPPING_HEX`。
+离线演练也可使用上面预览中 `Canonical SharedBridge mapping` 后的十六进制值。
+按上述平台 USDT 映射，存入 1,000,000 个 L1 最小单位，对应 1,000,000 个 L2 最小单位。
+
+```bash
+neo-bridge deposit --bridge "$BRIDGE" --asset "$L1_USDT" --target-chain 1099 \
+    --recipient "$L2_RECIPIENT" --amount 1000000 --mapping "$MAPPING_HEX"
+```
+
+`--mapping` 离线检查资产、目标链、启用状态和精度换算。省略该参数会生成相同的调用脚本，
+但不会根据映射估算到账量。映射字节不会提交到 L1，签名前仍需核对两条链的当前映射。
+
+SharedBridge 在分配编号和调用代币转账之前检查金额。精度从 8 位降到 6 位时，存入数量
+必须是 100 的整数倍，101 会因无法精确换算而被拒绝。N4 genesis V1 单次铸造上限为
+`2^128` 个 **L2 最小单位**，超限时可拆为多笔精度符合要求的存款。提款记录中的金额
+已经是 L1 兑付量，领取时应保留原值。
+
+#### 批次提交
+
+`neo-stack submit-batch --file <path>` 在本地解码承诺并显示计划调用的方法。
+离线检查不验证证明，也不读取目标链状态。Zk 默认一次提交并最终确认。
+Multisig 默认提交后进入待确认状态，可加 `--atomic-finalize` 一次完成两步。
+RollupHub 限制整份承诺最多 65,535 字节，包含 321 字节的固定头。
+可解码但无法提交的批次会显示具体原因，广播模式会在签名前停止。
+
+可离线验证同一批次的 V2 公开输入。将 `BatchSerializer.EncodePublicInputs(artifact.PublicInputs)`
+返回的 384 字节单独保存到文件，然后运行以下命令。
+
+```bash
+neo-stack submit-batch --dry-run \
+    --file ./my-l2/batches/batch-00000042.bin \
+    --public-inputs ./my-l2/batches/batch-00000042.inputs.bin
+```
+
+离线检查和广播都可使用 `--public-inputs`。CLI 核对与承诺共有的 12 个字段、
+强制包含数量与队列绑定的一致性以及 V2 完整摘要，然后从文件提取两个哈希和数量。
+同时指定输入文件与单独字段、使用历史 352 字节文件或输入不匹配时返回退出码 6。
+`--dry-run` 和 `--broadcast` 互斥。
+
+也可以单独指定 `--l1-message-hash` 和 `--block-context-hash`。强制包含数量为零时，
+CLI 可以本地重建公开输入。数量大于零时，仅凭数量无法确定队列内容。请用文件离线核对，
+或由广播前的合约模拟核验实时队列。离线检查无法确认当前 L1 队首。
 
 `submit-batch` 生产广播使用四参数 `submitBatchV2` / `submitAndFinalizeBatchV2` ABI：
 `commitmentBytes`、`l1MessageHash`、`blockContextHash` 与 `forcedInclusionCount`。
@@ -254,12 +407,10 @@ chainMode + daMode + proofType + 安全标签):
 | `payment`    | L2RollupMode     | L1        | Zk         | Validity      | Permissionless   |
 | `enterprise` | SidechainMode    | NeoFS     | Multisig   | Sidechain     | OperatorAssisted |
 
-每个模板所发射的 `securityLevel` ⇄ `proofType` 配对不是风格选择:
-`SettlementManager.IsProofTypeCompatible`(NeoHub §3.2)会拒绝任何不在接受集合内的
-配对,于是配置不匹配的链在第一个 `submitBatchV2` 上就 fault。`ProofRouting.AcceptsProofType`
-是这条规则的链下镜像,`neo-stack validate` 会在配置与之矛盾时告警。没有任何层级接受
-`proofType: None` —— 合约里没有 `None` 行,`VerifierRegistry.WriteVerifier` 拒绝 proof
-type `0`,批量证明器也拒绝构造 `None` artifact。
+`RollupHub.IsProofTypeCompatible` 按 NeoHub §3.2 检查安全等级和证明类型，
+链下的 `ProofRouting.AcceptsProofType` 使用同一张兼容表。所有安全等级都拒绝
+`proofType: None`。`neo-stack validate` 还会检查默认部署是否包含对应的验证器。
+兼容性警告不改变退出码，命令成功后也要阅读输出。
 
 所有模板默认 `sequencerModel: DbftCommittee`(Neo 原生单块终结性)。所有都可在
 `create-chain` 之后编辑 —— JSON 是运维者的财产。
@@ -268,57 +419,23 @@ type `0`,批量证明器也拒绝构造 `None` artifact。
 样例 config 见 [`samples/`](../../samples/README.md)。每份样例都通过
 `neo-l2-devnet --config samples/<name>.config.json` 端到端验证。
 
-### 乐观 rollup 运维者:接好 fraud verifier
+### 选择目标链支持的证明
 
-出厂的 `rollup` 模板发射的是 `securityLevel: Optimistic` 下的 `proofType: Zk`:
-有效性证明在承诺上「超额交付」,因此批量在证明验证通过时即终结,不走挑战窗口。
-要起一条真正乐观的链,需设置 `proofType: Optimistic`,**并且**在部署器加锁之前向
-`NeoHub.VerifierRegistry` 注册 Optimistic 的 verifier 路由。`neo-hub-deploy` 只注册
-Zk 路由并随后一次性锁定 registry,所以对该 hub 提交 Optimistic 承诺会在 `submitBatchV2`
-里以 `no verifier for proof type` fault。
+默认的 `Neo.Hub.Deploy` 方案在 `ZkVerifier` 中注册两种验证器。
+提交前请核对目标链的实际部署，尤其是使用自定义方案时。
 
-路由存在之后,`NeoHub.OptimisticChallenge` 强制一个挑战窗口,期间任何方都可以提交
-欺诈证明:`submitBatchV2` 打开窗口,`Challengeable` 批量只能由 `OptimisticChallenge`
-自己终结;经 `Challenge(chainId, batchNumber, challenger, fraudProofBytes,
-fraudVerifier)` 提交,把实际密码学校验委派给由 `fraudVerifier` 参数指定的合约。
+- **Zk** 由 `Sp1Groth16Verifier` 验证。请对照发布清单检查程序验证密钥。
+  `start-prover` 启动 SP1 进程。`rollup` 模板可以保留
+  `securityLevel: Optimistic` 并提交 Zk 证明。
+- **Multisig** 由 `MultisigVerifier` 验证，适用于 Sidechain 和 Settled。
+  使用 `sidechain` 或 `enterprise` 模板时，请检查已注册的排序器和签名门槛。
+  委员会负责签名，SP1 进程无法生成这类证明。
 
-过期归属:`FinalizeIfPastWindow` 是无许可入口,但没人会「顺手」调用它 ——
-没有驱动时,过期批量会永远停在 `Challengeable`。结算插件的对账节奏是运维侧的
-归属方:在插件配置里设置 `OptimisticChallengeHash`,`WireProduction` 就会接上
-`RpcSettlementWindowFinalizer`,在链上截止期过后的首次对账时提交终局化调用。
-已接受的挑战会在终局化之前删除窗口,所以驱动不可能终局化一条被欺诈回滚的批量。
-
-这里记录两种面向生产的部署 profile：bundle 内置的受限 v4，以及运维者提供的
-自定义 executable v4；这不等同于已经通过独立审计或真实部署。默认 `neo-hub-deploy plan` 的 6 步生产 bundle 排除 v1/v2
-结构性审计 verifier，并用 `[SettlementManager, replayDomain]` 初始化受限执行 verifier；
-live deploy 因而必须显式传入 `--fraud-replay-domain`:
-
-  1. **无许可受限 v4 模式**:默认生产 bundle 用
-     `[SettlementManager, replayDomain]` 部署 verifier，然后调用
-     `RegisterPermissionlessFraudProfile(chainId, verifier,
-     executorSemanticId, replayDomain)`。已发布 semantic id 只覆盖单笔、已有 key
-     的 Counter Increment；它绑定规范批次头、交易证明、退化 `[0,1]` transcript、
-     claim id、旧/新 storage proof，并执行该受限状态转换。部署后 smoke check
-     验证 SettlementManager、replay domain、semantic id 与 exact profile。
-     这不是通用 NeoVM；不支持的语义 fail closed。
-  2. **自定义 executable v4 verifier**:出货你自己的 fraud verifier，在 L1
-     受限重放被争议交易，并注册精确的 chain/semantic/replay-domain v4 profile。
-     它必须消费已提交批次头与可执行 witness；仅接受自报 roots 或结构 payload
-     不是受支持的生产 profile。
-
-`GovernanceFraudVerifier` v1/v2 与结构性 v3 仍可用于离线审计和 reason-coded
-诊断，但不能授权回滚或罚没。`OptimisticChallenge.Challenge` 在 dispatch 前就要求
-v4 与精确注册的 executable profile，即使 owner/governance 提供 witness 也不能绕过。
-部署计划器不会注册这些 legacy 合约；自定义 plan 若包含它们会得到 fail-closed 警告。
-
-```
-# 安全边界：只有精确注册的 executable v4 能改变状态；
-# v1/v2/v3 与不匹配的 v4 即使有 governance/owner witness 也 fail closed。
-```
-
-`RegisterPermissionlessFraudVerifier` 已禁用；所有有价值转移的挑战都必须使用上述显式 v4 profile。
-
----
+**Optimistic 证明目前仅供本地实验。** 兼容表允许 Sidechain、Settled 和 Optimistic
+使用这类证明，但当前 `RollupHub.SubmitBatchCore` 尚未接入挑战窗口，会在验证前
+拒绝此类批次。单独注册验证器无法启用结算。本地可使用
+`OptimisticLocalHostComposition`。生产部署还需要合约开启挑战窗口、裁决争议，
+并在最终确认时检查截止时间。
 
 ## 架构:自定义逻辑插入哪里
 
@@ -691,13 +808,9 @@ L1:      SettlementManager.SubmitBatchV2(commitmentBytes, l1MessageHash, blockCo
 dotnet run --project tools/Neo.Hub.Deploy -- scaffold \
     --output ./my-l2/deploy-plan.json
 
-# 2. 编辑 plan,填 OWNER_REPLACE_ME / BOND_ASSET_REPLACE_ME /
-#    GOVERNANCE_COUNCIL_REPLACE_ME / GOVERNANCE_THRESHOLD_REPLACE_ME 占位
-#    (目标 L1 上的规范 GAS 哈希、你的运维多签哈希等)。plan 是 JSON ——
-#    diff 友好 + 可编辑。
-
-# 3. 拓扑排序 + 把 $step:<name> 占位解析为按部署顺序派生的确定性合约哈希。
-#    输出 bundle 是你的钱包按序喂给 ContractManagement.Deploy 的脚本。
+# 2. 检查 OWNER_REPLACE_ME、GOVERNANCE_COUNCIL_REPLACE_ME 和
+#    GOVERNANCE_THRESHOLD_REPLACE_ME，部署时使用真实值。
+# 3. 预览部署顺序并打印部署后操作清单。
 dotnet run --project tools/Neo.Hub.Deploy -- plan \
     --plan ./my-l2/deploy-plan.json \
     --output ./my-l2/deploy-bundle.json
@@ -717,49 +830,33 @@ dotnet run --project tools/Neo.Hub.Deploy -- deploy-testnet \
     --emergency-council <separate-account-or-script-hash>
 ```
 
-live deployer 拒绝隐式 1-of-1 治理，并把 council 数量与 threshold 写入部署证据报告，
-再在 smoke 阶段从链上读回校验。`--gateway-program-vkey` / `--gateway-replay-domain`
-是编译后的 Gateway guest program 的 32 字节 verifying key 与它的 replay domain，也就是
-Gateway host 发布时使用的同一组值 —— 即
-`GatewayHostComposition.OpenSp1(chainDir, gatewayVk, signer, replayDomain, vk, …)`
-的 `verificationKeyId` 与 `replayDomain` 参数。deployer 会把它们注册为 `MessageRouter`
-的 global-root profile 并读回校验，因此按报告里那组 tuple 配置的 Gateway host
-不可能被 Router 的治理门禁拒绝。
+实时部署命令要求显式指定治理委员会和门槛，将两者写入报告并从链上读回校验。
+批次和 Gateway 程序的验证密钥分别锁定。请提供与 Gateway 主机一致的程序密钥和
+重放域。必填参数 `--fraud-replay-domain` 无法启用 Optimistic 挑战窗口。
 
-bundle 的 `Invocations` 数组就是你钱包的部署脚本 —— 每条对应一次
-`ContractManagement.Deploy` 调用,按序执行。每条带 `Name`、对应 `.nef` +
-`.manifest.json` 路径,以及解析后的 `DeployData`(所有 `$step:<name>` 占位都已
-被 bundle 中早先合约的哈希替换)。
+`plan` 生成的 JSON 预览使用确定性的占位哈希，签名前必须解析真实合约哈希。
+部署后操作清单按执行顺序打印在标准输出中。若部署后配置无效，原有文件会保留。
+请为 `--plan` 和 `--output` 指定不同的文件。
 
-bundle 的 "PostDeployActions" 段浮现在所有合约部署后必须跑的接线步骤(例如
-`SequencerBond.RegisterSlasher(OptimisticChallenge)` 打破 bond↔challenge 循环、
-`ChainRegistry.SetGovernanceController` 启用 §16.1 准入策略、
-`SettlementManager.SetGovernanceController` 加不可逆的
-`SettlementManager.LockGovernance` 移除热钱包改线/直接回滚权、
-`SettlementManager.SetMessageRouter(MessageRouter)` 闭合 Gateway contract witness，
-`MessageRouter` 的 `SetGovernanceController` + `SetGlobalRootVerifier` + 不可逆
-`LockGlobalRootGovernance` 链（跨链 finality relay 是否可用取决于它——没有这把锁时
-`publishGlobalRoot` 连第一次发布都会拒绝），
-`OptimisticChallenge`/`MpcCommitteeVerifier`/`ExternalBridgeRegistry` 的
-`SetGovernanceController` + `LockGovernance` 配对（冻结谁可证明欺诈、哪个委员会可为外来存款
-出证、以及每条外链路由到哪个 verifier），以及按 fraud
-verifier 的信息提示,告知传给 `OptimisticChallenge.Challenge` 的 `fraudVerifier`
-参数应是哪个合约哈希)。
+默认六份合约的清单与实际部署顺序一致，覆盖强制包含费用、RollupHub 和 SharedBridge
+的双向绑定、治理目标、批次与 Gateway 验证密钥及多签门槛。锁定注册表之前要核对
+两种证明的验证器和密钥。实时命令还会设置单独提供的紧急委员会。
 
-`ExternalBridgeEscrow.LockGovernance` 只冻结 escrow 指向 registry 的指针，committee 与 dispatch
-两张表必须各自加锁——这两把锁之后再接入新的外链，只能走
-`RegisterCommitteeWithMembersViaProposal` 加 `UpgradeVerifierViaProposal`，而不是即时 owner 调用。
+使用已核实的部署报告时，可以在本地演练完整的初始化和注册预览流程。
+下面的历史报告仅用作离线示例。操作前请阅读[导入部署报告](#导入部署报告)。
 
-SettlementManager 锁定后，紧急 finalized-head 回滚必须使用达到配置 council 阈值和
-timelock 的精确 `RevertBatchViaProposal(chainId,batchNumber,proposalId)` action；
-`OptimisticChallenge` 只保留对 `Challengeable` batch 的即时欺诈回滚路径。
+```bash
+neo-stack create-chain --chain-id 20260716 --output ./my-l2 --template zk-rollup
+neo-stack init-l2 --chain-id 20260716 --output ./my-l2 \
+    --from-deploy-report docs/audit/testnet-deployment-20260716-live.json
+# 生成 l1.deployed.json、l1.wireproduction-notes.json，并在 Plugins/、node/Plugins/、
+# batcher-node/Plugins/ 下安装 L2Settlement、L2Batch、L2Bridge、L2Prover、L2Metrics、L2DA、L2Gateway 配置。
+neo-stack bootstrap-genesis --chain-id 20260716 --output ./my-l2
+neo-stack register-chain --chain-id 20260716 --output ./my-l2 \
+    --from-deploy-report docs/audit/testnet-deployment-20260716-live.json
+```
 
-> **关于哈希的提示**:bundle 的按步 `Hash` 字段是*确定性 stub*,从步骤名派生
-> (这样 `plan` 可在无钱包的情况下复现)。真实的 L1 合约哈希只在你的钱包调
-> `ContractManagement.Deploy` 之后才存在。把钱包返回的四个真实哈希与签名 genesis root
-> 一并传入下面 `register-chain` 的 5 个必填 flag —— **不要**用 bundle 中的 stub 哈希。
-
-完成 Lean NeoHub 核心支柱（`Sp1Groth16Verifier` → `ZkVerifier` → `GovernanceController` →
+完成 Lean NeoHub 核心支柱（`Sp1Groth16Verifier` → `ZkVerifier` → `MultisigVerifier` → `GovernanceController` →
 `RollupHub` → `SharedBridge`）部署与 post-deploy 接线后，把**真实链上**合约哈希与签名
 genesis root 传入 `register-chain`（其中 `--message` 可指向统一消息面 `SharedBridge` 哈希，
 同时支持 `--rollup-hub` 指定目标 `NeoHub.RollupHub`）：
@@ -893,8 +990,9 @@ post-state 与 public-input hash；随后 SP1 在 zkVM 内重新执行生成的 
 因此证明绑定 HALT/FAULT、gas、receipt、storage/event effects、post-state、提款/消息根
 与结算 public inputs。篡改任一绑定字节都会被 native 校验或 proof verification 拒绝。
 
-链上结算 tx 经 `NeoHub.RollupHub.SubmitBatchV2` / `SubmitAndFinalizeBatchV2` 提交 `<name>.proof.bin`、
-`<name>.proof.vk` 和 public-input 承诺，并由 `ZkVerifier` / `MultisigVerifier` 完成验证并最终化。
+主机将 SP1 证明和验证密钥标识打包到规范批次承诺中。
+`RollupHub.SubmitAndFinalizeBatchV2` 经 `ZkVerifier` 和已注册的 SP1 验证器
+验证后完成最终确认。
 
 ### 提交前在链下校验证明
 

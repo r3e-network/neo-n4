@@ -1,6 +1,6 @@
 using System;
 using System.IO;
-using System.IO.Compression;
+using Neo.L2;
 using System.Text.Json;
 using Neo.L2.Persistence;
 
@@ -18,55 +18,47 @@ internal static class RocksdbBackupCommand
         public string SourceDirectory { get; set; } = null!;
         public long BlockHeight { get; set; }
         public string ArchivePath { get; set; } = null!;
-        public int RetentionDays { get; set; } = 30;
+        public uint RetentionDays { get; set; }
     }
 
     public static int Run(string[] args)
     {
-        var nodeDataDir = ArgUtil.Get(args, "--node-data-dir", "");
-        var backupDir = ArgUtil.Get(args, "--backup-dir", "./backups");
+        if (!ArgUtil.ValidateOptions(args, ["--node-data-dir", "--database-dir", "--backup-dir", "--retention-days"]))
+            return 1;
         var retentionDaysArg = ArgUtil.Get(args, "--retention-days", "30");
-
         if (!uint.TryParse(retentionDaysArg, out var retentionDays))
         {
             Console.Error.WriteLine($"--retention-days must be a non-negative integer, got '{retentionDaysArg}'");
             return 1;
         }
-        var retentionDaysInt = (int)Math.Min(retentionDays, int.MaxValue);
-
-        if (string.IsNullOrWhiteSpace(nodeDataDir) || string.IsNullOrWhiteSpace(backupDir))
-        {
-            Console.Error.WriteLine("Usage: neo-stack rocksdb-backup --node-data-dir <path> --backup-dir <path> [--retention-days <N>]");
-            return 1;
-        }
-
-        if (!Directory.Exists(nodeDataDir))
-        {
-            Console.Error.WriteLine($"Error: Data directory does not exist: {nodeDataDir}");
-            return 1;
-        }
-
-        var rocksDbPath = Path.Combine(nodeDataDir, "rocksdb");
-        if (!Directory.Exists(rocksDbPath))
-        {
-            Console.Error.WriteLine($"Error: RocksDB directory not found at {rocksDbPath}");
-            return 1;
-        }
-        if (!File.Exists(Path.Combine(rocksDbPath, "CURRENT"))
-            || Directory.GetFiles(rocksDbPath, "MANIFEST-*", SearchOption.TopDirectoryOnly).Length == 0)
-        {
-            Console.Error.WriteLine(
-                $"Error: RocksDB metadata not found at {rocksDbPath}. " +
-                "Expected CURRENT and MANIFEST-*; refusing to create or back up a new empty database.");
-            return 1;
-        }
-
         string? tempSnapshotDir = null;
         string? tempArchivePath = null;
         string? tempManifestPath = null;
+        string? tempDigestPath = null;
         try
         {
+            var rocksDbPath = RocksdbArchive.DatabasePath(args, "--node-data-dir");
+            var backupDir = Path.GetFullPath(ArgUtil.Get(args, "--backup-dir", "./backups"));
+            RocksdbArchive.RequireSeparatePath(rocksDbPath, backupDir);
+            if (!RocksdbArchive.HasMetadata(rocksDbPath))
+                throw new InvalidDataException($"Expected CURRENT and MANIFEST-* at '{rocksDbPath}'. " +
+                    "Use --database-dir for a database such as data/state.");
+
             Directory.CreateDirectory(backupDir);
+            var manifestPath = Path.Combine(backupDir, "manifest.json");
+            if (Directory.Exists(manifestPath))
+                throw new IOException($"Expected a file at '{manifestPath}'.");
+            if (File.Exists(manifestPath))
+            {
+                using var existing = JsonDocument.Parse(File.ReadAllText(manifestPath), L2ChainConfigJsonReader.DocumentOptions);
+                var root = existing.RootElement;
+                if (root.ValueKind != JsonValueKind.Object ||
+                    !root.TryGetProperty("Version", out var version) || version.ValueKind != JsonValueKind.String ||
+                    !version.ValueEquals("1.0") ||
+                    !root.TryGetProperty("ArchivePath", out var archive) || archive.ValueKind != JsonValueKind.String ||
+                    !root.TryGetProperty("SourceDirectory", out var source) || source.ValueKind != JsonValueKind.String)
+                    throw new InvalidDataException($"Unrecognized backup manifest at '{manifestPath}'. Use a separate backup directory.");
+            }
             tempSnapshotDir = Path.Combine(backupDir, $".rocksdb-snapshot-{Guid.NewGuid():N}");
             var archiveName = $"backup-{DateTime.UtcNow:yyyyMMdd-HHmmss-fffffff}-{Guid.NewGuid():N}.zip";
             var archivePath = Path.Combine(backupDir, archiveName);
@@ -78,7 +70,7 @@ internal static class RocksdbBackupCommand
             Console.WriteLine("  The node must be stopped; RocksDB permits only one open writer.");
 
             Console.WriteLine("  creating native checkpoint...");
-            using (var store = new RocksDbKeyValueStore(rocksDbPath))
+            using (var store = RocksDbKeyValueStore.OpenExisting(rocksDbPath))
             {
                 store.CreateSnapshotAsync(tempSnapshotDir).GetAwaiter().GetResult();
             }
@@ -86,55 +78,58 @@ internal static class RocksdbBackupCommand
                 File.SetUnixFileMode(tempSnapshotDir, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
 
             Console.WriteLine("  verifying checkpoint...");
-            using (var snapshot = new RocksDbKeyValueStore(tempSnapshotDir))
-            {
-                _ = snapshot.Count;
-            }
+            var entries = RocksDbKeyValueStore.VerifyCheckpoint(tempSnapshotDir);
+            Console.WriteLine($"  verified entries: {entries}");
 
             Console.WriteLine("  compressing archive...");
-            ZipFile.CreateFromDirectory(tempSnapshotDir, tempArchivePath, CompressionLevel.Optimal, false);
-            if (!OperatingSystem.IsWindows())
-                File.SetUnixFileMode(tempArchivePath, UnixFileMode.UserRead | UnixFileMode.UserWrite);
-            File.Move(tempArchivePath, archivePath);
-            tempArchivePath = null;
+            var digest = RocksdbArchive.Compress(tempSnapshotDir, tempArchivePath);
+            var digestPath = archivePath + ".sha256";
+            tempDigestPath = digestPath + ".tmp";
+            WriteMetadata(tempDigestPath, digest + Environment.NewLine);
 
             var manifest = new BackupManifest
             {
                 SourceDirectory = Path.GetFullPath(rocksDbPath),
                 ArchivePath = archivePath,
-                RetentionDays = retentionDaysInt
+                RetentionDays = retentionDays
             };
             var manifestJson = JsonSerializer.Serialize(manifest, new JsonSerializerOptions { WriteIndented = true });
-            var manifestPath = Path.Combine(backupDir, "manifest.json");
             tempManifestPath = manifestPath + $".tmp-{Guid.NewGuid():N}";
-            File.WriteAllText(tempManifestPath, manifestJson);
-            if (!OperatingSystem.IsWindows())
-                File.SetUnixFileMode(tempManifestPath, UnixFileMode.UserRead | UnixFileMode.UserWrite);
-            File.Move(tempManifestPath, manifestPath, overwrite: true);
-            tempManifestPath = null;
+            WriteMetadata(tempManifestPath, manifestJson);
 
-            if (retentionDaysInt > 0)
+            File.Move(tempDigestPath, digestPath);
+            tempDigestPath = null;
+            try
             {
-                var cutoffUtc = DateTime.UtcNow.AddDays(-retentionDaysInt);
-                foreach (var oldBackup in Directory.GetFiles(backupDir, "backup-*.zip", SearchOption.TopDirectoryOnly))
-                {
-                    if (string.Equals(Path.GetFullPath(oldBackup), Path.GetFullPath(archivePath), StringComparison.OrdinalIgnoreCase))
-                        continue;
-                    if (File.GetCreationTimeUtc(oldBackup) < cutoffUtc && File.GetLastWriteTimeUtc(oldBackup) < cutoffUtc)
-                    {
-                        try { File.Delete(oldBackup); }
-                        catch { /* Ignore best-effort retention cleanup errors */ }
-                    }
-                }
+                File.Move(tempArchivePath, archivePath);
+                tempArchivePath = null;
+            }
+            catch
+            {
+                File.Delete(digestPath);
+                throw;
+            }
+            try
+            {
+                File.Move(tempManifestPath, manifestPath, overwrite: true);
+                tempManifestPath = null;
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                Console.Error.WriteLine($"Archive and checksum published at '{archivePath}', " +
+                    $"but the latest manifest could not be updated: {ex.Message}");
+                return 1;
             }
 
             var size = new FileInfo(archivePath).Length / 1024.0;
 
             Console.WriteLine("✓ Backup completed successfully");
             Console.WriteLine($"  archive: {archivePath} ({size:F2} KB)");
-            Console.WriteLine($"  retention: {retentionDaysInt} days");
+            Console.WriteLine($"  SHA-256: {digest}");
+            Console.WriteLine($"  retention: {retentionDays} days (metadata only, no archives deleted)");
             Console.WriteLine();
-            Console.WriteLine($"Restore with: neo-stack rocksdb-restore --snapshot-file {archivePath} --target-dir <path>");
+            Console.WriteLine($"Restore with: neo-stack rocksdb-restore --snapshot-file {ArgUtil.QuotePath(archivePath)} " +
+                $"--expected-sha256 {digest} --database-dir <destination-database>");
 
             return 0;
         }
@@ -149,6 +144,9 @@ internal static class RocksdbBackupCommand
         }
         finally
         {
+            try { if (tempDigestPath is not null) File.Delete(tempDigestPath); }
+            catch (IOException) { }
+            catch (UnauthorizedAccessException) { }
             try { if (tempManifestPath is not null && File.Exists(tempManifestPath)) File.Delete(tempManifestPath); }
             catch { /* Ignore cleanup */ }
             try { if (tempArchivePath is not null && File.Exists(tempArchivePath)) File.Delete(tempArchivePath); }
@@ -156,5 +154,14 @@ internal static class RocksdbBackupCommand
             try { if (tempSnapshotDir is not null && Directory.Exists(tempSnapshotDir)) Directory.Delete(tempSnapshotDir, recursive: true); }
             catch { /* Ignore cleanup */ }
         }
+    }
+
+    private static void WriteMetadata(string path, string text)
+    {
+        using var stream = RocksdbArchive.CreatePrivateFile(path);
+        using var writer = new StreamWriter(stream);
+        writer.Write(text);
+        writer.Flush();
+        stream.Flush(flushToDisk: true);
     }
 }

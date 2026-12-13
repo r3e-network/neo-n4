@@ -298,58 +298,65 @@ The `neo-stack` CLI provides integrated backup/restore for RocksDB state directo
 - Node processes stopped (sequencer, batcher, prover)
 - Sufficient disk space for pre-restore backup
 
-**Step 1: Create a safety backup of current (corrupted) state**
+**Step 1. Preserve the original state**
+
+Keep the services stopped. Preserve an offline copy of the affected stores and
+record the finalized batch, state root and expected chain ID. If the database is
+readable, create a checkpoint as well. A damaged store can fail verification.
+Keep its original files for diagnosis even if checkpoint creation fails.
 
 ```powershell
-neo-stack rocksdb-backup --node-data-dir /var/lib/neo-l2 --backup-dir /mnt/backups/pre-recovery --retention-days 7
+neo-stack rocksdb-backup --database-dir /var/lib/neo-l2/data/state --backup-dir /mnt/backups/pre-recovery/state --retention-days 7
 ```
 
-**Step 2: Restore from last known-good backup**
+**Step 2. Restore a known-good checkpoint**
+
+Set `$StateArchive` to the selected ZIP path and `$StateSha256` to the independently
+recorded digest. Confirm that this is the right store and recovery point.
 
 ```powershell
-neo-stack rocksdb-restore --snapshot-file /mnt/backups/backup-<timestamp>-<id>.zip --target-dir /var/lib/neo-l2
+neo-stack rocksdb-restore --snapshot-file $StateArchive --expected-sha256 $StateSha256 --database-dir /var/lib/neo-l2/data/state
 ```
 
-The restore command:
-- Extracts the ZIP archive to a staging directory on the target volume
-- Validates the extracted database before changing the target
-- Moves only the existing `rocksdb` directory to
-  `<target-dir>/rocksdb.pre-restore-backup-<timestamp>-<id>`
-- Installs the recovered database and verifies it again, rolling back on failure
+The command stages and verifies the archive, moves the old store to
+`data/state.pre-restore-backup-<timestamp>-<id>`, installs the checkpoint and
+verifies it again. A failed installation triggers rollback. A successful restore
+covers this one database. Recover related stores to a consistent batch boundary
+and verify the chain identity, proof artifacts and state roots before resuming writes.
 
-**Step 3: Restart services**
+**Step 3. Check the launch configuration**
+
+Use the reviewed service definitions. For a dry run, specify the original chain ID,
+chain directory and the actual reviewed executable paths.
 
 ```powershell
-neo-stack start-sequencer --neo-cli <path-to-neo-cli> --dry-run
-neo-stack start-batcher --neo-cli <path-to-neo-cli> --dry-run
-neo-stack start-prover --prover <path-to-prove-batch>
+neo-stack start-sequencer --chain-id $ChainId --output /var/lib/neo-l2 --neo-cli $SequencerCli --dry-run
+neo-stack start-batcher --chain-id $ChainId --output /var/lib/neo-l2 --neo-cli $BatcherCli --data-dir /var/lib/neo-l2/batcher-data --dry-run
+neo-stack start-prover --chain-id $ChainId --output /var/lib/neo-l2 --prover $Prover --dry-run
 ```
 
-Remove `--dry-run` once satisfied the launch configuration is correct.
+**Step 4. Resume services under supervision**
 
-**Step 4: Allow state catch-up**
-
-The node replays batches from the restored checkpoint. Monitor:
-- `l2.settlement.confirmation_lag_batches` decreasing toward 0
-- `l2.batch.sealed` counter incrementing
+After verifying readiness, start each service separately. Monitor the settlement
+lag and compare finalized roots with the registered chain as the node catches up.
 
 #### Option B: Incremental Replay from Genesis (Fallback)
 
-When no backup is available, full state reconstruction from genesis:
+If no checkpoint is usable, create a separate recovery directory. Put a copy of
+the reviewed `chain.config.json` in that directory. Use the original chain ID.
 
-1. Initialize a fresh L2 working directory:
-   ```powershell
-   neo-stack init-l2 --chain-config chain.config.json
-   ```
-2. Bootstrap genesis state:
-   ```powershell
-   neo-stack bootstrap-genesis --chain-config chain.config.json
-   ```
-3. Re-register the chain (if the genesis root changed):
-   ```powershell
-   neo-stack register-chain --broadcast --rpc <l1-rpc-url> --expected-network <magic>
-   ```
-4. Start sequencer and allow full replay from L1 batch history
+```powershell
+neo-stack validate /srv/recovery/chain.config.json
+neo-stack init-l2 --chain-id $ChainId --output /srv/recovery
+neo-stack bootstrap-genesis --chain-id $ChainId --output /srv/recovery
+```
+
+Compare the generated root with the immutable registered genesis root. If they
+differ, stop and investigate the chain ID, execution profile and source data.
+Never re-register a chain to resolve a root mismatch. For a matching genesis,
+use the operator's replay tooling with authenticated batch data and the original
+execution profile. Check every pre-state and post-state root against the finalized
+chain. A bootstrap alone reconstructs only genesis.
 
 ### Verification
 
@@ -362,13 +369,11 @@ When no backup is available, full state reconstruction from genesis:
 
 ### Rollback
 
-If restore produces worse state:
-1. Stop the node and locate the printed `rocksdb.pre-restore-backup-<timestamp>-<id>`
-   directory under the restore target. This is a RocksDB directory, not a ZIP archive.
-2. Move the current `rocksdb` directory aside, then move the pre-restore backup to
-   `<target-dir>/rocksdb`. Do not pass the directory to `--snapshot-file`.
-3. Verify the recovered state roots. If all restores fail, fall back to Option B
-   (genesis replay).
+If the restored state fails reconciliation, stop the node and preserve the
+replacement separately. Move the printed `state.pre-restore-backup-<timestamp>-<id>`
+directory back to `/var/lib/neo-l2/data/state`. The retained directory cannot
+be passed to `--snapshot-file`. Verify the recovered roots and related stores
+before resuming. Use Option B only when no consistent snapshot is available.
 
 ### Estimated Recovery Time
 
@@ -398,16 +403,21 @@ Recover from data availability failures where batch commitment data is lost or i
 **Symptoms**:
 - `l2.da.publish_failures` counter rising
 - `l2.da.is_available_results` gauge = 0 (DA backend unavailable)
-- `l2.da.pending_batches` gauge growing without bound
+- `l2.da.published` counter flat while batches keep sealing (no DA backlog gauge is
+  emitted yet — `l2.da.pending_batches` is a reserved contract, see [telemetry.md](telemetry.md))
 - `RollupHub.IsBatchDAAvailable(chainId, batchNumber)` returns false for recent batches
 
 **Metric signals** (mode-tagged: `{mode="NeoFS"}` or `{mode="L1"}`):
 ```
 l2_da_publish_failures_total{mode="NeoFS"}     — rising
+l2_da_is_available_checks_total{mode="NeoFS"}  — probe attempts
 l2_da_is_available_results{mode="NeoFS"}       — value 0
-l2_da_pending_batches                          — growing
-l2_da_neofs_read_after_write_failures_total    — non-zero (NeoFS verification failure)
+l2_da_published_total{mode="NeoFS"}            — flat while batches keep sealing
 ```
+
+`l2.da.pending_batches`, `l2.da.neofs_*` and `l2.da.l1_*` are reserved contracts that the
+DA decorator does not emit yet; a query for them returns nothing. Use the emitted metrics
+above plus the provider-side and L1 checks below.
 
 **DA writer implementations** (source: `src/Neo.Plugins.L2DA/`):
 
@@ -415,14 +425,16 @@ l2_da_neofs_read_after_write_failures_total    — non-zero (NeoFS verification 
 |--------|------|-----------------|
 | `NeoFsRestDAWriter` | NeoFS REST gateway | Network timeout, blob store full, replica count drop |
 | `JsonRpcL1DAWriter` | L1 transaction anchor | L1 RPC unreachable, insufficient GAS, confirmation delay |
-| `PersistentDAWriter` | Durable wrapper | Underlying RocksDB corruption at `/var/lib/neo-l2/da/` |
+| `PersistentDAWriter` | Durable wrapper | Underlying RocksDB corruption at `/var/lib/neo-l2/data/settlement/da/` |
 | `CommitteeAttestedDAWriter` | Committee-attested | Threshold signatures unavailable |
 
 ### Immediate Containment
 
 1. Identify which DA mode is failing from the `{mode=...}` label on metrics
-2. If NeoFS: check `l2.da.neofs_replica_count` — if below threshold, data may be partially lost
-3. If L1: check `l2.da.l1_confirmation_blocks` — if rising, L1 may be congested
+2. If NeoFS: check the object's replica count on the NeoFS gateway itself — no local
+   `l2.da.neofs_replica_count` gauge is emitted yet; below threshold means data may be partially lost
+3. If L1: confirm the anchoring transaction on L1 directly — no local
+   `l2.da.l1_confirmation_blocks` histogram is emitted yet; slow confirmations point at L1 congestion
 4. Stop the batcher to prevent new batches from accumulating without DA publication
 
 ### Recovery Procedure
@@ -430,12 +442,15 @@ l2_da_neofs_read_after_write_failures_total    — non-zero (NeoFS verification 
 #### Scenario A: NeoFS Blob Unavailable
 
 1. **Verify scope**: Query `RollupHub.GetBatchDACommitment(chainId, batchNumber)` for affected batches
-2. **Check replicas**: `l2.da.neofs_replica_count` gauge indicates current replication
-3. **Re-publish from local store**: If `PersistentDAWriter` at `/var/lib/neo-l2/da/` still holds the blob bytes, restart the DA writer — it will re-publish on availability check
-4. **Restore DA store from backup**:
+2. **Check replicas**: query the NeoFS gateway for the object's replica count — the local
+   `l2.da.neofs_replica_count` gauge is reserved and not emitted yet
+3. **Check local copies**. If the deployment uses a local `PersistentDAWriter`,
+   inspect its payloads against the original batch commitments. Public DA requires
+   separate verification against the configured provider.
+4. **Restore a local DA store**. Stop the writers and use the deployment's actual
+   DA path. The example uses the standard local settlement layout.
    ```powershell
-   neo-stack rocksdb-backup --node-data-dir /var/lib/neo-l2 --backup-dir /mnt/backups/da-recovery
-   neo-stack rocksdb-restore --snapshot-file /mnt/backups/backup-<timestamp>.zip --target-dir /var/lib/neo-l2
+   neo-stack rocksdb-restore --snapshot-file $DaArchive --expected-sha256 $DaSha256 --database-dir /var/lib/neo-l2/data/settlement/da
    ```
 5. **Re-register DA commitment**: After blob is available again, invoke:
    ```text
@@ -446,7 +461,7 @@ l2_da_neofs_read_after_write_failures_total    — non-zero (NeoFS verification 
 #### Scenario B: L1 Transaction Archive Loss
 
 1. **Query multiple L1 RPC endpoints** for the original DA transaction
-2. **Reconstruct from local state**: The `PersistentDAWriter` RocksDB at `/var/lib/neo-l2/da/` retains published payloads
+2. **Reconstruct from local state**: Check the local DA store if configured. Verify each recovered payload against its commitment before use.
 3. **Re-anchor**: Submit a new L1 transaction with the same DA commitment bytes
 4. **Verify**: `RollupHub.IsBatchDAAvailable(chainId, batchNumber)` returns true
 
@@ -455,14 +470,15 @@ l2_da_neofs_read_after_write_failures_total    — non-zero (NeoFS verification 
 1. Stop all L2 services
 2. Restore the DA subdirectory from backup:
    ```powershell
-   neo-stack rocksdb-restore --snapshot-file /mnt/backups/backup-<timestamp>.zip --target-dir /var/lib/neo-l2/da
+   neo-stack rocksdb-restore --snapshot-file $DaArchive --expected-sha256 $DaSha256 --database-dir /var/lib/neo-l2/data/settlement/da
    ```
-3. Restart services — `PersistentDAWriter` will re-verify existing commitments on startup
+3. Verify recovered payloads against their commitments and reconcile the restored batch range before restarting services.
 
 ### Verification
 
 - [ ] `l2.da.is_available_results` gauge = 1 for the affected mode
-- [ ] `l2.da.pending_batches` gauge decreasing toward 0
+- [ ] `l2.da.published` counter increments again for the affected mode (no DA backlog
+      gauge is emitted yet)
 - [ ] `l2.da.publish_failures` counter stops incrementing
 - [ ] `RollupHub.IsBatchDAAvailable(chainId, batchNumber)` returns true for all recent batches
 - [ ] `l2.settlement.submitted` resumes incrementing (DA was blocking settlement)
@@ -489,9 +505,10 @@ l2_da_neofs_read_after_write_failures_total    — non-zero (NeoFS verification 
 
 ### Long-term Prevention
 
-- Configure `PersistentDAWriter` with RocksDB at `/var/lib/neo-l2/da/` (see [docs/persistence.md](persistence.md))
-- Schedule regular `neo-stack rocksdb-backup` covering all seven persistence subdirectories
-- Monitor `l2.da.neofs_replica_count` with alert threshold below desired replication factor
+- Configure `PersistentDAWriter` with RocksDB at `/var/lib/neo-l2/data/settlement/da/` (see [docs/persistence.md](persistence.md))
+- Schedule a separate `neo-stack rocksdb-backup --database-dir` for each configured RocksDB store while all writers are stopped. Keep the corresponding proof files and configuration with the same recovery point.
+- Monitor the NeoFS provider's replica count with an alert threshold below the desired
+  replication factor (`l2.da.neofs_replica_count` is reserved and not emitted yet)
 
 ---
 
@@ -535,29 +552,39 @@ l2_settlement_confirmation_lag_batches     — stuck at non-zero
 
 ### Recovery Procedure
 
-The `KeyValueProofWitnessStore` (at `/var/lib/neo-l2/proof-witness/`) provides crash-idempotent checkpoint completion and startup reconciliation. Recovery steps:
+**Step 1. Identify the failing recovery stage**
 
-**Step 1: Allow startup reconciliation**
+- Local batch startup uses `RestoreBatcherAsync` without L1. Explicit local
+  recovery uses `GetLatestDurableCheckpointAsync`. For a pending rollback,
+  check the retained and archived witnesses, the configured
+  execution profile and the required message and forced transaction sources.
+  Keep the rollback marker and descendant list together. If another writer
+  changed the witness store, let it finish before retrying.
+- Online `GetLatestCheckpointAsync` checks recorded commitments, contiguous
+  finality and the L1 canonical state root. A batch known to L1 needs its
+  local proof manifest. For a batch absent from L1, reconciliation can
+  still generate and submit the proof. Check RPC availability and the
+  configured chain before considering a database restore.
 
-On restart, the proof-witness store:
-- Queries L1 for every local artifact
-- Requires the local proof manifest
-- Validates contiguous finality and the canonical state root
-- Only then permits recovery side effects
+**Step 2. Restore only if the local data requires it**
 
-**Step 2: Restore proof-witness store from backup** (if reconciliation fails)
+Stop all readers and writers first. Set the archive and digest variables from
+the same recovery point as the associated state and proof files.
 
 ```powershell
-neo-stack rocksdb-restore --snapshot-file /mnt/backups/backup-<timestamp>.zip --target-dir /var/lib/neo-l2/proof-witness
+neo-stack rocksdb-restore --snapshot-file $WitnessArchive --expected-sha256 $WitnessSha256 --database-dir /var/lib/neo-l2/data/settlement/proof-witness
 ```
 
 **Step 3: Restart the prover**
 
 ```powershell
-neo-stack start-prover --prover <path-to-prove-batch>
+neo-stack start-prover --chain-id $ChainId --path $ChainDirectory --prover $ProverExecutable
 ```
 
-The prover will re-derive proofs from the last committed checkpoint. The `Sp1SettlementExecutionStack` implements idempotent retry — re-proving an already-settled batch is a no-op.
+Use the original chain directory and prover executable. If the deployment
+overrides `--watch` or `--archive`, supply the same directories. The daemon
+processes queued proof requests. The settlement host reconciles the durable
+artifacts with L1. Verify both processes before resuming normal traffic.
 
 **Step 4: Monitor recovery**
 

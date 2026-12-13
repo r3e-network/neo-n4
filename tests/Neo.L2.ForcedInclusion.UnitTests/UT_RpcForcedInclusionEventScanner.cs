@@ -128,6 +128,7 @@ public class UT_RpcForcedInclusionEventScanner
         {
             "getForcedInclusion" => StubRpcHandler.ByteArrayBase64(entry),
             "isConsumed" => StubRpcHandler.Boolean(consumed),
+            "getNextForcedNonce" => new JObject { ["type"] = "Integer", ["value"] = consumed ? "8" : "7" },
             _ => null,
         });
         var scanner = new RpcForcedInclusionEventScanner(
@@ -145,6 +146,194 @@ public class UT_RpcForcedInclusionEventScanner
         using var restored = new RpcForcedInclusionEventScanner(
             rpc, ContractHash, ChainId, store, startHeight: 10, finalityDepth: 1);
         Assert.AreEqual(0, restored.LoadTrackedNonces().Count);
+    }
+
+    [TestMethod]
+    public async Task QueuePrefix_DisputedConsumptionRetainsRollbackIdentityAcrossRocksDbRestart()
+    {
+        var directory = Directory.CreateTempSubdirectory("n4-forced-dispute-");
+        try
+        {
+            var (rpc, stub) = BuildRpc();
+            using var _ = rpc;
+            RegisterChain(stub, ChainId, 7);
+            var original = RealTransaction(7);
+            var disputed = true;
+            var transaction = original;
+            stub.Register((method, _, _) => method switch
+            {
+                "getForcedInclusion" => StubRpcHandler.ByteArrayBase64(EncodeEntry(transaction, 100)),
+                "isConsumed" => StubRpcHandler.Boolean(disputed),
+                "getNextForcedNonce" => new JObject { ["type"] = "Integer", ["value"] = "7" },
+                _ => null,
+            });
+            using (var store = new RocksDbKeyValueStore(directory.FullName))
+            using (var scanner = new RpcForcedInclusionEventScanner(rpc, ContractHash, ChainId, store, 10))
+            using (var source = new RpcForcedInclusionSource(rpc, ContractHash, ChainId, [], eventScanner: scanner))
+            {
+                source.RestoreRevertedTransactions(ChainId, [(7, TransactionHasher.Hash(original))]);
+                await Assert.ThrowsExactlyAsync<InvalidDataException>(() => source.DrainForBatchAsync(1).AsTask());
+                Assert.AreEqual(7UL, scanner.LoadTrackedNonces().Single());
+            }
+            using var reopened = new RocksDbKeyValueStore(directory.FullName);
+            using var scanner2 = new RpcForcedInclusionEventScanner(rpc, ContractHash, ChainId, reopened, 10);
+            using var recovered = new RpcForcedInclusionSource(rpc, ContractHash, ChainId, [], eventScanner: scanner2);
+            disputed = false;
+            transaction = RealTransaction(8);
+            await Assert.ThrowsExactlyAsync<InvalidDataException>(() => recovered.DrainForBatchAsync(1).AsTask());
+            transaction = original;
+            Assert.AreEqual(7UL, (await recovered.DrainForBatchAsync(1)).Single().Nonce);
+            Assert.AreEqual(1, stub.RpcCaptured.Count(call => call.Method == "getblock"));
+        }
+        finally { directory.Delete(recursive: true); }
+    }
+
+    [TestMethod]
+    public async Task RestoreRevertedTransactions_RetainsIdentityAcrossRestartWithoutCursorReplay()
+    {
+        using var store = new InMemoryKeyValueStore();
+        var (rpc, stub) = BuildRpc();
+        using var _ = rpc;
+        RegisterChain(stub, eventChainId: ChainId, nonce: 7);
+        var original = RealTransaction(7);
+        var transaction = original;
+        var consumed = true;
+        stub.Register((method, _, _) => method switch
+        {
+            "getForcedInclusion" => StubRpcHandler.ByteArrayBase64(EncodeEntry(transaction, deadline: 100)),
+            "isConsumed" => StubRpcHandler.Boolean(consumed),
+            "getNextForcedNonce" => new JObject { ["type"] = "Integer", ["value"] = consumed ? "8" : "7" },
+            _ => null,
+        });
+
+        RpcForcedInclusionSource Open() => new(rpc, ContractHash, ChainId, [],
+            cacheTtl: TimeSpan.FromHours(1),
+            eventScanner: new RpcForcedInclusionEventScanner(rpc, ContractHash, ChainId, store, 10));
+        var expected = TransactionHasher.Hash(original);
+        using (var source = Open())
+        {
+            Assert.AreEqual(0, (await source.DrainAsync(10)).Count);
+            Assert.AreEqual(0, source.KnownNonceCount);
+            var calls = stub.RpcCaptured.Count;
+            consumed = false;
+            source.RestoreRevertedTransactions(ChainId, [(7, expected)]);
+            source.RestoreRevertedTransactions(ChainId, [(7, expected)]);
+            Assert.AreEqual(calls, stub.RpcCaptured.Count);
+            Assert.AreEqual(expected, (await source.DrainAsync(1)).Single().TxHash);
+        }
+        using (var restarted = Open())
+        {
+            Assert.AreEqual(1, restarted.KnownNonceCount);
+            transaction = RealTransaction(8);
+            await Assert.ThrowsExactlyAsync<InvalidDataException>(() => restarted.DrainAsync(1).AsTask());
+            transaction = original;
+            Assert.AreEqual(expected, (await restarted.DrainAsync(1)).Single().TxHash);
+            consumed = true;
+            await restarted.ConfirmConsumedAsync(7);
+        }
+        using var confirmed = Open();
+        Assert.AreEqual(0, confirmed.KnownNonceCount);
+        Assert.AreEqual(1, stub.RpcCaptured.Count(call => call.Method == "getblock"));
+    }
+
+    [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public async Task RestoreRevertedTransactions_IgnoresStaleConsumptionRead(bool confirmation)
+    {
+        using var store = new InMemoryKeyValueStore();
+        var (rpc, stub) = BuildRpc();
+        using var _ = rpc;
+        RegisterChain(stub, eventChainId: ChainId, nonce: 7);
+        var original = RealTransaction(7);
+        var entry = EncodeEntry(original, deadline: 100);
+        var hash = TransactionHasher.Hash(original);
+        using var scanner = new RpcForcedInclusionEventScanner(rpc, ContractHash, ChainId, store, 10);
+        using var source = new RpcForcedInclusionSource(rpc, ContractHash, ChainId, [7], eventScanner: scanner);
+        var reads = 0;
+        stub.Register((method, _, _) =>
+        {
+            if (method == "getForcedInclusion") return StubRpcHandler.ByteArrayBase64(entry);
+            if (method != "isConsumed") return null;
+            // L1 has already answered true when governance restores the nonce,
+            // but the client has not applied that old response yet.
+            if (Interlocked.Increment(ref reads) == 1)
+            {
+                source.RestoreRevertedTransactions(ChainId, [(7, hash)]);
+                return StubRpcHandler.Boolean(true);
+            }
+            return StubRpcHandler.Boolean(false);
+        });
+        if (confirmation)
+            await Assert.ThrowsExactlyAsync<InvalidOperationException>(() => source.ConfirmConsumedAsync(7).AsTask());
+        Assert.AreEqual(hash, (await source.DrainAsync(1)).Single().TxHash);
+        CollectionAssert.AreEqual(new ulong[] { 7 }, scanner.LoadTrackedNonces().ToArray());
+        Assert.AreEqual(2, reads);
+    }
+
+    [TestMethod]
+    public async Task RestoreRevertedTransactions_LocalQueueChecksAllIdentitiesBeforeReopening()
+    {
+        using var store = new InMemoryKeyValueStore();
+        var first = RpcForcedInclusionSource.DecodeEntry(0, EncodeEntry(RealTransaction(7), deadline: 100));
+        var second = RpcForcedInclusionSource.DecodeEntry(1, EncodeEntry(RealTransaction(8), deadline: 200));
+        using (var source = new InMemoryForcedInclusionSource(ChainId, store))
+        {
+            source.Enqueue(first);
+            source.Enqueue(second);
+            await source.ConfirmConsumedAsync(0);
+            await source.ConfirmConsumedAsync(1);
+            Assert.ThrowsExactly<ArgumentException>(() =>
+                source.RestoreRevertedTransactions(ChainId + 1, [(0, first.TxHash)]));
+            Assert.ThrowsExactly<InvalidDataException>(() =>
+                source.RestoreRevertedTransactions(ChainId, [(0, first.TxHash), (1, first.TxHash)]));
+            Assert.AreEqual(0, source.PendingCount);
+        }
+        using (var reopened = new InMemoryForcedInclusionSource(ChainId, store))
+        {
+            Assert.AreEqual(0, reopened.PendingCount);
+            reopened.RestoreRevertedTransactions(ChainId, [(1, second.TxHash), (0, first.TxHash)]);
+            reopened.RestoreRevertedTransactions(ChainId, [(0, first.TxHash)]);
+        }
+        using (var recovered = new InMemoryForcedInclusionSource(ChainId, store))
+        {
+            CollectionAssert.AreEqual(new[] { first, second }, (await recovered.DrainAsync(2)).ToArray());
+            await recovered.ConfirmConsumedAsync(0);
+        }
+        using var final = new InMemoryForcedInclusionSource(ChainId, store);
+        Assert.AreEqual(second, (await final.DrainAsync(2)).Single());
+    }
+
+    [TestMethod]
+    public async Task AcknowledgeFinalized_InvalidatesCachedQueueAndWaitsForL1BeforeForgetting()
+    {
+        using var store = new InMemoryKeyValueStore();
+        var (rpc, stub) = BuildRpc();
+        using var _ = rpc;
+        RegisterChain(stub, eventChainId: ChainId, nonce: 7);
+        var transaction = RealTransaction(7);
+        var consumed = false;
+        stub.Register((method, _, _) => method switch
+        {
+            "getForcedInclusion" => StubRpcHandler.ByteArrayBase64(EncodeEntry(transaction, deadline: 100)),
+            "isConsumed" => StubRpcHandler.Boolean(consumed),
+            "getNextForcedNonce" => new JObject { ["type"] = "Integer", ["value"] = consumed ? "8" : "7" },
+            _ => null,
+        });
+        using var scanner = new RpcForcedInclusionEventScanner(rpc, ContractHash, ChainId, store, 10);
+        using var source = new RpcForcedInclusionSource(rpc, ContractHash, ChainId, [],
+            cacheTtl: TimeSpan.FromHours(1), eventScanner: scanner);
+        Assert.AreEqual(7UL, (await source.DrainAsync(1)).Single().Nonce);
+        consumed = true;
+        var reads = stub.Captured.Count;
+        await source.AcknowledgeFinalizedAsync([new ForcedInclusionConsumptionProof
+        {
+            Nonce = 7, TxHash = TransactionHasher.Hash(transaction), LeafIndex = 0, Siblings = [],
+        }]);
+        Assert.AreEqual(reads, stub.Captured.Count);
+        Assert.AreEqual(1, scanner.LoadTrackedNonces().Count);
+        Assert.AreEqual(0, (await source.DrainAsync(1)).Count);
+        Assert.AreEqual(0, scanner.LoadTrackedNonces().Count);
     }
 
     [TestMethod]

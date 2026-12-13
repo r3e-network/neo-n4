@@ -56,6 +56,31 @@ The executor MUST NOT write:
 
 ## Execution order
 
+Before any stateful step, `ReferenceBatchExecutor` checks cancellation and validates
+a private copy of the block timeline. Before binding state adapters, it snapshots
+the pre-state root, committee hash, ordered inbox messages and transaction inputs.
+Each transaction receives its own batch context. Custom formats keep their byte
+boundaries, including slices of shared buffers. Callers must keep the inputs
+stable during this synchronous capture. For the built-in NeoVM and RISC-V executors it
+decodes every transaction with `TransactionHasher.Decode` and keeps the decoded
+objects for execution. The complete input, including witnesses, must match Neo's
+canonical serialization byte for byte. Trailing data and non-minimal VarInts abort
+the batch before inbox processing. A standalone `ExecuteAsync` call retains a raw
+Hash256 diagnostic receipt for malformed bytes. Custom executors still own their
+transaction formats.
+
+Built-in executors pin the Neo ID before calling extensions. They check the
+cached ID and rehash the unsigned fields after custom callbacks, including on
+FAULT. A mismatch aborts execution before committing the transaction or consuming
+its nonce. The reservation keeps its own sender address. These checks also apply
+to standalone execution. Witnesses are outside the unsigned ID.
+
+The batch executor folds each accepted transaction and receipt hash into its own
+Merkle accumulator before the next callback. Each accumulator retains one pending
+subtree per occupied level. Finalization duplicates unpaired subtrees at their
+own level. The state oracle receives separate hash objects and the executor copies
+its returned root. The wire encodings and root order are unchanged.
+
 1. **Apply L1 messages first.** For each `l1Messages[i]`, in the order given, the executor applies the pinned N4 genesis V1 transition below. Replay protection uses the native L2 bridge's exact per-`(sourceChain, nonce)` key. The executor MUST NOT skip or reorder. Inbox validation or adapter failure is fatal to the whole batch; it is not a transaction `FAULT` and cannot produce a synthetic receipt.
 2. **Apply transactions next.** Before execution starts, every `orderedTxs[i]` is decoded as a complete canonical Neo `Transaction` (unsigned fields, signers/scopes/rules, attributes, script, and witnesses). A decode or adapter error is fatal to the batch. Decoded transactions then execute `tx.Script` in order. Neo N4 L2 production uses NeoVM2/RISC-V; the NeoVM compatibility path uses the same opcode prices, bounded gas, block context, signer scopes, deployed contract code/manifests, and stateful syscalls as `ApplicationEngine`. A VM `FAULT` produces a failure receipt and rolls back that transaction's storage and notifications.
    Validity window: a transaction whose `validUntilBlock` no longer covers its executing height is **expired** — it yields a failure receipt without executing and without consuming its `(sender, nonce)` slot. Per-block executors compare against the exact L2 block index; the guest, whose payload carries a flat transaction list with no per-transaction block assignment, enforces the same obligation batch-wide by requiring `validUntilBlock >= lastBlock`, so a transaction is unexpired at every height it could possibly execute at.
@@ -71,12 +96,15 @@ The executor MUST NOT write:
 ## Hashing rules
 
 - All multi-byte integers in canonical encodings: little-endian.
-- Every transaction leaf is the **canonical transaction id**: `Hash256` over the unsigned preimage
+- Every transaction leaf is the **canonical transaction id**, computed as a single SHA-256 over the unsigned preimage
   (version through script, everything before the witness section) — the same value Neo N3's
   `Transaction.Hash` and `neo-execution-core::parse_transaction` derive. Executors MUST NOT hash
   the full serialized bytes instead: the two digests differ for any transaction carrying
   witnesses, which would fork the batch `txRoot` away from the root the guest proves and L1
   verifies.
+  The batch hasher uses the unsigned prefix of the verified serialization, with
+  Neo's encoded witness vector size excluded. It does not serialize the unsigned
+  fields a second time.
 - All Merkle trees use Neo's `Hash256` (double-SHA256) for inner-node combination, with the rightmost-leaf duplicated when the level has odd cardinality (matches `Neo.Cryptography.MerkleTree`).
 - `CrossChainMessage` and `WithdrawalRequest` leaf hashes use the encodings in `Neo.L2.State.MessageHasher`.
 
@@ -145,7 +173,7 @@ N4 core profile. Every other native method fails closed.
 Committed outbox roots are derived only from successful transactions' canonical `NEO4STK1`
 notifications with both the exact native script hash and exact ABI:
 
-- `L2Bridge.WithdrawalEmitted(sender, l1Recipient, l2Asset, amount, nonce)` feeds
+- `L2Bridge.WithdrawalEmitted(sender, l1Recipient, l2Asset, l1Asset, amount, nonce)` feeds
   `MessageHasher.HashWithdrawal` and `WithdrawalTree`.
 - `L2Message.MessageEmitted(sourceChainId, targetChainId, nonce, sender, receiver,
   messageType, payload)` feeds `MessageHasher.HashMessage` and the appropriate `MessageTree`.
@@ -163,6 +191,16 @@ default so domain-specific chains can commit their own deterministic withdrawal/
 such a chain MUST use a matching executor/prover semantic identifier and is not accepted by the
 N4 genesis V1 ZK profile.
 
+For both profiles, each withdrawal leaf must match the batch chain. The
+emitting contract, L2 sender, L1 recipient and both asset hashes must be
+nonzero. The amount is the L1 payout in smallest units, encoded as a positive
+unsigned little-endian integer of at most 64 bytes. The batch tree rejects
+a second use of the same sender and nonce, including across transactions.
+It preserves the execution order of accepted leaves. The native profile
+requires a positive nonce. Custom chains may start at zero and must persist
+their own replay state. These structural checks cannot establish authorization,
+asset mapping or a corresponding burn.
+
 ### Stateful RISC-V host boundary
 
 The PolkaVM path calls `neo_riscv_execute_script_with_host` with a transaction-scoped
@@ -176,6 +214,66 @@ collection succeeds. Only then may the overlay commit. `FAULT`, `BREAK`, out-of-
 callback/marshalling error, collector failure, or commit conflict MUST leave storage and
 effects unchanged.
 
+When `ReferenceBatchExecutor` runs the built-in ApplicationEngine or PolkaVM
+executor with a state-backed oracle, `NeoBatchTransaction` captures the full
+atomic store. The requested `PreStateRoot` must match this snapshot, including
+the first batch after genesis bootstrap. Supply the actual genesis root.
+
+1. Bind the root oracle and any active inbox processor to the same private
+   store. Apply inbox messages there. Each HALT publishes its overlay only to
+   this batch. Later transactions see these writes. FAULT discards the
+   transaction's overlay and contributes its failure receipt.
+2. Freeze this store before resolving the post-state root. Check the receipt
+   and outbox commitments, cancellation and the complete live pre-state before
+   publishing. A changed key outside the write set also invalidates the result.
+3. Publish the complete transition once. RocksDB merges the original and frozen
+   trees in byte order to prepare a delta. Under the writer lock it verifies
+   every live key and value, including the end of the scan, then writes the delta
+   in one synchronous batch. An empty delta still requires the full check.
+   Public `CompareExchangeAll` copies caller input before using the same path.
+   The in-memory store compares the captured tree and swaps in a detached
+   replacement under its lock. A rejected batch discards its inbox updates,
+   staged transactions and pending nonce reservations together.
+
+The built-in stores share immutable buffers only inside the private snapshot
+and the canonical Merkle reducer. Public reads return independent copies.
+`KeyedStateStore` retains support for historical entries above the witness size
+limits. The proof APIs and `MerkleStatePostStateRootOracle` enforce those limits.
+Both root oracles check cancellation while scanning.
+
+A managed root oracle implements `IBatchStateBinding<IPostStateRootOracle>`.
+An active inbox processor implements `IBatchStateBinding<IL1MessageProcessor>`.
+Both bindings must reject mismatched stores and use only the supplied private
+state. An oracle computes the current root before and after execution. Treat
+the state as read-only in the oracle. The framework cannot undo external I/O
+by an adapter or notification collector. A custom transaction executor owns
+its own commit protocol. The synthetic `DerivedPostStateRootOracle` fixture
+uses an outer write overlay without pre-root or full-snapshot validation.
+The SP1 profile retains its separate durable-artifact-first protocol.
+
+Each built-in managed executor reserves a sender and nonce while a transaction is
+running. It retains the last 100,000 completed pairs in receipt completion order,
+including VM failures. A second attempt in the same batch yields a duplicate
+receipt. A competing batch encountering a provisional reservation aborts and
+can retry once that execution finishes. Cancellation before commit discards staged storage
+and releases the reservation. The executor checks again when the collector returns.
+Once storage commits, the executor returns the receipt even if cancellation arrives.
+This per-instance window does not survive restart or replace durable replay checks.
+
+The managed `ExecutionStateTransaction` captures each key's original value on its
+first staged mutation. A successful `TryPut` or `CompareExchange` uses the same read
+for its comparison and its commit condition. An absent key and a present empty value
+are distinct. All staged keys remain guarded even if subsequent writes restore their
+original values. Canonical effects contain only net changes in unsigned key order.
+
+The in-memory and RocksDB stores check those conditions together with the mutations
+in one atomic operation. A conflict aborts the entire write set. Ordinary reads of
+unstaged keys still go to the backing store. The overlay does not provide a snapshot
+across independent reads. The complete state CAS for SP1 settlement remains separate.
+The fallback for non-atomic stores attempts to restore every successfully applied
+change in reverse order and reports all restoration failures alongside the commit
+error. Operators must reconcile any partial state after a failed restoration.
+
 The host implements only syscalls whose Neo consensus behavior can be reproduced safely.
 An unknown or unsupported descriptor MUST make the callback fail so native execution
 faults. Deployed-contract calls use witnessed code/manifests; native dispatch is limited to the
@@ -186,6 +284,14 @@ fail-closed until implemented with ApplicationEngine parity.
 ## Error handling
 
 A canonical transaction decode failure, malformed witness scope/rule, invalid contract adapter, invalid pre-state witness, or root mismatch is a **fatal protocol error**. The batch MUST NOT be sealed.
+
+A storage commit error, including a concurrent write or failed compensation,
+aborts the batch and propagates to the caller. No receipt is produced for the
+affected transaction. A managed batch returns no result on failure. Standalone
+transaction calls still commit individually. If a backend reports an ambiguous
+write failure, verify durable state before replay.
+A receipt must identify the same transaction as the execution result. A native
+FAULT receipt cannot carry storage changes or events.
 
 After successful decode, an unknown contract, unsupported consensus syscall, insufficient gas, or any other VM `FAULT` is a **valid result with a failure receipt**. Its storage overlay and notifications are discarded; its actual consumed gas remains in the frozen receipt.
 
@@ -245,10 +351,13 @@ The production order is:
    batch-number gap, or state-root gap fails closed.
 2. `IProofWitnessBatchExecutor` executes the sealed inputs and returns roots plus the canonical
    authenticated state/effects bytes produced by the matching execution profile.
-   The production SP1 executor captures the complete durable pre-state, executes only an isolated
-   copy whose SHA-256 matches an independently reviewed operator pin, validates every `NEO4EXR1`
-   request/semantic/result/post-state/public-input binding, and returns the authenticated transition
-   without mutating the durable state. A changed pre-state, malformed or non-canonical result,
+   The production SP1 executor captures the complete durable pre-state. Each invocation copies
+   the executable into its own scratch directory and checks SHA-256 against the operator pin.
+   The executor checks the `NEO4EXR1` request, execution semantic, post-state and public inputs.
+   `CanonicalBatchEffectsValidator` decodes the full `NEO4EFX1` section, matches each receipt to
+   its transaction in order, sums gas and checks the transaction, receipt, withdrawal and both
+   message roots. Finalized proof generation reuses the same checks. The executor then returns
+   the authenticated transition without writing state. A changed pre-state, malformed or non-canonical result,
    process failure, timeout, digest mismatch, or failed root check leaves the prior state intact.
 3. `IDAWriter` publishes the exact versioned `ExecutionPayloadV1`. Its receipt commitment, layer,
    receipt kind, pointer, evidence, and availability are checked against the payload bytes.
@@ -256,7 +365,8 @@ The production order is:
    constructs exactly one `ProofWitnessArtifactV1`, validates every payload/result/public-input/DA
    cross-binding, atomically commits it through `IProofWitnessStore`, and byte-verifies the durable
    canonical artifact before asking `ICommittedProofWitnessStateSink` to commit state. The
-   production SP1 sink replays the exact native transition from that artifact, revalidates its
+   production SP1 sink replays the exact native transition from the durable artifact even
+   when the same process produced it. It revalidates the artifact's
    public inputs, execution result, effects, and pre/post-state binding, and only then atomically
    compares and replaces the complete state through
    `IAtomicL2KeyValueStore.CompareExchangeAll`. The complete witnessed pre-state is the expected

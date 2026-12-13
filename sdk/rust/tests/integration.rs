@@ -263,7 +263,71 @@ async fn rejects_userinfo_and_redacts_debug_and_validates_hex_in_batch_view() {
         .create_async()
         .await;
     let rpc = L2RpcClient::new(server.url(), 1099).unwrap();
-    assert!(matches!(rpc.get_batch(1).await, Err(L2RpcError::Protocol { .. })));
+    assert!(matches!(
+        rpc.get_batch(1).await,
+        Err(L2RpcError::Protocol { .. })
+    ));
+}
+
+#[tokio::test]
+async fn latest_batch_requires_explicit_null_and_clones_preserve_headers() {
+    use reqwest::header::{HeaderMap, HeaderValue};
+    use std::time::Duration;
+
+    let mut server = Server::new_async().await;
+    let mut headers = HeaderMap::new();
+    headers.insert("x-client", HeaderValue::from_static("indexer"));
+    let client =
+        L2RpcClient::with_headers(server.url(), 1099, Duration::from_secs(5), headers).unwrap();
+    let missing = server
+        .mock("POST", "/")
+        .match_header("x-client", "indexer")
+        .match_body(mockito::Matcher::Regex(r#""id":1[,}]"#.into()))
+        .with_body(rpc_response(1, serde_json::json!({"chainId": 1099})))
+        .create_async()
+        .await;
+    assert!(matches!(
+        client.clone().get_latest_batch_number().await,
+        Err(L2RpcError::Protocol { .. })
+    ));
+    missing.assert_async().await;
+    let empty = server
+        .mock("POST", "/")
+        .match_header("x-client", "indexer")
+        .match_body(mockito::Matcher::Regex(r#""id":2[,}]"#.into()))
+        .with_body(rpc_response(
+            2,
+            serde_json::json!({"chainId": 1099, "latestBatchNumber": null}),
+        ))
+        .create_async()
+        .await;
+    assert_eq!(client.get_latest_batch_number().await.unwrap(), None);
+    empty.assert_async().await;
+}
+
+#[tokio::test]
+async fn finality_deadline_prevents_an_extra_poll() {
+    use std::time::Duration;
+
+    let mut server = Server::new_async().await;
+    let pending = server
+        .mock("POST", "/")
+        .with_body(rpc_response(
+            1,
+            serde_json::json!({"chainId": 1099, "batchNumber": "7", "status": 1, "statusName": "Pending"}),
+        ))
+        .expect(1)
+        .create_async()
+        .await;
+    let client = L2RpcClient::new(server.url(), 1099).unwrap();
+    let err = client
+        .wait_for_batch_finality(7, Duration::from_millis(200), Duration::from_secs(1))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, L2RpcError::Transport { ref message, .. } if message.contains("did not reach Finalized"))
+    );
+    pending.assert_async().await;
 }
 
 #[tokio::test]
@@ -303,7 +367,8 @@ async fn get_latest_batch_number_wait_for_finality_and_clone_work() {
         .create_async()
         .await;
 
-    let client = L2RpcClient::with_timeout(server.url(), 1099, std::time::Duration::from_secs(5)).unwrap();
+    let client =
+        L2RpcClient::with_timeout(server.url(), 1099, std::time::Duration::from_secs(5)).unwrap();
     let cloned = client.clone();
     assert_eq!(cloned.endpoint(), server.url());
     assert_eq!(client.get_latest_batch_number().await.unwrap(), Some(9));

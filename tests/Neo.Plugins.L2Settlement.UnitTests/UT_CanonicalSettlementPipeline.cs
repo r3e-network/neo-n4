@@ -19,6 +19,109 @@ public sealed partial class UT_CanonicalSettlementPipeline
     private static readonly UInt256 VerificationKeyId = H(0x71);
 
     [TestMethod]
+    [DataRow(true)]
+    [DataRow(false)]
+    public async Task CheckpointProbe_ReusesOnlyVerifiedHistoryAndNeverCommitsState(bool versioned)
+    {
+        using var backend = new InMemoryKeyValueStore();
+        using var store = new KeyValueProofWitnessStore(backend);
+        var client = new RecordingSettlementClient();
+        using var writer = CreateZkPipeline(store, new TestExecutor(SafeSemantic),
+            new ProductionDaWriter(), new RecordingZkProver(SafeSemantic), client);
+        await writer.PersistAsync(BuildBatch(1));
+        using var observed = new InstrumentedWitnessStore(store) { ReportRevision = versioned };
+        var executor = new DurabilityCheckingExecutor(observed);
+        using var reader = CreateZkPipeline(observed, executor,
+            new ProductionDaWriter(), new RecordingZkProver(SafeSemantic), client);
+
+        var first = await reader.GetCheckpointForStatusAsync();
+        Assert.AreEqual(1UL, first!.BatchNumber);
+        var initialReads = observed.HistoryReads;
+        for (var i = 0; i < 12; i++)
+        {
+            var next = await reader.GetCheckpointForStatusAsync();
+            Assert.AreEqual(first, next);
+            Assert.AreNotSame(first.PostStateRoot, next!.PostStateRoot);
+        }
+        Assert.AreEqual(initialReads + (versioned ? 0 : 12), observed.HistoryReads);
+        Assert.AreEqual(0, executor.StateCommitCount);
+        using var cancelled = new CancellationTokenSource();
+        cancelled.Cancel();
+        await Assert.ThrowsExactlyAsync<OperationCanceledException>(
+            () => reader.GetCheckpointForStatusAsync(cancelled.Token).AsTask());
+
+        await writer.PersistAsync(BuildBatch(2, nonce: 8));
+        Assert.AreEqual(2UL, (await reader.GetCheckpointForStatusAsync())!.BatchNumber);
+        Assert.AreEqual(0, executor.StateCommitCount);
+        Assert.AreEqual(2UL, (await reader.GetLatestDurableCheckpointAsync())!.BatchNumber);
+        Assert.AreEqual(1, executor.StateCommitCount);
+
+        Assert.IsTrue(backend.Delete(backend.EnumeratePrefix("PWIT"u8).First().Key));
+        Assert.IsTrue(backend.Delete(backend.EnumeratePrefix("PWI2"u8).First().Key));
+        await Assert.ThrowsExactlyAsync<System.IO.InvalidDataException>(
+            () => reader.GetCheckpointForStatusAsync().AsTask());
+    }
+
+    [TestMethod]
+    public async Task CheckpointProbe_RocksDbReplacementInvalidatesBothPopulatedAndEmptyTips()
+    {
+        var directory = System.IO.Directory.CreateTempSubdirectory("neo-probe-");
+        try
+        {
+            using var database = new RocksDbKeyValueStore(directory.FullName);
+            using var store = new KeyValueProofWitnessStore(database);
+            using var observed = new InstrumentedWitnessStore(store) { ReportRevision = true };
+            using var pipeline = CreateZkPipeline(observed, new TestExecutor(SafeSemantic),
+                new ProductionDaWriter(), new RecordingZkProver(SafeSemantic), new RecordingSettlementClient());
+            await pipeline.PersistAsync(BuildBatch(1));
+            var pair = database.EnumeratePrefix("PWIT"u8).Single();
+            Assert.AreEqual(1UL, (await pipeline.GetCheckpointForStatusAsync())!.BatchNumber);
+            var reads = observed.HistoryReads;
+            for (var i = 0; i < 12; i++)
+                Assert.AreEqual(1UL, (await pipeline.GetCheckpointForStatusAsync())!.BatchNumber);
+            Assert.AreEqual(reads, observed.HistoryReads);
+
+            database.ReplaceAll([]);
+            Assert.IsNull(await pipeline.GetCheckpointForStatusAsync());
+            reads = observed.HistoryReads;
+            Assert.IsNull(await pipeline.GetCheckpointForStatusAsync());
+            Assert.AreEqual(reads, observed.HistoryReads);
+
+            database.ReplaceAll([(pair.Key, pair.Value)]);
+            Assert.AreEqual(1UL, (await pipeline.GetCheckpointForStatusAsync())!.BatchNumber);
+            Assert.AreEqual(1, database.EnumeratePrefix("PWI2"u8).Count());
+        }
+        finally
+        {
+            directory.Delete(recursive: true);
+        }
+    }
+
+    [TestMethod]
+    public async Task CheckpointProbe_RefusesPendingRollbackAndReadsRetainedPrefixAfterCompletion()
+    {
+        using var backend = new InMemoryKeyValueStore();
+        using var store = new KeyValueProofWitnessStore(backend);
+        using var pipeline = CreateZkPipeline(store, new TestExecutor(SafeSemantic),
+            new ProductionDaWriter(), new RecordingZkProver(SafeSemantic), new RecordingSettlementClient());
+        await pipeline.PersistAsync(BuildBatch(1));
+        await pipeline.PersistAsync(BuildBatch(2, nonce: 8));
+        Assert.AreEqual(2UL, (await pipeline.GetCheckpointForStatusAsync())!.BatchNumber);
+        var tail = (await store.GetAsync(ChainId, 2))!;
+        var rollback = await store.QuarantineRevertedTailAsync(ChainId, 2, tail.ContentHash);
+        await Assert.ThrowsExactlyAsync<InvalidOperationException>(
+            () => pipeline.GetCheckpointForStatusAsync().AsTask());
+        await Assert.ThrowsExactlyAsync<InvalidOperationException>(
+            () => pipeline.GetDurableL1MessagesAsync().AsTask());
+        Assert.IsNotNull(await store.GetSettlementRollbackAsync(ChainId));
+        await store.CompleteSettlementRollbackAsync(rollback);
+        Assert.AreEqual(1UL, (await pipeline.GetCheckpointForStatusAsync())!.BatchNumber);
+        var messages = await pipeline.GetDurableL1MessagesAsync();
+        Assert.AreEqual(1, messages.Count);
+        Assert.AreEqual(7UL, messages[0].Nonce);
+    }
+
+    [TestMethod]
     public void ZkProfile_RejectsMockProver()
     {
         using var backend = new InMemoryKeyValueStore();
@@ -199,6 +302,82 @@ public sealed partial class UT_CanonicalSettlementPipeline
     }
 
     [TestMethod]
+    public async Task Persist_DisabledMetricsSkipPendingProofScansButStatusAndEnabledMetricsRemainAccurate()
+    {
+        using var backend = new InMemoryKeyValueStore();
+        using var inner = new KeyValueProofWitnessStore(backend);
+        using var store = new InstrumentedWitnessStore(inner);
+        using var pipeline = CreateZkPipeline(store, new TestExecutor(SafeSemantic),
+            new ProductionDaWriter(), new RecordingZkProver(SafeSemantic), new RecordingSettlementClient());
+        for (ulong number = 1; number <= 16; number++)
+            await pipeline.PersistAsync(BuildBatch(number));
+
+        Assert.AreEqual(0, store.ProofReads, "disabled telemetry should not rescan prior pending artifacts");
+        var status = await pipeline.GetRecoveryStatusAsync();
+        Assert.AreEqual(16, store.ProofReads);
+        Assert.AreEqual(16, status.PendingCount);
+        Assert.AreEqual(16, status.ConfirmationLagBatches);
+
+        var metrics = new InMemoryMetrics();
+        pipeline.WithMetrics(metrics);
+        await pipeline.PersistAsync(BuildBatch(17));
+        Assert.AreEqual(17, metrics.GetGauge(MetricNames.SettlementPending));
+        Assert.AreEqual(17, metrics.GetGauge(MetricNames.SettlementConfirmationLagBatches));
+    }
+
+    [TestMethod]
+    public async Task Persist_FirstBatchRetryAfterFinalityRequiresMatchingL1Commitment()
+    {
+        using var backend = new InMemoryKeyValueStore();
+        using var store = new KeyValueProofWitnessStore(backend);
+        var writer = new ProductionDaWriter();
+        var client = new RecordingSettlementClient();
+        var executor = new DurabilityCheckingExecutor(store);
+        using var pipeline = CreateZkPipeline(store, executor, writer, new RecordingZkProver(SafeSemantic), client);
+        var batch = BuildBatch();
+        var root = await pipeline.PersistAsync(batch);
+        var artifact = (await store.GetAsync(ChainId, 1))!;
+        client.SetStatus(ChainId, 1, BatchStatus.Finalized);
+        client.CanonicalStateRoot = root;
+        client.SetCommitment(BuildCommitment(artifact, H(0xef)));
+
+        await Assert.ThrowsExactlyAsync<InvalidDataException>(async () => await pipeline.PersistAsync(batch));
+        Assert.AreEqual(1, executor.StateCommitCount);
+        client.SetCommitment(BuildCommitment(artifact, root));
+        Assert.AreEqual(root, await pipeline.PersistAsync(batch));
+        Assert.AreEqual(1, executor.ApplyCount);
+        Assert.AreEqual(1, writer.PublishCount);
+        Assert.AreEqual(0, client.SubmitCount);
+        Assert.AreEqual(2, executor.StateCommitCount);
+    }
+
+    [TestMethod]
+    [DataRow(BatchStatus.Unknown)]
+    [DataRow(BatchStatus.Pending)]
+    [DataRow(BatchStatus.Challengeable)]
+    [DataRow(BatchStatus.Reverted)]
+    public async Task Persist_FirstBatchRetryRejectsUnexplainedGenesisDriftOrReversion(BatchStatus status)
+    {
+        using var backend = new InMemoryKeyValueStore();
+        using var store = new KeyValueProofWitnessStore(backend);
+        var client = new RecordingSettlementClient();
+        var executor = new DurabilityCheckingExecutor(store);
+        using var pipeline = CreateZkPipeline(store, executor, new ProductionDaWriter(),
+            new RecordingZkProver(SafeSemantic), client);
+        var batch = BuildBatch();
+        var root = await pipeline.PersistAsync(batch);
+        var artifact = (await store.GetAsync(ChainId, 1))!;
+        client.SetStatus(ChainId, 1, status);
+        client.SetCommitment(BuildCommitment(artifact, root));
+        if (status != BatchStatus.Reverted) client.CanonicalStateRoot = root;
+
+        await Assert.ThrowsExactlyAsync<InvalidDataException>(async () => await pipeline.PersistAsync(batch));
+        Assert.AreEqual(1, executor.StateCommitCount);
+        Assert.AreEqual(1, executor.ApplyCount);
+        Assert.AreEqual(0, client.SubmitCount);
+    }
+
+    [TestMethod]
     public async Task Persist_StateCommitFailureLeavesDurableArtifactForIdempotentRetry()
     {
         using var backend = new InMemoryKeyValueStore();
@@ -330,6 +509,75 @@ public sealed partial class UT_CanonicalSettlementPipeline
 
         await Assert.ThrowsExactlyAsync<InvalidDataException>(
             async () => await pipeline.GetLatestCheckpointAsync());
+    }
+
+    [TestMethod]
+    [DataRow(BatchStatus.Pending)]
+    [DataRow(BatchStatus.Challengeable)]
+    [DataRow(BatchStatus.Finalized)]
+    public async Task LatestCheckpoint_CanonicalRootMismatchCannotAdvanceOrPublish(BatchStatus status)
+    {
+        var (artifact, writer, client) = await CreateRecoverySourceAsync(status);
+        using var backend = new InMemoryKeyValueStore();
+        using var store = new KeyValueProofWitnessStore(backend);
+        await store.CommitAsync(artifact);
+        await store.PutProofAsync(BuildManifest(artifact));
+        var executor = new DurabilityCheckingExecutor(store);
+        var sink = new RecordingFinalizedBatchSink();
+        using var pipeline = CreateZkPipeline(store, executor, writer, new RecordingZkProver(SafeSemantic),
+            client, finalizedBatchSinks: [sink]);
+
+        client.CanonicalStateRoot = H(0xee);
+        await Assert.ThrowsExactlyAsync<InvalidDataException>(async () => await pipeline.GetLatestCheckpointAsync());
+        var proof = (await store.GetProofAsync(artifact.ContentHash))!;
+        Assert.IsFalse(proof.SettlementObserved);
+        Assert.IsFalse(proof.SettlementFinalized);
+        Assert.AreEqual(0, executor.StateCommitCount);
+        Assert.IsEmpty(sink.Commitments);
+
+        var finalized = status == BatchStatus.Finalized;
+        client.CanonicalStateRoot = finalized ? artifact.ExecutionResult.PostStateRoot : H(1);
+        var checkpoint = await pipeline.GetLatestCheckpointAsync();
+        Assert.IsNotNull(checkpoint);
+        Assert.AreEqual(artifact.ExecutionResult.PostStateRoot, checkpoint.PostStateRoot);
+        var recovered = (await store.GetProofAsync(artifact.ContentHash))!;
+        Assert.IsTrue(recovered.SettlementObserved);
+        Assert.AreEqual(finalized, recovered.SettlementFinalized);
+        Assert.AreEqual(1, executor.StateCommitCount);
+        Assert.AreEqual(finalized ? 1 : 0, sink.Commitments.Count);
+    }
+
+    [TestMethod]
+    public async Task LatestCheckpoint_ConflictingLaterCommitmentCannotPublishAnEarlierBatch()
+    {
+        using var backend = new InMemoryKeyValueStore();
+        using var store = new KeyValueProofWitnessStore(backend);
+        var client = new RecordingSettlementClient();
+        var sink = new RecordingFinalizedBatchSink();
+        using var pipeline = CreateZkPipeline(store, new TestExecutor(SafeSemantic), new ProductionDaWriter(),
+            new RecordingZkProver(SafeSemantic), client, finalizedBatchSinks: [sink]);
+        await pipeline.PersistAsync(BuildBatch(1));
+        await pipeline.PersistAsync(BuildBatch(2));
+        var first = (await store.GetAsync(ChainId, 1))!;
+        var second = (await store.GetAsync(ChainId, 2))!;
+        foreach (var artifact in new[] { first, second })
+        {
+            await store.PutProofAsync(BuildManifest(artifact));
+            client.SetStatus(ChainId, artifact.BatchNumber, BatchStatus.Finalized);
+        }
+        client.SetCommitment(BuildCommitment(first, first.ExecutionResult.PostStateRoot));
+        client.SetCommitment(BuildCommitment(second, H(0xef)));
+        client.CanonicalStateRoot = second.ExecutionResult.PostStateRoot;
+
+        await Assert.ThrowsExactlyAsync<InvalidDataException>(async () => await pipeline.GetLatestCheckpointAsync());
+        Assert.IsEmpty(sink.Commitments);
+        Assert.IsFalse((await store.GetProofAsync(first.ContentHash))!.SettlementObserved);
+        Assert.IsFalse((await store.GetProofAsync(second.ContentHash))!.SettlementObserved);
+
+        client.SetCommitment(BuildCommitment(second, second.ExecutionResult.PostStateRoot));
+        Assert.AreEqual(2UL, (await pipeline.GetLatestCheckpointAsync())!.BatchNumber);
+        CollectionAssert.AreEqual(new ulong[] { 1, 2 },
+            sink.Commitments.Select(commitment => commitment.BatchNumber).ToArray());
     }
 
     [TestMethod]
@@ -731,7 +979,6 @@ public sealed partial class UT_CanonicalSettlementPipeline
         Assert.AreEqual(1, client.SubmitCount);
         Assert.AreEqual(0, await pipeline.GetPendingCountAsync());
 
-        client.SetStatus(ChainId, batch.BatchNumber, BatchStatus.Unknown);
         await pipeline.PersistAsync(batch);
         Assert.IsNotNull(await store.GetAsync(ChainId, batch.BatchNumber));
         await pipeline.ReconcileAsync();
@@ -820,6 +1067,10 @@ public sealed partial class UT_CanonicalSettlementPipeline
         Assert.IsNotNull(finalized);
         Assert.IsTrue(finalized.ForcedInclusionFinalized);
         Assert.AreEqual(2, finalizer.ConsumeCount, "failed consume retries once after restart");
+        Assert.IsNotNull(finalizer.LastCommitment);
+        Assert.AreEqual(txRoot, finalizer.LastCommitment.TxRoot);
+        Assert.AreEqual(ChainId, finalizer.LastCommitment.ChainId);
+        Assert.AreEqual(1UL, finalizer.LastCommitment.BatchNumber);
         Assert.AreEqual(0, await restartedPipeline.GetPendingCountAsync());
         CollectionAssert.AreEqual(
             new ulong[] { 44 },
@@ -1006,7 +1257,7 @@ public sealed partial class UT_CanonicalSettlementPipeline
     }
 
     [TestMethod]
-    public async Task Restart_Observed_PerformsNoSettlementCalls()
+    public async Task Restart_Observed_RevalidatesFinalizedTipWithoutResubmission()
     {
         using var backend = new InMemoryKeyValueStore();
         var writer = new ProductionDaWriter();
@@ -1030,7 +1281,7 @@ public sealed partial class UT_CanonicalSettlementPipeline
         await restarted.ReconcileAsync();
 
         Assert.AreEqual(submitCount, client.SubmitCount);
-        Assert.AreEqual(statusReads, client.BatchStatusReadCount);
+        Assert.AreEqual(statusReads + 2, client.BatchStatusReadCount, "Split reads must recheck finality after the commitment.");
     }
 
     [TestMethod]
@@ -1079,7 +1330,7 @@ public sealed partial class UT_CanonicalSettlementPipeline
         UInt256 contentHash;
 
         using (var innerStore = new KeyValueProofWitnessStore(backend))
-        using (var failingStore = new FailForcedFinalizationMarkStore(innerStore))
+        using (var failingStore = new InstrumentedWitnessStore(innerStore) { FailNextForcedMark = true })
         using (var pipeline = CreateZkPipeline(
             failingStore,
             new TestExecutor(SafeSemantic),
@@ -1114,7 +1365,9 @@ public sealed partial class UT_CanonicalSettlementPipeline
     }
 
     [TestMethod]
-    public async Task Restart_RevertedRollbackIntentRestoresStateAndAllowsSameBatchResubmission()
+    [DataRow(false)]
+    [DataRow(true)]
+    public async Task Restart_RevertedRollbackIntentRestoresStateAndAllowsSameBatchResubmission(bool offline)
     {
         using var backend = new InMemoryKeyValueStore();
         var writer = new ProductionDaWriter();
@@ -1141,14 +1394,22 @@ public sealed partial class UT_CanonicalSettlementPipeline
         var restartedExecutor = new TestExecutor(SafeSemantic);
         using var restarted = CreateZkPipeline(
             restartedStore, restartedExecutor, writer, prover, client);
-        Assert.IsNull(await restarted.GetLatestCheckpointAsync());
+        if (offline)
+        {
+            var reads = (client.BatchStatusReadCount, client.CanonicalStateRootReadCount);
+            Assert.IsNull(await restarted.GetLatestDurableCheckpointAsync());
+            Assert.AreEqual(reads, (client.BatchStatusReadCount, client.CanonicalStateRootReadCount));
+        }
+        else
+        {
+            Assert.IsNull(await restarted.GetLatestCheckpointAsync());
+        }
 
         Assert.AreEqual(0, client.SubmitCount);
         Assert.AreEqual(1, restartedExecutor.RollbackCount);
         Assert.IsNull(await restartedStore.GetSettlementRollbackAsync(ChainId));
         Assert.IsNotNull(await restartedStore.GetQuarantinedArtifactAsync(contentHash));
 
-        client.SetStatus(ChainId, 1, BatchStatus.Unknown);
         await restarted.PersistAsync(BuildBatch());
         await restarted.ReconcileAsync();
         Assert.AreEqual(1, client.SubmitCount);
@@ -1180,7 +1441,6 @@ public sealed partial class UT_CanonicalSettlementPipeline
         Assert.AreEqual(1, executor.RollbackCount);
         Assert.IsNull(await store.GetAsync(ChainId, 1));
         Assert.IsNotNull(await store.GetQuarantinedArtifactAsync(original.ContentHash));
-        client.SetStatus(ChainId, 1, BatchStatus.Unknown);
         await pipeline.PersistAsync(BuildBatch());
         await pipeline.ReconcileAsync();
         Assert.AreEqual(2, client.SubmitCount);
@@ -1210,6 +1470,36 @@ public sealed partial class UT_CanonicalSettlementPipeline
         Assert.AreEqual(2UL, second.BatchNumber);
         Assert.AreEqual(11UL, second.LastBlock);
         Assert.AreEqual(H(3), second.PostStateRoot);
+    }
+
+    [TestMethod]
+    public async Task LatestDurableCheckpoint_RestartFindsTailMissingFromOrderedIndex()
+    {
+        using var backend = new InMemoryKeyValueStore();
+        var client = new RecordingSettlementClient();
+        using (var store = new KeyValueProofWitnessStore(backend))
+        using (var writer = CreateZkPipeline(store, new TestExecutor(SafeSemantic),
+            new ProductionDaWriter(), new RecordingZkProver(SafeSemantic), client))
+        {
+            await writer.PersistAsync(BuildBatch(1, 10, H(1)));
+            await writer.PersistAsync(BuildBatch(2, 11, H(3)));
+            Assert.AreEqual(2UL, (await writer.GetLatestDurableCheckpointAsync())!.BatchNumber);
+        }
+        Assert.AreEqual(1, backend.EnumeratePrefix("PWIM"u8).Count());
+        Assert.IsTrue(backend.Delete(backend.EnumeratePrefix("PWI2"u8).Last().Key));
+
+        using var reopened = new KeyValueProofWitnessStore(backend);
+        using var restarted = CreateZkPipeline(reopened, new TestExecutor(SafeSemantic),
+            new ProductionDaWriter(), new RecordingZkProver(SafeSemantic), client);
+        var statusReads = client.BatchStatusReadCount;
+        var checkpoint = await restarted.GetLatestDurableCheckpointAsync();
+
+        Assert.IsNotNull(checkpoint);
+        Assert.AreEqual(2UL, checkpoint.BatchNumber);
+        Assert.AreEqual(11UL, checkpoint.LastBlock);
+        Assert.AreEqual(H(3), checkpoint.PostStateRoot);
+        Assert.AreEqual(2, backend.EnumeratePrefix("PWI2"u8).Count());
+        Assert.AreEqual(statusReads, client.BatchStatusReadCount);
     }
 
     [TestMethod]
@@ -1290,7 +1580,9 @@ public sealed partial class UT_CanonicalSettlementPipeline
     }
 
     [TestMethod]
-    public async Task Reconcile_ExpiredWindow_FinalizesChallengeableBatch()
+    [DataRow(false)]
+    [DataRow(true)]
+    public async Task Reconcile_ExpiredWindow_RequiresSameCommitmentForFinality(bool replacedProof)
     {
         using var backend = new InMemoryKeyValueStore();
         using var store = new KeyValueProofWitnessStore(backend);
@@ -1298,7 +1590,12 @@ public sealed partial class UT_CanonicalSettlementPipeline
         var finalizer = new RecordingWindowFinalizer
         {
             WindowExpired = true,
-            FinalizeEffect = () => client.SetStatus(ChainId, 1, BatchStatus.Finalized),
+            FinalizeEffect = () =>
+            {
+                if (replacedProof)
+                    client.SetCommitment(client.LastCommitment! with { Proof = new byte[] { 0xC3, 0xF1 } });
+                client.SetStatus(ChainId, 1, BatchStatus.Finalized);
+            },
         };
         using var pipeline = new CanonicalSettlementPipeline(
             new TestExecutor(ExecutionSemanticIds.ReferenceNoOpV1, authenticated: false),
@@ -1312,14 +1609,16 @@ public sealed partial class UT_CanonicalSettlementPipeline
         await pipeline.PersistAsync(BuildBatch());
         await pipeline.ReconcileAsync();
         client.SetStatus(ChainId, 1, BatchStatus.Challengeable);
-        await pipeline.ReconcileAsync();
+        if (replacedProof)
+            await Assert.ThrowsExactlyAsync<InvalidDataException>(() => pipeline.ReconcileAsync());
+        else
+            await pipeline.ReconcileAsync();
 
         Assert.AreEqual(1, finalizer.IsWindowExpiredCount);
         Assert.AreEqual(1, finalizer.FinalizeCount);
         var artifact = (await store.GetAsync(ChainId, 1))!;
         var manifest = (await store.GetProofAsync(artifact.ContentHash))!;
-        Assert.IsTrue(manifest.SettlementFinalized,
-            "the reconcile cadence must durably record window finalization");
+        Assert.AreEqual(!replacedProof, manifest.SettlementFinalized);
     }
 
     [TestMethod]
@@ -1450,17 +1749,19 @@ public sealed partial class UT_CanonicalSettlementPipeline
     private static SealedBatch BuildBatch(
         ulong batchNumber = 1,
         ulong? firstBlock = null,
-        UInt256? preStateRoot = null)
+        UInt256? preStateRoot = null,
+        ulong? nonce = null,
+        MessageType messageType = MessageType.Deposit)
     {
         var blockNumber = firstBlock ?? checked(9 + batchNumber);
         var message = new CrossChainMessage
         {
             SourceChainId = 0,
             TargetChainId = ChainId,
-            Nonce = 7,
+            Nonce = nonce ?? checked(batchNumber + 6),
             Sender = new UInt160(Enumerable.Repeat((byte)0x11, 20).ToArray()),
             Receiver = new UInt160(Enumerable.Repeat((byte)0x22, 20).ToArray()),
-            MessageType = MessageType.Deposit,
+            MessageType = messageType,
             Payload = new byte[] { 0x31, 0x32 },
             MessageHash = UInt256.Zero,
         };
@@ -1591,7 +1892,9 @@ public sealed partial class UT_CanonicalSettlementPipeline
         private UInt256 _currentStateRoot;
 
         public int ApplyCount { get; private set; }
+        public int InitialRootReads { get; private set; }
         public int RollbackCount { get; private set; }
+        public Action? AfterRollback { get; set; }
         public bool FailNextRollback { get; set; }
         public Func<SealedBatch, ProofWitnessExecutionResult>? ExecutionFactory { get; init; }
 
@@ -1613,6 +1916,7 @@ public sealed partial class UT_CanonicalSettlementPipeline
             CancellationToken cancellationToken = default)
         {
             cancellationToken.ThrowIfCancellationRequested();
+            InitialRootReads++;
             return ValueTask.FromResult(new UInt256(_initialStateRoot.GetSpan()));
         }
 
@@ -1700,6 +2004,7 @@ public sealed partial class UT_CanonicalSettlementPipeline
                     "rollback checkpoint is not bound to its quarantined artifact");
             }
             _currentStateRoot = new UInt256(checkpoint.TargetStateRoot.GetSpan());
+            AfterRollback?.Invoke();
         }
     }
 
@@ -1771,6 +2076,7 @@ public sealed partial class UT_CanonicalSettlementPipeline
         public DAReceiptKind ReceiptKind => DAReceiptKind.ExternalPublication;
         public bool CorruptCommitment { get; init; }
         public bool Available { get; set; } = true;
+        public Action? DuringPublish { get; set; }
         public int PublishCount { get; private set; }
 
         public ValueTask<DAReceipt> PublishAsync(
@@ -1779,6 +2085,7 @@ public sealed partial class UT_CanonicalSettlementPipeline
         {
             cancellationToken.ThrowIfCancellationRequested();
             PublishCount++;
+            DuringPublish?.Invoke();
             var commitment = ExecutionPayloadSerializer.ComputeCommitment(request.Payload.Span);
             if (CorruptCommitment) commitment = H(0xEE);
             return ValueTask.FromResult(new DAReceipt
@@ -1879,12 +2186,16 @@ public sealed partial class UT_CanonicalSettlementPipeline
         private readonly Dictionary<UInt256, SettlementTransactionStatus> _transactionStatuses = new();
 
         public int SubmitCount { get; private set; }
+        public int CommitmentReadCount { get; private set; }
         public int BatchStatusReadCount { get; private set; }
         public int CanonicalStateRootReadCount { get; private set; }
+        public Action? AfterCanonicalRootRead { get; set; }
+        public Action? AfterCommitmentRead { get; set; }
         public int TransactionStatusReadCount { get; private set; }
         public bool FailNextSubmitBeforeRecord { get; set; }
         public bool FailNextSubmitAfterRecord { get; set; }
         public bool AutoFinalizeOnSubmit { get; set; } = true;
+        public ISettlementPendingBatchFinalizer? PendingBatchFinalizer { get; set; }
         public UInt256 CanonicalStateRoot { get; set; } = H(1);
         public L2BatchCommitment? LastCommitment { get; private set; }
         public List<ulong> SubmittedBatchNumbers { get; } = new();
@@ -1935,6 +2246,7 @@ public sealed partial class UT_CanonicalSettlementPipeline
             CancellationToken cancellationToken = default)
         {
             CanonicalStateRootReadCount++;
+            AfterCanonicalRootRead?.Invoke();
             return ValueTask.FromResult(new UInt256(CanonicalStateRoot.GetSpan()));
         }
 
@@ -1952,9 +2264,13 @@ public sealed partial class UT_CanonicalSettlementPipeline
             uint chainId,
             ulong batchNumber,
             CancellationToken cancellationToken = default)
-            => ValueTask.FromResult(_commitments.TryGetValue((chainId, batchNumber), out var commitment)
+        {
+            CommitmentReadCount++;
+            AfterCommitmentRead?.Invoke();
+            return ValueTask.FromResult(_commitments.TryGetValue((chainId, batchNumber), out var commitment)
                 ? commitment
                 : throw new InvalidDataException($"batch {chainId}/{batchNumber} has no commitment"));
+        }
 
         public ValueTask<SettlementTransactionStatus> GetTransactionStatusAsync(
             UInt256 transactionHash,
@@ -1967,10 +2283,16 @@ public sealed partial class UT_CanonicalSettlementPipeline
         }
     }
 
-    private sealed class FailForcedFinalizationMarkStore(IProofWitnessStore inner)
+    private sealed class InstrumentedWitnessStore(IProofWitnessStore inner)
         : IProofWitnessStore
     {
-        private bool _failNext = true;
+        public bool FailNextForcedMark { get; set; }
+        public bool DropFinalizedMark { get; init; }
+        public int ProofReads { get; private set; }
+        public Action<ulong>? AfterArtifactRead { get; set; }
+        public int HistoryReads { get; private set; }
+        public bool ReportRevision { get; init; }
+        public long? CanonicalHistoryRevision => ReportRevision ? inner.CanonicalHistoryRevision : null;
 
         public ValueTask CommitAsync(
             ProofWitnessArtifactV1 artifact,
@@ -1981,12 +2303,23 @@ public sealed partial class UT_CanonicalSettlementPipeline
             uint chainId,
             ulong batchNumber,
             CancellationToken cancellationToken = default)
-            => inner.GetAsync(chainId, batchNumber, cancellationToken);
+        {
+            var read = inner.GetAsync(chainId, batchNumber, cancellationToken);
+            AfterArtifactRead?.Invoke(batchNumber);
+            return read;
+        }
 
-        public IAsyncEnumerable<ProofWitnessArtifactV1> EnumerateCommittedAsync(
+        public Action? AfterHistoryRead { get; set; }
+
+        public async IAsyncEnumerable<ProofWitnessArtifactV1> EnumerateCommittedAsync(
             uint chainId,
-            CancellationToken cancellationToken = default)
-            => inner.EnumerateCommittedAsync(chainId, cancellationToken);
+            [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken cancellationToken = default)
+        {
+            HistoryReads++;
+            await foreach (var artifact in inner.EnumerateCommittedAsync(chainId, cancellationToken))
+                yield return artifact;
+            AfterHistoryRead?.Invoke();
+        }
 
         public ValueTask PutProofAsync(
             ProofResultManifest manifest,
@@ -1996,7 +2329,10 @@ public sealed partial class UT_CanonicalSettlementPipeline
         public ValueTask<ProofResultManifest?> GetProofAsync(
             UInt256 artifactContentHash,
             CancellationToken cancellationToken = default)
-            => inner.GetProofAsync(artifactContentHash, cancellationToken);
+        {
+            ProofReads++;
+            return inner.GetProofAsync(artifactContentHash, cancellationToken);
+        }
 
         public ValueTask MarkSubmittedAsync(
             UInt256 artifactContentHash,
@@ -2024,15 +2360,17 @@ public sealed partial class UT_CanonicalSettlementPipeline
         public ValueTask MarkSettlementFinalizedAsync(
             UInt256 artifactContentHash,
             CancellationToken cancellationToken = default)
-            => inner.MarkSettlementFinalizedAsync(artifactContentHash, cancellationToken);
+            => DropFinalizedMark
+                ? ValueTask.CompletedTask
+                : inner.MarkSettlementFinalizedAsync(artifactContentHash, cancellationToken);
 
         public ValueTask MarkForcedInclusionFinalizedAsync(
             UInt256 artifactContentHash,
             CancellationToken cancellationToken = default)
         {
-            if (_failNext)
+            if (FailNextForcedMark)
             {
-                _failNext = false;
+                FailNextForcedMark = false;
                 throw new InvalidOperationException(
                     "process stopped before forced finalization state was persisted");
             }
@@ -2150,8 +2488,18 @@ public sealed partial class UT_CanonicalSettlementPipeline
     {
         public bool FailNextConsume { get; set; }
         public int ConsumeCount { get; private set; }
+        public L2BatchCommitment? LastCommitment { get; private set; }
         public IReadOnlyList<ForcedInclusionConsumptionProof> LastProofs { get; private set; }
             = Array.Empty<ForcedInclusionConsumptionProof>();
+
+        public ValueTask ConsumeAndConfirmAsync(
+            L2BatchCommitment expected,
+            IReadOnlyList<ForcedInclusionConsumptionProof> proofs,
+            CancellationToken cancellationToken = default)
+        {
+            LastCommitment = expected;
+            return ConsumeAndConfirmAsync(expected.ChainId, expected.BatchNumber, proofs, cancellationToken);
+        }
 
         public ValueTask ConsumeAndConfirmAsync(
             uint chainId,

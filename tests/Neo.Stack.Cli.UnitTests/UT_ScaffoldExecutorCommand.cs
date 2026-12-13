@@ -105,6 +105,8 @@ public class UT_ScaffoldExecutorCommand
     {
         ScaffoldExecutorCommand.Run(new[] { "--name", "Foo", "--output", _tempDir });
         var readme = File.ReadAllText(Path.Combine(_tempDir, "README.md"));
+        StringAssert.Contains(readme, "Mapping doc.md \u2192 code");
+        StringAssert.Contains(readme, "The executor \u2014 implements");
         StringAssert.Contains(readme, "Sample.CounterChainExecutor",
             "README must link to the working reference sample");
         StringAssert.Contains(readme, "5-step customization checklist",

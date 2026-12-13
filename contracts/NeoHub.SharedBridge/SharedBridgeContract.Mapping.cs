@@ -13,12 +13,14 @@ public partial class SharedBridgeContract
     public static void RegisterMapping(byte[] mappingBytes)
     {
         ExecutionEngine.Assert(Runtime.CheckWitness(GetOwner()), "not authorized");
-        RegisterMappingInternal(mappingBytes);
+        AssertValidMapping(mappingBytes);
+        StoreValidatedMapping(mappingBytes);
     }
 
-    private static void RegisterMappingInternal(byte[] mappingBytes)
+    private static void AssertValidMapping(byte[] mappingBytes)
     {
-        ExecutionEngine.Assert(mappingBytes.Length == MappingSize, "mapping size mismatch");
+        ExecutionEngine.Assert(mappingBytes != null, "mapping bytes required");
+        ExecutionEngine.Assert(mappingBytes!.Length == MappingSize, "mapping size mismatch");
 
         var l1Asset = ReadUInt160(mappingBytes, 0);
         var chainId = ReadUInt32(mappingBytes, 20);
@@ -31,18 +33,30 @@ public partial class SharedBridgeContract
         ExecutionEngine.Assert(l2Asset.IsValid && !l2Asset.IsZero, "invalid L2 asset");
         ExecutionEngine.Assert(chainId > 0, "chainId 0 is reserved for L1");
         ExecutionEngine.Assert(l1Decimals <= 18 && l2Decimals <= 18, "invalid decimals");
+        ExecutionEngine.Assert(assetType <= AssetTypePlatformBtc, "unknown asset type");
+        ExecutionEngine.Assert(mappingBytes[45] <= 1, "mintBurn flag must be 0 or 1");
+        ExecutionEngine.Assert(mappingBytes[46] <= 1, "lockMint flag must be 0 or 1");
         ExecutionEngine.Assert(mappingBytes[49] <= 1, "active flag must be 0 or 1");
         if (assetType == AssetTypeNeo)
         {
             ExecutionEngine.Assert(l1Decimals == 0, "L1 NEO decimals must be 0");
             ExecutionEngine.Assert(l2Decimals == 8, "L2 NEO decimals must be 8");
         }
-        if (assetType == AssetTypeGas)
+        else if (assetType == AssetTypeGas || assetType == AssetTypePlatformBtc)
         {
-            ExecutionEngine.Assert(l1Decimals == 8, "GAS decimals must be 8");
-            ExecutionEngine.Assert(l2Decimals == 8, "GAS decimals must be 8");
+            ExecutionEngine.Assert(l1Decimals == 8 && l2Decimals == 8, "GAS and platform BTC decimals must be 8");
         }
+        else if (assetType == AssetTypePlatformUsdt || assetType == AssetTypePlatformUsdc)
+        {
+            ExecutionEngine.Assert(l1Decimals == 6 && l2Decimals == 6, "platform USDT and USDC decimals must be 6");
+        }
+    }
 
+    private static void StoreValidatedMapping(byte[] mappingBytes)
+    {
+        var l1Asset = ReadUInt160(mappingBytes, 0);
+        var chainId = ReadUInt32(mappingBytes, 20);
+        var l2Asset = ReadUInt160(mappingBytes, 24);
         var reverseKey = ReverseMappingKey(l2Asset, chainId);
         var reverseRaw = Storage.Get(reverseKey);
         if (reverseRaw != null)
@@ -54,8 +68,8 @@ public partial class SharedBridgeContract
         {
             var existing = (byte[])existingRaw;
             ExecutionEngine.Assert(ReadUInt160(existing, 24).Equals(l2Asset), "cannot mutate l2Asset of existing mapping");
-            ExecutionEngine.Assert(existing[44] == assetType, "cannot mutate assetType of existing mapping");
-            ExecutionEngine.Assert(existing[47] == l1Decimals && existing[48] == l2Decimals,
+            ExecutionEngine.Assert(existing[44] == mappingBytes[44], "cannot mutate assetType of existing mapping");
+            ExecutionEngine.Assert(existing[47] == mappingBytes[47] && existing[48] == mappingBytes[48],
                 "cannot mutate decimals of existing mapping");
         }
         Storage.Put(key, mappingBytes);

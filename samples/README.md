@@ -54,7 +54,7 @@ depend on which L1 the operator is targeting.
 batch is final once the proof verifies — no honest-challenger assumption and no
 window to wait out. It still advertises `securityLevel=Optimistic`, which is the
 floor the chain promises; `proofType=Zk` over-delivers on that floor and is the
-only pairing the shipped production hub can both accept and verify. NeoFS is
+route the default hub supports for this label. NeoFS is
 the canonical N4 data-availability tier: batches stay Neo-native, retrievable,
 and content-addressed without pushing every byte through L1. Pick this unless
 one of the others specifically applies.
@@ -72,16 +72,11 @@ without users front-running them). Gateway-enabled so the chain participates
 in Phase-5 cross-L2 messaging — DEX users can move assets between this and
 other Elastic Network L2s without waiting on L1.
 
-**`privacy-sidechain`** is the lightest-touch variant: SidechainMode
-+ proofType=Multisig + permissionlessExit. Useful for permissioned consortia
-or enterprise networks where the L1 anchor isn't a trust anchor — it's just
-a discovery + asset-bridge endpoint. Settlement is a committee attestation
-rather than a validity proof. `proofType=None` is not available at any layer:
-`RollupHub.IsProofTypeCompatible` has no None row, `RollupHub` / `ZkVerifier`
-refuses to register a route for byte 0, and the batcher cannot build a None
-proof artifact. Caveat: the shipped production bundle registers only the Zk
-route before locking `VerifierRegistry`, so a sidechain that must settle
-batches on such a hub needs a Multisig verifier registered before that lock.
+**`privacy-sidechain`** uses `SidechainMode` and committee attestations
+(`proofType=Multisig`). The default deployment registers `MultisigVerifier`.
+Check sequencer membership and quorum on the target hub. Use a committee
+attestation host for this sample. The SP1 daemon launched by `start-prover`
+only produces Zk proofs. No security level accepts `proofType=None`.
 
 ## Custom chain logic — `executors/`
 

@@ -9,6 +9,10 @@ namespace Neo.L2;
 /// </remarks>
 public interface ISettlementClient
 {
+    /// <summary>Optional confirmed finalizer for verified pending batches on this settlement target.
+    /// Without one, reconciliation keeps polling the observed batch.</summary>
+    ISettlementPendingBatchFinalizer? PendingBatchFinalizer => this as ISettlementPendingBatchFinalizer;
+
     /// <summary>
     /// Submit <paramref name="commitment"/> and the (raw) public-input bundle to the L1
     /// settlement target. The call must be idempotent on <c>(ChainId, BatchNumber)</c>.
@@ -57,6 +61,31 @@ public interface ISettlementBatchCommitmentClient
     ValueTask<L2BatchCommitment> GetBatchCommitmentAsync(
         uint chainId,
         ulong batchNumber,
+        CancellationToken cancellationToken = default);
+}
+
+/// <summary>Batch status and the commitment visible at the same instant.</summary>
+/// <remarks>See doc.md §3.2 and §7.4. Unknown and reverted batches have no commitment.</remarks>
+public sealed record SettlementBatchSnapshot(BatchStatus Status, L2BatchCommitment? Commitment);
+
+/// <summary>Read the status and commitment together, including during same-height replacement.</summary>
+/// <remarks>See doc.md §3.2, §7.4 and §15.1. Results must be independent of subsequent state changes.</remarks>
+public interface ISettlementBatchSnapshotClient : ISettlementBatchCommitmentClient
+{
+    /// <summary>Read a single batch in one storage or VM snapshot.</summary>
+    ValueTask<SettlementBatchSnapshot> GetBatchSnapshotAsync(
+        uint chainId, ulong batchNumber, CancellationToken cancellationToken = default);
+}
+
+/// <summary>Optional capability for completing verified ZK and multisig batches already pending on L1.</summary>
+/// <remarks>See doc.md §3.2, §7.4 and §15.1. The finalizer must check pending status and exact
+/// commitment bytes at execution time. It must never create a missing or reverted batch.</remarks>
+public interface ISettlementPendingBatchFinalizer
+{
+    /// <summary>Wait for confirmed execution. Reconciliation checks the resulting L1 snapshot.</summary>
+    ValueTask FinalizePendingBatchAsync(
+        L2BatchCommitment recorded,
+        PublicInputs publicInputs,
         CancellationToken cancellationToken = default);
 }
 

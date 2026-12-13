@@ -4,9 +4,10 @@ using System.Linq;
 using System.Threading.Tasks;
 using Neo.Extensions.VM;
 using Neo.L2;
+using Neo.L2.Batch;
 using Neo.L2.Settlement.Rpc;
+using Neo.L2.State;
 using Neo.SmartContract;
-using Neo.SmartContract.Native;
 using Neo.VM;
 
 namespace Neo.Stack.Cli.Commands;
@@ -16,15 +17,37 @@ namespace Neo.Stack.Cli.Commands;
 /// dry-run plan; transaction-producing commands also support explicit signed broadcast
 /// through the shared wallet/KMS boundary. Per IMPLEMENTATION_STATUS Phase 6,
 /// all 12 neo-stack subcommands are functional. This file hosts register-chain,
-/// deploy-bridge-adapter, submit-batch, and start-{sequencer,batcher,prover};
+/// submit-batch, and start-{sequencer,batcher,prover};
 /// create-chain, init-l2, validate, scaffold-executor, new-l2, and list-templates
 /// have their own files.
 /// </summary>
 internal static class RegisterChainCommand
 {
-    public static Task<int> RunAsync(string[] args)
+    public static Task<int> RunAsync(string[] args, CancellationToken cancellationToken = default,
+        HttpClient? httpClient = null, IExternalSignerCommandRunner? runner = null)
     {
-        var l1 = ArgUtil.Get(args, "--l1", "neo-n3-testnet");
+        if (!ArgUtil.ValidateOptions(args,
+            [
+                "--l1", "--chain-id", "--output", "--path", "--genesis-manifest", "--genesis-state-root",
+                "--from-deploy-report", "--operator", "--verifier", "--bridge", "--message", "--rollup-hub",
+                "--chain-registry", .. OperatorTransactionBroadcaster.ValueOptions()
+            ], "--broadcast", "--dry-run", "--allow-insecure-http"))
+            return Task.FromResult(1);
+        var dryRun = ArgUtil.HasFlag(args, "--dry-run");
+        var broadcast = ArgUtil.HasFlag(args, "--broadcast");
+        if (ArgUtil.HasOption(args, "--rollup-hub") && ArgUtil.HasOption(args, "--chain-registry"))
+        {
+            Console.Error.WriteLine("Specify only one of --rollup-hub and its alias --chain-registry.");
+            return Task.FromResult(1);
+        }
+        if (dryRun && broadcast)
+        {
+            Console.Error.WriteLine("--dry-run cannot be combined with --broadcast.");
+            return Task.FromResult(1);
+        }
+        if (cancellationToken.IsCancellationRequested) return Task.FromResult(130);
+
+        var l1 = ArgUtil.Get(args, "--l1", "");
         var rawChainId = ArgUtil.Get(args, "--chain-id", "1001");
         if (!uint.TryParse(rawChainId, out var parsedChainId))
         {
@@ -64,16 +87,52 @@ internal static class RegisterChainCommand
             return Task.FromResult(3);
         }
 
-        Console.WriteLine($"Registration plan for chain {chainId} on L1 '{l1}':");
-        Console.WriteLine();
-        Console.WriteLine($"  Target contract : NeoHub.RollupHub (ChainRegistry)");
-        Console.WriteLine($"  Method          : registerChain");
-        Console.WriteLine($"  Config source   : {configPath}");
-        Console.WriteLine();
+        try
+        {
+            using var config = System.Text.Json.JsonDocument.Parse(configJson, L2ChainConfigJsonReader.DocumentOptions);
+            var fields = ChainConfigPreflight.ReadLaunchFields(config.RootElement, chainId);
+            if (fields.Proof is { } proof)
+                ChainConfigPreflight.ReportProofRoute(proof, fields.Security);
+        }
+        catch (Exception ex) when (ex is ArgumentException or System.Text.Json.JsonException)
+        {
+            Console.Error.WriteLine($"Invalid {configPath}: {ex.Message}");
+            return Task.FromResult(4);
+        }
 
-        // Resolve L1 hashes either from explicit flags or from a neo-hub-deploy evidence
-        // report (--from-deploy-report). Report path also materializes l1.deployed.json +
-        // settlement config snippet under the chain directory for WireProduction hosts.
+        // Check the trust anchor before installing any deployment-report artifacts.
+        UInt256? genesisStateRoot = null;
+        var manifest = ArgUtil.Get(args, "--genesis-manifest", "");
+        var defaultManifest = Path.Combine(chainDir, BootstrapGenesisCommand.ManifestFileName);
+        if (manifest.Length == 0 && File.Exists(defaultManifest)) manifest = defaultManifest;
+        if (manifest.Length > 0)
+        {
+            try
+            {
+                genesisStateRoot = L2GenesisManifest.ReadInitialStateRoot(manifest, chainId);
+            }
+            catch (Exception ex) when (ex is IOException or InvalidDataException or UnauthorizedAccessException or ArgumentException)
+            {
+                Console.Error.WriteLine($"Failed to read --genesis-manifest '{manifest}': {ex.Message}");
+                return Task.FromResult(4);
+            }
+        }
+        var explicitValue = ArgUtil.Get(args, "--genesis-state-root", "");
+        if (explicitValue.Length > 0)
+        {
+            if (!UInt256.TryParse(explicitValue, out var explicitRoot) || explicitRoot is null || explicitRoot.Equals(UInt256.Zero))
+            {
+                Console.Error.WriteLine("--genesis-state-root must be a valid non-zero UInt256");
+                return Task.FromResult(4);
+            }
+            if (genesisStateRoot is not null && !genesisStateRoot.Equals(explicitRoot))
+            {
+                Console.Error.WriteLine("--genesis-state-root differs from --genesis-manifest initialStateRoot");
+                return Task.FromResult(4);
+            }
+            genesisStateRoot = explicitRoot;
+        }
+
         var deployReportPath = ArgUtil.Get(args, "--from-deploy-report", "");
         NeoHubDeployReport? deployReport = null;
         if (deployReportPath.Length > 0)
@@ -81,18 +140,17 @@ internal static class RegisterChainCommand
             try
             {
                 deployReport = NeoHubDeployReport.Load(deployReportPath);
+                if (deployReport.IsDryRun && broadcast)
+                {
+                    Console.Error.WriteLine("A dry-run deployment report cannot be used with --broadcast.");
+                    return Task.FromResult(4);
+                }
                 if (deployReport.L2ChainId != chainId)
                 {
                     Console.Error.WriteLine(
                         $"--chain-id {chainId} differs from deploy report l2ChainId {deployReport.L2ChainId}");
                     return Task.FromResult(4);
                 }
-                var written = deployReport.WriteOperatorArtifacts(chainDir);
-                Console.WriteLine($"  Deploy report   : {deployReportPath}");
-                Console.WriteLine($"  L1 network      : {deployReport.Network} @ {deployReport.Rpc}");
-                foreach (var artifact in written.Distinct(StringComparer.Ordinal))
-                    Console.WriteLine($"  Wrote           : {Path.Combine(chainDir, artifact)}");
-                Console.WriteLine();
             }
             catch (Exception ex)
             {
@@ -101,83 +159,97 @@ internal static class RegisterChainCommand
             }
         }
 
-        var operatorHash = FirstNonEmpty(
-            ArgUtil.Get(args, "--operator", ""),
-            deployReport?.GovernanceController.ToString() ?? deployReport?.DefaultOperatorManager.ToString() ?? "");
-        var verifierHash = FirstNonEmpty(
-            ArgUtil.Get(args, "--verifier", ""),
-            deployReport?.VerifierRegistry.ToString() ?? deployReport?.ZkVerifier.ToString() ?? "");
-        var bridgeHash = FirstNonEmpty(
-            ArgUtil.Get(args, "--bridge", ""),
-            deployReport?.SharedBridge.ToString() ?? "");
-        var messageHash = FirstNonEmpty(
-            ArgUtil.Get(args, "--message", ""),
-            deployReport?.MessageRouter.ToString() ?? deployReport?.SharedBridge.ToString() ?? "");
+        var target = ArgUtil.Get(args, "--rollup-hub",
+            ArgUtil.Get(args, "--chain-registry", deployReport?.ChainRegistry.ToString() ?? ""));
+        var chainRegistry = UInt160.Zero;
+        if (target.Length > 0 && (!UInt160.TryParse(target, out chainRegistry) || chainRegistry == UInt160.Zero))
+        {
+            Console.Error.WriteLine("--rollup-hub (or --chain-registry) must be a non-zero UInt160.");
+            return Task.FromResult(5);
+        }
+        var endpointRc = OperatorTransactionBroadcaster.ReadEndpoint(args, "", false, out _, out var network);
+        if (endpointRc != 0) return Task.FromResult(endpointRc);
+        if (deployReport is not null)
+        {
+            if (ArgUtil.HasOption(args, "--expected-network") && network != deployReport.Network)
+            {
+                Console.Error.WriteLine($"--expected-network differs from deployment network {deployReport.Network}.");
+                return Task.FromResult(4);
+            }
+            if (chainRegistry != deployReport.ChainRegistry)
+            {
+                Console.Error.WriteLine($"Registration target differs from deployment registry {deployReport.ChainRegistry}.");
+                return Task.FromResult(4);
+            }
+            if (broadcast)
+            {
+                if (!ArgUtil.HasOption(args, "--rpc")) args = AppendFlag(args, "--rpc", deployReport.Rpc);
+                if (!ArgUtil.HasOption(args, "--expected-network"))
+                    args = AppendFlag(args, "--expected-network", deployReport.Network.ToString(System.Globalization.CultureInfo.InvariantCulture));
+                endpointRc = OperatorTransactionBroadcaster.ReadEndpoint(args, "", true, out _, out _);
+                if (endpointRc != 0) return Task.FromResult(endpointRc);
+            }
+        }
+
+        if (!OperatorTransactionSignerFactory.ValidatePreview(args, "", out var signerError))
+        {
+            Console.Error.WriteLine(signerError);
+            return Task.FromResult(12);
+        }
+        Console.WriteLine($"Registration plan for chain {chainId}:");
+        if (l1.Length > 0) Console.WriteLine($"  L1 label        : {l1}");
+        if (deployReport is not null || ArgUtil.HasOption(args, "--expected-network"))
+            Console.WriteLine($"  L1 network magic: {deployReport?.Network ?? network}");
+        Console.WriteLine("  Target contract : NeoHub.RollupHub (ChainRegistry)");
+        Console.WriteLine("  Method          : registerChain");
+        Console.WriteLine($"  Config source   : {configPath}");
+        Console.WriteLine();
+
+        var operatorHash = ArgUtil.Get(args, "--operator", deployReport?.GovernanceController.ToString() ?? "");
+        var verifierHash = ArgUtil.Get(args, "--verifier", deployReport?.VerifierRegistry.ToString() ?? "");
+        var bridgeHash = ArgUtil.Get(args, "--bridge", deployReport?.SharedBridge.ToString() ?? "");
+        var messageHash = ArgUtil.Get(args, "--message", deployReport?.MessageRouter.ToString() ?? "");
 
         if (operatorHash.Length > 0 && verifierHash.Length > 0
             && bridgeHash.Length > 0 && messageHash.Length > 0)
         {
             try
             {
-                UInt256 genesisStateRoot;
-                var genesisManifest = ArgUtil.Get(args, "--genesis-manifest", "");
-                // Default to chain-dir genesis-manifest.json when present so
-                // bootstrap-genesis → register-chain needs no re-typed path.
-                if (genesisManifest.Length == 0)
-                {
-                    var defaultManifest = Path.Combine(chainDir, BootstrapGenesisCommand.ManifestFileName);
-                    if (File.Exists(defaultManifest))
-                        genesisManifest = defaultManifest;
-                }
-                var genesisStateRootValue = ArgUtil.Get(args, "--genesis-state-root", "");
-                if (genesisManifest.Length > 0)
-                {
-                    try
-                    {
-                        genesisStateRoot = BootstrapGenesisCommand.ReadInitialStateRoot(genesisManifest);
-                    }
-                    catch (Exception ex)
-                    {
-                        Console.Error.WriteLine($"failed to read --genesis-manifest: {ex.Message}");
-                        return Task.FromResult(4);
-                    }
-                    if (genesisStateRootValue.Length > 0)
-                    {
-                        if (!UInt256.TryParse(genesisStateRootValue, out var explicitRoot)
-                            || explicitRoot is null
-                            || explicitRoot.Equals(UInt256.Zero))
-                        {
-                            Console.Error.WriteLine(
-                                "--genesis-state-root must be a valid non-zero UInt256");
-                            return Task.FromResult(4);
-                        }
-                        if (!explicitRoot.Equals(genesisStateRoot))
-                        {
-                            Console.Error.WriteLine(
-                                "--genesis-state-root differs from --genesis-manifest initialStateRoot");
-                            return Task.FromResult(4);
-                        }
-                    }
-                }
-                else if (!UInt256.TryParse(genesisStateRootValue, out var parsedRoot)
-                    || parsedRoot is null
-                    || parsedRoot.Equals(UInt256.Zero))
+                if (genesisStateRoot is null)
                 {
                     Console.Error.WriteLine(
                         "--genesis-state-root <non-zero UInt256> or --genesis-manifest <path> is required "
-                        + "with the four L1 contract hashes"
-                        + (deployReport is not null
-                            ? " (or after --from-deploy-report)"
-                            : ""));
+                        + "with the four L1 contract hashes");
                     return Task.FromResult(4);
-                }
-                else
-                {
-                    genesisStateRoot = parsedRoot;
                 }
                 var config = L2ChainConfigJsonReader.FromJson(chainId, configJson,
                     operatorHash, verifierHash, bridgeHash, messageHash);
+                if (deployReport is not null && (config.BridgeAdapter != deployReport.SharedBridge
+                    || config.MessageAdapter != deployReport.MessageRouter || config.Verifier != deployReport.VerifierRegistry))
+                {
+                    Console.Error.WriteLine("Bridge, message and verifier hashes must match --from-deploy-report. "
+                        + "To use independent settings, supply all four hashes without a report.");
+                    return Task.FromResult(4);
+                }
                 var bytes = L2ChainConfigSerializer.Encode(config);
+                if (chainRegistry != UInt160.Zero) Console.WriteLine($"  Registration target: {chainRegistry}");
+                if (deployReport is { IsDryRun: true })
+                {
+                    Console.WriteLine("  Simulation only. No deployment settings installed. Do not submit these hashes.");
+                }
+                else if (dryRun)
+                {
+                    Console.WriteLine("  Offline preview. No deployment settings installed.");
+                }
+                else if (deployReport is not null)
+                {
+                    var written = deployReport.WriteOperatorArtifacts(chainDir, configJson, initializeNodePlugins: false);
+                    Console.WriteLine($"  Deploy report   : {deployReportPath}");
+                    Console.WriteLine($"  Report registry : {deployReport.ChainRegistry}");
+                    foreach (var artifact in written.Distinct(StringComparer.Ordinal))
+                        Console.WriteLine($"  Verified        : {Path.Combine(chainDir, artifact)}");
+                    Console.WriteLine();
+                }
                 Console.WriteLine($"  Operator        : {operatorHash}");
                 Console.WriteLine($"  Verifier        : {verifierHash}");
                 Console.WriteLine($"  Bridge          : {bridgeHash}");
@@ -187,30 +259,14 @@ internal static class RegisterChainCommand
                 Console.WriteLine();
                 Console.WriteLine($"  configBytes (hex, copy-pasteable):");
                 Console.WriteLine($"  0x{Convert.ToHexString(bytes).ToLowerInvariant()}");
-                if (ArgUtil.HasFlag(args, "--broadcast"))
+                if (deployReport is { IsDryRun: true }) return Task.FromResult(0);
+                if (broadcast)
                 {
-                    var chainRegistryValue = FirstNonEmpty(
-                        ArgUtil.Get(args, "--rollup-hub", ""),
-                        FirstNonEmpty(
-                            ArgUtil.Get(args, "--chain-registry", ""),
-                            deployReport?.RollupHub.ToString() ?? deployReport?.ChainRegistry.ToString() ?? ""));
-                    if (!UInt160.TryParse(chainRegistryValue, out var chainRegistry)
-                        || chainRegistry == UInt160.Zero)
+                    if (chainRegistry == UInt160.Zero)
                     {
-                        Console.Error.WriteLine(
-                            "--rollup-hub (or --chain-registry) <UInt160> is required with --broadcast"
-                            + " (or supply --from-deploy-report that includes RollupHub)");
+                        Console.Error.WriteLine("--rollup-hub (or --chain-registry) is required with --broadcast "
+                            + "unless --from-deploy-report supplies the registry.");
                         return Task.FromResult(5);
-                    }
-                    // Prefer deploy-report network/rpc when flags omitted so a single
-                    // --from-deploy-report path can broadcast without re-typing endpoints.
-                    if (deployReport is not null)
-                    {
-                        if (string.IsNullOrWhiteSpace(ArgUtil.Get(args, "--rpc", "")))
-                            args = AppendFlag(args, "--rpc", deployReport.Rpc);
-                        if (string.IsNullOrWhiteSpace(ArgUtil.Get(args, "--expected-network", "")))
-                            args = AppendFlag(
-                                args, "--expected-network", deployReport.Network.ToString());
                     }
                     using var scriptBuilder = new ScriptBuilder();
                     scriptBuilder.EmitDynamicCall(
@@ -219,36 +275,41 @@ internal static class RegisterChainCommand
                         chainId,
                         bytes,
                         genesisStateRoot);
-                    return BroadcastAndVerifyRegistrationAsync(
-                        args,
-                        scriptBuilder.ToArray(),
-                        chainId,
-                        chainRegistry,
-                        genesisStateRoot);
+                    var plan = new OperatorTransactionBroadcaster.Invocation(
+                        "", scriptBuilder.ToArray(), $"RollupHub registration for chain {chainId}",
+                        (rpc, ct) => VerifyRegistrationAsync(rpc, chainRegistry, chainId, genesisStateRoot, bytes, ct),
+                        ReadbackErrorCode: 17);
+                    return OperatorTransactionBroadcaster.BroadcastAllAsync(args, [plan], httpClient, cancellationToken, runner);
                 }
                 Console.WriteLine();
-                Console.WriteLine($"Next steps:");
-                Console.WriteLine($"  1. Add --broadcast --rpc <url> --expected-network <magic> --chain-registry <hash>");
-                if (deployReport is not null)
-                {
-                    Console.WriteLine(
-                        $"     (with --from-deploy-report, --rpc/--expected-network/--chain-registry default from the report)");
-                }
-                Console.WriteLine(
-                    $"     to sign + submit registerChain({chainId}, 0x{Convert.ToHexString(bytes).ToLowerInvariant()}, {genesisStateRoot})");
-                Console.WriteLine($"     Sign with NEO_N4_OPERATOR_WIF or --signer-command (docs/operator-signer-command-protocol.md).");
-                Console.WriteLine($"  2. Verify on L1 by calling ChainRegistry.isActive({chainId})");
+                Console.WriteLine("Next steps:");
+                Console.WriteLine(dryRun
+                    ? "  1. Replace --dry-run with --broadcast after reviewing the plan."
+                    : "  1. Add --broadcast after reviewing the plan.");
+                Console.WriteLine(deployReport is null
+                    ? "     Supply --rpc <url>, --expected-network <magic> and --rollup-hub <hash>."
+                    : "     RPC, network magic and registry default to the deployment report.");
+                Console.WriteLine("  2. Sign with NEO_N4_OPERATOR_WIF or --signer-command (docs/operator-signer-command-protocol.md).");
+                Console.WriteLine("     The CLI verifies active status, genesis root and the complete registered configuration after confirmation.");
                 return Task.FromResult(0);
             }
             catch (Exception ex)
             {
-                Console.Error.WriteLine($"failed to build configBytes: {ex.Message}");
+                Console.Error.WriteLine($"failed to prepare registration: {ex.Message}");
                 return Task.FromResult(4);
             }
         }
 
-        Console.WriteLine($"  Args            : (chainId={chainId}, configBytes=<encoded>, genesisStateRoot=<required>)");
-        Console.WriteLine($"  Config bytes    : {configJson.Length} chars (will be NEO-serialized to bytes)");
+        if (broadcast || operatorHash.Length > 0 || verifierHash.Length > 0 || bridgeHash.Length > 0 || messageHash.Length > 0)
+        {
+            Console.Error.WriteLine("Registration requires all four contract hashes " +
+                "(--operator, --verifier, --bridge, --message) or a complete --from-deploy-report.");
+            return Task.FromResult(4);
+        }
+
+        var rootText = genesisStateRoot?.ToString() ?? "<required>";
+        Console.WriteLine($"  Args            : (chainId={chainId}, configBytes=<encoded>, genesisStateRoot={rootText})");
+        Console.WriteLine($"  Config size     : {configJson.Length} characters of JSON");
         Console.WriteLine();
         Console.WriteLine($"--- chain config preview ---");
         Console.WriteLine(configJson.Length > 600 ? configJson[..600] + "…" : configJson);
@@ -256,21 +317,21 @@ internal static class RegisterChainCommand
         Console.WriteLine();
         Console.WriteLine($"Next steps for production registration:");
         Console.WriteLine($"  1. Run `neo-hub-deploy deploy-testnet` (or scaffold+plan+wallet) for L1 NeoHub.");
-        Console.WriteLine($"  2. Re-run register-chain with either:");
-        Console.WriteLine($"       --from-deploy-report docs/audit/testnet-deployment-<date>-live.json \\");
-        Console.WriteLine($"         --genesis-manifest ./my-l2/genesis-manifest.json");
-        Console.WriteLine($"     (run `neo-stack bootstrap-genesis` first to produce the manifest)");
-        Console.WriteLine($"     or the four explicit hashes + --genesis-state-root <UInt256>");
-        Console.WriteLine($"     to emit the canonical 91-byte configBytes hex (ready for wallet-side submission).");
-        Console.WriteLine($"  3. Sign + submit registerChain({chainId}, <configBytes>, <genesisStateRoot>) via --broadcast or wallet.");
-        Console.WriteLine($"  4. Verify on L1 by calling ChainRegistry.isActive({chainId}).");
+        var location = $"--chain-id {chainId} --output {ArgUtil.QuotePath(chainDir)}";
+        if (genesisStateRoot is null)
+            Console.WriteLine($"     Create the genesis manifest with neo-stack bootstrap-genesis {location}");
+        var anchor = manifest.Length == 0 && genesisStateRoot is not null
+            ? $"--genesis-state-root {genesisStateRoot}"
+            : $"--genesis-manifest {ArgUtil.QuotePath(manifest.Length > 0 ? manifest : defaultManifest)}";
+        Console.WriteLine("  2. Supply your deployment report to generate the canonical 91-byte configBytes hex.");
+        Console.WriteLine($"     neo-stack register-chain {location} {anchor} --from-deploy-report deploy-report.json");
+        Console.WriteLine("     Alternatively, replace --from-deploy-report with --operator, --verifier, --bridge and --message.");
+        Console.WriteLine($"  3. Sign + submit registerChain({chainId}, <configBytes>, {genesisStateRoot?.ToString() ?? "<genesisStateRoot>"}) via --broadcast or wallet.");
+        Console.WriteLine($"  4. Check RollupHub isActive, getGenesisStateRoot and getChainConfig for chain {chainId}.");
         Console.WriteLine();
         Console.WriteLine($"(Wallet integration is operator-specific — wire your signer via Neo.L2.Settlement.Rpc.RpcSettlementClient.)");
         return Task.FromResult(0);
     }
-
-    private static string FirstNonEmpty(string preferred, string fallback)
-        => preferred.Length > 0 ? preferred : fallback;
 
     private static string[] AppendFlag(string[] args, string flag, string value)
     {
@@ -281,308 +342,24 @@ internal static class RegisterChainCommand
         return next;
     }
 
-    /// <summary>
-    /// Broadcast registerChain then fail closed unless ChainRegistry.isActive(chainId)
-    /// and getGenesisStateRoot(chainId) match the just-submitted trust anchor.
-    /// </summary>
-
-    private static async Task<int> BroadcastAndVerifyRegistrationAsync(
-        string[] args,
-        byte[] script,
-        uint chainId,
-        UInt160 chainRegistry,
-        UInt256 expectedGenesisRoot)
+    private static async ValueTask VerifyRegistrationAsync(JsonRpcClient rpc, UInt160 hub, uint chainId,
+        UInt256 expectedGenesisRoot, byte[] expectedConfig, CancellationToken cancellationToken)
     {
-        // OperatorTransactionBroadcaster validates --rpc (absolute HTTP(S) only) and
-        // --expected-network before it constructs a JsonRpcClient, so a malformed
-        // endpoint fails closed at exit 10 with no submission attempt. Re-checking the
-        // scheme ahead of the broadcast would surface exit 14 instead and silently
-        // renumber the broadcaster's documented RPC-validation exit code.
-        var broadcastRc = await OperatorTransactionBroadcaster.BroadcastAsync(
-            args,
-            script,
-            $"chain {chainId} registration").ConfigureAwait(false);
-        if (broadcastRc != 0)
-            return broadcastRc;
+        var observed = await RpcContractReader.ReadChainRegistrationAsync(rpc, hub, chainId, cancellationToken)
+            .ConfigureAwait(false);
+        if (!observed.Active)
+            throw new OperatorTransactionBroadcaster.VerificationException(15, $"RollupHub.isActive({chainId}) is false.");
+        if (observed.GenesisRoot != expectedGenesisRoot)
+            throw new OperatorTransactionBroadcaster.VerificationException(16,
+                $"getGenesisStateRoot({chainId})={observed.GenesisRoot} differs from submitted genesis {expectedGenesisRoot}.");
+        if (!observed.Config.Span.SequenceEqual(expectedConfig))
+            throw new OperatorTransactionBroadcaster.VerificationException(18,
+                $"RollupHub.getChainConfig({chainId}) differs from the submitted {expectedConfig.Length}-byte configuration. "
+                + "Check for a subsequent registration or governance update.");
 
-        var rpcValue = ArgUtil.Get(args, "--rpc", "");
-        if (!Uri.TryCreate(rpcValue, UriKind.Absolute, out var rpcEndpoint)
-            || rpcEndpoint.Scheme is not ("http" or "https"))
-        {
-            Console.Error.WriteLine(
-                "post-registration verify skipped: --rpc is missing after broadcast");
-            return 14;
-        }
-
-        // Post-submission verification: confirm ChainRegistry reflects the submitted state
-        try
-        {
-            using var rpc = new JsonRpcClient(rpcEndpoint.AbsoluteUri);
-
-            // Check isActive
-            var activeItem = await RpcContractReader.InvokeReadAsync(
-                rpc,
-                chainRegistry,
-                "isActive",
-                new object[] { chainId },
-                default).ConfigureAwait(false);
-            if (!RpcContractReader.ParseBoolean(activeItem))
-            {
-                Console.Error.WriteLine(
-                    $"post-registration verify failed: ChainRegistry.isActive({chainId}) is false");
-                Console.Error.WriteLine("This may indicate a revert or gas limit issue. Check your account balance.");
-                return 15;
-            }
-
-            // Check genesis root matches exactly
-            var rootItem = await RpcContractReader.InvokeReadAsync(
-                rpc,
-                chainRegistry,
-                "getGenesisStateRoot",
-                new object[] { chainId },
-                default).ConfigureAwait(false);
-            var onChainRoot = RpcContractReader.ParseUInt256(rootItem);
-            if (!onChainRoot.Equals(expectedGenesisRoot))
-            {
-                Console.Error.WriteLine(
-                    $"post-registration verify failed: getGenesisStateRoot({chainId})={onChainRoot} "
-                    + $"differs from submitted genesis {expectedGenesisRoot}");
-                Console.Error.WriteLine("A different registration may have been processed. Verify the chain config.");
-                return 16;
-            }
-
-            // Success: emit structured confirmation
-            Console.WriteLine();
-            Console.WriteLine($"✓ L2 chain {chainId} registered successfully on L1");
-            Console.WriteLine($"  Contract         : NeoHub.ChainRegistry @ {chainRegistry}");
-            Console.WriteLine($"  Genesis state    : {expectedGenesisRoot}");
-            Console.WriteLine($"  Verification     : ChainRegistry.isActive({chainId}) = true");
-            return 0;
-        }
-        catch (Exception exception)
-        {
-            Console.Error.WriteLine(
-                $"post-registration verify failed: {exception.Message}");
-            Console.Error.WriteLine(
-                $"The registration transaction was broadcast but verification RPC call failed.");
-            Console.Error.WriteLine(
-                $"Check the transaction hash above and query ChainRegistry directly.");
-            return 17;
-        }
-    }
-
-}
-
-internal static class DeployBridgeAdapterCommand
-{
-    public static async Task<int> RunAsync(string[] args)
-    {
-        var rawChainId = ArgUtil.Get(args, "--chain-id", "1001");
-        if (!uint.TryParse(rawChainId, out var parsed))
-        {
-            Console.Error.WriteLine($"--chain-id must be a non-negative integer, got '{rawChainId}'");
-            return 1;
-        }
-        var chainId = Neo.L2.ChainIdValidator.ValidateL2(parsed, "--chain-id");
-
-        // Accept --output / --path for consistency with the rest of the CLI (the
-        // documented Quick path passes --output to every command). When supplied,
-        // do the same chain.config.json existence preflight as register-chain so
-        // an operator who forgot create-chain gets a clear diagnostic instead of
-        // a plan that doesn't apply to anything. Without --output / --path, the
-        // command keeps its previous chain-id-only behavior — a generic plan.
-        var outputFlag = ArgUtil.Get(args, "--output", "");
-        var pathFlag = ArgUtil.Get(args, "--path", "");
-        var chainDir = outputFlag.Length > 0 ? outputFlag : pathFlag;
-        if (chainDir.Length > 0)
-        {
-            var configPath = System.IO.Path.Combine(chainDir, "chain.config.json");
-            if (!System.IO.File.Exists(configPath))
-            {
-                Console.Error.WriteLine($"Missing config: {configPath}");
-                Console.Error.WriteLine("Run `neo-stack create-chain --chain-id <id>` first.");
-                return 2;
-            }
-        }
-
-        Console.WriteLine($"Bridge adapter deployment plan for chain {chainId}:");
-        Console.WriteLine();
-        Console.WriteLine("  L2-side native contract   : L2BridgeContract (built into r3e-network/neo branch r3e/neo-n4-core)");
-        Console.WriteLine("  L1-side anchor contract   : NeoHub.SharedBridge (Pillar 2 asset escrow + token registry)");
-        Console.WriteLine();
-        Console.WriteLine("  Required asset mappings   :");
-        Console.WriteLine("    L2BridgeContract.RegisterMapping(<L1 NEO>, <L2 NEO>, l1Decimals=0, l2Decimals=8)");
-        Console.WriteLine("    L2BridgeContract.RegisterMapping(<L1 GAS>, <L2 GAS>, l1Decimals=8, l2Decimals=8)");
-        Console.WriteLine("    L2BridgeContract.RegisterMapping(<L1 USDT>, <L2 USDT>, l1Decimals=6, l2Decimals=6)");
-        Console.WriteLine("    L2BridgeContract.RegisterMapping(<L1 USDC>, <L2 USDC>, l1Decimals=6, l2Decimals=6)");
-        Console.WriteLine("    L2BridgeContract.RegisterMapping(<L1 BTC>,  <L2 BTC>,  l1Decimals=8, l2Decimals=8)");
-        Console.WriteLine("    NeoHub.SharedBridge.RegisterMapping(<encoded L1+chainId+L2 mapping with decimals>)");
-        Console.WriteLine();
-        Console.WriteLine($"Next steps for production deploy:");
-        Console.WriteLine($"  1. Start chain {chainId} from the r3e Neo core fork so L2BridgeContract exists at genesis as a native contract");
-        Console.WriteLine($"  2. Configure native L2BridgeContract owner/system account through the L2 governance signer");
-        Console.WriteLine($"  3. Register the L1-L2 NEO, GAS, USDT, USDC, and BTC mappings on both sides (asymmetric - L1 calls SharedBridge, L2 calls L2BridgeContract)");
-        Console.WriteLine($"  4. Verify lookup + decimals: SharedBridge.GetL2Asset/GetL1Decimals/GetL2Decimals and L2BridgeContract.GetL2Asset/GetL1Decimals/GetL2Decimals");
-        Console.WriteLine();
-        Console.WriteLine($"(No L2Native contract is deployed after genesis; L1 setup still needs the contract owner and operator-specific signing.)");
-        if (!ArgUtil.HasFlag(args, "--broadcast")) return 0;
-
-        if (!TryBuildMapping(args, chainId, out var mapping)) return 3;
-        var mappingBytes = AssetMappingSerializer.Encode(mapping);
-        var side = ArgUtil.Get(args, "--side", "both").ToLowerInvariant();
-        if (side is not ("l1" or "l2" or "both"))
-        {
-            Console.Error.WriteLine("--side must be l1, l2, or both");
-            return 4;
-        }
-
-        Console.WriteLine();
-        Console.WriteLine($"Canonical SharedBridge mapping: 0x{Convert.ToHexString(mappingBytes).ToLowerInvariant()}");
-
-        // Track successful broadcasts for structured output
-        var l1Success = false;
-        var l2Success = false;
-
-        if (side is "l1" or "both")
-        {
-            var tokenRegistryValue = ArgUtil.FirstNonEmpty(
-                ArgUtil.Get(args, "--bridge", ""),
-                ArgUtil.Get(args, "--token-registry", ""));
-            if (!UInt160.TryParse(tokenRegistryValue, out var tokenRegistry)
-                || tokenRegistry == UInt160.Zero)
-            {
-                Console.Error.WriteLine("--bridge (or --token-registry) <UInt160> is required for L1 mapping registration");
-                return 5;
-            }
-            using var l1Script = new ScriptBuilder();
-            l1Script.EmitDynamicCall(tokenRegistry, "registerMapping", mappingBytes);
-            var l1Result = await OperatorTransactionBroadcaster.BroadcastAsync(
-                args,
-                l1Script.ToArray(),
-                $"L1 asset mapping for chain {chainId}",
-                optionPrefix: "l1").ConfigureAwait(false);
-            if (l1Result != 0)
-            {
-                Console.Error.WriteLine($"L1 asset mapping broadcast failed with exit code {l1Result}");
-                return l1Result;
-            }
-            l1Success = true;
-        }
-
-        if (side is "l2" or "both")
-        {
-            using var l2Script = new ScriptBuilder();
-            var ownerValue = ArgUtil.Get(args, "--l2-owner", "");
-            var systemAccountValue = ArgUtil.Get(args, "--l2-system-account", "");
-            if (ownerValue.Length > 0 || systemAccountValue.Length > 0)
-            {
-                if (!TryParseNonZeroHash(ownerValue, "--l2-owner", out var owner)
-                    || !TryParseNonZeroHash(systemAccountValue, "--l2-system-account", out var systemAccount))
-                {
-                    return 6;
-                }
-                l2Script.EmitDynamicCall(NativeContract.L2Bridge.Hash, "configure", owner, systemAccount);
-            }
-            l2Script.EmitDynamicCall(
-                NativeContract.L2Bridge.Hash,
-                "registerMapping",
-                mapping.L1Asset,
-                mapping.L2Asset,
-                mapping.L1Decimals,
-                mapping.L2Decimals);
-            var l2Result = await OperatorTransactionBroadcaster.BroadcastAsync(
-                args,
-                l2Script.ToArray(),
-                $"L2 native bridge mapping for chain {chainId}",
-                optionPrefix: "l2").ConfigureAwait(false);
-            if (l2Result != 0)
-            {
-                Console.Error.WriteLine($"L2 native bridge mapping broadcast failed with exit code {l2Result}");
-                return l2Result;
-            }
-            l2Success = true;
-        }
-
-        // Emit structured success summary
-        if (l1Success && l2Success)
-        {
-            Console.WriteLine();
-            Console.WriteLine($"✓ Bridge adapter deployed successfully for chain {chainId}:");
-            Console.WriteLine($"  L1 side          : NeoHub.SharedBridge registered mapping");
-            Console.WriteLine($"  L2 side          : L2Native contracts configured + mapping registered");
-            Console.WriteLine($"  Asset type       : {mapping.AssetType}");
-            Console.WriteLine($"  Decimals         : L1={mapping.L1Decimals}, L2={mapping.L2Decimals}");
-        }
-        else if (l1Success)
-        {
-            Console.WriteLine();
-            Console.WriteLine($"✓ L1 bridge adapter deployed for chain {chainId}:");
-            Console.WriteLine($"  Contract         : NeoHub.SharedBridge @ {ArgUtil.FirstNonEmpty(ArgUtil.Get(args, "--bridge", ""), ArgUtil.Get(args, "--token-registry", ""))}");
-            Console.WriteLine($"  Mapping          : 0x{Convert.ToHexString(mappingBytes).ToLowerInvariant()}");
-        }
-        else if (l2Success)
-        {
-            Console.WriteLine();
-            Console.WriteLine($"✓ L2 bridge adapter deployed for chain {chainId}:");
-            Console.WriteLine($"  Contract         : L2Native contract @{NativeContract.L2Bridge.Hash}");
-            Console.WriteLine($"  Mapping          : {mapping.L1Asset} → {mapping.L2Asset}");
-        }
-
-        return 0;
-    }
-
-    private static bool TryBuildMapping(string[] args, uint chainId, out AssetMapping mapping)
-    {
-        mapping = null!;
-        if (!TryParseNonZeroHash(ArgUtil.Get(args, "--l1-asset", ""), "--l1-asset", out var l1Asset)
-            || !TryParseNonZeroHash(ArgUtil.Get(args, "--l2-asset", ""), "--l2-asset", out var l2Asset))
-        {
-            return false;
-        }
-        var assetTypeValue = ArgUtil.Get(args, "--asset-type", "");
-        if (!Enum.TryParse<AssetType>(assetTypeValue, ignoreCase: true, out var assetType)
-            || !Enum.IsDefined(assetType))
-        {
-            Console.Error.WriteLine("--asset-type must be a named AssetType value");
-            return false;
-        }
-        if (!byte.TryParse(ArgUtil.Get(args, "--l1-decimals", ""), out var l1Decimals)
-            || l1Decimals > AssetAmount.MaxDecimals)
-        {
-            Console.Error.WriteLine($"--l1-decimals must be between 0 and {AssetAmount.MaxDecimals}");
-            return false;
-        }
-        if (!byte.TryParse(ArgUtil.Get(args, "--l2-decimals", ""), out var l2Decimals)
-            || l2Decimals > AssetAmount.MaxDecimals)
-        {
-            Console.Error.WriteLine($"--l2-decimals must be between 0 and {AssetAmount.MaxDecimals}");
-            return false;
-        }
-        mapping = new AssetMapping
-        {
-            L1Asset = l1Asset,
-            L2ChainId = chainId,
-            L2Asset = l2Asset,
-            AssetType = assetType,
-            MintBurn = true,
-            LockMint = true,
-            L1Decimals = l1Decimals,
-            L2Decimals = l2Decimals,
-            Active = true,
-        };
-        return true;
-    }
-
-    private static bool TryParseNonZeroHash(string value, string option, out UInt160 hash)
-    {
-        if (UInt160.TryParse(value, out var parsed) && parsed is not null && parsed != UInt160.Zero)
-        {
-            hash = parsed;
-            return true;
-        }
-        Console.Error.WriteLine($"{option} <non-zero UInt160> is required with --broadcast");
-        hash = UInt160.Zero;
-        return false;
+        Console.WriteLine($"  RollupHub       : {hub}");
+        Console.WriteLine($"  Genesis root    : {observed.GenesisRoot}");
+        Console.WriteLine($"  Chain state     : active, {expectedConfig.Length} configuration bytes matched");
     }
 }
 
@@ -594,8 +371,36 @@ internal static class SubmitBatchCommand
     /// in-process <see cref="HttpMessageHandler"/>; the CLI passes none and the
     /// broadcaster allocates its own client.
     /// </summary>
-    public static async Task<int> RunAsync(string[] args, HttpClient? httpClient = null)
+    public static async Task<int> RunAsync(string[] args, HttpClient? httpClient = null,
+        CancellationToken cancellationToken = default)
     {
+        if (!ArgUtil.ValidateOptions(args,
+            ["--file", "--public-inputs", "--l1-message-hash", "--block-context-hash", "--forced-inclusion-count",
+             "--rollup-hub", "--settlement-manager", .. OperatorTransactionBroadcaster.ValueOptions()],
+            "--dry-run", "--broadcast", "--atomic-finalize", "--allow-insecure-http"))
+            return 1;
+        var broadcast = ArgUtil.HasFlag(args, "--broadcast");
+        if (broadcast && ArgUtil.HasFlag(args, "--dry-run"))
+        {
+            Console.Error.WriteLine("--dry-run cannot be combined with --broadcast.");
+            return 1;
+        }
+        if (ArgUtil.HasOption(args, "--rollup-hub") && ArgUtil.HasOption(args, "--settlement-manager"))
+        {
+            Console.Error.WriteLine("Specify only one of --rollup-hub and its alias --settlement-manager.");
+            return 1;
+        }
+        if (cancellationToken.IsCancellationRequested) return 130;
+        if (!broadcast)
+        {
+            var rc = OperatorTransactionBroadcaster.ReadEndpoint(args, "", false, out _, out _);
+            if (rc != 0) return rc;
+            if (!OperatorTransactionSignerFactory.ValidatePreview(args, "", out var error))
+            {
+                Console.Error.WriteLine(error);
+                return 12;
+            }
+        }
         var batchFile = ArgUtil.Get(args, "--file", "");
         if (string.IsNullOrEmpty(batchFile))
         {
@@ -613,7 +418,17 @@ internal static class SubmitBatchCommand
         byte[] bytes;
         try
         {
-            bytes = System.IO.File.ReadAllBytes(batchFile);
+            using var stream = File.OpenRead(batchFile);
+            var length = stream.Length;
+            if (length > BatchSerializer.MaxCommitmentSize)
+            {
+                Console.Error.WriteLine($"batch decode failed: {length} bytes exceeds the encoding limit of {BatchSerializer.MaxCommitmentSize} bytes.");
+                return 4;
+            }
+            bytes = new byte[(int)length];
+            stream.ReadExactly(bytes);
+            if (stream.ReadByte() != -1)
+                throw new IOException("Batch file changed while being read.");
         }
         catch (Exception ex)
         {
@@ -624,7 +439,7 @@ internal static class SubmitBatchCommand
         Neo.L2.L2BatchCommitment commitment;
         try
         {
-            commitment = Neo.L2.Batch.BatchSerializer.Decode(bytes);
+            commitment = BatchSerializer.Decode(bytes);
         }
         catch (Exception ex)
         {
@@ -640,37 +455,37 @@ internal static class SubmitBatchCommand
         Console.WriteLine($"  preStateRoot  : {commitment.PreStateRoot}");
         Console.WriteLine($"  postStateRoot : {commitment.PostStateRoot}");
         Console.WriteLine($"  proofType     : {commitment.ProofType} ({commitment.Proof.Length} bytes)");
-        if (ArgUtil.HasFlag(args, "--broadcast"))
+        Console.WriteLine($"  publicInputHash: {commitment.PublicInputHash}");
+        if (RpcSettlementClient.GetSubmissionError(commitment) is { } reason)
         {
-            var settlementManagerValue = ArgUtil.FirstNonEmpty(
-                ArgUtil.Get(args, "--rollup-hub", ""),
-                ArgUtil.Get(args, "--settlement-manager", ""));
-            if (!UInt160.TryParse(settlementManagerValue, out var settlementManager)
-                || settlementManager == UInt160.Zero)
+            if (!broadcast)
             {
-                Console.Error.WriteLine("--rollup-hub (or --settlement-manager) <UInt160> is required with --broadcast");
-                return 5;
+                Console.WriteLine($"\u26a0 Inspection only. {reason}");
+                return 0;
             }
+            Console.Error.WriteLine($"Submit aborted. {reason}");
+            return 4;
+        }
 
-            if (!TryParseHash256(args, "--l1-message-hash", out var l1MessageHash, allowZero: true)
-                || !TryParseHash256(args, "--block-context-hash", out var blockContextHash, allowZero: false))
-            {
-                return 6;
-            }
+        var atomicFinalize = ArgUtil.HasFlag(args, "--atomic-finalize")
+            || commitment.ProofType == ProofType.Zk;
+        var method = atomicFinalize ? "submitAndFinalizeBatchV2" : "submitBatchV2";
+        var target = ArgUtil.FirstNonEmpty(ArgUtil.Get(args, "--rollup-hub", ""),
+            ArgUtil.Get(args, "--settlement-manager", ""));
+        var settlementManager = UInt160.Zero;
+        if ((broadcast || target.Length > 0) &&
+            (!UInt160.TryParse(target, out settlementManager) || settlementManager == UInt160.Zero))
+        {
+            Console.Error.WriteLine("--rollup-hub (or --settlement-manager) must be a non-zero UInt160 for broadcast.");
+            return 5;
+        }
 
-            var rawForcedCount = ArgUtil.Get(args, "--forced-inclusion-count", "0");
-            if (!uint.TryParse(rawForcedCount, out var forcedInclusionCount)
-                || forcedInclusionCount > ForcedQueueBinding.MaxEntriesPerBatch)
-            {
-                Console.Error.WriteLine(
-                    $"--forced-inclusion-count must be an integer in [0, {ForcedQueueBinding.MaxEntriesPerBatch}]");
-                return 6;
-            }
+        if (!TryResolveInputs(args, commitment, broadcast,
+                out var l1MessageHash, out var blockContextHash, out var forcedInclusionCount))
+            return 6;
 
-            var atomicFinalize = ArgUtil.HasFlag(args, "--atomic-finalize")
-                || commitment.ProofType == ProofType.Zk;
-            var method = atomicFinalize ? "submitAndFinalizeBatchV2" : "submitBatchV2";
-
+        if (broadcast)
+        {
             using var scriptBuilder = new ScriptBuilder();
             scriptBuilder.EmitDynamicCall(
                 settlementManager,
@@ -685,7 +500,7 @@ internal static class SubmitBatchCommand
                 args,
                 scriptBuilder.ToArray(),
                 $"batch {commitment.ChainId}/{commitment.BatchNumber} submission ({method})",
-                httpClient).ConfigureAwait(false);
+                httpClient, cancellationToken: cancellationToken).ConfigureAwait(false);
             if (broadcastRc != 0)
             {
                 Console.Error.WriteLine($"Batch submission failed with exit code {broadcastRc}");
@@ -694,7 +509,7 @@ internal static class SubmitBatchCommand
 
             // Emit structured confirmation
             Console.WriteLine();
-            Console.WriteLine($"✓ Batch {commitment.BatchNumber} submitted to L1 SettlementManager:");
+            Console.WriteLine($"✓ Batch {commitment.BatchNumber} submitted to L1 RollupHub:");
             Console.WriteLine($"  Method           : {method}");
             Console.WriteLine($"  Chain ID         : {commitment.ChainId}");
             Console.WriteLine($"  Block range      : {commitment.FirstBlock}-{commitment.LastBlock}");
@@ -705,8 +520,90 @@ internal static class SubmitBatchCommand
             return 0;
         }
         Console.WriteLine();
-        Console.WriteLine($"Validation passed. Add --broadcast plus RPC, network, contract, public-input hashes, and a signer to submit on L1.");
+        Console.WriteLine($"Planned RollupHub method: {method}. Proof and live chain state have not been verified.");
+        if (!atomicFinalize)
+            Console.WriteLine("This submits a pending batch. Use --atomic-finalize to submit and finalize together.");
+        Console.WriteLine("To submit, provide --broadcast, RPC, network, contract, public inputs and a signer.");
         return 0;
+    }
+
+    private static bool TryResolveInputs(string[] args, L2BatchCommitment commitment, bool broadcast,
+        out UInt256 l1MessageHash, out UInt256 blockContextHash, out uint forcedCount)
+    {
+        l1MessageHash = blockContextHash = UInt256.Zero;
+        forcedCount = 0;
+        var path = ArgUtil.Get(args, "--public-inputs", "");
+        var hasFields = ArgUtil.HasOption(args, "--l1-message-hash") ||
+            ArgUtil.HasOption(args, "--block-context-hash") || ArgUtil.HasOption(args, "--forced-inclusion-count");
+        PublicInputs inputs;
+        if (path.Length != 0)
+        {
+            if (hasFields)
+            {
+                Console.Error.WriteLine("--public-inputs supplies both hashes and the count. Omit --l1-message-hash, --block-context-hash and --forced-inclusion-count.");
+                return false;
+            }
+            try
+            {
+                using var file = File.OpenRead(path);
+                Span<byte> data = stackalloc byte[BatchSerializer.PublicInputsSize];
+                if (file.Length != data.Length)
+                    throw new InvalidDataException($"Expected {data.Length} bytes for V2, got {file.Length}.");
+                file.ReadExactly(data);
+                if (file.ReadByte() != -1)
+                    throw new IOException("Public inputs changed while being read.");
+                inputs = BatchSerializer.DecodePublicInputs(data);
+            }
+            catch (Exception ex) when (ex is IOException or InvalidDataException or ArgumentException or UnauthorizedAccessException)
+            {
+                Console.Error.WriteLine($"Invalid --public-inputs '{path}'. {ex.Message}");
+                return false;
+            }
+            if (inputs.BlockContextHash == UInt256.Zero)
+            {
+                Console.Error.WriteLine("--public-inputs requires a non-zero BlockContextHash.");
+                return false;
+            }
+            l1MessageHash = inputs.L1MessageHash;
+            blockContextHash = inputs.BlockContextHash;
+            forcedCount = inputs.ForcedInclusionCount;
+        }
+        else
+        {
+            if (!broadcast && !hasFields)
+            {
+                Console.WriteLine("No public inputs supplied. Add --public-inputs <V2 file> to check the commitment offline.");
+                return true;
+            }
+            if (!TryParseHash256(args, "--l1-message-hash", out l1MessageHash, allowZero: true)
+                || !TryParseHash256(args, "--block-context-hash", out blockContextHash))
+                return false;
+            if (!uint.TryParse(ArgUtil.Get(args, "--forced-inclusion-count", "0"),
+                    System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out forcedCount)
+                || forcedCount > ForcedQueueBinding.MaxEntriesPerBatch)
+            {
+                Console.Error.WriteLine($"--forced-inclusion-count must be an integer in [0, {ForcedQueueBinding.MaxEntriesPerBatch}]");
+                return false;
+            }
+
+            // A non-empty binding depends on the L1 queue entries, never on count alone.
+            if (forcedCount > 0)
+            {
+                Console.WriteLine($"Forced entries: {forcedCount}. Cannot check PublicInputHash offline without --public-inputs. " +
+                    "Broadcast requires RollupHub simulation before signing.");
+                return true;
+            }
+            inputs = PublicInputs.FromCommitment(commitment, l1MessageHash, blockContextHash, 0,
+                ForcedQueueBinding.Compute(commitment.ChainId, 0, []));
+        }
+
+        if (StateRootCalculator.GetPublicInputError(commitment, inputs) is { } reason)
+        {
+            Console.Error.WriteLine($"Invalid public inputs. {reason}");
+            return false;
+        }
+        Console.WriteLine($"V2 public inputs match the commitment. Forced entries: {forcedCount}.");
+        return true;
     }
 
     private static bool TryParseHash256(string[] args, string option, out UInt256 hash, bool allowZero = false)
@@ -720,8 +617,8 @@ internal static class SubmitBatchCommand
             return true;
         }
         Console.Error.WriteLine(allowZero
-            ? $"{option} <UInt256> is required with --broadcast"
-            : $"{option} <non-zero UInt256> is required with --broadcast");
+            ? $"{option} <UInt256> is required when supplying hashes. Alternatively use --public-inputs <V2 file>."
+            : $"{option} <non-zero UInt256> is required when supplying hashes. Alternatively use --public-inputs <V2 file>.");
         hash = UInt256.Zero;
         return false;
     }

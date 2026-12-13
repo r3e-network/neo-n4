@@ -1,4 +1,4 @@
-using Neo.Cryptography;
+using Neo.L2.State;
 using Neo.L2.Executor.Receipts;
 
 namespace Neo.L2.Executor;
@@ -22,7 +22,9 @@ public sealed class ReferenceTransactionExecutor : ITransactionExecutor
         CancellationToken cancellationToken = default)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        var txHash = new UInt256(Crypto.Hash256(serializedTx.Span));
+        Span<byte> hash = stackalloc byte[UInt256.Length];
+        MerkleTree.Hash256(serializedTx.Span, hash);
+        var txHash = new UInt256(hash);
         var receipt = new Receipt
         {
             TxHash = txHash,

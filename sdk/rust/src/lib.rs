@@ -12,8 +12,9 @@ mod wire;
 use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use thiserror::Error;
+use tokio::time::{Instant, sleep_until, timeout_at};
 
 pub use batch_status_response::BatchStatusResponse;
 pub use deposit_status_response::DepositStatusResponse;
@@ -229,6 +230,21 @@ impl L2RpcClient {
         chain_id: u32,
         timeout: Duration,
     ) -> Result<Self> {
+        Self::with_headers(
+            endpoint,
+            chain_id,
+            timeout,
+            reqwest::header::HeaderMap::new(),
+        )
+    }
+
+    /// Set default HTTP request headers for this client and its clones.
+    pub fn with_headers(
+        endpoint: impl Into<String>,
+        chain_id: u32,
+        timeout: Duration,
+        headers: reqwest::header::HeaderMap,
+    ) -> Result<Self> {
         let endpoint = endpoint.into();
         if chain_id == 0 {
             return Err(L2RpcError::Protocol {
@@ -267,6 +283,7 @@ impl L2RpcClient {
             });
         }
         let http = reqwest::Client::builder()
+            .default_headers(headers)
             .timeout(timeout)
             .redirect(reqwest::redirect::Policy::none())
             .build()
@@ -295,7 +312,7 @@ impl L2RpcClient {
         #[serde(rename_all = "camelCase")]
         struct LatestBatchResponse {
             chain_id: u32,
-            #[serde(default, deserialize_with = "crate::wire::deserialize_optional_u64")]
+            #[serde(deserialize_with = "crate::wire::deserialize_optional_u64")]
             latest_batch_number: Option<u64>,
         }
         let value = self
@@ -322,38 +339,114 @@ impl L2RpcClient {
         timeout: Duration,
         poll_interval: Duration,
     ) -> Result<BatchStatusResponse> {
+        self.wait_for_finality(batch_number, timeout, poll_interval, None)
+            .await
+    }
+
+    /// Wait for the exact encoded batch, including its proof (doc.md §14.1).
+    pub async fn wait_for_commitment_finality(
+        &self,
+        expected: &L2BatchView,
+        timeout: Duration,
+        poll_interval: Duration,
+    ) -> Result<BatchStatusResponse> {
+        let hash = self.commitment_hash(expected)?;
+        self.wait_for_finality(expected.batch_number, timeout, poll_interval, Some(&hash))
+            .await
+    }
+
+    /// Query status with an atomic identity check for a particular encoded batch.
+    pub async fn get_commitment_status(
+        &self,
+        expected: &L2BatchView,
+    ) -> Result<BatchStatusResponse> {
+        let hash = self.commitment_hash(expected)?;
+        self.read_batch_status(expected.batch_number, Some(&hash))
+            .await
+    }
+
+    fn commitment_hash(&self, expected: &L2BatchView) -> Result<String> {
+        use sha2::{Digest, Sha256};
+
+        if expected.chain_id != self.chain_id {
+            return Err(L2RpcError::MismatchedChainId {
+                method: "getl2batch".to_owned(),
+                expected: self.chain_id,
+                got: expected.chain_id,
+            });
+        }
+        let invalid = |field: &str| L2RpcError::Protocol {
+            method: "getl2batch".to_owned(),
+            message: format!("invalid commitment: {field}"),
+        };
+        if !expected.encoded.is_ascii() {
+            return Err(invalid("encoded"));
+        }
+        expected.validate_commitment().map_err(invalid)?;
+        let raw =
+            hex::decode(wire::unprefixed_hex(&expected.encoded)).map_err(|_| invalid("encoded"))?;
+        let mut digest = Sha256::digest(Sha256::digest(raw));
+        digest.reverse();
+        Ok(format!("0x{}", hex::encode(digest)))
+    }
+
+    async fn wait_for_finality(
+        &self,
+        batch_number: u64,
+        timeout: Duration,
+        poll_interval: Duration,
+        expected_hash: Option<&str>,
+    ) -> Result<BatchStatusResponse> {
         if timeout.is_zero() || poll_interval.is_zero() {
             return Err(L2RpcError::Protocol {
                 method: "getl2batchstatus".to_string(),
                 message: "timeout and poll_interval must be positive".to_string(),
             });
         }
-        let deadline = Instant::now() + timeout;
-        loop {
-            let status = self.get_batch_status(batch_number).await?;
-            if status.status() == BatchStatus::Finalized {
-                return Ok(status);
-            }
-            if status.status() == BatchStatus::Reverted {
-                return Err(L2RpcError::Protocol {
-                    method: "getl2batchstatus".to_string(),
-                    message: format!(
-                        "batch {batch_number} reached status Reverted before finality"
-                    ),
-                });
-            }
+        let deadline = Instant::now()
+            .checked_add(timeout)
+            .ok_or_else(|| L2RpcError::Protocol {
+                method: "getl2batchstatus".to_string(),
+                message: "timeout exceeds the supported timer range".to_string(),
+            })?;
+        let mut last_status = "no response".to_string();
+        while Instant::now() < deadline {
+            let Ok(result) = timeout_at(
+                deadline,
+                self.read_batch_status(batch_number, expected_hash),
+            )
+            .await
+            else {
+                break;
+            };
             let now = Instant::now();
-            if now >= deadline {
-                return Err(L2RpcError::Transport {
-                    method: "getl2batchstatus".to_string(),
-                    message: format!(
-                        "batch {batch_number} did not reach Finalized within {:?} (last status {})",
-                        timeout, status.status_name
-                    ),
-                });
+            // A late reply cannot extend the deadline, but an error the node already
+            // answered with, such as a commitment mismatch, keeps its own cause.
+            let status = match result {
+                Ok(status) if now >= deadline => break,
+                Err(L2RpcError::Transport { .. }) if now >= deadline => break,
+                result => result?,
+            };
+            match status.status() {
+                BatchStatus::Finalized => return Ok(status),
+                BatchStatus::Reverted => {
+                    return Err(L2RpcError::Protocol {
+                        method: "getl2batchstatus".to_string(),
+                        message: format!(
+                            "batch {batch_number} reached status Reverted before finality"
+                        ),
+                    });
+                }
+                _ => last_status = status.status_name,
             }
-            tokio::time::sleep((deadline - now).min(poll_interval)).await;
+            sleep_until(now + (deadline - now).min(poll_interval)).await;
         }
+        Err(L2RpcError::Transport {
+            method: "getl2batchstatus".to_string(),
+            message: format!(
+                "batch {batch_number} did not reach Finalized within {timeout:?} (last status {last_status})"
+            ),
+        })
     }
 
     pub async fn get_batch(&self, batch_number: u64) -> Result<Option<L2BatchView>> {
@@ -387,17 +480,33 @@ impl L2RpcClient {
                 ),
             });
         }
+        batch
+            .validate_commitment()
+            .map_err(|field| L2RpcError::Protocol {
+                method: "getl2batch".to_string(),
+                message: format!("encoded commitment does not match {field}"),
+            })?;
         Ok(Some(batch))
     }
 
     pub async fn get_batch_status(&self, batch_number: u64) -> Result<BatchStatusResponse> {
-        let value = self
-            .call(
-                "getl2batchstatus",
-                serde_json::json!([self.chain_id, u64_wire(batch_number)]),
-            )
-            .await?;
-        let resp: BatchStatusResponse =
+        self.read_batch_status(batch_number, None).await
+    }
+
+    async fn read_batch_status(
+        &self,
+        batch_number: u64,
+        expected_hash: Option<&str>,
+    ) -> Result<BatchStatusResponse> {
+        let params = if expected_hash.is_some() {
+            serde_json::json!([self.chain_id, u64_wire(batch_number), true])
+        } else {
+            serde_json::json!([self.chain_id, u64_wire(batch_number)])
+        };
+        let mut value = self.call("getl2batchstatus", params).await?;
+        let commitment_hash = value.get_mut("commitmentHash").map(serde_json::Value::take);
+        let has_name = value.get("statusName").is_some();
+        let mut resp: BatchStatusResponse =
             serde_json::from_value(value).map_err(|error| L2RpcError::Protocol {
                 method: "getl2batchstatus".to_string(),
                 message: format!("decode failed: {error}"),
@@ -417,6 +526,45 @@ impl L2RpcClient {
                     resp.batch_number, batch_number
                 ),
             });
+        }
+        let name = match resp.status() {
+            BatchStatus::Unknown => "Unknown",
+            BatchStatus::Pending => "Pending",
+            BatchStatus::Challengeable => "Challengeable",
+            BatchStatus::Finalized => "Finalized",
+            BatchStatus::Reverted => "Reverted",
+            BatchStatus::Unrecognized(code) => {
+                return Err(L2RpcError::Protocol {
+                    method: "getl2batchstatus".to_string(),
+                    message: format!("unknown batch status {code}"),
+                });
+            }
+        };
+        if !has_name {
+            resp.status_name = name.to_owned();
+        } else if resp.status_name != name {
+            return Err(L2RpcError::Protocol {
+                method: "getl2batchstatus".to_string(),
+                message: format!("statusName does not match status {} ({name})", resp.status),
+            });
+        }
+        if let Some(expected) = expected_hash {
+            let hash = commitment_hash.ok_or_else(|| L2RpcError::Protocol {
+                method: "getl2batchstatus".to_owned(),
+                message: "missing commitmentHash for exact finality".to_owned(),
+            })?;
+            let matches = match resp.status() {
+                BatchStatus::Unknown | BatchStatus::Reverted => hash.is_null(),
+                _ => hash
+                    .as_str()
+                    .is_some_and(|v| v.eq_ignore_ascii_case(expected)),
+            };
+            if !matches {
+                return Err(L2RpcError::Protocol {
+                    method: "getl2batchstatus".to_owned(),
+                    message: format!("commitmentHash mismatch for batch {batch_number}"),
+                });
+            }
         }
         Ok(resp)
     }
@@ -666,10 +814,14 @@ impl L2RpcClient {
             }
         }
         let mut raw = Vec::new();
-        while let Some(chunk) = response.chunk().await.map_err(|error| L2RpcError::Transport {
-            method: method.to_string(),
-            message: format!("read failed: {error}"),
-        })? {
+        while let Some(chunk) = response
+            .chunk()
+            .await
+            .map_err(|error| L2RpcError::Transport {
+                method: method.to_string(),
+                message: format!("read failed: {error}"),
+            })?
+        {
             if raw.len().saturating_add(chunk.len()) > MAX_RESPONSE_BYTES {
                 return Err(L2RpcError::Protocol {
                     method: method.to_string(),

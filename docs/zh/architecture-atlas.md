@@ -57,7 +57,7 @@
 | [external-bridge-evm-chains.md](../external-bridge-evm-chains.md)| 5 步上线一条新 EVM 链                                       |
 | [persistence.md](../persistence.md)                              | `IL2KeyValueStore` + RocksDB 持久化                         |
 | [telemetry.md](../telemetry.md)                                  | `IL2Metrics` + Prometheus 暴露 + `/metrics` 端点            |
-| [wallet-integration.md](../wallet-integration.md)                | 运维钱包如何对结构化部署计划签名                            |
+| [wallet-integration.md](./wallet-integration.md)                | 桥接脚本审核和运营方签名                            |
 | [spec-gap-plan.md](../spec-gap-plan.md)                          | 与 `doc.md` 母版规范相比的剩余差距                          |
 | [plan-application-engine-and-mpt.md](../plan-application-engine-and-mpt.md) | Phase-4 ApplicationEngine + MPT 集成计划         |
 | [getting-started.md](../getting-started.md)                      | 新用户的快速上手                                            |

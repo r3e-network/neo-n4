@@ -183,10 +183,103 @@ public class UT_L2RpcClient_ContractWithServer
         var (client, store) = NewWiredClient();
         Assert.IsNull(await client.GetLatestBatchNumberAsync());
 
-        var b = new L2BatchCommitment
+        store.AddBatch(ExampleBatch(3), BatchStatus.Pending);
+        Assert.AreEqual(3UL, await client.GetLatestBatchNumberAsync());
+    }
+
+    [TestMethod]
+    [DataRow(3UL)]
+    [DataRow(ulong.MaxValue)]
+    public async Task RpcReversion_FinalityWaitSeesWithdrawalOfPublishedBatchAndLaterReplacement(ulong number)
+    {
+        using var store = new InMemoryL2RpcStore(TestChainId, SecurityLevel.Settled);
+        using var http = new HttpClient(new BridgeHandler(new L2RpcMethods(store)));
+        using var client = new L2RpcClient(Endpoint, TestChainId, http);
+        var batch = ExampleBatch(number);
+        store.AddBatch(batch, BatchStatus.Finalized);
+        Assert.AreEqual(BatchStatus.Finalized, (await client.WaitForBatchFinalityAsync(number)).Status);
+        var first = await client.GetBatchAsync(number);
+        Assert.IsNotNull(first);
+        CollectionAssert.AreEqual(BatchSerializer.Encode(batch), first.EncodedWireFormat);
+
+        ((Neo.L2.Messaging.ISettlementProjection)store).RevertBatches(TestChainId, number, number, [], []);
+        var error = await Assert.ThrowsExactlyAsync<L2RpcProtocolException>(async () =>
+            await client.WaitForBatchFinalityAsync(number, TimeSpan.FromSeconds(1), TimeSpan.FromSeconds(3)));
+        StringAssert.Contains(error.Message, "Reverted");
+        Assert.IsNull(await client.GetBatchAsync(number));
+        Assert.IsNull(await client.GetLatestBatchNumberAsync());
+        Assert.IsNull(await client.GetStateRootOrNullAtAsync(number));
+        Assert.AreEqual(UInt256.Zero, await client.GetLatestStateRootAsync());
+
+        var next = batch with { PostStateRoot = UInt256.Parse("0x" + new string('3', 64)) };
+        store.AddBatch(next, BatchStatus.Pending);
+        Assert.AreEqual(BatchStatus.Pending, (await client.GetBatchStatusAsync(number)).Status);
+        store.Finalize(number);
+        Assert.AreEqual(BatchStatus.Finalized, (await client.WaitForBatchFinalityAsync(number)).Status);
+        Assert.AreEqual(next.PostStateRoot, await client.GetLatestStateRootAsync());
+        Assert.AreEqual(next.PostStateRoot, await client.GetStateRootAtAsync(number));
+        CollectionAssert.AreEqual(BatchSerializer.Encode(next), (await client.GetBatchAsync(number))!.EncodedWireFormat);
+    }
+
+    [TestMethod]
+    [DataRow(3UL, true)]
+    [DataRow(ulong.MaxValue, false)]
+    public async Task CommitmentFinality_RejectsReplacementEvenWhenReversionWasMissed(ulong number, bool proofOnly)
+    {
+        using var store = new InMemoryL2RpcStore(TestChainId, SecurityLevel.Settled);
+        using var http = new HttpClient(new BridgeHandler(new L2RpcMethods(store)));
+        using var client = new L2RpcClient(Endpoint, TestChainId, http);
+        var batch = ExampleBatch(number);
+        store.AddBatch(batch, BatchStatus.Pending);
+        var original = await client.GetBatchAsync(number);
+        Assert.IsNotNull(original);
+        Assert.AreEqual(BatchStatus.Pending, (await client.GetCommitmentStatusAsync(original)).Status);
+        store.Finalize(number);
+        Assert.AreEqual(BatchStatus.Finalized, (await client.WaitForCommitmentFinalityAsync(original)).Status);
+
+        ((Neo.L2.Messaging.ISettlementProjection)store).RevertBatches(TestChainId, number, number, [], []);
+        Assert.AreEqual(BatchStatus.Reverted, (await client.GetCommitmentStatusAsync(original)).Status);
+        await Assert.ThrowsExactlyAsync<L2RpcProtocolException>(async () =>
+            await client.WaitForCommitmentFinalityAsync(original, TimeSpan.FromSeconds(2)));
+
+        var next = proofOnly ? batch with { Proof = new byte[] { 0xBB } }
+            : batch with { PostStateRoot = UInt256.Parse("0x" + new string('3', 64)) };
+        store.AddBatch(next, BatchStatus.Finalized);
+        Assert.AreEqual(BatchStatus.Finalized, (await client.WaitForBatchFinalityAsync(number)).Status);
+        var error = await Assert.ThrowsExactlyAsync<L2RpcProtocolException>(async () =>
+            await client.WaitForCommitmentFinalityAsync(original, TimeSpan.FromSeconds(2)));
+        StringAssert.Contains(error.Message, "commitmentHash mismatch");
+        var replacement = await client.GetBatchAsync(number);
+        Assert.IsNotNull(replacement);
+        Assert.AreEqual(BatchStatus.Finalized, (await client.WaitForCommitmentFinalityAsync(replacement)).Status);
+    }
+
+    [TestMethod]
+    public async Task CommitmentFinality_UnknownRespectsDeadlineAndCancellation()
+    {
+        using var source = new InMemoryL2RpcStore(TestChainId, SecurityLevel.Settled);
+        using var sourceHttp = new HttpClient(new BridgeHandler(new L2RpcMethods(source)));
+        using var reader = new L2RpcClient(Endpoint, TestChainId, sourceHttp);
+        source.AddBatch(ExampleBatch(7), BatchStatus.Pending);
+        var expected = await reader.GetBatchAsync(7);
+        Assert.IsNotNull(expected);
+        using var store = new InMemoryL2RpcStore(TestChainId, SecurityLevel.Settled);
+        using var http = new HttpClient(new BridgeHandler(new L2RpcMethods(store)));
+        using var client = new L2RpcClient(Endpoint, TestChainId, http);
+        Assert.AreEqual(BatchStatus.Unknown, (await client.GetCommitmentStatusAsync(expected)).Status);
+        await Assert.ThrowsExactlyAsync<TimeoutException>(async () =>
+            await client.WaitForCommitmentFinalityAsync(expected, TimeSpan.FromMilliseconds(50)));
+        await Assert.ThrowsExactlyAsync<OperationCanceledException>(async () =>
+            await client.WaitForCommitmentFinalityAsync(expected, ct: new CancellationToken(true)));
+        expected.EncodedWireFormat[0] ^= 1;
+        await Assert.ThrowsExactlyAsync<L2RpcProtocolException>(async () =>
+            await client.GetCommitmentStatusAsync(expected));
+    }
+
+    private static L2BatchCommitment ExampleBatch(ulong number) => new()
         {
             ChainId = TestChainId,
-            BatchNumber = 3,
+            BatchNumber = number,
             FirstBlock = 10,
             LastBlock = 20,
             PreStateRoot = UInt256.Parse("0x" + new string('1', 64)),
@@ -201,7 +294,4 @@ public class UT_L2RpcClient_ContractWithServer
             ProofType = ProofType.Multisig,
             Proof = new byte[] { 0xAA },
         };
-        store.AddBatch(b, BatchStatus.Pending);
-        Assert.AreEqual(3UL, await client.GetLatestBatchNumberAsync());
-    }
 }

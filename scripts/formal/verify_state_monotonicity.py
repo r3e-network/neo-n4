@@ -21,7 +21,7 @@ except ImportError:
 
 ROOT = Path(__file__).resolve().parents[2]
 CONTRACT = ROOT / "contracts/NeoHub.RollupHub/RollupHubContract.cs"
-REVIEWED_SOURCE_SHA256 = "1b2d2f6babebc94d41b5fb2badeb253e1770a248bb1b6aae334f42d7c6d81859"
+REVIEWED_SOURCE_SHA256 = "e35266a1348450f607ad34c4abf556f06d89e480d284d2131fb4a156804ef2c6"
 
 
 def source_digest(path):

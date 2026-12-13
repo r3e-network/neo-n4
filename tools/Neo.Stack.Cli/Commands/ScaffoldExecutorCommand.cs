@@ -33,6 +33,8 @@ internal static class ScaffoldExecutorCommand
     /// <summary>Run the scaffold-executor subcommand.</summary>
     public static int Run(string[] args)
     {
+        if (!ArgUtil.ValidateOptions(args, ["--chain-id", "--name", "--output", "--path"], "--with-tests"))
+            return 1;
         var name = ArgUtil.Get(args, "--name", "MyChain");
         if (!IsValidIdentifier(name))
         {
@@ -53,30 +55,14 @@ internal static class ScaffoldExecutorCommand
         var output = pathFlag.Length > 0
             ? pathFlag
             : ArgUtil.Get(args, "--output", $"./samples/executors/{name}Executor");
+        output = Path.TrimEndingDirectorySeparator(Path.GetFullPath(output));
         var withTests = ArgUtil.HasFlag(args, "--with-tests");
 
         var projectName = $"{name}Executor";
         var rootNs = projectName;
 
-        if (Directory.Exists(output) && Directory.GetFileSystemEntries(output).Length > 0)
-        {
-            Console.Error.WriteLine(
-                $"--output directory '{output}' is not empty. Refusing to overwrite. " +
-                "Pass --output <empty-dir> or remove the existing files first.");
-            return 1;
-        }
-        // For --with-tests we also need to refuse-to-overwrite the sibling tests dir.
-        // Same defense as the main project — operators don't lose work if they re-run.
+        if (!CanCreate(output, withTests)) return 1;
         var testsOutput = withTests ? output + ".UnitTests" : null;
-        if (testsOutput is not null
-            && Directory.Exists(testsOutput)
-            && Directory.GetFileSystemEntries(testsOutput).Length > 0)
-        {
-            Console.Error.WriteLine(
-                $"--with-tests would emit to '{testsOutput}', which is not empty. " +
-                "Remove the existing files first or omit --with-tests.");
-            return 1;
-        }
         Directory.CreateDirectory(output);
 
         WriteCsproj(output, projectName, rootNs);
@@ -108,14 +94,34 @@ internal static class ScaffoldExecutorCommand
         }
         Console.WriteLine($"  default chainId= {chainId}");
         Console.WriteLine();
-        Console.WriteLine($"Build: dotnet build {output}/{projectName}.csproj /p:NuGetAudit=false");
+        Console.WriteLine($"Build: dotnet build {ArgUtil.QuotePath(Path.Combine(output, projectName + ".csproj"))} /p:NuGetAudit=false");
         if (testsOutput is not null)
         {
-            Console.WriteLine($"Test:  dotnet test {testsOutput}/{projectName}.UnitTests.csproj /p:NuGetAudit=false");
+            Console.WriteLine($"Test:  dotnet test {ArgUtil.QuotePath(Path.Combine(testsOutput, projectName + ".UnitTests.csproj"))} /p:NuGetAudit=false");
         }
         Console.WriteLine($"Next:  edit {projectName}.cs to replace the NoOp opcode with your chain's logic.");
         Console.WriteLine($"       see {output}/README.md for the 5-step customization checklist.");
         return 0;
+    }
+
+    private static void WriteNew(string path, string contents)
+    {
+        using var stream = new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.None);
+        using var writer = new StreamWriter(stream);
+        writer.Write(contents);
+    }
+
+    internal static bool CanCreate(string output, bool withTests)
+    {
+        return IsEmpty(output) && (!withTests || IsEmpty(output + ".UnitTests"));
+
+        static bool IsEmpty(string path)
+        {
+            if (!File.Exists(path) && (!Directory.Exists(path) ||
+                !Directory.EnumerateFileSystemEntries(path).Any())) return true;
+            Console.Error.WriteLine($"Refusing to overwrite '{path}'. Choose an empty --output directory.");
+            return false;
+        }
     }
 
     /// <summary>True if <paramref name="s"/> is a syntactically-valid C# identifier
@@ -141,7 +147,7 @@ internal static class ScaffoldExecutorCommand
         if (repoRoot is not null)
         {
             var target = Path.Combine(repoRoot, relativeFromRepoRoot.Replace('/', Path.DirectorySeparatorChar));
-            return Path.GetRelativePath(fullOut, target);
+            return System.Security.SecurityElement.Escape(Path.GetRelativePath(fullOut, target))!;
         }
         return Path.Combine("..", "..", "..", relativeFromRepoRoot.Replace('/', Path.DirectorySeparatorChar));
     }
@@ -162,7 +168,7 @@ internal static class ScaffoldExecutorCommand
     {
         var abstractionsRef = ResolveProjectReference(output, "src/Neo.L2.Abstractions/Neo.L2.Abstractions.csproj");
         var executorRef = ResolveProjectReference(output, "src/Neo.L2.Executor/Neo.L2.Executor.csproj");
-        File.WriteAllText(Path.Combine(output, $"{projectName}.csproj"), $$"""
+        WriteNew(Path.Combine(output, $"{projectName}.csproj"), $$"""
             <Project Sdk="Microsoft.NET.Sdk">
 
               <PropertyGroup>
@@ -188,7 +194,7 @@ internal static class ScaffoldExecutorCommand
 
     private static void WriteExecutor(string output, string projectName, string rootNs, string name)
     {
-        File.WriteAllText(Path.Combine(output, $"{projectName}.cs"), $$"""
+        WriteNew(Path.Combine(output, $"{projectName}.cs"), $$"""
             using System.Buffers.Binary;
             using Neo;
             using Neo.Cryptography;
@@ -301,7 +307,7 @@ internal static class ScaffoldExecutorCommand
 
     private static void WriteStateSeam(string output, string rootNs, string name)
     {
-        File.WriteAllText(Path.Combine(output, $"I{name}State.cs"), $$"""
+        WriteNew(Path.Combine(output, $"I{name}State.cs"), $$"""
             namespace {{rootNs}};
 
             /// <summary>
@@ -345,7 +351,7 @@ internal static class ScaffoldExecutorCommand
 
     private static void WriteTxBuilder(string output, string projectName, string rootNs, string name)
     {
-        File.WriteAllText(Path.Combine(output, $"{name}TxBuilder.cs"), $$"""
+        WriteNew(Path.Combine(output, $"{name}TxBuilder.cs"), $$"""
             using System.Buffers.Binary;
             using Neo;
 
@@ -368,7 +374,7 @@ internal static class ScaffoldExecutorCommand
 
     private static void WriteAdapter(string output, string rootNs, string name)
     {
-        File.WriteAllText(Path.Combine(output, $"{name}KeyedStateStoreAdapter.cs"), $$"""
+        WriteNew(Path.Combine(output, $"{name}KeyedStateStoreAdapter.cs"), $$"""
             using Neo.L2.Executor.State;
 
             namespace {{rootNs}};
@@ -414,13 +420,15 @@ internal static class ScaffoldExecutorCommand
 
     private static void WriteReadme(string output, string projectName, string name, uint chainId, bool withTests)
     {
+        var testsFolder = $"../{Path.GetFileName(output)}.UnitTests";
+        var testsFile = ArgUtil.QuotePath($"{testsFolder}/{projectName}.UnitTests.csproj");
         var testsBlurb = withTests
-            ? $"\n\nA companion test project lives at `../{projectName}.UnitTests/`. " +
-              $"Run `dotnet test ../{projectName}.UnitTests/{projectName}.UnitTests.csproj /p:NuGetAudit=false` " +
+            ? $"\n\nA companion test project lives at `{testsFolder}/`. " +
+              $"Run `dotnet test {testsFile} /p:NuGetAudit=false` " +
               "to verify the placeholder `NoOp` opcode + the failed-receipt path. Add tests there as you " +
               "implement real opcodes."
             : "";
-        File.WriteAllText(Path.Combine(output, "README.md"), $$"""
+        WriteNew(Path.Combine(output, "README.md"), $$"""
             # {{projectName}}
 
             Custom `ITransactionExecutor` scaffold for the **{{name}}** chain
@@ -464,8 +472,9 @@ internal static class ScaffoldExecutorCommand
             5. **Wire into a batch executor.** In production, instantiate
                `{{projectName}}` with your `chainId`, a `{{name}}KeyedStateStoreAdapter` over
                your `KeyedStateStore`, and an emitting-contract `UInt160`. Hand it to
-               `ReferenceBatchExecutor`. The standard pipeline (sealing, proving, settlement,
-               fraud-proof) takes it from there with no further wiring.
+               `ReferenceBatchExecutor` in your host. The devnet configuration preview runs a
+               built-in executor. To settle custom transactions, supply a matching proof
+               profile and verify the execution and proof paths together.
 
             ## Reference
 
@@ -481,7 +490,7 @@ internal static class ScaffoldExecutorCommand
         // back to the main project is one level up + the main project's directory name.
         var mainDirName = System.Security.SecurityElement.Escape(
             Path.GetFileName(mainProjectOutput.TrimEnd('/', '\\'))) ?? "";
-        File.WriteAllText(Path.Combine(testsOutput, $"{projectName}.UnitTests.csproj"), $$"""
+        WriteNew(Path.Combine(testsOutput, $"{projectName}.UnitTests.csproj"), $$"""
             <Project Sdk="Microsoft.NET.Sdk">
 
               <PropertyGroup>
@@ -505,7 +514,7 @@ internal static class ScaffoldExecutorCommand
                      repo, Directory.Build.props sets MSTestVersion which would
                      also satisfy this; the literal version keeps standalone use
                      working. -->
-                <PackageReference Include="MSTest" Version="3.10.0" />
+                <PackageReference Include="MSTest" Version="4.3.3" />
               </ItemGroup>
 
               <ItemGroup>
@@ -518,7 +527,7 @@ internal static class ScaffoldExecutorCommand
 
     private static void WriteTestsUsings(string testsOutput, string rootNs)
     {
-        File.WriteAllText(Path.Combine(testsOutput, "Usings.cs"), $$"""
+        WriteNew(Path.Combine(testsOutput, "Usings.cs"), $$"""
             global using Microsoft.VisualStudio.TestTools.UnitTesting;
             global using Neo;
             global using Neo.L2;
@@ -528,7 +537,7 @@ internal static class ScaffoldExecutorCommand
 
     private static void WriteTestsSrc(string testsOutput, string projectName, string rootNs, string name, uint chainId)
     {
-        File.WriteAllText(Path.Combine(testsOutput, $"UT_{projectName}.cs"), $$"""
+        WriteNew(Path.Combine(testsOutput, $"UT_{projectName}.cs"), $$"""
             using System;
             using System.Threading.Tasks;
 

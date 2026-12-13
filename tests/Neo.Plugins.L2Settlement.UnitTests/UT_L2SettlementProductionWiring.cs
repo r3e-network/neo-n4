@@ -47,6 +47,8 @@ public class UT_L2SettlementProductionWiring
         Assert.AreSame(forcedSource, composition.ForcedInclusionSource);
         Assert.IsInstanceOfType<RpcTransactionSender>(composition.TransactionSender);
         Assert.IsInstanceOfType<RpcSettlementClient>(composition.SettlementClient);
+        Assert.IsInstanceOfType<RpcPendingBatchFinalizer>(
+            ((ISettlementClient)composition.SettlementClient).PendingBatchFinalizer);
         Assert.IsInstanceOfType<RpcForcedInclusionFinalizationClient>(
             composition.ForcedInclusionFinalizer);
         Assert.IsInstanceOfType<RpcForcedInclusionEventScanner>(

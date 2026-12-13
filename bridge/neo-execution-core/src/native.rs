@@ -1155,6 +1155,28 @@ mod tests {
     }
 
     #[test]
+    fn bridge_amount_limits_round_trip_every_decimal_pair() {
+        let limit = BigUint::one() << 128usize;
+        for l1 in 0..=18u8 {
+            for l2 in 0..=18u8 {
+                let unit = |decimals: u8| BigUint::from(10u8).pow(u32::from(decimals));
+                let largest = &limit * unit(l1) / unit(l2);
+                let step = unit(l1.saturating_sub(l2));
+                for amount in [&step, &largest] {
+                    let minted = scale_amount(amount, l1, l2).unwrap();
+                    require_mint_bound(&minted, "deposit amount").unwrap();
+                    assert_eq!(&scale_amount(&minted, l2, l1).unwrap(), amount);
+                }
+                let over = scale_amount(&(&largest + &step), l1, l2).unwrap();
+                assert!(require_mint_bound(&over, "deposit amount").is_err());
+                if l1 > l2 {
+                    assert!(scale_amount(&(step + BigUint::one()), l1, l2).is_err());
+                }
+            }
+        }
+    }
+
+    #[test]
     fn native_hashes_match_n4_core_goldens() {
         assert_eq!(
             l2_bridge_hash(),

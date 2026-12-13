@@ -83,6 +83,30 @@ public class UT_Messaging
     }
 
     [TestMethod]
+    public void MessageBuilder_OwnsTheBytesItHashes()
+    {
+        var source = Build(0, 1);
+        var bytes = source.Payload.ToArray();
+        var message = MessageBuilder.Build(1001, 0, 1, source.Sender, source.Receiver, MessageType.Call, bytes);
+        bytes[0] = 0;
+        var reader = new Neo.IO.MemoryReader(new byte[UInt160.Length]);
+        source.Sender.Deserialize(ref reader);
+
+        Assert.AreEqual(Build(0, 1), message);
+        Assert.AreNotSame(source.Receiver, message.Receiver);
+        Assert.AreEqual(message.MessageHash, State.MessageHasher.HashMessage(message));
+    }
+
+    [TestMethod]
+    public void MessageBuilder_RejectsPayloadBeyondDecoderLimit()
+    {
+        var source = Build(0, 1);
+        Assert.ThrowsExactly<ArgumentOutOfRangeException>(() => MessageBuilder.Build(
+            1001, 0, 1, source.Sender, source.Receiver, MessageType.Call,
+            new byte[State.MessageHasher.MaxMessagePayloadBytes + 1]));
+    }
+
+    [TestMethod]
     public void MessageBuilder_FillsHash()
     {
         var m = Build(0, 1);
@@ -93,6 +117,46 @@ public class UT_Messaging
 
         var diff = Build(0, 2);
         Assert.AreNotEqual(m.MessageHash, diff.MessageHash);
+    }
+
+    [TestMethod]
+    public void Inbox_EnqueueAndReleasePreserveOriginalBytes()
+    {
+        var inbox = new L1MessageInbox();
+        var input = Build(0, 41);
+        inbox.Enqueue(input);
+        System.Runtime.InteropServices.MemoryMarshal.AsMemory(input.Payload).Span.Clear();
+        var reserved = inbox.Dequeue(1).Single();
+        Assert.AreEqual(Build(0, 41), reserved);
+        System.Runtime.InteropServices.MemoryMarshal.AsMemory(reserved.Payload).Span.Clear();
+        Assert.ThrowsExactly<System.IO.InvalidDataException>(() => inbox.ReleaseReservations([reserved]));
+        inbox.ReleaseReservations([Build(0, 41)]);
+        Assert.AreEqual(Build(0, 41), inbox.Dequeue(1).Single());
+    }
+
+    [TestMethod]
+    public void Inbox_ConfirmationRetainsItsOwnHash()
+    {
+        var inbox = new L1MessageInbox();
+        var input = Build(0, 42);
+        inbox.ConfirmConsumed([input]);
+        var reader = new Neo.IO.MemoryReader(new byte[UInt256.Length]);
+        input.MessageHash.Deserialize(ref reader);
+        inbox.ConfirmConsumed([Build(0, 42)]);
+        Assert.AreEqual(1, inbox.ConsumedCount);
+    }
+
+    [TestMethod]
+    public void Inbox_RollbackSnapshotSurvivesCallerBufferReuse()
+    {
+        using var router = new InMemoryMessageRouter();
+        var message = MessageBuilder.Build(0, 1001, 43, UInt160.Zero, UInt160.Zero, MessageType.Call, new byte[] { 9 });
+        router.ConfirmL1MessagesConsumed([message]);
+        ((IRevertibleL1MessageSource)router).RestoreRevertedMessages(1001, [message]);
+        System.Runtime.InteropServices.MemoryMarshal.AsMemory(message.Payload).Span.Clear();
+        var restored = router.Inbox.Dequeue(1).Single();
+        Assert.AreEqual((byte)9, restored.Payload.Span[0]);
+        Assert.AreEqual(restored.MessageHash, State.MessageHasher.HashMessage(restored));
     }
 
     [TestMethod]
@@ -112,6 +176,54 @@ public class UT_Messaging
         inbox.ConfirmConsumed(taken);
         Assert.AreEqual(2, inbox.ConsumedCount);
         Assert.AreEqual(0, inbox.ReservedCount);
+    }
+
+    [TestMethod]
+    public void Inbox_SmallReservationAndConfirmationDoNotCopyTheBacklog()
+    {
+        var inbox = new L1MessageInbox();
+        for (ulong nonce = 8192; nonce > 0; nonce--) inbox.Enqueue(Build(0, nonce));
+        inbox.ConfirmConsumed(inbox.Dequeue(16));
+
+        var start = GC.GetAllocatedBytesForCurrentThread();
+        var taken = inbox.Dequeue(16);
+        inbox.ConfirmConsumed(taken);
+        var allocated = GC.GetAllocatedBytesForCurrentThread() - start;
+
+        Assert.AreEqual(17UL, taken[0].Nonce);
+        Assert.AreEqual(32UL, taken[^1].Nonce);
+        Assert.AreEqual(8160, inbox.PendingCount);
+        Assert.AreEqual(32, inbox.ConsumedCount);
+        Assert.IsTrue(allocated < 64 * 1024, $"A 16-message drain allocated {allocated} bytes");
+    }
+
+    [TestMethod]
+    public void Inbox_InterleavedSourcesPreserveUnsignedOrderAcrossReleaseAndRecovery()
+    {
+        static CrossChainMessage Call(uint source, ulong nonce)
+            => MessageBuilder.Build(source, 88, nonce, UInt160.Zero, UInt160.Zero, MessageType.Call, default);
+
+        var inbox = new L1MessageInbox();
+        var last = Call(uint.MaxValue, 0);
+        var first = Call(0, ulong.MaxValue);
+        var middle = Call(1, 0);
+        var recovered = Call(1, 1);
+        inbox.Enqueue(last);
+        inbox.Enqueue(recovered);
+        inbox.Enqueue(first);
+        inbox.Enqueue(middle);
+        var taken = inbox.Dequeue(2);
+        CollectionAssert.AreEqual(new[] { first, middle }, taken.ToArray());
+        inbox.ReleaseReservations([middle, first]);
+        inbox.ConfirmConsumed([recovered]);
+        var lateArrival = Call(0, 0);
+        inbox.Enqueue(lateArrival);
+        var remaining = inbox.Dequeue(int.MaxValue);
+        CollectionAssert.AreEqual(new[] { lateArrival, first, middle, last }, remaining.ToArray());
+        inbox.ConfirmConsumed(remaining);
+        Assert.AreEqual(0, inbox.PendingCount);
+        Assert.AreEqual(0, inbox.ReservedCount);
+        Assert.AreEqual(5, inbox.ConsumedCount);
     }
 
     [TestMethod]

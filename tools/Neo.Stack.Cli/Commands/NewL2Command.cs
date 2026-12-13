@@ -49,6 +49,8 @@ internal static class NewL2Command
     /// <summary>Run the composite.</summary>
     public static int Run(string[] args)
     {
+        if (!ArgUtil.ValidateOptions(args, ["--chain-id", "--template", "--vm", "--name", "--output", "--path", "--da"]))
+            return 1;
         // Validate the args we own before delegating, so error messages name new-l2
         // instead of pointing at one of the subcommands.
         var name = ArgUtil.Get(args, "--name", "");
@@ -75,13 +77,21 @@ internal static class NewL2Command
 
         var template = ArgUtil.Get(args, "--template", "rollup");
         var vm = ArgUtil.Get(args, "--vm", L2ExecutionVms.NeoVm2RiscV);
-        var defaultDa = TemplateCatalog.Resolve(template).DaMode.ToLowerInvariant();
-        var da = ArgUtil.Get(args, "--da", defaultDa);
+        if (!TemplateCatalog.IsKnown(template))
+        {
+            Console.Error.WriteLine($"Unknown --template '{template}'. Valid templates: {TemplateCatalog.ValidNames}");
+            return 1;
+        }
+        var templateDa = Enum.Parse<DAMode>(TemplateCatalog.Resolve(template).DaMode);
+        if (!ChainConfigPreflight.TryResolveDa(templateDa, ArgUtil.Get(args, "--da", ""), out _)) return 1;
 
         var pathFlag = ArgUtil.Get(args, "--path", "");
         var output = pathFlag.Length > 0
             ? pathFlag
             : ArgUtil.Get(args, "--output", $"./chain-{chainId}");
+
+        var executorOutput = Path.Combine(output, $"{name}Executor");
+        if (!ScaffoldExecutorCommand.CanCreate(executorOutput, withTests: true)) return 1;
 
         // Step 1: create-chain → write chain.config.json at <output>/.
         Console.WriteLine("┌─ new-l2 step 1/4: create-chain");
@@ -121,7 +131,6 @@ internal static class NewL2Command
         var initArgs = new[]
         {
             "--chain-id", chainId.ToString(),
-            "--da", da,
             "--output", output,
         };
         var initRc = InitL2Command.Run(initArgs);
@@ -135,7 +144,6 @@ internal static class NewL2Command
         //         <output>/<Name>Executor.UnitTests/.
         Console.WriteLine();
         Console.WriteLine("└─ new-l2 step 4/4: scaffold-executor --with-tests");
-        var executorOutput = Path.Combine(output, $"{name}Executor");
         var scaffoldArgs = new[]
         {
             "--name", name,
@@ -153,33 +161,33 @@ internal static class NewL2Command
         // Print a "what's next" summary so the operator sees the full picture without
         // having to re-read three separate command outputs.
         Console.WriteLine();
+        var quotedOutput = ArgUtil.QuotePath(output);
+        var quotedConfig = ArgUtil.QuotePath(configPath);
         Console.WriteLine($"✅ new-l2 created chain {chainId} ({name}) at {output}/");
         Console.WriteLine();
         Console.WriteLine("Next:");
         Console.WriteLine($"  # 1. Build + test the executor scaffold");
-        Console.WriteLine($"  dotnet build {executorOutput}/{name}Executor.csproj /p:NuGetAudit=false");
-        Console.WriteLine($"  dotnet test  {executorOutput}.UnitTests/{name}Executor.UnitTests.csproj /p:NuGetAudit=false");
+        Console.WriteLine($"  dotnet build {ArgUtil.QuotePath(Path.Combine(executorOutput, name + "Executor.csproj"))} /p:NuGetAudit=false");
+        Console.WriteLine($"  dotnet test  {ArgUtil.QuotePath(Path.Combine(executorOutput + ".UnitTests", name + "Executor.UnitTests.csproj"))} /p:NuGetAudit=false");
         Console.WriteLine();
         Console.WriteLine($"  # 2. Sanity-check the chain config");
-        Console.WriteLine($"  neo-stack validate {output}/chain.config.json");
+        Console.WriteLine($"  neo-stack validate {quotedConfig}");
         Console.WriteLine();
-        Console.WriteLine($"  # 3. Preview the chain through the in-process devnet");
-        Console.WriteLine($"  dotnet run --project tools/Neo.L2.Devnet -- 5 --config {output}/chain.config.json");
+        Console.WriteLine($"  # 3. Preview the chain config using the built-in reference executor");
+        Console.WriteLine($"  dotnet run --project tools/Neo.L2.Devnet -- 5 --config {quotedConfig}");
         Console.WriteLine();
         Console.WriteLine($"  # 4. Edit {executorOutput}/{name}Executor.cs — replace the placeholder");
         Console.WriteLine($"  #    NoOp opcode with your chain's opcodes. See");
         Console.WriteLine($"  #    {executorOutput}/README.md for the 5-step customization checklist.");
         Console.WriteLine();
         Console.WriteLine($"  # 5. Bootstrap the SP1/NeoVM genesis trust anchor (writes genesis-manifest.json):");
-        Console.WriteLine($"  neo-stack bootstrap-genesis --chain-id {chainId} --output {output}");
+        Console.WriteLine($"  neo-stack bootstrap-genesis --chain-id {chainId} --output {quotedOutput}");
         Console.WriteLine();
         Console.WriteLine($"  # 6. After NeoHub is on L1 (deploy-testnet evidence JSON), materialize hashes + register:");
-        Console.WriteLine($"  neo-stack init-l2 --chain-id {chainId} --output {output} \\");
-        Console.WriteLine($"    --from-deploy-report docs/audit/testnet-deployment-<date>-live.json");
-        Console.WriteLine($"  neo-stack register-chain --chain-id {chainId} --output {output} \\");
-        Console.WriteLine($"    --from-deploy-report docs/audit/testnet-deployment-<date>-live.json");
+        Console.WriteLine($"  neo-stack init-l2 --chain-id {chainId} --output {quotedOutput} --from-deploy-report deploy-report.json");
+        Console.WriteLine($"  neo-stack register-chain --chain-id {chainId} --output {quotedOutput} --from-deploy-report deploy-report.json");
         Console.WriteLine($"  #    genesis-manifest.json is auto-detected under {output}/ when present.");
-        Console.WriteLine($"  #    Add --broadcast + NEO_N4_OPERATOR_WIF to submit registerChain on L1.");
+        Console.WriteLine("  #    Review the plan before using --broadcast. See neo-stack --help for signer settings.");
         Console.WriteLine($"  # See docs/launching-an-l2.md for the full L1-deploy walkthrough.");
         return 0;
     }

@@ -23,45 +23,66 @@ internal sealed class L2RpcServerAdapter : IDisposable
     }
 
     [RpcMethod(Name = "getl2batch")]
-    public JToken GetL2Batch(JArray parameters) => Invoke(() => _methods.GetL2Batch(parameters));
+    public Task<JToken> GetL2Batch(JArray parameters) =>
+        Invoke(parameters, static (methods, args) => methods.GetL2Batch(args));
 
     [RpcMethod(Name = "getl2batchstatus")]
-    public JToken GetL2BatchStatus(JArray parameters) => Invoke(() => _methods.GetL2BatchStatus(parameters));
+    public Task<JToken> GetL2BatchStatus(JArray parameters) =>
+        Invoke(parameters, static (methods, args) => methods.GetL2BatchStatus(args));
 
     [RpcMethod(Name = "getlatestbatchnumber")]
-    public JToken GetLatestBatchNumber(JArray parameters) => Invoke(() => _methods.GetLatestBatchNumber(parameters));
+    public Task<JToken> GetLatestBatchNumber(JArray parameters) =>
+        Invoke(parameters, static (methods, args) => methods.GetLatestBatchNumber(args));
 
     [RpcMethod(Name = "getl2stateroot")]
-    public JToken GetL2StateRoot(JArray parameters) => Invoke(() => _methods.GetL2StateRoot(parameters));
+    public Task<JToken> GetL2StateRoot(JArray parameters) =>
+        Invoke(parameters, static (methods, args) => methods.GetL2StateRoot(args));
 
     [RpcMethod(Name = "getl2withdrawalproof")]
-    public JToken GetL2WithdrawalProof(JArray parameters) => Invoke(() => _methods.GetL2WithdrawalProof(parameters));
+    public Task<JToken> GetL2WithdrawalProof(JArray parameters) =>
+        Invoke(parameters, static (methods, args) => methods.GetL2WithdrawalProof(args));
 
     [RpcMethod(Name = "getl2messageproof")]
-    public JToken GetL2MessageProof(JArray parameters) => Invoke(() => _methods.GetL2MessageProof(parameters));
+    public Task<JToken> GetL2MessageProof(JArray parameters) =>
+        Invoke(parameters, static (methods, args) => methods.GetL2MessageProof(args));
 
     [RpcMethod(Name = "getl1depositstatus")]
-    public JToken GetL1DepositStatus(JArray parameters) => Invoke(() => _methods.GetL1DepositStatus(parameters));
+    public Task<JToken> GetL1DepositStatus(JArray parameters) =>
+        Invoke(parameters, static (methods, args) => methods.GetL1DepositStatus(args));
 
     [RpcMethod(Name = "getcanonicalasset")]
-    public JToken GetCanonicalAsset(JArray parameters) => Invoke(() => _methods.GetCanonicalAsset(parameters));
+    public Task<JToken> GetCanonicalAsset(JArray parameters) =>
+        Invoke(parameters, static (methods, args) => methods.GetCanonicalAsset(args));
 
     [RpcMethod(Name = "getbridgedasset")]
-    public JToken GetBridgedAsset(JArray parameters) => Invoke(() => _methods.GetBridgedAsset(parameters));
+    public Task<JToken> GetBridgedAsset(JArray parameters) =>
+        Invoke(parameters, static (methods, args) => methods.GetBridgedAsset(args));
 
     [RpcMethod(Name = "getsecuritylevel")]
-    public JToken GetSecurityLevel(JArray parameters) => Invoke(() => _methods.GetSecurityLevel(parameters));
+    public Task<JToken> GetSecurityLevel(JArray parameters) =>
+        Invoke(parameters, static (methods, args) => methods.GetSecurityLevel(args));
 
     [RpcMethod(Name = "getsecuritylabel")]
-    public JToken GetSecurityLabel(JArray parameters) => Invoke(() => _methods.GetSecurityLabel(parameters));
+    public Task<JToken> GetSecurityLabel(JArray parameters) =>
+        Invoke(parameters, static (methods, args) => methods.GetSecurityLabel(args));
 
     public void Dispose() => Interlocked.Exchange(ref _disposed, 1);
 
-    private JToken Invoke(Func<JToken?> invoke)
+    private Task<JToken> Invoke(JArray parameters, Func<L2RpcMethods, JArray, JToken?> invoke)
     {
         if (Volatile.Read(ref _disposed) != 0)
             throw new ObjectDisposedException(nameof(L2RpcPlugin),
                 "L2 RPC registration is no longer active because the owning plugin was disposed");
-        return invoke() ?? JToken.Null!;
+        try
+        {
+            return Task.FromResult(invoke(_methods, parameters) ?? JToken.Null!);
+        }
+        catch (ArgumentException error)
+        {
+            // RpcServer invokes handlers via DynamicInvoke. A synchronous throw would be
+            // wrapped in TargetInvocationException and returned as a CLR HRESULT. Awaiting
+            // the faulted task lets RpcServer map the original exception to InvalidParams.
+            return Task.FromException<JToken>(error);
+        }
     }
 }

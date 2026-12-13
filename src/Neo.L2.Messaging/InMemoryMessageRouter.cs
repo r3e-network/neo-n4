@@ -12,9 +12,9 @@ namespace Neo.L2.Messaging;
 /// <remarks>
 /// Inbox + outbox are transient — on restart they're re-drained from L1. The
 /// finalized-proof map is durability-critical: once a batch's messages finalize, RPC
-/// callers expect to query their inclusion proofs indefinitely.
+/// callers can query their inclusion proofs until governance reverts the source batch.
 /// </remarks>
-public sealed class InMemoryMessageRouter : IMessageRouter, IFinalizedMessageProofSink, IDisposable
+public sealed class InMemoryMessageRouter : IMessageRouter, IValidatedCallRouter, IRevertibleL1MessageSource, IRevertibleMessageProofSink, IAtomicMessageProofSink, IDisposable
 {
     private readonly L1MessageInbox _inbox;
     private readonly L2Outbox _outbox;
@@ -69,6 +69,18 @@ public sealed class InMemoryMessageRouter : IMessageRouter, IFinalizedMessagePro
         _inbox.ConfirmConsumed(messages);
     }
 
+    void IValidatedCallRouter.ConfirmValidatedCalls(ValidatedL1Calls calls)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        _inbox.ConfirmValidatedCalls(calls);
+    }
+
+    void IRevertibleL1MessageSource.RestoreRevertedMessages(uint chainId, IReadOnlyList<CrossChainMessage> messages)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        _inbox.RestoreRevertedCalls(chainId, messages);
+    }
+
     /// <inheritdoc />
     public void ReleaseL1MessageReservations(IReadOnlyList<CrossChainMessage> messages)
     {
@@ -80,9 +92,7 @@ public sealed class InMemoryMessageRouter : IMessageRouter, IFinalizedMessagePro
     public ValueTask EnqueueOutboundAsync(IReadOnlyList<CrossChainMessage> messages, CancellationToken cancellationToken = default)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
-        cancellationToken.ThrowIfCancellationRequested();
-        ArgumentNullException.ThrowIfNull(messages);
-        foreach (var m in messages) _outbox.Add(m);
+        _outbox.AddRange(messages, cancellationToken);
         return ValueTask.CompletedTask;
     }
 
@@ -105,6 +115,16 @@ public sealed class InMemoryMessageRouter : IMessageRouter, IFinalizedMessagePro
     }
 
     /// <inheritdoc />
+    public ValueTask PublishMessageProofsAsync(
+        uint chainId, ulong batchNumber, UInt256 messageRoot,
+        IReadOnlyList<FinalizedMessageProof> proofs, CancellationToken cancellationToken = default)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        FinalizedMessageProofStore.PublishBatch(_finalized, _proofGate, chainId, batchNumber, messageRoot, proofs, cancellationToken);
+        return ValueTask.CompletedTask;
+    }
+
+    /// <inheritdoc />
     public ValueTask PublishAsync(
         FinalizedMessageProof proof,
         CancellationToken cancellationToken = default)
@@ -112,41 +132,29 @@ public sealed class InMemoryMessageRouter : IMessageRouter, IFinalizedMessagePro
         ObjectDisposedException.ThrowIf(_disposed, this);
         cancellationToken.ThrowIfCancellationRequested();
         ArgumentNullException.ThrowIfNull(proof);
-        proof.Validate();
+        var (leaf, bytes) = proof.ValidateAndEncode();
         lock (_proofGate)
         {
-            var key = proof.Message.MessageHash.GetSpan();
-            var existing = _finalized.Get(key);
-            if (existing is null)
-            {
-                _finalized.Put(key, proof.Proof.Span);
-            }
-            else if (!existing.AsSpan().SequenceEqual(proof.Proof.Span))
-            {
-                throw new InvalidDataException(
-                    "Finalized message proof conflicts with the immutable stored proof");
-            }
+            cancellationToken.ThrowIfCancellationRequested();
+            FinalizedMessageProofStore.Publish(_finalized, leaf, bytes);
         }
         return ValueTask.CompletedTask;
     }
 
-    /// <summary>
-    /// Mark a message as finalized in a particular batch and remember the proof bytes for later
-    /// retrieval by <see cref="GetMessageProofAsync"/>. Used by tests / settlement plugins.
-    /// </summary>
-    /// <remarks>
-    /// Defensive copy via <see cref="IL2KeyValueStore.Put"/>'s contract: the underlying KV
-    /// store materializes its own copy of the bytes so a caller who reuses a scratch buffer
-    /// or mutates their copy after passing it in cannot silently corrupt the stored proof.
-    /// </remarks>
+    void IRevertibleMessageProofSink.RevertMessageProofs(uint chainId, IReadOnlyList<FinalizedMessageProof> proofs)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        lock (_proofGate) FinalizedMessageProofStore.Revert(_finalized, chainId, proofs);
+    }
+
+    /// <summary>Import trusted proof bytes. Identical retries succeed and conflicting replacements fail.</summary>
+    /// <remarks>Use <see cref="PublishAsync"/> for full message and inclusion validation.</remarks>
     public void RecordFinalized(UInt256 messageHash, ReadOnlyMemory<byte> proofBytes)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
         ArgumentNullException.ThrowIfNull(messageHash);
-        lock (_proofGate)
-        {
-            _finalized.Put(messageHash.GetSpan(), proofBytes.Span);
-        }
+        var bytes = proofBytes.Span;
+        lock (_proofGate) FinalizedMessageProofStore.Publish(_finalized, messageHash, bytes);
     }
 
     /// <inheritdoc />

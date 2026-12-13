@@ -13,6 +13,34 @@ namespace Neo.L2.Devnet.UnitTests;
 [TestClass]
 public class UT_DevnetArgs
 {
+    [TestMethod]
+    public void ParseBatchCount_AcceptsFlagsBeforeOrAfterCount()
+    {
+        Assert.AreEqual(3, DevnetArgs.ParseBatchCount([]));
+        Assert.AreEqual(0, DevnetArgs.ParseBatchCount(["--data-dir", "chain", "0", "--metrics-port=0"]));
+        Assert.AreEqual(8, DevnetArgs.ParseBatchCount(["--executor=counter", "--config", "config.json", "8"]));
+    }
+
+    [TestMethod]
+    [DataRow("--unknown")]
+    [DataRow("--data-dir")]
+    [DataRow("--config=")]
+    [DataRow("--metrics-port=abc")]
+    [DataRow("--executor=typo")]
+    [DataRow("-1")]
+    public void ParseBatchCount_RejectsInvalidArgument(string arg)
+    {
+        Assert.ThrowsExactly<ArgumentException>(() => DevnetArgs.ParseBatchCount([arg]));
+    }
+
+    [TestMethod]
+    public void ParseBatchCount_RejectsAmbiguousInput()
+    {
+        Assert.ThrowsExactly<ArgumentException>(() => DevnetArgs.ParseBatchCount(["2", "4"]));
+        Assert.ThrowsExactly<ArgumentException>(() => DevnetArgs.ParseBatchCount(["--config", "--data-dir", "dir"]));
+        Assert.ThrowsExactly<ArgumentException>(() => DevnetArgs.ParseBatchCount(["--data-dir=A", "--data-dir", "B"]));
+    }
+
     // ---- ParseMetricsPort ----
 
     [TestMethod]

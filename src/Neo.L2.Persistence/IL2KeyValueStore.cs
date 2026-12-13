@@ -47,7 +47,7 @@ public interface IL2KeyValueStore : IDisposable
         ReadOnlySpan<byte> expectedValue,
         ReadOnlySpan<byte> newValue);
 
-    /// <summary>Read the value at <paramref name="key"/>, or <c>null</c> if absent.</summary>
+    /// <summary>Read a defensive copy of the value at <paramref name="key"/>, or <c>null</c> if absent.</summary>
     byte[]? Get(ReadOnlySpan<byte> key);
 
     /// <summary>Delete the entry at <paramref name="key"/>; returns <c>true</c> if it existed.</summary>
@@ -66,17 +66,24 @@ public interface IL2KeyValueStore : IDisposable
     /// the same order as <c>Neo.L2.Abstractions.LexicographicByteArrayComparer</c> and
     /// RocksDB's default bytewise comparator. A backend that used a SIGNED comparison
     /// would enumerate the same entries in a different order and silently produce a
-    /// different state root for identical state. Consumers that compute a Merkle root over
-    /// the enumeration (<c>KeyedStateStore.ComputeRoot</c>) sort explicitly, so they are
-    /// immune; but any other consumer of this ordering must be able to rely on it.
+    /// different state root for identical state. The streaming Merkle reducer checks
+    /// strict byte order and rejects duplicate or out-of-order keys.
     /// </remarks>
     IEnumerable<(byte[] Key, byte[] Value)> EnumeratePrefix(ReadOnlySpan<byte> prefix);
+
+    /// <summary>
+    /// Enumerate matching keys in unsigned lexicographic order as defensive copies.
+    /// Backends can avoid loading large values when a caller only needs the keys.
+    /// </summary>
+    IEnumerable<byte[]> EnumeratePrefixKeys(ReadOnlySpan<byte> prefix)
+        => EnumeratePrefix(prefix).Select(static pair => pair.Key);
 
     /// <summary>
     /// Enumerate all entries in <c>[startInclusive, endExclusive)</c> in unsigned lexicographic
     /// key order. Empty <paramref name="startInclusive"/> starts from the first key; empty
     /// <paramref name="endExclusive"/> iterates through the end of the store.
     /// </summary>
+    /// <remarks>As with <see cref="EnumeratePrefix"/>, callers may mutate the returned byte arrays.</remarks>
     IEnumerable<(byte[] Key, byte[] Value)> EnumerateRange(
         ReadOnlySpan<byte> startInclusive,
         ReadOnlySpan<byte> endExclusive);
@@ -86,6 +93,7 @@ public interface IL2KeyValueStore : IDisposable
     /// in descending unsigned lexicographic key order. Empty <paramref name="startInclusive"/> starts
     /// from the last key in the store.
     /// </summary>
+    /// <remarks>As with <see cref="EnumeratePrefix"/>, callers may mutate the returned byte arrays.</remarks>
     IEnumerable<(byte[] Key, byte[] Value)> EnumerateReverse(ReadOnlySpan<byte> startInclusive)
     {
         var limit = startInclusive.ToArray();

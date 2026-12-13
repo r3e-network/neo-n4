@@ -694,6 +694,16 @@ public class UT_Models
         CollectionAssert.AreEqual(legacy, current.AsSpan(0, 352).ToArray());
         CollectionAssert.AreEqual(bound.ForcedQueueBinding.GetSpan().ToArray(), current.AsSpan(352, 32).ToArray());
         Assert.ThrowsExactly<ArgumentException>(() => PublicInputsSerializer.EncodeV1(bound));
+
+        var buffer = Enumerable.Repeat((byte)0xA5, current.Length + 2).ToArray();
+        var original = buffer.ToArray();
+        Assert.ThrowsExactly<ArgumentException>(() => PublicInputsSerializer.WriteTo(bound, buffer.AsSpan(0, current.Length - 1)));
+        Assert.ThrowsExactly<ArgumentException>(() => PublicInputsSerializer.WriteTo(inputs, buffer));
+        CollectionAssert.AreEqual(original, buffer);
+        Assert.AreEqual(current.Length, PublicInputsSerializer.WriteTo(bound, buffer.AsSpan(1)));
+        Assert.AreEqual((byte)0xA5, buffer[0]);
+        Assert.AreEqual((byte)0xA5, buffer[^1]);
+        CollectionAssert.AreEqual(current, buffer.AsSpan(1, current.Length).ToArray());
     }
 
     [TestMethod]
@@ -701,6 +711,12 @@ public class UT_Models
     {
         var empty = ForcedQueueBinding.Encode(1001, 0, []);
         Assert.AreEqual(39, empty.Length);
+        var digest = new UInt256(Neo.Cryptography.Crypto.Hash256(empty));
+        Assert.AreEqual(digest, ForcedQueueBinding.Compute(1001, 0, []));
+        Assert.AreEqual(digest, ForcedQueueBinding.FromProofs(1001, []));
+        var tooMany = new ForcedInclusionConsumptionProof[ForcedQueueBinding.MaxEntriesPerBatch + 1];
+        var error = Assert.ThrowsExactly<ArgumentException>(() => ForcedQueueBinding.FromProofs(1001, tooMany));
+        StringAssert.Contains(error.Message, "batch limit");
         Assert.AreEqual(0UL, BitConverter.ToUInt64(empty, 27));
         Assert.AreEqual(0u, BitConverter.ToUInt32(empty, 35));
         Assert.ThrowsExactly<ArgumentException>(() => ForcedQueueBinding.Compute(1001, 999, []));

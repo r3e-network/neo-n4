@@ -28,6 +28,62 @@ public class UT_NewL2Command
     }
 
     [TestMethod]
+    [DataRow("TestChainExecutor")]
+    [DataRow("TestChainExecutor.UnitTests")]
+    public void NewL2_PreservesExistingProjectsBeforeWritingConfiguration(string sibling)
+    {
+        var folder = Directory.CreateDirectory(Path.Combine(_tempDir, sibling)).FullName;
+        var file = Path.Combine(folder, "edited.cs");
+        File.WriteAllText(file, "keep");
+        Assert.AreEqual(1, NewL2Command.Run(["--name", "TestChain", "--output", _tempDir]));
+        Assert.AreEqual("keep", File.ReadAllText(file));
+        Assert.IsFalse(File.Exists(Path.Combine(_tempDir, "chain.config.json")));
+        Assert.IsFalse(Directory.Exists(Path.Combine(_tempDir, "data")));
+    }
+
+    [TestMethod]
+    public void CreateChain_ReusesIdenticalConfigAndPreservesEditsOnConflictingRuns()
+    {
+        string[] args = ["--chain-id", "1099", "--output", _tempDir];
+        Assert.AreEqual(0, CreateChainCommand.Run(args));
+        var path = Path.Combine(_tempDir, "chain.config.json");
+        File.SetLastWriteTimeUtc(path, new DateTime(2020, 01, 02, 0, 0, 0, DateTimeKind.Utc));
+        var timestamp = File.GetLastWriteTimeUtc(path);
+        Assert.AreEqual(0, CreateChainCommand.Run(args));
+        Assert.AreEqual(timestamp, File.GetLastWriteTimeUtc(path));
+        var edited = File.ReadAllText(path).Replace("[]", """["custom"]""");
+        StringAssert.Contains(edited, "custom");
+        File.WriteAllText(path, edited);
+        Assert.AreEqual(1, CreateChainCommand.Run(args));
+        Assert.AreEqual(1, NewL2Command.Run([.. args, "--name", "NewChain", "--template", "sidechain"]));
+        Assert.AreEqual(edited, File.ReadAllText(path));
+        Assert.IsFalse(Directory.Exists(Path.Combine(_tempDir, "data")));
+    }
+
+    [TestMethod]
+    [DataRow("--da", "neofs")]
+    [DataRow("--da", "unknown")]
+    [DataRow("--da", "Local")]
+    [DataRow("--chain-id", "--vm")]
+    [DataRow("--chain-idd", "11")]
+    [DataRow("--template", "rollup")]
+    [DataRow("--vm", "")]
+    public void NewL2_RejectsInvalidArgumentsBeforeCreatingDirectory(string option, string value)
+    {
+        Assert.AreEqual(1, NewL2Command.Run(
+            ["--name", "TestChain", "--template=zk-rollup", "--output", _tempDir, option, value]));
+        Assert.IsFalse(Directory.Exists(_tempDir));
+    }
+
+    [TestMethod]
+    public void NewL2_AcceptsConfiguredDaCaseInsensitively()
+    {
+        Assert.AreEqual(0, NewL2Command.Run(
+            ["--name=TestChain", "--template=zk-rollup", "--output", _tempDir, "--da=l1"]));
+        Assert.AreEqual(1, InitL2Command.Run(["--output", _tempDir, "--da=NeoFS"]));
+    }
+
+    [TestMethod]
     public void HappyPath_CreatesAllArtifacts_AndExitsZero()
     {
         var rc = NewL2Command.Run(new[]
@@ -240,10 +296,7 @@ public class UT_NewL2Command
     }
 
     [TestMethod]
-    [DataRow("rollup", DisplayName = "rollup → composite emits zero warnings")]
-    [DataRow("zk-rollup", DisplayName = "zk-rollup → composite emits zero warnings")]
-    [DataRow("validium", DisplayName = "validium → composite emits zero warnings")]
-    [DataRow("sidechain", DisplayName = "sidechain → composite emits zero warnings")]
+    [DynamicData(nameof(ShippedConfigWarningPolicy.Templates), typeof(ShippedConfigWarningPolicy))]
     public void NewL2_EachTemplate_InternalValidateEmitsZeroCrossFieldWarnings(string template)
     {
         // Stronger pin than ValidateStep_RunsAfterCreateChain_AcceptsTemplateOutput —

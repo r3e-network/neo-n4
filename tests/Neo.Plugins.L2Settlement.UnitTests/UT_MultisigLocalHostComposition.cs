@@ -27,6 +27,53 @@ namespace Neo.Plugins.L2Settlement.UnitTests;
 public sealed class UT_MultisigLocalHostComposition
 {
     [TestMethod]
+    public async Task ProcessReadyDeposits_RetriesWholeSelectionAndLeavesSourceForBatcher()
+    {
+        var directory = Directory.CreateTempSubdirectory("neo-ready-deposits-");
+        try
+        {
+            MaterializeMultisigChain(directory.FullName, RepoRoot.LiveTestnetEvidence);
+            using var http = CanonicalRootHttpClient();
+            using var host = MultisigLocalHostComposition.Open(directory.FullName, new StubExecutor(),
+                SampleSigners(), new StubSigner(Account(0x44)), rpcHttpClient: http);
+            var source = host.DepositSource!;
+            var asset = new AssetMapping
+            {
+                L1Asset = Account(0x11), L2Asset = Account(0x21), L2ChainId = host.ChainId,
+                L1Decimals = 8, L2Decimals = 8, AssetType = AssetType.Nep17,
+                MintBurn = true, LockMint = true, Active = true,
+            };
+            var other = asset with { L1Asset = Account(0x12), L2Asset = Account(0x22) };
+            host.RegisterBridgeAsset(asset);
+            CrossChainMessage Deposit(ulong nonce, AssetMapping mapping)
+                => new SharedBridgeDepositRecord
+                {
+                    Asset = mapping.L1Asset, Sender = Account(0x33), Recipient = Account(0x44),
+                    Amount = 100, Nonce = nonce,
+                }.ToCrossChainMessage(host.ChainId, Neo.SmartContract.Native.NativeContract.L2Bridge.Hash);
+
+            ((IRevertibleL1MessageSource)source).RestoreRevertedMessages(host.ChainId,
+                [Deposit(1, asset), Deposit(2, other), Deposit(3, asset)]);
+            Assert.ThrowsExactly<InvalidOperationException>(() => host.ProcessReadyDeposits(2));
+            Assert.AreEqual(0, host.ConsumedDepositCount);
+            Assert.AreEqual(3, host.DepositSourceReadyCount);
+
+            host.RegisterBridgeAsset(other);
+            var recovered = await host.ScanAndProcessReadyDepositsAsync(2);
+            CollectionAssert.AreEqual(new ulong[] { 1, 2 }, recovered.Select(i => i.SourceNonce).ToArray());
+            Assert.AreEqual(3UL, host.ProcessReadyDeposits(1).Single().SourceNonce);
+            Assert.AreEqual(0, host.ProcessReadyDeposits(1).Count);
+            Assert.AreEqual(3, host.ConsumedDepositCount);
+            Assert.AreEqual(0, host.DepositSourceReservedCount);
+            Assert.AreEqual(3, source.Drain(3).Count);
+        }
+        finally
+        {
+            directory.Delete(recursive: true);
+        }
+    }
+
+    [TestMethod]
     public async Task Open_FromDeployReport_WiresMultisigLocalStack()
     {
         var reportPath = RepoRoot.LiveTestnetEvidence;
@@ -427,17 +474,9 @@ public sealed class UT_MultisigLocalHostComposition
                 L2Recipient = Account(0x55),
                 Amount = new BigInteger(1_000),
             };
-            var depositMsg = new CrossChainMessage
-            {
-                SourceChainId = 0,
-                TargetChainId = 20260716u,
-                Nonce = 1,
-                Sender = Account(0x66),
-                Receiver = Account(0x55),
-                MessageType = MessageType.Deposit,
-                Payload = depositPayload.Encode(),
-                MessageHash = UInt256.Zero,
-            };
+            var depositMsg = Neo.L2.Messaging.MessageBuilder.Build(
+                0, 20260716u, 1, Account(0x66), Account(0x55),
+                MessageType.Deposit, depositPayload.Encode());
             var mint = host.ProcessDeposit(depositMsg);
             Assert.AreEqual(l2Asset, mint.L2Asset);
             Assert.IsTrue(host.HasConsumedDeposit(0, 1));
@@ -454,10 +493,13 @@ public sealed class UT_MultisigLocalHostComposition
             Assert.AreEqual(0, scanMinted.Count);
             Assert.AreEqual(0, (await host.ScanAndProcessReadyDepositsAsync(0)).Count);
             Assert.AreEqual(1, host.ConsumedDepositCount); // ProcessDeposit path above still retained
-            // After RegisterForcedInclusionNonce, overdue check fans out getEntry/isConsumed —
-            // mock returns ByteString roots (committee path), so parse fails closed (funded L1 gate).
-            await Assert.ThrowsExactlyAsync<OverflowException>(
+            // The committee fixture returns a 32-byte root for isConsumed.
+            // Reject it as a malformed flag and keep the registered nonce.
+            var invalidFlag = await Assert.ThrowsExactlyAsync<InvalidOperationException>(
                 async () => await host.HasOverdueForcedInclusionAsync(0));
+            StringAssert.Contains(invalidFlag.Message, "Boolean");
+            Assert.AreEqual(1, host.KnownForcedInclusionNonceCount);
+            Assert.IsFalse(host.HasOverdueForcedInclusionCached());
             Assert.AreEqual(0, host.StagedWithdrawalCount);
             var proof = host.ProveAsync(new ProofRequest
             {
@@ -1044,17 +1086,9 @@ public sealed class UT_MultisigLocalHostComposition
                 L2Recipient = Account(0x55),
                 Amount = new BigInteger(1_000),
             };
-            var softDepositMsg = new CrossChainMessage
-            {
-                SourceChainId = 0,
-                TargetChainId = 20260716u,
-                Nonce = 1,
-                Sender = Account(0x66),
-                Receiver = Account(0x55),
-                MessageType = MessageType.Deposit,
-                Payload = softDepositPayload.Encode(),
-                MessageHash = UInt256.Zero,
-            };
+            var softDepositMsg = Neo.L2.Messaging.MessageBuilder.Build(
+                0, 20260716u, 1, Account(0x66), Account(0x55),
+                MessageType.Deposit, softDepositPayload.Encode());
             var softMint = host.ProcessDeposit(softDepositMsg);
             Assert.AreEqual(softL2Asset, softMint.L2Asset);
             Assert.IsTrue(host.HasConsumedDeposit(0, 1));
@@ -1376,8 +1410,9 @@ public sealed class UT_MultisigLocalHostComposition
 
             // Reconcile against mock L1 fails closed; further SubmitNext escalates durable recovery
             // to Poisoned (preferred label over Retrying). Pending settle remains until funded L1.
-            Assert.ThrowsExactly<OverflowException>(
+            var invalidBatch = Assert.ThrowsExactly<System.IO.InvalidDataException>(
                 () => host.ReconcileAsync().GetAwaiter().GetResult());
+            StringAssert.Contains(invalidBatch.Message, "RollupHub array");
             host.SubmitNextAsync().GetAwaiter().GetResult();
             Assert.IsTrue(host.GetPendingCountAsync().AsTask().GetAwaiter().GetResult() >= 1);
             var afterSubmit = host.GetOperatorStatusAsync().AsTask().GetAwaiter().GetResult();

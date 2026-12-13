@@ -9,10 +9,15 @@ doc 声明的是单一逻辑桥接方法清单；实现将其拆分到 **L1 侧 
 
 每个 doc 声明的方法都记录在其文档化的位置与参数数：
 
-- SharedBridge：`registerMapping(1)`、`getL2Asset(2)`、`deposit(4)`、
+- SharedBridge：`registerMapping(1)`、`getL2Asset(2)`、`getL1Asset(2)`、`deposit(4)`、
   `publishMessageRoots(4)`、`sendMessage(3)`、`isL2ToL1MessageConsumed(1)`、
   `finalizeWithdrawal(9)`。
-- L2 原生桥（源码锚定）：`GetL1Asset`、`GetL2Asset`。
+- 源码检查限定在 `L2BridgeContract` 内，逐一核对 `RegisterMapping`、`GetL1Asset`、
+  `GetL2Asset`、`GetL1Decimals` 和 `GetL2Decimals` 的签名及 `ContractMethod` 声明的调用权限。
+
+清单检查用方法名和参数数量定位方法，同一组合存在多个匹配时检查失败。
+对包括两个治理动作构造方法在内的十个映射方法，还会检查参数类型和顺序、返回类型及只读标记。
+虚拟机测试另行验证 50 字节映射的格式和存储规则。
 
 文档化的重命名/合并/超集被钉住，漂移历史不丢失：
 
@@ -24,9 +29,9 @@ doc 声明的是单一逻辑桥接方法清单；实现将其拆分到 **L1 侧 
 - `deposit` 参数数（4）与 doc 一致；参数**顺序**不同（asset 在前 vs targetChainId 在前），
   已记录在 doc.md §10。
 
-`verify_bridge_abi.py` 共 16 项义务，全部通过。`bridge-abi-result.json` 记录规范/脚本
-哈希和信任假设。四项自测：全绿、缺方法 fail-closed、重命名漂移捕获、缺 manifest
-fail-closed。
+`verify_bridge_abi.py` 执行 26 项检查。`bridge-abi-result.json` 记录规范和脚本的哈希。
+八项自测覆盖当前清单、输入缺失、旧方法名、重载、提款变体的参数数量、映射签名和其他
+原生合约的同名方法。
 
 ## 边界与限制
 

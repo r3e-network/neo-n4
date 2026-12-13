@@ -51,12 +51,12 @@ public class UT_E2E_RealVM_FullStack
         Network = NeoVMGenesisBootstrap.DefaultBootstrapSettings.Network,
     };
 
-    private static byte[] BuildTx(byte[] script)
+    private static byte[] BuildTx(byte[] script, uint nonce = 1)
     {
         var tx = new Transaction
         {
             Version = 0,
-            Nonce = (uint)Random.Shared.Next(),
+            Nonce = nonce,
             SystemFee = 0,
             NetworkFee = 0,
             ValidUntilBlock = 100,
@@ -85,7 +85,8 @@ public class UT_E2E_RealVM_FullStack
         // ── Drive 5 batches with real PUSH-arithmetic scripts. ──
         // Each batch runs a different script so state-root continuity isn't a
         // tautology (same script + same state ⇒ same root from previous batch).
-        var preStateRoot = UInt256.Zero;
+        var preStateRoot = await stateRootOracle.ResolveAsync(UInt256.Zero, UInt256.Zero, Ctx(1));
+        Assert.AreNotEqual(UInt256.Zero, preStateRoot);
         var commitments = new List<L2BatchCommitment>();
         for (var batchNum = 1; batchNum <= 5; batchNum++)
         {
@@ -93,7 +94,7 @@ public class UT_E2E_RealVM_FullStack
             // even if they don't write storage. State-root continuity still holds
             // because both batches produce a root over the same KV state.
             var script = new byte[] { (byte)OpCode.PUSH1, (byte)((byte)OpCode.PUSH1 + batchNum), (byte)OpCode.ADD };
-            var serializedTx = BuildTx(script);
+            var serializedTx = BuildTx(script, (uint)batchNum);
 
             var req = new BatchExecutionRequest
             {
@@ -171,7 +172,7 @@ public class UT_E2E_RealVM_FullStack
         {
             ChainId = LocalChainId,
             BatchNumber = 1,
-            PreStateRoot = UInt256.Zero,
+            PreStateRoot = await stateRootOracle.ResolveAsync(UInt256.Zero, UInt256.Zero, Ctx(1)),
             Transactions = new[] { (ReadOnlyMemory<byte>)serializedTx },
             L1MessagesConsumed = Array.Empty<CrossChainMessage>(),
             BlockContext = Ctx(1),

@@ -8,6 +8,8 @@ forced-queue range in the 384-byte public-inputs domain. A handwritten abstracti
 verification of C#/NeoVM. See settlement-abi-model.md.
 """
 import argparse
+import base64
+import hashlib
 import json
 from pathlib import Path
 import re
@@ -35,7 +37,10 @@ DOC_SETTLEMENT_SURFACE = {
 
 
 def manifest_from_artifacts(path=ARTIFACTS):
-    text = Path(path).read_text(encoding="utf-8-sig")
+    return parse_manifest(Path(path).read_text(encoding="utf-8-sig"))
+
+
+def parse_manifest(text):
     match = re.search(r'ContractManifest\.Parse\(@"(.*?)"\);', text, re.S)
     if match is None:
         raise ValueError("contract manifest not found in TestingArtifacts")
@@ -44,7 +49,13 @@ def manifest_from_artifacts(path=ARTIFACTS):
 
 
 def obligations(manifest):
-    methods = {m["name"]: len(m.get("parameters", [])) for m in manifest["abi"]["methods"]}
+    methods = {}
+    for method in manifest["abi"]["methods"]:
+        arity = len(method.get("parameters", []))
+        overloads = methods.setdefault(method["name"], {})
+        if arity in overloads:
+            raise ValueError(f"duplicate ABI entry: {method['name']}/{arity}")
+        overloads[arity] = method
 
     # Every doc-declared settlement method must exist on the deployed contract with the
     # doc-declared parameter count. V2 seals the queue identity recomputed from L1 storage.
@@ -54,17 +65,31 @@ def obligations(manifest):
         elif declared is None:
             yield f"doc_method_implemented_{name}", True, True
         else:
-            yield f"doc_method_implemented_{name}", methods[name] == declared, True
+            yield f"doc_method_implemented_{name}", declared in methods[name], True
 
     # The revert/lock authorization invariants the lock implementation depends on.
-    yield "revert_batch_takes_chain_and_batch", methods.get("revertBatch") == 2, True
-    yield "lock_governance_is_parameterless", methods.get("lockGovernance") == 0, True
+    yield "revert_batch_takes_chain_and_batch", 2 in methods.get("revertBatch", {}), True
+    yield "lock_governance_is_parameterless", 0 in methods.get("lockGovernance", {}), True
     yield "governance_lock_is_queryable", "isGovernanceLocked" in methods, True
 
-    # The lock cannot be bypassed through the registry surface: every owner-service entry the
-    # doc lists must exist so the post-lock guards in this contract are the only authority path.
-    for name in ("registerChain", "updateChain", "pauseChain", "resumeChain"):
-        yield f"registry_surface_present_{name}", name in methods, True
+    # Match the parameter types in order, including both supported updateChain arities.
+    def matches(name, parameters, result="Void"):
+        method = methods.get(name, {}).get(len(parameters), {})
+        return (tuple(p["type"] for p in method.get("parameters", [])) == parameters
+                and method.get("returntype") == result and method.get("safe") is (result != "Void"))
+
+    writes = {
+        "registerChain": ("Integer", "ByteArray", "Hash256"),
+        "updateChain": ("Integer", "ByteArray"),
+        "pauseChain": ("Integer",),
+        "resumeChain": ("Integer",),
+    }
+    for name, parameters in writes.items():
+        yield f"registry_surface_present_{name}", matches(name, parameters), True
+    yield "registry_legacy_updateChain", matches("updateChain", ("ByteArray",)), True
+    reads = {"isActive": "Boolean", "getChainConfig": "ByteArray", "getGenesisStateRoot": "Hash256"}
+    for name, result in reads.items():
+        yield f"registry_safe_read_{name}", matches(name, ("Integer",), result), True
 
 
 def solve(name, fact, expected):
@@ -88,11 +113,18 @@ def run(artifacts=ARTIFACTS, spec=SPEC):
               "source": str(artifacts), "spec": str(spec),
               "scriptSha256": None}
     try:
-        manifest = manifest_from_artifacts(artifacts)
-        report["scriptSha256"] = __import__("hashlib").sha256(
-            Path(__file__).read_text(encoding="utf-8-sig").replace("\r\n", "\n").encode()).hexdigest()
-        report["specSha256"] = __import__("hashlib").sha256(
-            Path(spec).read_text(encoding="utf-8-sig").replace("\r\n", "\n").encode()).hexdigest()
+        text = Path(artifacts).read_text(encoding="utf-8-sig")
+        manifest = parse_manifest(text)
+        match = re.search(r'Nef => Convert\.FromBase64String\(@"([^"]+)"\)', text)
+        if match is None:
+            raise ValueError("RollupHub NEF not found in typed fixture")
+        nef = base64.b64decode(match[1], validate=True)
+        if nef != Path(artifacts).with_name("NeoHub.RollupHub.nef").read_bytes():
+            raise ValueError("RollupHub standalone NEF differs from the typed fixture")
+        report["nefSha256"] = hashlib.sha256(nef).hexdigest()
+        report["sourceSha256"] = hashlib.sha256(text.encode()).hexdigest()
+        report["scriptSha256"] = hashlib.sha256(Path(__file__).read_text(encoding="utf-8-sig").encode()).hexdigest()
+        report["specSha256"] = hashlib.sha256(Path(spec).read_text(encoding="utf-8-sig").encode()).hexdigest()
         report["obligations"] = [solve(*o) for o in obligations(manifest)]
         if report["obligations"] and all(o["passed"] for o in report["obligations"]):
             report["status"] = "passed"
@@ -107,7 +139,7 @@ def main():
     parser.add_argument("--output", type=Path, default=Path(__file__).with_name("settlement-abi-result.json"))
     args = parser.parse_args()
     report = run()
-    args.output.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+    args.output.write_bytes((json.dumps(report, indent=2) + "\n").encode("utf-8"))
     for o in report["obligations"]:
         print(f"{o['name']}: actual={o['actual']} expected={o['expected']} passed={o['passed']}")
     print(f"status={report['status']}; exit={report['exitCode']}; report={args.output}")

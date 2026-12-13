@@ -6,6 +6,8 @@ Runs the non-funded Windows RISC-V and neo-zkvm local verification gates.
 Mirrors scripts/ci/verify_riscv_zkvm_local.sh. Builds the real native libraries,
 copies the RISC-V host beside its test assembly, supplies the two native-test
 environment variables, and restores the caller's environment on exit.
+It also stages the host library's dependent toolchain runtime DLLs from PATH and
+proves the staged library loads before the .NET suites run.
 The .NET commands use existing restore assets via --no-restore; this entry point
 does not refresh NuGet dependencies.
 
@@ -14,7 +16,7 @@ Gateway recursive proving, live SDK conformance, or funded deployment tests.
 #>
 [CmdletBinding()]
 param(
-    [string]$RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..\..")).Path,
+    [string]$RepoRoot = "",
     [string]$Configuration = "Release",
     [string]$CargoPath = "",
     [string]$DotnetPath = ""
@@ -22,6 +24,22 @@ param(
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
+
+if ([string]::IsNullOrWhiteSpace($RepoRoot)) {
+    $scriptDirectory = $PSScriptRoot
+    if ([string]::IsNullOrWhiteSpace($scriptDirectory)) {
+        try {
+            $scriptDirectory = Split-Path -Parent $MyInvocation.MyCommand.Path
+        }
+        catch {
+            $scriptDirectory = ""
+        }
+    }
+    if ([string]::IsNullOrWhiteSpace($scriptDirectory)) {
+        $scriptDirectory = (Get-Location).Path
+    }
+    $RepoRoot = (Resolve-Path -LiteralPath (Join-Path $scriptDirectory "..\..")).Path
+}
 
 if (-not [System.Runtime.InteropServices.RuntimeInformation]::IsOSPlatform(
         [System.Runtime.InteropServices.OSPlatform]::Windows)) {
@@ -83,6 +101,44 @@ function Invoke-Native {
     }
 }
 
+function Assert-NativeLibraryLoads {
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$LibraryPath
+    )
+
+    try {
+        Add-Type -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+
+public static class NeoNativeLoadProbe
+{
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    public static extern IntPtr LoadLibraryExW(string fileName, IntPtr reserved, uint flags);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    public static extern bool FreeLibrary(IntPtr module);
+}
+"@
+    }
+    catch {
+        Write-Host "==> native load probe unavailable; the .NET suite still fails closed on an unloaded host"
+        return
+    }
+
+    $handle = [NeoNativeLoadProbe]::LoadLibraryExW($LibraryPath, [IntPtr]::Zero, 0x00000008)
+    if ($handle -eq [IntPtr]::Zero) {
+        $code = [System.Runtime.InteropServices.Marshal]::GetLastWin32Error()
+        throw (("The staged RISC-V host library did not load (win32 error {0}): {1}. " +
+            "Place its dependent toolchain runtime DLLs, such as libunwind.dll, on PATH " +
+            "or beside the library.") -f $code, $LibraryPath)
+    }
+
+    [NeoNativeLoadProbe]::FreeLibrary($handle) | Out-Null
+    Write-Host "==> staged RISC-V host library loads"
+}
+
 $RepoRoot = (Resolve-Path -LiteralPath $RepoRoot).Path
 if (-not (Test-Path -LiteralPath (Join-Path $RepoRoot "Neo.L2.sln") -PathType Leaf)) {
     throw "-RepoRoot does not contain Neo.L2.sln: $RepoRoot"
@@ -109,7 +165,6 @@ $riscVProject = Join-Path $RepoRoot "tests\Neo.L2.Executor.RiscV.UnitTests\Neo.L
 $executorProject = Join-Path $RepoRoot "tests\Neo.L2.Executor.UnitTests\Neo.L2.Executor.UnitTests.csproj"
 $provingProject = Join-Path $RepoRoot "tests\Neo.L2.Proving.UnitTests\Neo.L2.Proving.UnitTests.csproj"
 $settlementProject = Join-Path $RepoRoot "tests\Neo.Plugins.L2Settlement.UnitTests\Neo.Plugins.L2Settlement.UnitTests.csproj"
-$riscVTestBin = Join-Path $RepoRoot "tests\Neo.L2.Executor.RiscV.UnitTests\bin\$Configuration\net10.0"
 
 $previousPath = [Environment]::GetEnvironmentVariable("PATH", "Process")
 $previousRiscVTests = [Environment]::GetEnvironmentVariable("NEO_RISCV_NATIVE_TESTS", "Process")
@@ -151,10 +206,38 @@ try {
 
     Invoke-Native -Name "C# RISC-V test build" -FilePath $DotnetPath -Arguments @(
         "build", $riscVProject, "-c", $Configuration, "--no-restore", "-p:NuGetAudit=false", "--nologo")
-    if (-not (Test-Path -LiteralPath $riscVTestBin -PathType Container)) {
-        throw "The C# build did not produce $riscVTestBin."
+    # tests/Directory.Build.props appends a runtime identifier to the output path on
+    # Windows, so ask MSBuild where the assembly landed instead of assuming net10.0.
+    $riscVTestBin = (& $DotnetPath msbuild $riscVProject -p:Configuration=$Configuration -p:NuGetAudit=false -nologo -getProperty:TargetDir | Out-String).Trim()
+    $riscVTestAssembly = Join-Path $riscVTestBin "Neo.L2.Executor.RiscV.UnitTests.dll"
+    if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($riscVTestBin) -or
+        -not (Test-Path -LiteralPath $riscVTestAssembly -PathType Leaf)) {
+        throw "The C# build did not produce $riscVTestAssembly."
     }
     Copy-Item -LiteralPath $riscVLibrary -Destination $riscVTestBin -Force
+    $stagedRiscVLibrary = Join-Path $riscVTestBin (Split-Path -Leaf $riscVLibrary)
+
+    # neo_riscv_host links against toolchain runtime DLLs that cargo does not emit
+    # beside it. Stage the ones already on PATH and prove the library loads, so a
+    # missing dependency fails here instead of as opaque RealNative test failures.
+    foreach ($dependentName in @("libunwind.dll")) {
+        if (Test-Path -LiteralPath (Join-Path $riscVTestBin $dependentName) -PathType Leaf) {
+            continue
+        }
+        foreach ($pathEntry in ($env:PATH -split [IO.Path]::PathSeparator)) {
+            if ([string]::IsNullOrWhiteSpace($pathEntry)) {
+                continue
+            }
+            $candidate = Join-Path $pathEntry $dependentName
+            if (Test-Path -LiteralPath $candidate -PathType Leaf) {
+                Copy-Item -LiteralPath $candidate -Destination $riscVTestBin -Force
+                Write-Host "==> staged $dependentName from $pathEntry"
+                break
+            }
+        }
+    }
+
+    Assert-NativeLibraryLoads -LibraryPath $stagedRiscVLibrary
 
     [Environment]::SetEnvironmentVariable("NEO_RISCV_NATIVE_TESTS", "1", "Process")
     [Environment]::SetEnvironmentVariable("NEO_ZKVM_EXECUTOR", $executor, "Process")

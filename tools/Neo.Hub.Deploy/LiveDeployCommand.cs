@@ -38,6 +38,12 @@ public static partial class LiveDeployCommand
     {
         ArgumentNullException.ThrowIfNull(args);
         RejectUnsupportedForcedInclusionFeeRecipient(args);
+        if (!ArgUtil.ValidateOptions(args,
+            ["--rpc", "--plan", "--wif-env", "--output", "--max-steps", "--sp1-program-vkey",
+             "--l2-chain-id", "--fraud-replay-domain", "--gateway-program-vkey", "--gateway-replay-domain",
+             "--expected-network", "--forced-inclusion-fee", "--governance-council", "--governance-threshold",
+             "--emergency-council", "--l2-payout-relay-account", "--gas-hash"],
+            "--dry-run", "--no-skip-existing", "--no-postdeploy", "--no-smoke")) return 1;
 
         var rpcEndpoint = ParseAndValidateRpcEndpoint(ArgUtil.Get(args, "--rpc", DefaultRpc));
         var rpcUrl = rpcEndpoint.AbsoluteUri;
@@ -45,6 +51,7 @@ public static partial class LiveDeployCommand
         var planPath = ArgUtil.Get(args, "--plan", "");
         var wifEnv = ArgUtil.Get(args, "--wif-env", DefaultWifEnv);
         var output = ArgUtil.Get(args, "--output", DefaultReportPath());
+        if (!ArgUtil.HasDistinctOutput(planPath, output)) return 1;
         var dryRun = ArgUtil.HasFlag(args, "--dry-run");
         var skipExisting = !ArgUtil.HasFlag(args, "--no-skip-existing");
         var runPostDeploy = !ArgUtil.HasFlag(args, "--no-postdeploy");

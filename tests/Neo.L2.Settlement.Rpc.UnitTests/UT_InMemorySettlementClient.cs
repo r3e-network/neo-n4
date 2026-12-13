@@ -57,6 +57,143 @@ public class UT_InMemorySettlementClient
     };
 
     [TestMethod]
+    [DataRow("input")]
+    [DataRow("commitment")]
+    [DataRow("canonical")]
+    [DataRow("transaction")]
+    [DataRow("restored")]
+    public async Task SettlementRead_MemoryOwnsCommitmentAndIndexValues(string target)
+    {
+        var client = new InMemorySettlementClient();
+        var batch = Mk(1001, 1) with { PreStateRoot = MakeUInt256(41), PostStateRoot = MakeUInt256(42) };
+        var expected = BatchSerializer.Decode(BatchSerializer.Encode(batch));
+        var id = await client.SubmitAndFinalizeBatchAsync(batch, SamplePublicInputs());
+        var originalId = new UInt256(id.GetSpan());
+        var commitment = await client.GetBatchCommitmentAsync(1001, 1);
+        var root = await client.GetCanonicalStateRootAsync(1001);
+        var selected = target switch
+        {
+            "input" => batch.PostStateRoot,
+            "commitment" => commitment.PostStateRoot,
+            "canonical" => root,
+            "transaction" => id,
+            _ => commitment.PreStateRoot,
+        };
+        var reader = new Neo.IO.MemoryReader(new byte[UInt256.Length]);
+        selected.Deserialize(ref reader);
+        if (target == "restored")
+        {
+            client.AdvanceStatus(1001, 1, BatchStatus.Reverted);
+            Assert.AreEqual(expected.PreStateRoot, await client.GetCanonicalStateRootAsync(1001));
+            return;
+        }
+        Assert.AreEqual(expected.PostStateRoot, await client.GetCanonicalStateRootAsync(1001));
+        Assert.AreEqual(expected, await client.GetBatchCommitmentAsync(1001, 1));
+        Assert.AreEqual(SettlementTransactionStatus.Confirmed, await client.GetTransactionStatusAsync(originalId));
+        Assert.AreEqual(originalId, await client.SubmitAndFinalizeBatchAsync(expected, SamplePublicInputs()));
+    }
+
+    [TestMethod]
+    public async Task SubmitAndFinalize_ConcurrentRetriesReturnOneStableTransaction()
+    {
+        var client = new InMemorySettlementClient();
+        var commitment = Mk(1001, 1);
+        var inputs = SamplePublicInputs();
+        var attempts = await Task.WhenAll(Enumerable.Range(0, 32).Select(_ => Task.Run(async () =>
+            await client.SubmitAndFinalizeBatchAsync(commitment, inputs))));
+        Assert.AreEqual(1, attempts.Distinct().Count());
+        Assert.AreEqual(1, client.BatchCount);
+        Assert.AreEqual(BatchStatus.Finalized, await client.GetBatchStatusAsync(1001, 1));
+        await Assert.ThrowsExactlyAsync<InvalidOperationException>(async () =>
+            await client.SubmitAndFinalizeBatchAsync(Mk(1001, 1, 2), inputs));
+    }
+
+    [TestMethod]
+    public async Task Submit_ReusesRevertedHeightWithNewDeadlineAndTransaction()
+    {
+        long now = 100;
+        var client = new InMemorySettlementClient(() => now) { ChallengeWindowSeconds = 10 };
+        var original = Mk(1001, 1);
+        var tx = await client.SubmitBatchAsync(original, SamplePublicInputs());
+        client.AdvanceStatus(1001, 1, BatchStatus.Reverted);
+        await Assert.ThrowsExactlyAsync<InvalidDataException>(async () => await client.GetBatchCommitmentAsync(1001, 1));
+        now += 20;
+        var replacement = await client.SubmitBatchAsync(original, SamplePublicInputs());
+        Assert.AreNotEqual(tx, replacement);
+        Assert.AreEqual(replacement, await client.SubmitBatchAsync(original, SamplePublicInputs()));
+        Assert.AreEqual(SettlementTransactionStatus.Reverted, await client.GetTransactionStatusAsync(tx));
+        Assert.AreEqual(SettlementTransactionStatus.Confirmed, await client.GetTransactionStatusAsync(replacement));
+        client.AdvanceStatus(1001, 1, BatchStatus.Challengeable);
+        Assert.IsFalse(await client.IsWindowExpiredAsync(1001, 1));
+        now += 11;
+        Assert.IsTrue(await client.IsWindowExpiredAsync(1001, 1));
+        client.AdvanceStatus(1001, 1, BatchStatus.Reverted);
+        await client.SubmitAndFinalizeBatchAsync(Mk(1001, 1, 2), SamplePublicInputs());
+        Assert.AreEqual(MakeUInt256(2), await client.GetCanonicalStateRootAsync(1001));
+        Assert.AreEqual(1, client.BatchCount);
+    }
+
+    [TestMethod]
+    public async Task AdvanceStatus_OnlyRevertsFinalizedTipAfterPendingSuccessorIsRemoved()
+    {
+        var client = new InMemorySettlementClient();
+        var first = Mk(1001, 1);
+        await client.SubmitAndFinalizeBatchAsync(first, SamplePublicInputs());
+        var second = Mk(1001, 2, 2) with { PreStateRoot = first.PostStateRoot };
+        var secondTx = await client.SubmitAndFinalizeBatchAsync(second, SamplePublicInputs());
+        await client.SubmitBatchAsync(Mk(1001, 3, 3), SamplePublicInputs());
+        Assert.ThrowsExactly<InvalidOperationException>(() => client.AdvanceStatus(1001, 1, BatchStatus.Reverted));
+        Assert.ThrowsExactly<InvalidOperationException>(() => client.AdvanceStatus(1001, 2, BatchStatus.Reverted));
+        client.AdvanceStatus(1001, 3, BatchStatus.Reverted);
+        client.AdvanceStatus(1001, 2, BatchStatus.Reverted);
+        Assert.AreEqual(SettlementTransactionStatus.Confirmed, await client.GetTransactionStatusAsync(secondTx));
+        Assert.AreEqual(first.PostStateRoot, await client.GetCanonicalStateRootAsync(1001));
+        await client.SubmitAndFinalizeBatchAsync(second with { PostStateRoot = MakeUInt256(4) }, SamplePublicInputs());
+        Assert.AreEqual(MakeUInt256(4), await client.GetCanonicalStateRootAsync(1001));
+        client.AdvanceStatus(1001, 2, BatchStatus.Reverted);
+        client.AdvanceStatus(1001, 1, BatchStatus.Reverted);
+        Assert.AreEqual(first.PreStateRoot, await client.GetCanonicalStateRootAsync(1001));
+    }
+
+    [TestMethod]
+    public async Task Window_DeadlineDoesNotWrapAtUInt32Boundary()
+    {
+        long now = uint.MaxValue - 1;
+        var client = new InMemorySettlementClient(() => now) { ChallengeWindowSeconds = 10 };
+        await client.SubmitBatchAsync(Mk(1001, 1), SamplePublicInputs());
+        client.AdvanceStatus(1001, 1, BatchStatus.Challengeable);
+        now += 10;
+        Assert.IsFalse(await client.IsWindowExpiredAsync(1001, 1));
+        now++;
+        Assert.IsTrue(await client.IsWindowExpiredAsync(1001, 1));
+    }
+
+    [TestMethod]
+    public async Task Submit_SnapshotsProofBytesBeforeRecordingTheCommitment()
+    {
+        var client = new InMemorySettlementClient();
+        byte[] bytes = [1, 2, 3];
+        var commitment = Mk(1001, 1) with { Proof = bytes, ProofType = ProofType.Zk };
+        var hash = await client.SubmitBatchAsync(commitment, SamplePublicInputs());
+        bytes[0] = 5;
+        var stored = await client.GetBatchCommitmentAsync(1001, 1);
+        CollectionAssert.AreEqual(new byte[] { 1, 2, 3 }, stored.Proof.ToArray());
+        Assert.AreEqual(hash, await client.SubmitBatchAsync(stored, SamplePublicInputs()));
+        await Assert.ThrowsExactlyAsync<InvalidOperationException>(async () =>
+            await client.SubmitBatchAsync(commitment, SamplePublicInputs()));
+    }
+
+    [TestMethod]
+    public async Task Window_DeadlineOverflowLeavesNoPartialSubmission()
+    {
+        var client = new InMemorySettlementClient(() => long.MaxValue);
+        await Assert.ThrowsExactlyAsync<OverflowException>(async () =>
+            await client.SubmitBatchAsync(Mk(1001, 1), SamplePublicInputs()));
+        Assert.AreEqual(0, client.BatchCount);
+        Assert.AreEqual(BatchStatus.Unknown, await client.GetBatchStatusAsync(1001, 1));
+    }
+
+    [TestMethod]
     public async Task Submit_RecordsBatchAsPending()
     {
         var client = new InMemorySettlementClient();
@@ -243,6 +380,74 @@ public class UT_InMemorySettlementClient
         Assert.AreEqual(MakeUInt256(0x11), await client.GetCanonicalStateRootAsync(1001));
         Assert.AreEqual(UInt256.Zero, await client.GetCanonicalStateRootAsync(2002),
             "other chains must not pick up state from chain 1001");
+    }
+
+    [TestMethod]
+    [DataRow(0)]
+    [DataRow(60)]
+    [DataRow(61)]
+    public async Task PendingFinality_ExpiryCannotPromotePendingWithoutAWindow(int elapsed)
+    {
+        long now = 1_700_000_000;
+        var client = new InMemorySettlementClient(() => now) { ChallengeWindowSeconds = 60 };
+        await client.SubmitBatchAsync(Mk(1001, 1), SamplePublicInputs());
+        now += elapsed;
+        Assert.IsFalse(await client.IsWindowExpiredAsync(1001, 1));
+        await client.FinalizeIfPastWindowAsync(1001, 1);
+        Assert.AreEqual(BatchStatus.Pending, await client.GetBatchStatusAsync(1001, 1));
+        Assert.AreEqual(UInt256.Zero, await client.GetCanonicalStateRootAsync(1001));
+    }
+
+    [TestMethod]
+    public async Task PendingFinality_AtomicSubmissionCannotSkipAnOpenWindow()
+    {
+        var client = new InMemorySettlementClient();
+        var commitment = Mk(1001, 1);
+        await client.SubmitBatchAsync(commitment, SamplePublicInputs());
+        client.AdvanceStatus(1001, 1, BatchStatus.Challengeable);
+        await Assert.ThrowsExactlyAsync<InvalidOperationException>(async () =>
+            await client.SubmitAndFinalizeBatchAsync(commitment, SamplePublicInputs()));
+        Assert.AreEqual(BatchStatus.Challengeable, await client.GetBatchStatusAsync(1001, 1));
+    }
+
+    [TestMethod]
+    [DataRow(BatchStatus.Unknown)]
+    [DataRow(BatchStatus.Pending)]
+    [DataRow(BatchStatus.Challengeable)]
+    [DataRow(BatchStatus.Finalized)]
+    [DataRow(BatchStatus.Reverted)]
+    public async Task PendingFinality_MemoryRefusesChangedSlot(BatchStatus status)
+    {
+        var client = new InMemorySettlementClient();
+        var batch = Mk(1001, 1) with { ProofType = ProofType.Zk, Proof = new byte[] { 0xAB } };
+        var inputs = PublicInputs.FromCommitment(batch, UInt256.Zero, UInt256.Zero, 0,
+            ForcedQueueBinding.Compute(1001, 0, []));
+        batch = batch with { PublicInputHash = Neo.L2.State.StateRootCalculator.HashPublicInputs(inputs) };
+        if (status != BatchStatus.Unknown)
+        {
+            await client.SubmitBatchAsync(batch, inputs);
+            if (status != BatchStatus.Pending)
+                client.AdvanceStatus(1001, 1, status);
+        }
+        var before = await client.GetBatchSnapshotAsync(1001, 1);
+        var request = status == BatchStatus.Pending ? batch with { Proof = new byte[] { 0xCD } } : batch;
+        await Assert.ThrowsExactlyAsync<InvalidOperationException>(async () =>
+            await client.FinalizePendingBatchAsync(request, inputs));
+        Assert.AreEqual(before, await client.GetBatchSnapshotAsync(1001, 1));
+        Assert.AreEqual(status == BatchStatus.Unknown ? 0 : 1, client.BatchCount);
+    }
+
+    [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public async Task PendingFinality_OptimisticNeverUsesAtomicFinalization(bool submitted)
+    {
+        var client = new InMemorySettlementClient();
+        var commitment = Mk(1001, 1) with { ProofType = ProofType.Optimistic };
+        if (submitted) await client.SubmitBatchAsync(commitment, SamplePublicInputs());
+        await Assert.ThrowsExactlyAsync<InvalidOperationException>(async () =>
+            await client.SubmitAndFinalizeBatchAsync(commitment, SamplePublicInputs()));
+        Assert.AreEqual(submitted ? BatchStatus.Pending : BatchStatus.Unknown, await client.GetBatchStatusAsync(1001, 1));
     }
 
     [TestMethod]

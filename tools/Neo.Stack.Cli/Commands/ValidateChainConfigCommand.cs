@@ -4,6 +4,99 @@ using Neo.L2;
 
 namespace Neo.Stack.Cli.Commands;
 
+internal static class ChainConfigPreflight
+{
+    public static bool TryResolveDa(DAMode? configured, string requested, out DAMode mode)
+    {
+        mode = configured ?? DAMode.NeoFS;
+        if (requested.Length == 0) return true;
+        if (!L2ChainConfigJsonReader.TryParseLabel<DAMode>(requested, out mode, ignoreCase: true) || !mode.IsPublic())
+        {
+            Console.Error.WriteLine($"Unknown --da '{requested}'. Choose L1, NeoFS, External or DAC.");
+            return false;
+        }
+        if (configured is null || mode == configured) return true;
+        Console.Error.WriteLine($"--da {mode} conflicts with the configured daMode {configured}. " +
+            "Omit --da to use the configured mode.");
+        return false;
+    }
+
+    public static bool Matches(string path, uint chainId) => TryRead(path, chainId, out _, out _);
+
+    internal readonly record struct LaunchFields(DAMode? Da, ProofType? Proof, SecurityLevel? Security);
+
+    // Registration carries a security label. The proof type is chosen off chain,
+    // so keep label compatibility separate from the default hub's capabilities.
+    public static bool ReportProofRoute(ProofType proof, SecurityLevel? security)
+    {
+        if (security is { } level && !ProofRouting.AcceptsProofType(level, proof))
+        {
+            var accepted = string.Join(" / ", ProofRouting.AcceptedProofTypes(level));
+            Console.WriteLine($"\u26a0 securityLevel={level} accepts only proofType={accepted} " +
+                $"(RollupHub.IsProofTypeCompatible). Got {proof}. Use proofType=Zk for settlement.");
+            return false;
+        }
+        if (ProofRouting.GetProductionVerifierError(proof) is { } reason)
+        {
+            Console.WriteLine($"\u26a0 {reason} Use proofType=Zk for settlement.");
+            return false;
+        }
+
+        Console.WriteLine("Default NeoHub verifier: " + (proof == ProofType.Multisig
+            ? "MultisigVerifier. Check registered sequencers and committee quorum on the target hub."
+            : "Sp1Groth16Verifier. Check the program verification key on the target hub."));
+        return true;
+    }
+
+    // Minimal operator plans may omit these fields. Check supplied values before
+    // initializing directories or emitting deployment artifacts.
+    public static LaunchFields ReadLaunchFields(JsonElement root, uint chainId)
+    {
+        L2ChainConfigJsonReader.RequireChainId(root, chainId);
+        if (root.TryGetProperty("milestonePerBlockMs", out var interval) &&
+            (interval.ValueKind != JsonValueKind.Number || !interval.TryGetUInt32(out var ms) || ms == 0))
+            throw new ArgumentException("'milestonePerBlockMs' must be a positive uint32.");
+
+        if (root.TryGetProperty("validators", out var validators) &&
+            (validators.ValueKind != JsonValueKind.Array || validators.EnumerateArray().Any(
+                key => key.ValueKind != JsonValueKind.String || string.IsNullOrWhiteSpace(key.GetString()))))
+            throw new ArgumentException("'validators' must be an array of non-empty public key strings.");
+
+        SecurityLevel? security = root.TryGetProperty("securityLevel", out _)
+            ? L2ChainConfigJsonReader.ParseEnum<SecurityLevel>(root, "securityLevel") : null;
+        ProofType? proof = root.TryGetProperty("proofType", out _)
+            ? L2ChainConfigJsonReader.ParseEnum<ProofType>(root, "proofType") : null;
+        if (root.TryGetProperty("gatewayEnabled", out var gateway) &&
+            gateway.ValueKind is not (JsonValueKind.True or JsonValueKind.False))
+            throw new ArgumentException("'gatewayEnabled' must be a JSON boolean.");
+
+        if (!root.TryGetProperty("daMode", out _)) return new(null, proof, security);
+        var mode = L2ChainConfigJsonReader.ParseEnum<DAMode>(root, "daMode");
+        if (!mode.IsPublic())
+            throw new ArgumentException($"'daMode'='{mode}' is local-only. Choose L1, NeoFS, External or DAC.");
+        if (security is { } level) mode.RequireRegistrableFor(level);
+        return new(mode, proof, security);
+    }
+
+    public static bool TryRead(string path, uint chainId, out LaunchFields fields, out string json)
+    {
+        fields = default;
+        json = "";
+        try
+        {
+            json = File.ReadAllText(path);
+            using var config = JsonDocument.Parse(json, L2ChainConfigJsonReader.DocumentOptions);
+            fields = ReadLaunchFields(config.RootElement, chainId);
+            return true;
+        }
+        catch (Exception ex) when (ex is ArgumentException or JsonException or IOException or UnauthorizedAccessException)
+        {
+            Console.Error.WriteLine($"Invalid {path}: {ex.Message}");
+            return false;
+        }
+    }
+}
+
 /// <summary>
 /// <c>validate &lt;path&gt;</c> — sanity-check a <c>chain.config.json</c> before running
 /// the devnet, register-chain, or shipping a sample. Each enum byte is parsed (catches
@@ -27,7 +120,7 @@ internal static class ValidateChainConfigCommand
 {
     public static int Run(string[] args)
     {
-        if (args.Length == 0)
+        if (args.Length != 1)
         {
             Console.Error.WriteLine("Usage: neo-stack validate <path-to-chain.config.json>");
             return 1;
@@ -54,12 +147,11 @@ internal static class ValidateChainConfigCommand
         //   { chainId, template, vm, chainMode, daMode, proofType, securityLevel,
         //     sequencerModel, exitModel, gatewayEnabled, permissionlessExit,
         //     milestonePerBlockMs, validators }
-        // We validate the §16.2 + chainMode + proofType + chainId + vm fields. The
-        // remaining metadata fields (template, milestonePerBlockMs, validators) are
-        // operator-property — their format isn't pinned by the framework.
+        // Node-specific validator keys and committee membership are checked
+        // against the reviewed node configuration during launch.
         try
         {
-            using var doc = JsonDocument.Parse(json);
+            using var doc = JsonDocument.Parse(json, L2ChainConfigJsonReader.DocumentOptions);
             var root = doc.RootElement;
 
             // chainId — required + must validate as a non-zero L2 chain id.
@@ -67,10 +159,11 @@ internal static class ValidateChainConfigCommand
             ChainIdValidator.ValidateL2(chainId, "chainId");
 
             // §16.2 enum dimensions — required + must parse to known values.
-            var sec = RequireEnum<SecurityLevel>(root, "securityLevel");
-            var da = RequireEnum<DAMode>(root, "daMode");
-            var seq = RequireEnum<SequencerModel>(root, "sequencerModel");
-            var exit = RequireEnum<ExitModel>(root, "exitModel");
+            var fields = ChainConfigPreflight.ReadLaunchFields(root, chainId);
+            var sec = fields.Security ?? throw new ArgumentException("missing 'securityLevel'");
+            var da = fields.Da ?? throw new ArgumentException("missing 'daMode'");
+            var seq = L2ChainConfigJsonReader.ParseEnum<SequencerModel>(root, "sequencerModel");
+            var exit = L2ChainConfigJsonReader.ParseEnum<ExitModel>(root, "exitModel");
             var vm = RequireString(root, "vm");
             if (!L2ExecutionVms.IsKnown(vm))
             {
@@ -80,32 +173,15 @@ internal static class ValidateChainConfigCommand
 
             // §6 ChainMode (drives consensus + settlement + DA semantics). Required
             // so an unparseable value surfaces here, not at L1-registration time.
-            var chainMode = RequireEnum<ChainMode>(root, "chainMode");
+            var chainMode = L2ChainConfigJsonReader.ParseEnum<ChainMode>(root, "chainMode");
 
-            // ProofType (off-chain metadata; the verifier registry uses ProofType
-            // to dispatch). Required so an unparseable value surfaces here, not
-            // mid-prove.
-            var proof = RequireEnum<ProofType>(root, "proofType");
+            var proof = fields.Proof ?? throw new ArgumentException("missing 'proofType'");
 
             // Bool flags — required.
             var gateway = RequireBool(root, "gatewayEnabled");
             var permExit = RequireBool(root, "permissionlessExit");
 
-            // Cross-field consistency. The proofType byte is stamped into every batch
-            // commitment, and SettlementManager rejects it against the chain's registered
-            // securityLevel before the verifier registry is ever consulted — so ask that rule
-            // (Neo.L2.ProofRouting, mirrored from the contract and pinned to it by a VM test)
-            // rather than restating it here. Mismatches stay non-fatal: an operator shipping a
-            // devnet-only chain knows what they're doing and `validate` runs before registration.
-            if (!ProofRouting.AcceptsProofType(sec, proof))
-            {
-                var accepted = string.Join(" / ", ProofRouting.AcceptedProofTypes(sec));
-                Console.WriteLine($"⚠ securityLevel={sec} accepts only proofType={accepted} (SettlementManager.IsProofTypeCompatible); got {proof} — every submitBatchV2 faults before the verifier runs");
-            }
-            else if (!ProofRouting.HasProductionVerifierRoute(proof))
-            {
-                Console.WriteLine($"⚠ proofType={proof} is legal for securityLevel={sec} but has no verifier route in the shipped production bundle: Neo.Hub.Deploy registers only {string.Join(" / ", ProofRouting.ProductionVerifierRoutes)} and then locks VerifierRegistry, so submitBatchV2 faults with \"no verifier for proof type\"");
-            }
+            var supported = ChainConfigPreflight.ReportProofRoute(proof, sec);
 
             // chainMode=L1Mode is reserved for the actual Neo L1 (per ChainMode's
             // doc: "Plain Neo L1"). A *chain.config.json* describes an L2 chain;
@@ -132,21 +208,9 @@ internal static class ValidateChainConfigCommand
                 Console.WriteLine($"⚠ chainMode=L2ValidiumMode contradicts daMode=L1; validium chains by definition have off-chain DA (NeoFS / External / DAC), and NeoFS is the recommended N4 DA tier");
             }
 
-            // SecurityLevel vs DAMode mirrors ChainRegistry.AssertSecurityConfigurationCompatible:
-            // Validity requires L1 DA; Validium requires off-chain DA. Flag before register-chain
-            // so the operator does not discover the abort only after a funded broadcast.
-            if (sec == SecurityLevel.Validity && da != DAMode.L1)
-            {
-                Console.WriteLine($"⚠ securityLevel=Validity requires daMode=L1 (ChainRegistry rejects Validity with off-chain DA); got {da}");
-            }
-            if (sec == SecurityLevel.Validium && da == DAMode.L1)
-            {
-                Console.WriteLine($"⚠ securityLevel=Validium requires off-chain DA (NeoFS / External / DAC); got daMode=L1");
-            }
-
             // ChainMode vs SecurityLevel: each chainMode has a canonical set of
             // SecurityLevels that match its consensus + DA semantics (per doc.md §6).
-            //  - SidechainMode: {Sidechain, Settled} — no L1 proof verification
+            //  - SidechainMode: {Sidechain, Settled} — committee attestation or stronger
             //  - L2RollupMode:  {Optimistic, Validity} — L1 proof/challenge + NeoHub-registered DA
             //  - L2ValidiumMode:{Validium} — L1 ZK proof + off-chain DA
             // Any deviation is internally contradictory: e.g. a SidechainMode chain
@@ -157,7 +221,7 @@ internal static class ValidateChainConfigCommand
             if (chainMode == ChainMode.SidechainMode &&
                 sec != SecurityLevel.Sidechain && sec != SecurityLevel.Settled)
             {
-                Console.WriteLine($"⚠ chainMode=SidechainMode pairs with securityLevel ∈ {{Sidechain, Settled}} (no L1 proof verification); got {sec}");
+                Console.WriteLine($"⚠ chainMode=SidechainMode pairs with securityLevel ∈ {{Sidechain, Settled}} (committee attestation or stronger); got {sec}");
             }
             else if (chainMode == ChainMode.L2RollupMode &&
                 sec != SecurityLevel.Optimistic && sec != SecurityLevel.Validity)
@@ -186,7 +250,8 @@ internal static class ValidateChainConfigCommand
                 Console.WriteLine($"⚠ exitModel=Permissionless contradicts permissionlessExit=false; Permissionless claims the strongest exit guarantee (no operator cooperation) while the config field says an operator must co-sign — flip permissionlessExit to true or change exitModel");
             }
 
-            Console.WriteLine($"✅ valid: chainId={chainId} vm={vm} chainMode={chainMode} securityLevel={sec} daMode={da} " +
+            var summary = supported ? "\u2705 valid" : "Config parsed (settlement unavailable)";
+            Console.WriteLine($"{summary}: chainId={chainId} vm={vm} chainMode={chainMode} securityLevel={sec} daMode={da} " +
                 $"sequencer={seq} exit={exit} proofType={proof} gateway={gateway} permExit={permExit}");
             return 0;
         }
@@ -201,22 +266,8 @@ internal static class ValidateChainConfigCommand
     {
         if (!root.TryGetProperty(field, out var prop))
             throw new ArgumentException($"missing '{field}'");
-        if (!prop.TryGetUInt32(out var value))
+        if (prop.ValueKind != JsonValueKind.Number || !prop.TryGetUInt32(out var value))
             throw new ArgumentException($"'{field}' is not a non-negative integer");
-        return value;
-    }
-
-    private static T RequireEnum<T>(JsonElement root, string field) where T : struct, Enum
-    {
-        if (!root.TryGetProperty(field, out var prop))
-            throw new ArgumentException($"missing '{field}'");
-        var name = prop.GetString();
-        if (!Enum.TryParse<T>(name, ignoreCase: false, out var value) || !Enum.IsDefined(value))
-        {
-            var names = string.Join(", ", Enum.GetNames<T>());
-            throw new ArgumentException(
-                $"'{field}'='{name}' is not a valid {typeof(T).Name} (expected one of: {names})");
-        }
         return value;
     }
 
@@ -224,7 +275,7 @@ internal static class ValidateChainConfigCommand
     {
         if (!root.TryGetProperty(field, out var prop))
             throw new ArgumentException($"missing '{field}'");
-        var value = prop.GetString();
+        var value = prop.ValueKind == JsonValueKind.String ? prop.GetString() : null;
         if (string.IsNullOrWhiteSpace(value))
             throw new ArgumentException($"'{field}' must be a non-empty string");
         return value;
@@ -234,6 +285,8 @@ internal static class ValidateChainConfigCommand
     {
         if (!root.TryGetProperty(field, out var prop))
             throw new ArgumentException($"missing '{field}'");
+        if (prop.ValueKind is not (JsonValueKind.True or JsonValueKind.False))
+            throw new ArgumentException($"'{field}' must be a JSON boolean");
         return prop.GetBoolean();
     }
 }

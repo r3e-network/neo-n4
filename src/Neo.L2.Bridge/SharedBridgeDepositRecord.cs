@@ -122,14 +122,15 @@ public sealed record SharedBridgeDepositRecord
         if (l2BridgeHash.Equals(UInt160.Zero))
             throw new ArgumentException("L2 bridge hash must be non-zero", nameof(l2BridgeHash));
 
+        ArgumentNullException.ThrowIfNull(Sender);
         var payload = ToDepositPayload().Encode();
         var unhashed = new CrossChainMessage
         {
             SourceChainId = 0,
             TargetChainId = targetChainId,
             Nonce = Nonce,
-            Sender = Sender,
-            Receiver = l2BridgeHash,
+            Sender = new UInt160(Sender.GetSpan()),
+            Receiver = new UInt160(l2BridgeHash.GetSpan()),
             MessageType = MessageType.Deposit,
             Payload = payload,
             MessageHash = UInt256.Zero,

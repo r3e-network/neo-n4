@@ -1,6 +1,6 @@
 /**
  * @neo-n4/sdk — typed TypeScript client for the Neo Elastic Network L2 RPC surface.
- * Wire-compatible with any node running Neo.Plugins.L2Rpc (10 methods, doc.md §14.1).
+ * Wire-compatible with any node running Neo.Plugins.L2Rpc (doc.md §14.1 plus getlatestbatchnumber).
  *
  * Mirrors the .NET reference SDK in src/Neo.L2.Sdk: same method names, same
  * 4-way exception split, same chainId cross-check.
@@ -155,8 +155,19 @@ export class L2RpcServerError extends L2RpcError {
 
 /** Server's chainId differs from the client's. Config error — don't retry. */
 export class L2RpcMismatchedChainIdError extends L2RpcError {
-  constructor(method: string, public readonly expected: number, public readonly got: number) {
-    super(method, `server returned chainId ${got}, expected ${expected}`);
+  /** `subject` names a caller-supplied value such as a batch. Omit it when the server returned the chainId. */
+  constructor(
+    method: string,
+    public readonly expected: number,
+    public readonly got: number,
+    subject?: string,
+  ) {
+    super(
+      method,
+      subject === undefined
+        ? `server returned chainId ${got}, expected ${expected}`
+        : `${subject} has chainId ${got}, expected ${expected}`,
+    );
   }
 }
 
@@ -233,31 +244,53 @@ export class L2RpcClient {
         "getl2batch",
         `response batchNumber ${batch.batchNumber} does not match request ${batchNumber}`,
       );
+    validateCommitment(batch);
     return batch;
   }
 
   /** getl2batchstatus — pending / finalized / challenged / etc. */
-  async getBatchStatus(batchNumber: bigint): Promise<BatchStatusResponse> {
-    const result = await this.call("getl2batchstatus", [this.chainId, u64Wire(batchNumber, "batchNumber")]);
+  async getBatchStatus(batchNumber: bigint, options?: { signal?: AbortSignal }): Promise<BatchStatusResponse> {
+    return this.readBatchStatus(batchNumber, options?.signal);
+  }
+
+  private async readBatchStatus(
+    batchNumber: bigint, signal?: AbortSignal, expectedHash?: string,
+  ): Promise<BatchStatusResponse> {
+    const params: unknown[] = [this.chainId, u64Wire(batchNumber, "batchNumber")];
+    if (expectedHash !== undefined) params.push(true);
+    const result = await this.call("getl2batchstatus", params, signal);
     if (typeof result !== "object" || result === null)
       throw new L2RpcProtocolError("getl2batchstatus", "expected object response");
     this.assertChainId(result, "getl2batchstatus");
     const r = result as Record<string, unknown>;
+    const status = requireEnumValue(r.status, "getl2batchstatus", "status", ALLOWED_BATCH_STATUSES) as BatchStatus;
+    const statusName = BatchStatus[status];
+    if (r.statusName !== undefined && r.statusName !== statusName)
+      throw new L2RpcProtocolError("getl2batchstatus", `statusName does not match status ${status} (${statusName})`);
     const response: BatchStatusResponse = {
       chainId: requireU32Value(r.chainId, "getl2batchstatus", "chainId"),
       batchNumber: parseU64Wire(r.batchNumber, "getl2batchstatus", "batchNumber"),
-      status: requireEnumValue(r.status, "getl2batchstatus", "status", ALLOWED_BATCH_STATUSES) as BatchStatus,
-      statusName: String(r.statusName ?? ""),
+      status,
+      statusName,
     };
     if (response.batchNumber.toString() !== batchNumber.toString())
       throw new L2RpcProtocolError(
         "getl2batchstatus",
         `response batchNumber ${response.batchNumber} does not match request ${batchNumber}`,
       );
+    if (expectedHash !== undefined) {
+      if (r.commitmentHash === undefined)
+        throw new L2RpcProtocolError("getl2batchstatus", "missing commitmentHash for exact finality. Use a node that supports commitment status checks.");
+      const matches = status === BatchStatus.Unknown || status === BatchStatus.Reverted
+        ? r.commitmentHash === null
+        : typeof r.commitmentHash === "string" && r.commitmentHash.toLowerCase() === expectedHash;
+      if (!matches)
+        throw new L2RpcProtocolError("getl2batchstatus", `commitmentHash mismatch for batch ${batchNumber}. Reload the batch and check its commitment before continuing.`);
+    }
     return response;
   }
 
-  /** getl2stateroot — latest sealed state root. */
+  /** getl2stateroot — latest finalized state root. */
   async getLatestStateRoot(): Promise<string> {
     const result = await this.call("getl2stateroot", [this.chainId]);
     if (typeof result !== "string")
@@ -385,7 +418,7 @@ export class L2RpcClient {
       throw new L2RpcProtocolError("getlatestbatchnumber", "expected object response");
     this.assertChainId(result, "getlatestbatchnumber");
     const r = result as Record<string, unknown>;
-    if (r.latestBatchNumber === undefined || r.latestBatchNumber === null) return null;
+    if (r.latestBatchNumber === null) return null;
     return parseU64Wire(r.latestBatchNumber, "getlatestbatchnumber", "latestBatchNumber");
   }
 
@@ -397,6 +430,41 @@ export class L2RpcClient {
     batchNumber: bigint,
     options?: { timeoutMs?: number; pollIntervalMs?: number; signal?: AbortSignal },
   ): Promise<BatchStatusResponse> {
+    return this.waitForFinality(batchNumber, options);
+  }
+
+  /** Wait for the exact encoded batch, including its proof (doc.md §14.1). */
+  async waitForCommitmentFinality(
+    expected: L2BatchView,
+    options?: { timeoutMs?: number; pollIntervalMs?: number; signal?: AbortSignal },
+  ): Promise<BatchStatusResponse> {
+    const number = expected.batchNumber;
+    const hash = await this.commitmentHash(expected, options?.signal);
+    return this.waitForFinality(number, options, hash);
+  }
+
+  /** Query status with an atomic identity check for a particular encoded batch. */
+  async getCommitmentStatus(expected: L2BatchView, options?: { signal?: AbortSignal }): Promise<BatchStatusResponse> {
+    const number = expected.batchNumber;
+    const hash = await this.commitmentHash(expected, options?.signal);
+    return this.readBatchStatus(number, options?.signal, hash);
+  }
+
+  private async commitmentHash(expected: L2BatchView, signal?: AbortSignal): Promise<string> {
+    if (expected.chainId !== this.chainId)
+      throw new L2RpcMismatchedChainIdError("getl2batch", this.chainId, expected.chainId, "batch");
+    if (signal?.aborted) throw new L2RpcTransportError("getl2batchstatus", "aborted by caller");
+    validateCommitment(expected);
+    const subtle = globalThis.crypto?.subtle;
+    if (!subtle) throw new L2RpcProtocolError("getl2batchstatus", "exact finality requires Web Crypto");
+    const first = await subtle.digest("SHA-256", hexToBytes("getl2batch", expected.encoded));
+    const digest = new Uint8Array(await subtle.digest("SHA-256", first));
+    return "0x" + Array.from(digest.reverse(), b => b.toString(16).padStart(2, "0")).join("");
+  }
+
+  private async waitForFinality(
+    batchNumber: bigint, options?: { timeoutMs?: number; pollIntervalMs?: number; signal?: AbortSignal }, expectedHash?: string,
+  ): Promise<BatchStatusResponse> {
     const timeoutMs = options?.timeoutMs ?? 120_000;
     const pollIntervalMs = options?.pollIntervalMs ?? 500;
     if (typeof timeoutMs !== "number" || !Number.isFinite(timeoutMs) || timeoutMs <= 0)
@@ -404,49 +472,41 @@ export class L2RpcClient {
     if (typeof pollIntervalMs !== "number" || !Number.isFinite(pollIntervalMs) || pollIntervalMs <= 0)
       throw new Error(`pollIntervalMs must be a positive finite number; got ${String(options?.pollIntervalMs)}`);
 
-    const deadline = Date.now() + timeoutMs;
-    while (true) {
-      if (options?.signal?.aborted) {
-        throw new L2RpcTransportError("getl2batchstatus", "aborted by caller");
+    const method = "getl2batchstatus";
+    const signal = options?.signal;
+    if (signal?.aborted) throw new L2RpcTransportError(method, "aborted by caller");
+    if (timeoutMs > 0x7fffffff) throw new RangeError("timeoutMs exceeds the supported timer range");
+    const deadline = performance.now() + timeoutMs;
+    const controller = new AbortController();
+    const onAbort = () => controller.abort();
+    signal?.addEventListener("abort", onAbort, { once: true });
+    const timer = setTimeout(onAbort, Math.ceil(timeoutMs));
+    let lastStatus = "no response";
+    try {
+      while (!controller.signal.aborted && performance.now() < deadline) {
+        const status = await this.readBatchStatus(batchNumber, controller.signal, expectedHash);
+        const remaining = deadline - performance.now();
+        if (controller.signal.aborted || remaining <= 0) break;
+        if (status.status === BatchStatus.Finalized) return status;
+        if (status.status === BatchStatus.Reverted)
+          throw new L2RpcProtocolError(method, `batch ${batchNumber} reached status Reverted before finality`);
+        lastStatus = status.statusName;
+        await delayWithSignal(Math.ceil(Math.min(pollIntervalMs, remaining)), controller.signal, method);
       }
-      const result = await this.call(
-        "getl2batchstatus",
-        [this.chainId, u64Wire(batchNumber, "batchNumber")],
-        options?.signal,
-      );
-      if (typeof result !== "object" || result === null)
-        throw new L2RpcProtocolError("getl2batchstatus", "expected object response");
-      this.assertChainId(result, "getl2batchstatus");
-      const r = result as Record<string, unknown>;
-      const status: BatchStatusResponse = {
-        chainId: requireU32Value(r.chainId, "getl2batchstatus", "chainId"),
-        batchNumber: parseU64Wire(r.batchNumber, "getl2batchstatus", "batchNumber"),
-        status: requireEnumValue(r.status, "getl2batchstatus", "status", ALLOWED_BATCH_STATUSES) as BatchStatus,
-        statusName: typeof r.statusName === "string" ? r.statusName : BatchStatus[r.status as BatchStatus],
-      };
-      if (status.batchNumber !== batchNumber) {
-        throw new L2RpcProtocolError(
-          "getl2batchstatus",
-          `response batchNumber ${status.batchNumber} does not match request ${batchNumber}`,
-        );
-      }
-      if (status.status === BatchStatus.Finalized) return status;
-      if (status.status === BatchStatus.Reverted) {
-        throw new L2RpcProtocolError(
-          "getl2batchstatus",
-          `batch ${batchNumber} reached status Reverted before finality`,
-        );
-      }
-      const remaining = deadline - Date.now();
-      if (remaining <= 0) {
-        throw new L2RpcTransportError(
-          "getl2batchstatus",
-          `batch ${batchNumber} did not reach Finalized within ${timeoutMs}ms (last status ${status.statusName})`,
-        );
-      }
-      const waitMs = Math.min(pollIntervalMs, remaining);
-      await delayWithSignal(waitMs, options?.signal, "getl2batchstatus");
+    } catch (error) {
+      // Only the shared deadline ends the wait quietly. A reply the node already sent,
+      // such as a commitment mismatch, keeps its own error even when it arrives late.
+      if (!controller.signal.aborted && performance.now() < deadline) throw error;
+      if (!(error instanceof L2RpcTransportError)) throw error;
+    } finally {
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", onAbort);
     }
+    if (signal?.aborted) throw new L2RpcTransportError(method, "aborted by caller");
+    throw new L2RpcTransportError(
+      method,
+      `batch ${batchNumber} did not reach Finalized within ${timeoutMs}ms (last status ${lastStatus})`,
+    );
   }
 
   private assertChainId(obj: object, method: string): void {
@@ -570,6 +630,40 @@ function parseBatchView(r: Record<string, unknown>, method: string): L2BatchView
     proof: requireHexString(r.proof, method, "proof"),
     encoded: requireHexString(r.encoded, method, "encoded"),
   };
+}
+
+// Compare the typed response with BatchSerializer's little-endian commitment.
+// Decode only the fixed header. The two hex payloads have already passed syntax checks.
+function validateCommitment(batch: L2BatchView): void {
+  const fixed = 321;
+  const encoded = batch.encoded.replace(/^0x/i, "");
+  const proof = batch.proof.replace(/^0x/i, "");
+  const fail = (field: string): never => {
+    throw new L2RpcProtocolError("getl2batch", `encoded commitment does not match ${field}`);
+  };
+  if (proof.length > 2 * 1024 * 1024 || encoded.length !== fixed * 2 + proof.length) fail("proof length");
+  const header = hexToBytes("getl2batch", encoded.slice(0, fixed * 2));
+  const view = new DataView(header.buffer, header.byteOffset, fixed);
+  if (view.getUint32(0, true) !== batch.chainId || view.getBigUint64(4, true) !== batch.batchNumber)
+    fail("chain or batch number");
+  if (batch.lastBlock < batch.firstBlock || view.getBigUint64(12, true) !== batch.firstBlock ||
+      view.getBigUint64(20, true) !== batch.lastBlock) fail("block range");
+  let offset = 28;
+  for (const field of [
+    "preStateRoot", "postStateRoot", "txRoot", "receiptRoot", "withdrawalRoot",
+    "l2ToL1MessageRoot", "l2ToL2MessageRoot", "daCommitment", "publicInputHash",
+  ] as const) {
+    const hex = batch[field].replace(/^0x/i, "");
+    if (hex.length !== 64) fail(field);
+    const bytes = hexToBytes("getl2batch", hex);
+    for (let i = 0; i < 32; i++) {
+      if (bytes[31 - i] !== header[offset++]) fail(field);
+    }
+  }
+  if (header[offset] !== batch.proofType) fail("proof type");
+  if (view.getUint32(offset + 1, true) !== proof.length / 2) fail("proof length");
+  const payload = encoded.slice(fixed * 2);
+  if (payload !== proof && payload.toLowerCase() !== proof.toLowerCase()) fail("proof bytes");
 }
 
 function parseU64Wire(value: unknown, method: string, field: string): bigint {
@@ -773,7 +867,7 @@ function requireHexString(value: unknown, method: string, field: string): string
   return text;
 }
 
-function hexToBytes(method: string, hex: string): Uint8Array {
+function hexToBytes(method: string, hex: string): Uint8Array<ArrayBuffer> {
   const clean = /^0x/i.test(hex) ? hex.slice(2) : hex;
   if (clean.length % 2 !== 0 || !/^[0-9a-fA-F]*$/.test(clean))
     throw new L2RpcProtocolError(method, `invalid hex string: ${hex}`);

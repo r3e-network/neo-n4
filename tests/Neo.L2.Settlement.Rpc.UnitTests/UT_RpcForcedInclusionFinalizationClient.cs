@@ -10,7 +10,7 @@ using Neo.VM;
 namespace Neo.L2.Settlement.Rpc.UnitTests;
 
 [TestClass]
-public class UT_RpcForcedInclusionFinalizationClient
+public partial class UT_RpcForcedInclusionFinalizationClient
 {
     private static readonly Uri FakeEndpoint = new("http://localhost/jsonrpc");
     private static readonly UInt160 SettlementManager = UInt160.Parse("0x" + new string('1', 40));
@@ -23,7 +23,9 @@ public class UT_RpcForcedInclusionFinalizationClient
         using var handler = new QueueHandler(
             RootResponse(proof.TxHash),
             BooleanResponse(false),
-            BooleanResponse(true));
+            StackResponse("Integer", "1"),
+            BooleanResponse(true),
+            StackResponse("Integer", "2"));
         using var http = new HttpClient(handler);
         using var rpc = new JsonRpcClient(FakeEndpoint, http);
         byte[]? submittedScript = null;
@@ -50,17 +52,20 @@ public class UT_RpcForcedInclusionFinalizationClient
             },
             0UL);
         CollectionAssert.AreEqual(expected.ToArray(), submittedScript);
-        Assert.AreEqual(3, handler.RequestBodies.Count);
+        Assert.AreEqual(5, handler.RequestBodies.Count);
         StringAssert.Contains(handler.RequestBodies[0], "getFinalizedTxRoot");
         StringAssert.Contains(handler.RequestBodies[1], "isConsumed");
-        StringAssert.Contains(handler.RequestBodies[2], "isConsumed");
+        StringAssert.Contains(handler.RequestBodies[2], "getNextForcedNonce");
+        StringAssert.Contains(handler.RequestBodies[3], "isConsumed");
+        StringAssert.Contains(handler.RequestBodies[4], "getNextForcedNonce");
     }
 
     [TestMethod]
     public async Task ConsumeAndConfirm_AlreadyConsumedIsIdempotent()
     {
         var proof = CreateProof(1, Hash(0x22));
-        using var handler = new QueueHandler(RootResponse(proof.TxHash), BooleanResponse(true));
+        using var handler = new QueueHandler(RootResponse(proof.TxHash), BooleanResponse(true),
+            StackResponse("Integer", "2"));
         using var http = new HttpClient(handler);
         using var rpc = new JsonRpcClient(FakeEndpoint, http);
         var broadcasts = 0;
@@ -73,7 +78,7 @@ public class UT_RpcForcedInclusionFinalizationClient
         await client.ConsumeAndConfirmAsync(1001, 7, [proof]);
 
         Assert.AreEqual(0, broadcasts);
-        Assert.AreEqual(2, handler.RequestBodies.Count);
+        Assert.AreEqual(3, handler.RequestBodies.Count);
     }
 
     [TestMethod]
@@ -88,7 +93,9 @@ public class UT_RpcForcedInclusionFinalizationClient
             RootResponse(root),
             BooleanResponse(true),
             BooleanResponse(false),
-            BooleanResponse(true));
+            StackResponse("Integer", "2"),
+            BooleanResponse(true),
+            StackResponse("Integer", "3"));
         using var http = new HttpClient(handler);
         using var rpc = new JsonRpcClient(FakeEndpoint, http);
         var broadcasts = 0;
@@ -101,7 +108,7 @@ public class UT_RpcForcedInclusionFinalizationClient
         await client.ConsumeAndConfirmAsync(1001, 7, [first, second]);
 
         Assert.AreEqual(1, broadcasts);
-        Assert.AreEqual(4, handler.RequestBodies.Count);
+        Assert.AreEqual(6, handler.RequestBodies.Count);
     }
 
     [TestMethod]
@@ -111,7 +118,9 @@ public class UT_RpcForcedInclusionFinalizationClient
         using var handler = new QueueHandler(
             RootResponse(proof.TxHash),
             BooleanResponse(false),
-            BooleanResponse(true));
+            StackResponse("Integer", "1"),
+            BooleanResponse(true),
+            StackResponse("Integer", "2"));
         using var http = new HttpClient(handler);
         using var rpc = new JsonRpcClient(FakeEndpoint, http);
         var client = CreateClient(
@@ -120,7 +129,7 @@ public class UT_RpcForcedInclusionFinalizationClient
 
         await client.ConsumeAndConfirmAsync(1001, 7, [proof]);
 
-        Assert.AreEqual(3, handler.RequestBodies.Count);
+        Assert.AreEqual(5, handler.RequestBodies.Count);
     }
 
     [TestMethod]
@@ -164,6 +173,7 @@ public class UT_RpcForcedInclusionFinalizationClient
         using var handler = new QueueHandler(
             RootResponse(proof.TxHash),
             BooleanResponse(false),
+            StackResponse("Integer", "1"),
             BooleanResponse(false));
         using var http = new HttpClient(handler);
         using var rpc = new JsonRpcClient(FakeEndpoint, http);
@@ -234,7 +244,9 @@ public class UT_RpcForcedInclusionFinalizationClient
             StackResponse("Integer", "3"),
             RootResponse(proof.TxHash, ConsolidatedCommitment(1001, 7, proof.TxHash)),
             BooleanResponse(false),
-            BooleanResponse(true));
+            StackResponse("Integer", "0"),
+            BooleanResponse(true),
+            StackResponse("Integer", "1"));
         using var http = new HttpClient(handler);
         using var rpc = new JsonRpcClient(FakeEndpoint, http);
         var broadcasts = 0;
@@ -247,7 +259,7 @@ public class UT_RpcForcedInclusionFinalizationClient
         await client.ConsumeAndConfirmAsync(1001, 7, [proof]);
 
         Assert.AreEqual(1, broadcasts);
-        Assert.AreEqual(5, handler.RequestBodies.Count);
+        Assert.AreEqual(7, handler.RequestBodies.Count);
         StringAssert.Contains(handler.RequestBodies[1], "getBatchStatus");
         StringAssert.Contains(handler.RequestBodies[2], "getBatchCommitment");
     }
@@ -414,6 +426,7 @@ public class UT_RpcForcedInclusionFinalizationClient
         }
 
         public List<string> RequestBodies { get; } = [];
+        public Action? OnRequest { get; set; }
 
         protected override async Task<HttpResponseMessage> SendAsync(
             HttpRequestMessage request,
@@ -425,6 +438,7 @@ public class UT_RpcForcedInclusionFinalizationClient
                 var requestBody = await request.Content.ReadAsStringAsync(cancellationToken)
                     .ConfigureAwait(false);
                 RequestBodies.Add(requestBody);
+                OnRequest?.Invoke();
                 using var requestJson = JsonDocument.Parse(requestBody);
                 requestId = requestJson.RootElement.GetProperty("id").GetInt64();
             }

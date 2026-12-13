@@ -36,6 +36,119 @@ public class UT_CanonicalNativeExecutionAdapter
     }
 
     [TestMethod]
+    public async Task BatchAtomicity_CancelledNeoVmExecutionLeavesInboxReplayAndSupplyUntouched()
+    {
+        using var fixture = DepositFixture.Create();
+        using var store = new InMemoryKeyValueStore();
+        var settings = NeoVMGenesisBootstrap.DefaultBootstrapSettings;
+        NeoVMGenesisBootstrap.Run(store, settings);
+        foreach (var (key, value) in fixture.Store.EnumeratePrefix([])) store.Put(key, value);
+        using var cancellation = new CancellationTokenSource();
+        var collector = new CancelFirstCollection(cancellation);
+        var executor = new ApplicationEngineTransactionExecutor(store, settings, collector);
+        var batch = new ReferenceBatchExecutor(executor, new MerkleStatePostStateRootOracle(store),
+            new CanonicalL1MessageProcessor(store));
+        var transaction = new Neo.Network.P2P.Payloads.Transaction
+        {
+            Version = 0, Nonce = 1, ValidUntilBlock = 100,
+            Script = new byte[] { (byte)OpCode.RET },
+            Signers = [new Neo.Network.P2P.Payloads.Signer { Account = UInt160.Zero }],
+            Attributes = [], Witnesses = [Neo.Network.P2P.Payloads.Witness.Empty],
+        };
+        var request = new BatchExecutionRequest
+        {
+            ChainId = ChainId, BatchNumber = 1,
+            PreStateRoot = await StateRoot(store),
+            Transactions = [Neo.Extensions.IO.ISerializableExtensions.ToArray(transaction)],
+            BlockContext = Context(),
+            BlockTimeline = [new L2BatchBlock { BlockIndex = 1, BlockTimestamp = 100, TransactionCount = 1 }],
+            L1MessagesConsumed = [fixture.Message],
+        };
+
+        await Assert.ThrowsExactlyAsync<OperationCanceledException>(() =>
+            batch.ApplyBatchAsync(request, cancellation.Token).AsTask());
+        Assert.IsFalse(store.Contains(fixture.ReplayKey));
+        Assert.AreEqual(request.PreStateRoot, await StateRoot(store));
+        var result = await batch.ApplyBatchAsync(request);
+        Assert.AreEqual(2, collector.Calls);
+        Assert.AreEqual(result.PostStateRoot, await StateRoot(store));
+        CollectionAssert.AreEqual(new byte[] { 1 }, store.Get(fixture.ReplayKey));
+        Assert.AreEqual(new BigInteger(12_345_600), ReadAccount(store.Get(fixture.AccountKey)!));
+        Assert.AreEqual(new BigInteger(12_345_605), ReadToken(store.Get(fixture.TokenKey)!).TotalSupply);
+    }
+
+    [TestMethod]
+    public async Task BatchAtomicity_InboxBindingCannotChangeTheSubmittedMessageOrPayload()
+    {
+        using var fixture = DepositFixture.Create();
+        byte[] payload = fixture.Message.Payload.ToArray();
+        var messages = new[] { fixture.Message with { Payload = payload } };
+        var processor = new ReplacingInbox(() =>
+        {
+            payload[0] ^= 0xff;
+            messages[0] = fixture.Message with { Nonce = fixture.Message.Nonce + 1 };
+        });
+        var executor = new ApplicationEngineTransactionExecutor(fixture.Store, NeoVMGenesisBootstrap.DefaultBootstrapSettings);
+        var batch = new ReferenceBatchExecutor(executor, new MerkleStatePostStateRootOracle(fixture.Store), processor);
+        var request = new BatchExecutionRequest
+        {
+            ChainId = ChainId, BatchNumber = 1, PreStateRoot = await StateRoot(fixture.Store),
+            Transactions = [], BlockTimeline = [], BlockContext = Context(), L1MessagesConsumed = messages,
+        };
+
+        var result = await batch.ApplyBatchAsync(request);
+        Assert.AreNotEqual(fixture.Message.Nonce, messages[0].Nonce);
+        Assert.AreEqual(result.PostStateRoot, await StateRoot(fixture.Store));
+        CollectionAssert.AreEqual(new byte[] { 1 }, fixture.Store.Get(fixture.ReplayKey));
+        AssertHash(result.PostStateRoot, "bac5b837912c96232e40e471c9b5c2bff886f8b1cdbe8417004ed0ad4df143ac");
+    }
+
+    private sealed class ReplacingInbox(Action onBind)
+        : IL1MessageProcessor, IBatchStateBinding<IL1MessageProcessor>
+    {
+        public IL1MessageProcessor BindToBatch(IL2KeyValueStore source, IL2KeyValueStore staged)
+        {
+            onBind();
+            return new CanonicalL1MessageProcessor(staged);
+        }
+
+        public ValueTask ApplyBatchAsync(uint chainId, IReadOnlyList<CrossChainMessage> messages,
+            CancellationToken cancellationToken = default)
+            => throw new InvalidOperationException("Only the bound processor may apply deposits");
+    }
+
+    [TestMethod]
+    public async Task BatchAtomicity_RejectsAnInboxBoundToAnotherStore()
+    {
+        using var fixture = DepositFixture.Create();
+        using var other = DepositFixture.Create();
+        var executor = new ApplicationEngineTransactionExecutor(fixture.Store, NeoVMGenesisBootstrap.DefaultBootstrapSettings);
+        var batch = new ReferenceBatchExecutor(executor, new MerkleStatePostStateRootOracle(fixture.Store),
+            new CanonicalL1MessageProcessor(other.Store));
+        var request = new BatchExecutionRequest
+        {
+            ChainId = ChainId, BatchNumber = 1, PreStateRoot = await StateRoot(fixture.Store),
+            Transactions = [], BlockTimeline = [], BlockContext = Context(), L1MessagesConsumed = [fixture.Message],
+        };
+        var error = await Assert.ThrowsExactlyAsync<InvalidOperationException>(() =>
+            batch.ApplyBatchAsync(request).AsTask());
+        StringAssert.Contains(error.Message, "state store");
+        Assert.AreEqual(request.PreStateRoot, await StateRoot(fixture.Store));
+        Assert.AreEqual(request.PreStateRoot, await StateRoot(other.Store));
+    }
+
+    private sealed class CancelFirstCollection(CancellationTokenSource cancellation) : INotificationCollector
+    {
+        public int Calls { get; private set; }
+        public Task<(IReadOnlyList<WithdrawalRequest>, IReadOnlyList<CrossChainMessage>)> CollectAsync(
+            Neo.Network.P2P.Payloads.Transaction tx, IReadOnlyList<NotifyEventArgs> notifications)
+        {
+            if (++Calls == 1) cancellation.Cancel();
+            return NoEffectsCollector.Instance.CollectAsync(tx, notifications);
+        }
+    }
+
+    [TestMethod]
     public async Task DepositV1_UsesNativeTokenStateAndMatchesRustStateRoot()
     {
         using var fixture = DepositFixture.Create();
@@ -51,6 +164,46 @@ public class UT_CanonicalNativeExecutionAdapter
 
         await Assert.ThrowsExactlyAsync<InvalidDataException>(async () =>
             await processor.ApplyBatchAsync(ChainId, [fixture.Message]));
+    }
+
+    [TestMethod]
+    [DataRow(10, 8)]
+    [DataRow(18, 0)]
+    [DataRow(8, 8)]
+    [DataRow(0, 8)]
+    [DataRow(0, 18)]
+    public async Task DepositV1_ChecksExactMintLimitBeforeConsumption(int from, int to)
+    {
+        using var fixture = DepositFixture.Create();
+        var mapping = fixture.Store.Get(fixture.MappingKey)!;
+        mapping[20] = (byte)from;
+        mapping[21] = (byte)to;
+        fixture.Store.Put(fixture.MappingKey, mapping);
+        var token = ReadToken(fixture.Store.Get(fixture.TokenKey)!);
+        token.Decimals = (byte)to;
+        token.MaxSupply = BigInteger.MinusOne;
+        fixture.Store.Put(fixture.TokenKey,
+            BinarySerializer.Serialize(token.ToStackItem(null), ExecutionEngineLimits.Default));
+        var processor = new CanonicalL1MessageProcessor(fixture.Store);
+        CrossChainMessage Deposit(BigInteger amount) => Rehash(fixture.Message with
+        {
+            Payload = new DepositPayload { L1Asset = fixture.L1Asset, L2Recipient = fixture.Recipient, Amount = amount }.Encode(),
+        });
+
+        var factor = BigInteger.Pow(10, Math.Abs(to - from));
+        var limit = BigInteger.One << 128;
+        var largest = from > to ? limit * factor : limit / factor;
+        var step = from > to ? factor : BigInteger.One;
+        var before = await StateRoot(fixture.Store);
+        if (from > to)
+            await Assert.ThrowsExactlyAsync<InvalidDataException>(async () =>
+                await processor.ApplyBatchAsync(ChainId, [Deposit(factor + 1)]));
+        await Assert.ThrowsExactlyAsync<InvalidDataException>(async () =>
+            await processor.ApplyBatchAsync(ChainId, [Deposit(largest + step)]));
+        Assert.AreEqual(before, await StateRoot(fixture.Store));
+        Assert.IsFalse(fixture.Store.Contains(fixture.ReplayKey));
+        await processor.ApplyBatchAsync(ChainId, [Deposit(largest)]);
+        Assert.AreEqual(from > to ? limit : largest * factor, ReadAccount(fixture.Store.Get(fixture.AccountKey)!));
     }
 
     [TestMethod]

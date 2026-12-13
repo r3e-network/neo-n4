@@ -7,6 +7,13 @@
 
 这是样例项目说明。中文版本用于帮助开发者理解样例用途、运行方式和生产边界。
 
+## 选择证明
+
+`general-rollup` 使用 Optimistic 安全等级和 Zk 证明。默认 RollupHub 支持这组配置，
+当前尚未接入 Optimistic 证明所需的挑战窗口。`privacy-sidechain` 使用 Multisig 证明。
+默认部署已注册 `MultisigVerifier`，请核对排序器成员和签名门槛。多签由委员会生成，
+`start-prover` 只启动用于 Zk 证明的 SP1 进程。
+
 ## 中文摘要
 
 - 对应文件：samples/README.md

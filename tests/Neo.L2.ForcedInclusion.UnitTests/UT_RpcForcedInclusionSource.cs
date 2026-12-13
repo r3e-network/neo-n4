@@ -13,7 +13,7 @@ using Neo.L2.Settlement.Rpc;
 namespace Neo.L2.ForcedInclusion.UnitTests;
 
 [TestClass]
-public class UT_RpcForcedInclusionSource
+public partial class UT_RpcForcedInclusionSource
 {
     private const uint TestChainId = 4242;
     private static readonly UInt160 RegistryHash = UInt160.Parse("0x" + new string('a', 40));
@@ -191,6 +191,7 @@ public class UT_RpcForcedInclusionSource
 
         stub.Register((m, h, p) =>
         {
+            if (m == "getNextForcedNonce") return QueueHead(8);
             if (m == "isConsumed") return StubRpcHandler.Boolean(true);  // L1 already consumed
             if (m == "getForcedInclusion") return StubRpcHandler.ByteArrayBase64(entry);
             return null;
@@ -198,6 +199,166 @@ public class UT_RpcForcedInclusionSource
 
         var drained = await src.DrainAsync(max: 10);
         Assert.AreEqual(0, drained.Count);
+    }
+
+    [TestMethod]
+    public async Task Drain_ReadsOnlyRequestedPrefixAndExpandsPartialCache()
+    {
+        var (source, stub, rpc) = Build(TimeSpan.FromHours(1),
+            Enumerable.Range(0, 1024).Reverse().Select(n => (ulong)n).ToArray());
+        using var _ = rpc;
+        using var queue = source;
+        var tx = RealTransaction(42);
+        var bytes = EncodeEntry(UInt160.Zero, TxHash(tx), tx, 100);
+        stub.Register((method, _, _) => method switch
+        {
+            "isConsumed" => StubRpcHandler.Boolean(false),
+            "getForcedInclusion" => StubRpcHandler.ByteArrayBase64(bytes),
+            _ => null,
+        });
+        var first = await source.DrainAsync(4);
+        CollectionAssert.AreEqual(new ulong[] { 0, 1, 2, 3 }, first.Select(e => e.Nonce).ToArray());
+        Assert.AreEqual(8, stub.Captured.Count, "two reads per requested entry");
+        Assert.AreEqual(2, (await source.DrainAsync(2)).Count);
+        Assert.AreEqual(8, stub.Captured.Count);
+        var expanded = await source.DrainAsync(260);
+        Assert.AreEqual(260, expanded.Count);
+        Assert.AreEqual(259UL, expanded[^1].Nonce);
+        Assert.IsTrue(stub.Captured.Count <= 8 + 520);
+        Assert.AreEqual(1024, source.KnownNonceCount);
+    }
+
+    [TestMethod]
+    public async Task Drain_FillsThroughConsumedEntriesAndLeavesUnrequestedFaultAlone()
+    {
+        var (source, stub, rpc) = Build(TimeSpan.FromHours(1), 4, 2, 0, 1, 3);
+        using var _ = rpc;
+        using var queue = source;
+        var tx = RealTransaction(1);
+        var bytes = EncodeEntry(UInt160.Zero, TxHash(tx), tx, 100);
+        stub.Register((method, _, parameters) =>
+        {
+            if (method == "getNextForcedNonce") return QueueHead(2);
+            var nonce = ulong.Parse(parameters[1]!["value"]!.AsString());
+            if (nonce == 4) throw new InvalidOperationException("unrequested tail");
+            return method == "isConsumed" ? StubRpcHandler.Boolean(nonce < 2) : StubRpcHandler.ByteArrayBase64(bytes);
+        });
+        var drained = await source.DrainAsync(2);
+        CollectionAssert.AreEqual(new ulong[] { 2, 3 }, drained.Select(e => e.Nonce).ToArray());
+        Assert.AreEqual(3, source.KnownNonceCount);
+        Assert.AreEqual(9, stub.Captured.Count);
+        Assert.AreEqual(1, stub.Captured.Count(call => call.Method == "getNextForcedNonce"));
+    }
+
+    [TestMethod]
+    public async Task Drain_LargerOverdueQueryCannotReuseIncompletePrefix()
+    {
+        var (source, stub, rpc) = Build(TimeSpan.FromHours(1), 3, 4);
+        using var _ = rpc;
+        using var queue = source;
+        var tx = RealTransaction(7);
+        stub.Register((method, _, parameters) => method == "isConsumed" ? StubRpcHandler.Boolean(false)
+            : StubRpcHandler.ByteArrayBase64(EncodeEntry(UInt160.Zero, TxHash(tx), tx,
+                parameters[1]!["value"]!.AsString() == "3" ? 200U : 100U)));
+        Assert.AreEqual(1, (await source.DrainAsync(1)).Count);
+        Assert.AreEqual(2, stub.Captured.Count);
+        Assert.IsTrue(await source.HasOverdueEntryAsync(100));
+        Assert.IsTrue(source.HasOverdueCachedEntry(100));
+    }
+
+    private static JObject QueueHead(ulong nonce) => new()
+    {
+        ["type"] = "Integer",
+        ["value"] = nonce.ToString(System.Globalization.CultureInfo.InvariantCulture),
+    };
+
+    [TestMethod]
+    public async Task DrainForBatch_RefreshesStalePrefixWhenL1AdvancesWithinTtl()
+    {
+        const ulong first = (ulong)uint.MaxValue + 17;
+        var (source, stub, rpc) = Build(TimeSpan.FromHours(1), first, first + 1);
+        using var _ = rpc;
+        using var queue = source;
+        var tx = RealTransaction(8);
+        var bytes = EncodeEntry(UInt160.Zero, TxHash(tx), tx, 100);
+        var head = first;
+        stub.Register((method, _, parameters) => method switch
+        {
+            "getNextForcedNonce" => QueueHead(head),
+            "isConsumed" => StubRpcHandler.Boolean(ulong.Parse(parameters[1]!["value"]!.AsString()) < head),
+            "getForcedInclusion" => StubRpcHandler.ByteArrayBase64(bytes),
+            _ => null,
+        });
+        Assert.AreEqual(first, (await source.DrainForBatchAsync(1)).Single().Nonce);
+        head++;
+        Assert.AreEqual(head, (await source.DrainForBatchAsync(1)).Single().Nonce);
+        Assert.AreEqual(1, source.KnownNonceCount);
+        head--;
+        await Assert.ThrowsExactlyAsync<InvalidDataException>(async () => await source.DrainForBatchAsync(1));
+        Assert.AreEqual(1, source.KnownNonceCount);
+    }
+
+    [TestMethod]
+    public async Task DrainForBatch_RechecksWhenRollbackOvertakesHeadRead()
+    {
+        var (source, stub, rpc) = Build(TimeSpan.FromHours(1), 1);
+        using var _ = rpc;
+        using var queue = source;
+        var tx = RealTransaction(8);
+        var bytes = EncodeEntry(UInt160.Zero, TxHash(tx), tx, 100);
+        var heads = 0;
+        stub.Register((method, _, _) =>
+        {
+            if (method != "getNextForcedNonce")
+                return method == "isConsumed" ? StubRpcHandler.Boolean(false) : StubRpcHandler.ByteArrayBase64(bytes);
+            if (++heads != 1) return QueueHead(0);
+            source.RestoreRevertedTransactions(TestChainId, [(0UL, TxHash(tx))]);
+            return QueueHead(1);
+        });
+        Assert.AreEqual(0UL, (await source.DrainForBatchAsync(1)).Single().Nonce);
+        Assert.AreEqual(2, heads);
+        Assert.AreEqual(2, source.KnownNonceCount);
+    }
+
+    [TestMethod]
+    public async Task DrainForBatch_RequiresIntegerHeadOnlyForNonemptyQueue()
+    {
+        var (source, stub, rpc) = Build(TimeSpan.FromHours(1));
+        using var _ = rpc;
+        using var queue = source;
+        var tx = RealTransaction(1);
+        var bytes = EncodeEntry(UInt160.Zero, TxHash(tx), tx, 100);
+        stub.Register((method, _, _) => method == "getForcedInclusion"
+            ? StubRpcHandler.ByteArrayBase64(bytes) : StubRpcHandler.Boolean(false));
+        Assert.AreEqual(0, (await source.DrainForBatchAsync(1)).Count);
+        Assert.AreEqual(0, stub.Captured.Count);
+        source.RegisterNonce(0);
+        await Assert.ThrowsExactlyAsync<InvalidDataException>(async () => await source.DrainForBatchAsync(1));
+        Assert.AreEqual(1, source.KnownNonceCount);
+    }
+
+    [TestMethod]
+    public async Task Drain_FailedSecondPagePreservesConsumedRegistrationsForRetry()
+    {
+        var (source, stub, rpc) = Build(TimeSpan.FromHours(1),
+            Enumerable.Range(0, 257).Select(n => (ulong)n).ToArray());
+        using var _ = rpc;
+        using var queue = source;
+        var tx = RealTransaction(1);
+        var bytes = EncodeEntry(UInt160.Zero, TxHash(tx), tx, 100);
+        var fail = true;
+        stub.Register((method, _, parameters) =>
+        {
+            if (method == "getNextForcedNonce") return QueueHead(1);
+            var nonce = parameters[1]!["value"]!.AsString();
+            if (method == "isConsumed") return StubRpcHandler.Boolean(nonce == "0");
+            return StubRpcHandler.ByteArrayBase64(fail && nonce == "256" ? new byte[1] : bytes);
+        });
+        await Assert.ThrowsExactlyAsync<InvalidDataException>(async () => await source.DrainAsync(257));
+        Assert.AreEqual(257, source.KnownNonceCount);
+        fail = false;
+        Assert.AreEqual(256, (await source.DrainAsync(257)).Count);
+        Assert.AreEqual(256, source.KnownNonceCount);
     }
 
     [TestMethod]
@@ -230,6 +391,7 @@ public class UT_RpcForcedInclusionSource
         var consumed = false;
         stub.Register((m, h, p) =>
         {
+            if (m == "getNextForcedNonce") return QueueHead(2);
             if (m == "isConsumed")
             {
                 var nonce = ulong.Parse(p[1]!["value"]!.AsString());

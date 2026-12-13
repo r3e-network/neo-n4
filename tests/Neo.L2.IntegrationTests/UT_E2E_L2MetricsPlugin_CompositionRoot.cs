@@ -127,23 +127,15 @@ public class UT_E2E_L2MetricsPlugin_CompositionRoot
             L2Recipient = UInt160.Parse("0x" + new string('a', 40)),
             Amount = 1_000_000,
         };
-        return new CrossChainMessage
-        {
-            SourceChainId = 0,
-            TargetChainId = 1001,
-            Nonce = nonce,
-            Sender = UInt160.Zero,
-            Receiver = UInt160.Zero,
-            MessageType = MessageType.Deposit,
-            Payload = payload.Encode(),
-            MessageHash = UInt256.Zero,
-        };
+        return Neo.L2.Messaging.MessageBuilder.Build(
+            0, 1001, nonce, payload.L2Recipient, Neo.SmartContract.Native.NativeContract.L2Bridge.Hash,
+            MessageType.Deposit, payload.Encode());
     }
 
     private static WithdrawalRequest BuildWithdrawal(ulong nonce) => new()
     {
         ChainId = 1001U,
-        EmittingContract = UInt160.Zero,
+        EmittingContract = Neo.SmartContract.Native.NativeContract.L2Bridge.Hash,
         L2Sender = UInt160.Parse("0x" + new string('a', 40)),
         L1Recipient = UInt160.Parse("0x" + new string('b', 40)),
         L2Asset = UInt160.Parse("0x" + new string('2', 40)),

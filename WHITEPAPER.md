@@ -503,19 +503,17 @@ NeoHub.SharedBridge throughout; the Gateway moves only proofs and message roots.
 Sequencer censorship is the canonical L2 attack. Three layered defenses:
 
 <p align="center">
-  <img src="docs/figures/forced-inclusion.svg" alt="Forced inclusion accountability sequence — user posts a forced transaction on L1, the L2 batcher polls it, an overdue entry produces a permissionless report and chain pause, and governance may slash only after reviewing finalized dBFT attribution evidence" width="900">
+  <img src="docs/figures/forced-inclusion.svg" alt="Users enqueue on L1. Anyone can report a missed deadline. Pausing and slashing require separate authorization." width="900">
 </p>
 
-1. **Forced inclusion queue** (`NeoHub.ForcedInclusion`, `Neo.L2.ForcedInclusion`,
-   `Neo.L2.Censorship`). A user can post a tx directly to L1 and assert a deadline. The
-   sequencer must include the tx in a batch before the deadline elapses. Missing the
-   deadline produces a `CensorshipReport` (`Neo.L2.Censorship.CensorshipDetector`) that
-   can pause the chain without claiming an unproven proposer identity.
+1. **Forced inclusion queue**. A user submits a transaction to RollupHub on L1.
+   The contract assigns a deadline. At or after that deadline, anyone can report
+   the unconsumed entry by chain ID and nonce. The report records the incident
+   without pausing the chain or identifying a sequencer.
 
-2. **Sequencer bonds** (`NeoHub.SequencerBond`, `NeoHub.SequencerRegistry`). Every active
-   sequencer committee member posts collateral. Governance may slash a reported incident
-   only after finalized dBFT evidence attributes it to a specific member; the permissionless
-   report itself never slashes.
+2. **Sequencer bonds**. Governance reviews finalized dBFT evidence before
+   attributing responsibility and authorizing a penalty. An emergency pause
+   requires a separate authorized action through GovernanceController.
 
 3. **Escape hatch** (`NeoHub.EmergencyManager`). On confirmed sequencer-side liveness
    failure, governance can pause the L2. While paused, autonomous on-L1 payout exists
@@ -567,7 +565,7 @@ Ten threat classes, each with a named mitigation. Detailed in `doc.md` §17.
 
 | #  | Threat                          | Primary mitigation                                                  |
 | -- | ------------------------------- | ------------------------------------------------------------------- |
-| 1  | Sequencer censorship            | Forced inclusion + permissionless pause + evidence-attributed governance slashing + escape hatch (§10) |
+| 1  | Sequencer censorship            | Forced inclusion + public reporting + authorized pause + evidence-attributed governance slashing + escape hatch (§10) |
 | 2  | Invalid state root              | ZK validity proof (Phase 4) or optimistic challenge (Phase 3)       |
 | 3  | Bridge exploit                  | Lock-mint vs burn-unlock invariants; rate limits; emergency pause   |
 | 4  | Replay attack (cross-chain)     | `(chainId, nonce)` envelope on every message                        |

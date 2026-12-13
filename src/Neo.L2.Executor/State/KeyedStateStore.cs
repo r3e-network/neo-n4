@@ -1,5 +1,3 @@
-using System.Buffers.Binary;
-using Neo.Cryptography;
 using Neo.L2.Persistence;
 using Neo.L2.State;
 
@@ -13,14 +11,8 @@ namespace Neo.L2.Executor.State;
 /// devnets use the default <see cref="InMemoryKeyValueStore"/>.
 /// </summary>
 /// <remarks>
-/// Pragmatic stand-in for an MPT state-root oracle. The Neo MPTTrie source isn't reachable
-/// from the local checkout, so this class provides a deterministic, verifiable state root that
-/// any L2 implementation can produce identically — sufficient for the proving spec to commit
-/// to and for tests / devnet to exercise.
-/// <para>
-/// Production deployments swap this for a proper MPT or sparse Merkle tree; the wire-format
-/// of <see cref="L2BatchCommitment.PostStateRoot"/> stays a 32-byte hash either way.
-/// </para>
+/// See doc.md §7.3 and §8. The store accepts arbitrary non-empty keys. The bounded
+/// state witness profile imposes additional size limits on keys and values.
 /// </remarks>
 public sealed class KeyedStateStore : IDisposable
 {
@@ -40,6 +32,12 @@ public sealed class KeyedStateStore : IDisposable
         ArgumentNullException.ThrowIfNull(backing);
         _backing = backing;
         _ownsBacking = ownsBacking;
+    }
+
+    internal bool UsesStore(IL2KeyValueStore source)
+    {
+        ThrowIfDisposed();
+        return ReferenceEquals(_backing, source);
     }
 
     /// <summary>Number of stored entries.</summary>
@@ -94,65 +92,33 @@ public sealed class KeyedStateStore : IDisposable
     /// Compute the deterministic Merkle root of the current store contents.
     /// Returns <see cref="UInt256.Zero"/> when the store is empty.
     /// </summary>
-    public UInt256 ComputeRoot()
+    public UInt256 ComputeRoot() => ComputeRoot(CancellationToken.None);
+
+    internal UInt256 ComputeRoot(CancellationToken cancellationToken)
     {
         ThrowIfDisposed();
-        // Sort EXPLICITLY by unsigned byte order rather than relying on the backing
-        // store's enumeration order.
-        //
-        // `IL2KeyValueStore.EnumeratePrefix` currently happens to return keys in
-        // lexicographic order for every shipped backend, but that was an IMPLICIT contract:
-        // a new backend using a signed comparison would silently produce a different root
-        // for the same state — a consensus-level divergence that only shows up as "the batch
-        // will not settle". Sorting here makes the root independent of the backend.
-        var entries = _backing.EnumeratePrefix(ReadOnlySpan<byte>.Empty).ToList();
-        if (entries.Count == 0) return UInt256.Zero;
-        if (!IsSorted(entries))
-            entries.Sort(static (left, right) => left.Key.AsSpan().SequenceCompareTo(right.Key.AsSpan()));
-        var leaves = new UInt256[entries.Count];
-        for (var i = 0; i < entries.Count; i++)
-            leaves[i] = HashEntry(entries[i].Key, entries[i].Value);
-        return Neo.L2.State.MerkleTree.ComputeRoot(leaves);
-    }
+        cancellationToken.ThrowIfCancellationRequested();
+        if (_backing is InMemoryKeyValueStore memory)
+            return memory.ComputeStoreRoot(cancellationToken);
 
-    private static bool IsSorted(List<(byte[] Key, byte[] Value)> entries)
-    {
-        for (var i = 1; i < entries.Count; i++)
-        {
-            if (entries[i - 1].Key.AsSpan().SequenceCompareTo(entries[i].Key.AsSpan()) > 0)
-                return false;
-        }
-        return true;
+        var rows = _backing.EnumeratePrefix([]);
+        // Built-in stores guarantee byte order. Preserve support for unordered,
+        // single-pass custom backends without sorting a caller-owned array in place.
+        if (_backing is not RocksDbKeyValueStore)
+            rows = rows.Select(pair =>
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                return pair;
+            }).OrderBy(static pair => pair.Key, LexicographicByteArrayComparer.Instance);
+
+        return KeyedStateMerkleTree.ComputeSortedStoreRoot(
+            rows.Select(static pair => ((ReadOnlyMemory<byte>)pair.Key, (ReadOnlyMemory<byte>)pair.Value)),
+            cancellationToken);
     }
 
     /// <summary>Canonical leaf hash for a (key, value) pair.</summary>
     public static UInt256 HashEntry(ReadOnlySpan<byte> key, ReadOnlySpan<byte> value)
-    {
-        // checked: key + value are caller-supplied and unbounded; a near-int.MaxValue
-        // value would wrap to negative, surfacing only as a confusing
-        // OverflowException from `new byte[neg]`.
-        var size = checked(4 + key.Length + 4 + value.Length);
-        byte[]? rented = size > 256 ? System.Buffers.ArrayPool<byte>.Shared.Rent(size) : null;
-        try
-        {
-            Span<byte> buffer = rented is null ? stackalloc byte[size] : rented.AsSpan(0, size);
-            var pos = 0;
-            BinaryPrimitives.WriteInt32LittleEndian(buffer.Slice(pos, 4), key.Length); pos += 4;
-            key.CopyTo(buffer.Slice(pos, key.Length)); pos += key.Length;
-            BinaryPrimitives.WriteInt32LittleEndian(buffer.Slice(pos, 4), value.Length); pos += 4;
-            value.CopyTo(buffer.Slice(pos, value.Length)); pos += value.Length;
-            Span<byte> first = stackalloc byte[32];
-            Span<byte> second = stackalloc byte[32];
-            System.Security.Cryptography.SHA256.HashData(buffer, first);
-            System.Security.Cryptography.SHA256.HashData(first, second);
-            return new UInt256(second);
-        }
-        finally
-        {
-            if (rented is not null)
-                System.Buffers.ArrayPool<byte>.Shared.Return(rented);
-        }
-    }
+        => KeyedStateMerkleTree.HashStoreEntry(key, value);
 
     /// <summary>Iterate the store in sorted-key order (test/debug helper).</summary>
     /// <remarks>

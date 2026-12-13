@@ -50,24 +50,22 @@ dotnet run --project tools/Neo.L2.Devnet -- 5
 You should see:
 
 ```
-┌─────────────────────────────────────────────┐
-│  Neo Elastic Network — devnet runner v0.2    │
-│  chainId = 1001, batches =  5                      │
-└─────────────────────────────────────────────┘
-
+Neo Elastic Network — devnet runner (chainId=1001, batches=5)
 [persist] in-memory stores (devnet default — data lost on restart)
 
 [wire] asset registry: 5 platform mappings (NEO 0→8, GAS/USDT/USDC/BTC fixed decimals; sample GAS L1=0x11111111…1111 → L2=0xf684fdbd…ee28)
-[wire] 4 validators, attestation threshold = 3
-[wire] sequencer committee: 3 active members
+[wire] route = Optimistic (sequencer-signed attestation over the canonical public inputs)
 [wire] keyed state store + oracle (0 initial entries)
+[wire] sequencer committee: 3 active members
 [wire] DA writer = NeoFsLikeDAWriter (mode=NeoFS)
+[wire] tx executor = ReferenceTransactionExecutor (no-op smoke-test default — pass --executor riscv for NeoVM2/RISC-V, --executor counter for the sample custom-executor demo, or --executor neovm for legacy NeoVM compatibility)
+[wire] in-memory metrics (l2. canonical naming)
 
 ────── batch #1 ──────
-  [deposit] minted 1000000 → Alice (nonce=1)
+  [deposit] minted 1000000 → Alice (nonce=1) via SharedBridgeDepositRecord
   [withdraw] staged 10000 from Alice → Bob (nonce=1)
   [DA]   layer=NeoFS commitment=0xc7a1cb54…7819b6
-  [seal] preRoot=0x00000000…000000 postRoot=0xe863d100…d70776 verify=True
+  [seal] preRoot=0x00000000…000000 postRoot=0xb27e9548…51d165 verify=True
 […]
 ✅ devnet run complete.
 ```
@@ -84,8 +82,9 @@ What just happened:
   `preStateRoot` equals the previous `postStateRoot` (state-root continuity guaranteed).
 - Each batch published its payload to the **DA writer**; the resulting commitment was
   bound into the proof's public inputs.
-- **Stage-0 multisig prover** signed canonical public-input bytes; **`AttestationVerifier`**
-  validated 3-of-4 signatures.
+- The **Optimistic** route signs the canonical public inputs with the sequencer key.
+  `OptimisticVerifier` checks the signature. The sidechain template uses 3-of-4 multisig.
+  The ZK template uses a mock prover for the preview.
 - **Alice's net balance** was checked against the expected sum at the end.
 
 ### Persistent devnet (state survives restart)
@@ -94,16 +93,39 @@ Add `--data-dir <path>` to swap every store to RocksDB:
 
 ```bash
 dotnet run --project tools/Neo.L2.Devnet -- 5 --data-dir /tmp/neo-l2-devnet1
-# [persist] RocksDB-backed stores at /tmp/neo-l2-devnet1 (data survives restart)
-
-# Re-run with 0 batches — committee + state are rehydrated from disk
+# Check all saved batches and the current state in read-only mode
 dotnet run --project tools/Neo.L2.Devnet -- 0 --data-dir /tmp/neo-l2-devnet1
-# [wire] sequencer committee: 3 active members  (no re-registration)
-# [wire] keyed state store + oracle (5 initial entries)
+# [persist] verified batch 5, last block 5, root ...
+
+# Append batches 6 and 7
+dotnet run --project tools/Neo.L2.Devnet -- 2 --data-dir /tmp/neo-l2-devnet1
+#   alice balance:    27720000 (expected 27720000)
 ```
 
-Layout under `<path>/`: `state/`, `rpc-proofs/`, `sequencer/`, `da/`. See
-[`docs/persistence.md`](./persistence.md) for the production wiring story.
+Use a fresh directory for the first run. In PowerShell use `"$env:TEMP\neo-l2-devnet1"`
+for all three commands. Keep the same `--config` and `--executor` across runs.
+Stop the writer before verification. A zero count requires `--data-dir` and
+checks the saved workload against each batch's roots. The runner replays the
+Reference and Counter demos in memory and checks the fixed NeoVM and RISC-V
+`RET` transaction without launching the VM. The post-run RPC snapshot prints
+the latest verified withdrawal leaf. See [recovery instructions](./persistence.md)
+for older directories, missing proofs and interrupted writes.
+
+### Check a chain configuration
+
+Run `neo-stack validate <path>/chain.config.json` after editing the file. Use the
+same nonzero `chainId` for `init-l2`, `register-chain`, `start-*` and a directory-specific
+`deploy-bridge-adapter` plan. Each JSON key must occur only once in its object.
+For a devnet preview, omit an optional label to use its default. An explicit label
+must match a single enum name, including case. The CLI reports invalid fields before
+opening the devnet stores. On Windows, `init-l2` accepts UTF-8 node configuration
+files with or without a BOM and preserves the original bytes.
+
+Read `[configured preview] getsecuritylabel` as a preview of the chain configuration.
+The adjacent `devnet DA` line reports the writer's mode, receipt kind and storage.
+With `--data-dir`, the runner uses Local DA in RocksDB. Without it, the runner
+keeps data in memory and simulates NeoFS unless the configuration requests Local DA.
+The devnet does not publish to an external DA network.
 
 ## Step 4 — Generate a NeoHub deploy bundle
 

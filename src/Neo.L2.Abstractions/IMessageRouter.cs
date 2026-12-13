@@ -33,9 +33,9 @@ public interface IMessageRouter
     void ReleaseL1MessageReservations(IReadOnlyList<CrossChainMessage> messages);
 
     /// <summary>
-    /// Persist outbound messages emitted during the current batch. The router computes
-    /// <see cref="L2BatchCommitment.L2ToL1MessageRoot"/> and
-    /// <see cref="L2BatchCommitment.L2ToL2MessageRoot"/> from the staged set when sealing.
+    /// Stage outbound messages for the current batch. Built-in routers validate the
+    /// entire selection before changing either destination tree. Staging alone does
+    /// not publish a finalized message proof.
     /// </summary>
     ValueTask EnqueueOutboundAsync(
         IReadOnlyList<CrossChainMessage> messages,

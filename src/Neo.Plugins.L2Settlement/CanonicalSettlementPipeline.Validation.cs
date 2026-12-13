@@ -11,16 +11,9 @@ namespace Neo.Plugins.L2;
 
 public sealed partial class CanonicalSettlementPipeline
 {
-    private async ValueTask PublishFinalizedOutputsAsync(
-        ProofWitnessArtifactV1 artifact,
-        CancellationToken cancellationToken)
-    {
-        await PublishFinalizedMessageProofsAsync(artifact, cancellationToken).ConfigureAwait(false);
-        if (_finalizedBatchSinks.Count == 0) return;
-
-        var manifest = await _store.GetProofAsync(artifact.ContentHash, cancellationToken)
-            .ConfigureAwait(false);
-        var commitment = new L2BatchCommitment
+    private static L2BatchCommitment BuildCommitment(
+        ProofWitnessArtifactV1 artifact, ReadOnlyMemory<byte> proof)
+        => new()
         {
             ChainId = artifact.ChainId,
             BatchNumber = artifact.BatchNumber,
@@ -36,42 +29,79 @@ public sealed partial class CanonicalSettlementPipeline
             DACommitment = artifact.DAReceipt.Commitment,
             PublicInputHash = StateRootCalculator.HashPublicInputs(artifact.PublicInputs),
             ProofType = artifact.ProofType,
-            Proof = manifest?.Proof ?? ReadOnlyMemory<byte>.Empty,
+            Proof = proof,
         };
-        foreach (var sink in _finalizedBatchSinks)
-        {
-            await sink.PublishFinalizedBatchAsync(commitment, cancellationToken).ConfigureAwait(false);
-        }
-    }
 
-    private async ValueTask PublishFinalizedMessageProofsAsync(
+    private async ValueTask PublishFinalizedOutputsAsync(
         ProofWitnessArtifactV1 artifact,
+        ProofResultManifest manifest,
+        ReadOnlyMemory<byte> recordedProof,
         CancellationToken cancellationToken)
     {
-        if (_finalizedMessageProofSinks.Count == 0) return;
-        var batchProofs = FinalizedMessageProofGenerator.GenerateBatchProofs(artifact);
-        foreach (var proof in batchProofs.Messages)
+        ValidateManifest(artifact, manifest);
+        if (!manifest.SettlementFinalized)
+            throw new InvalidDataException("finalized outputs require a durable finalized proof manifest");
+        PublishCommittedDeposits(artifact);
+        var proofs = _finalizedMessageProofSinks.Count == 0 ? null
+            : FinalizedMessageProofGenerator.GenerateBatchProofs(artifact);
+        if (proofs is not null)
         {
+            var shared = _finalizedMessageProofSinks.Count > 1;
             foreach (var sink in _finalizedMessageProofSinks)
             {
-                await sink.PublishAsync(proof, cancellationToken).ConfigureAwait(false);
+                if (sink is IAtomicFinalizedOutputSink || proofs.Messages.Count == 0) continue;
+                if (sink is IAtomicMessageProofSink router)
+                {
+                    await router.PublishMessageProofsAsync(artifact.ChainId, artifact.BatchNumber,
+                        new UInt256(artifact.ExecutionResult.L2ToL1MessageRoot.GetSpan()),
+                        shared ? CopyMessages(proofs.Messages) : proofs.Messages, cancellationToken)
+                        .ConfigureAwait(false);
+                    continue;
+                }
+                foreach (var proof in proofs.Messages)
+                    await sink.PublishAsync(shared ? proof.Snapshot() : proof, cancellationToken).ConfigureAwait(false);
             }
-        }
-        if (batchProofs.Withdrawals.Count > 0)
-        {
-            foreach (var withdrawalProof in batchProofs.Withdrawals)
+            foreach (var proof in proofs.Withdrawals)
             {
                 foreach (var sink in _finalizedMessageProofSinks)
                 {
-                    if (sink is IFinalizedWithdrawalProofSink withdrawalSink)
-                    {
-                        await withdrawalSink.PublishWithdrawalProofAsync(withdrawalProof, cancellationToken)
-                            .ConfigureAwait(false);
-                    }
+                    if (sink is IFinalizedWithdrawalProofSink withdrawalSink and not IAtomicFinalizedOutputSink)
+                        await withdrawalSink.PublishWithdrawalProofAsync(
+                            shared ? proof.Snapshot() : proof, cancellationToken).ConfigureAwait(false);
                 }
             }
         }
+
+        if (_finalizedBatchSinks.Count == 0) return;
+        // The manifest describes local proving. Only the L1 snapshot establishes
+        // which proof was actually included in the finalized commitment.
+        var commitment = BuildCommitment(artifact, recordedProof);
+        for (var i = 0; i < _finalizedBatchSinks.Count; i++)
+        {
+            var sink = _finalizedBatchSinks[i];
+            if (proofs is not null && sink is IAtomicFinalizedOutputSink atomic
+                && _finalizedMessageProofSinks.Contains(atomic, ReferenceEqualityComparer.Instance))
+            {
+                // The generated proofs are already independent of the durable artifact.
+                // Transfer them directly only when no later callback can observe changes.
+                var last = i == _finalizedBatchSinks.Count - 1;
+                await atomic.PublishFinalizedOutputsAsync(commitment.Snapshot(),
+                    last ? proofs.Messages : CopyMessages(proofs.Messages),
+                    last ? proofs.Withdrawals : CopyWithdrawals(proofs.Withdrawals),
+                    cancellationToken).ConfigureAwait(false);
+            }
+            else
+            {
+                await sink.PublishFinalizedBatchAsync(commitment.Snapshot(), cancellationToken).ConfigureAwait(false);
+            }
+        }
     }
+
+    private static FinalizedMessageProof[] CopyMessages(IReadOnlyList<FinalizedMessageProof> messages)
+        => messages.Count == 0 ? [] : messages.Select(static p => p.Snapshot()).ToArray();
+
+    private static FinalizedWithdrawalProof[] CopyWithdrawals(IReadOnlyList<FinalizedWithdrawalProof> withdrawals)
+        => withdrawals.Count == 0 ? [] : withdrawals.Select(static p => p.Snapshot()).ToArray();
 
     private ValueTask AcknowledgeProofArtifactsAsync(
         ProofWitnessArtifactV1 artifact,
@@ -185,7 +215,7 @@ public sealed partial class CanonicalSettlementPipeline
                 "DA writer could not independently confirm published payload availability");
     }
 
-    private void ValidateCommittedArtifact(ProofWitnessArtifactV1 artifact)
+    private byte[] ValidateCommittedArtifact(ProofWitnessArtifactV1 artifact)
     {
         ArgumentNullException.ThrowIfNull(artifact);
         if (artifact.ChainId != _profile.ChainId
@@ -199,7 +229,7 @@ public sealed partial class CanonicalSettlementPipeline
             throw new InvalidDataException(
                 "artifact DA receipt differs from the configured writer profile");
         ValidateBlockContext(artifact.ExecutionPayload.BlockContext);
-        _ = ProofWitnessArtifactSerializer.Encode(artifact);
+        var encoded = ProofWitnessArtifactSerializer.Encode(artifact);
         _ = new SealedBatch(
             artifact.ChainId,
             artifact.BatchNumber,
@@ -217,6 +247,7 @@ public sealed partial class CanonicalSettlementPipeline
                 artifact.ExecutionSemanticId,
                 artifact.ExecutionWitnessAuthenticated,
                 artifact.StateWitness);
+        return encoded;
     }
 
     private void ValidateProverProfile()

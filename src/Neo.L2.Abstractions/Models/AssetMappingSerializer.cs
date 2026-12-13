@@ -2,7 +2,7 @@ using System.Buffers.Binary;
 
 namespace Neo.L2;
 
-/// <summary>Canonical 50-byte wire encoding consumed by NeoHub.TokenRegistry.</summary>
+/// <summary>Canonical 50-byte wire encoding consumed by NeoHub.SharedBridge.</summary>
 /// <remarks>See doc.md §11.2 (AssetMapping).</remarks>
 public static class AssetMappingSerializer
 {
@@ -55,10 +55,7 @@ public static class AssetMappingSerializer
         ChainIdValidator.ValidateL2(mapping.L2ChainId, nameof(mapping));
         if (mapping.L2Asset is null || mapping.L2Asset == UInt160.Zero)
             throw new ArgumentException("L2 asset must not be zero.", nameof(mapping));
-        if (!Enum.IsDefined(mapping.AssetType))
-            throw new ArgumentOutOfRangeException(nameof(mapping), mapping.AssetType, "Unknown asset type.");
-        AssetAmount.ValidateDecimals(mapping.L1Decimals, nameof(mapping));
-        AssetAmount.ValidateDecimals(mapping.L2Decimals, nameof(mapping));
+        mapping.ValidatePrecision();
     }
 
     private static bool DecodeBoolean(byte value, int offset)

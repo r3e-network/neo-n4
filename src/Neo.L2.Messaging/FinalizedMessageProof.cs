@@ -22,7 +22,14 @@ public sealed record FinalizedMessageProof
     public required ReadOnlyMemory<byte> Proof { get; init; }
 
     /// <summary>Validate chain routing, message identity, canonical proof bytes, and root binding.</summary>
-    public void Validate(uint? expectedChainId = null)
+    public void Validate(uint? expectedChainId = null) => ValidateAndEncode(expectedChainId);
+
+    /// <summary>Return the verified leaf and canonical proof bytes, independent of caller-owned buffers.</summary>
+    public (UInt256 Leaf, byte[] Bytes) ValidateAndEncode(uint? expectedChainId = null)
+        => ValidateAndEncode(expectedChainId, MessageRoot, null);
+
+    /// <summary>Bind the proof to a supplied batch root and optionally its position in execution order.</summary>
+    public (UInt256 Leaf, byte[] Bytes) ValidateAndEncode(uint? expectedChainId, UInt256 expectedRoot, int? expectedIndex)
     {
         if (ChainId == 0 || BatchNumber == 0)
             throw new InvalidDataException("Finalized message proof chain and batch must be non-zero");
@@ -30,28 +37,26 @@ public sealed record FinalizedMessageProof
             throw new InvalidDataException("Finalized message proof belongs to a different chain");
         ArgumentNullException.ThrowIfNull(Message);
         ArgumentNullException.ThrowIfNull(MessageRoot);
+        ArgumentNullException.ThrowIfNull(expectedRoot);
+        if (!expectedRoot.Equals(MessageRoot))
+            throw new InvalidDataException("Finalized message proof root differs from the expected batch root");
         ArgumentNullException.ThrowIfNull(Message.MessageHash);
         if (Message.SourceChainId != ChainId || Message.TargetChainId != L2Outbox.L1ChainId)
             throw new InvalidDataException("Finalized message proof has invalid L2→L1 routing");
-        if (!MessageHasher.HashMessage(Message).Equals(Message.MessageHash))
+        L2Outbox.ValidateOutbound(Message);
+        var leaf = MessageHasher.HashMessage(Message);
+        if (!leaf.Equals(Message.MessageHash))
             throw new InvalidDataException("Finalized message proof message hash mismatch");
 
-        MerkleProof proof;
-        try
-        {
-            proof = MerkleProofSerializer.Decode(Proof.Span);
-        }
-        catch (ArgumentException exception)
-        {
-            throw new InvalidDataException("Finalized message proof is not canonical", exception);
-        }
-        if (!proof.Leaf.Equals(Message.MessageHash)
-            || !MerkleProofSerializer.Encode(proof).AsSpan().SequenceEqual(Proof.Span)
-            || !proof.Verify(MessageRoot))
-        {
-            throw new InvalidDataException("Finalized message proof does not verify against its message root");
-        }
+        return FinalizedProofValidation.Verify(Proof.Span, leaf, expectedRoot, "message", expectedIndex);
     }
+
+    internal FinalizedMessageProof Snapshot() => this with
+    {
+        Message = Message.Snapshot(),
+        MessageRoot = new UInt256(MessageRoot.GetSpan()),
+        Proof = Proof.ToArray(),
+    };
 
     /// <inheritdoc />
     public bool Equals(FinalizedMessageProof? other) => other is not null
@@ -71,6 +76,32 @@ public sealed record FinalizedMessageProof
         hash.Add(MessageRoot);
         hash.AddBytes(Proof.Span);
         return hash.ToHashCode();
+    }
+}
+
+internal static class FinalizedProofValidation
+{
+    internal static (UInt256 Leaf, byte[] Bytes) Verify(
+        ReadOnlySpan<byte> bytes, UInt256 leaf, UInt256 root, string kind, int? expectedIndex)
+    {
+        MerkleProof proof;
+        try
+        {
+            proof = MerkleProofSerializer.Decode(bytes);
+        }
+        catch (ArgumentException exception)
+        {
+            throw new InvalidDataException($"Finalized {kind} proof is not canonical", exception);
+        }
+
+        if (expectedIndex.HasValue && expectedIndex.Value != proof.LeafIndex)
+            throw new InvalidDataException($"Finalized {kind} proof is out of order");
+
+        // Persist the encoding of the decoded proof that verified, without rereading caller memory.
+        var canonical = MerkleProofSerializer.Encode(proof);
+        if (!proof.Leaf.Equals(leaf) || !canonical.AsSpan().SequenceEqual(bytes) || !proof.Verify(root))
+            throw new InvalidDataException($"Finalized {kind} proof does not verify against its {kind} root");
+        return (leaf, canonical);
     }
 }
 
@@ -107,7 +138,14 @@ public sealed record FinalizedWithdrawalProof
     public required ReadOnlyMemory<byte> Proof { get; init; }
 
     /// <summary>Validate chain identity, withdrawal leaf hash, canonical proof bytes, and root binding.</summary>
-    public void Validate(uint? expectedChainId = null)
+    public void Validate(uint? expectedChainId = null) => ValidateAndEncode(expectedChainId);
+
+    /// <summary>Return the verified leaf and canonical proof bytes, independent of caller-owned buffers.</summary>
+    public (UInt256 Leaf, byte[] Bytes) ValidateAndEncode(uint? expectedChainId = null)
+        => ValidateAndEncode(expectedChainId, WithdrawalRoot, null);
+
+    /// <summary>Bind the proof to a supplied batch root and optionally its position in execution order.</summary>
+    public (UInt256 Leaf, byte[] Bytes) ValidateAndEncode(uint? expectedChainId, UInt256 expectedRoot, int? expectedIndex)
     {
         if (ChainId == 0 || BatchNumber == 0)
             throw new InvalidDataException("Finalized withdrawal proof chain and batch must be non-zero");
@@ -116,27 +154,25 @@ public sealed record FinalizedWithdrawalProof
         ArgumentNullException.ThrowIfNull(Withdrawal);
         ArgumentNullException.ThrowIfNull(LeafHash);
         ArgumentNullException.ThrowIfNull(WithdrawalRoot);
-        if (Withdrawal.ChainId != ChainId)
-            throw new InvalidDataException("Finalized withdrawal proof chain id does not match withdrawal record");
-        if (!MessageHasher.HashWithdrawal(Withdrawal).Equals(LeafHash))
+        ArgumentNullException.ThrowIfNull(expectedRoot);
+        if (!expectedRoot.Equals(WithdrawalRoot))
+            throw new InvalidDataException("Finalized withdrawal proof root differs from the expected batch root");
+        var snapshot = WithdrawalTree.Snapshot(Withdrawal);
+        WithdrawalTree.ValidatePayout(snapshot, ChainId);
+        var leaf = MessageHasher.HashWithdrawal(snapshot);
+        if (!leaf.Equals(LeafHash))
             throw new InvalidDataException("Finalized withdrawal proof leaf hash mismatch");
 
-        MerkleProof proof;
-        try
-        {
-            proof = MerkleProofSerializer.Decode(Proof.Span);
-        }
-        catch (ArgumentException exception)
-        {
-            throw new InvalidDataException("Finalized withdrawal proof is not canonical", exception);
-        }
-        if (!proof.Leaf.Equals(LeafHash)
-            || !MerkleProofSerializer.Encode(proof).AsSpan().SequenceEqual(Proof.Span)
-            || !proof.Verify(WithdrawalRoot))
-        {
-            throw new InvalidDataException("Finalized withdrawal proof does not verify against its withdrawal root");
-        }
+        return FinalizedProofValidation.Verify(Proof.Span, leaf, expectedRoot, "withdrawal", expectedIndex);
     }
+
+    internal FinalizedWithdrawalProof Snapshot() => this with
+    {
+        Withdrawal = WithdrawalTree.Snapshot(Withdrawal),
+        LeafHash = new UInt256(LeafHash.GetSpan()),
+        WithdrawalRoot = new UInt256(WithdrawalRoot.GetSpan()),
+        Proof = Proof.ToArray(),
+    };
 
     /// <inheritdoc />
     public bool Equals(FinalizedWithdrawalProof? other) => other is not null

@@ -90,10 +90,10 @@ Python、Solidity 与 ignored 真实证明门禁均由 CI 动态发现和报告�
 
 - **链创建 CLI(模板、脚手架)** ✅ — `tools/Neo.Stack.Cli/`(`create-chain`)
 - **节点目录初始化** ✅ — `tools/Neo.Stack.Cli/`(`init-l2`)
-- **链注册(configBytes hex 输出)** ✅ — `tools/Neo.Stack.Cli/`(`register-chain`)
-- **Bridge adapter 部署计划** ✅ — `tools/Neo.Stack.Cli/`(`deploy-bridge-adapter`)
+- **链注册、只读预览和链上核验** ✅ — `tools/Neo.Stack.Cli/`(`register-chain`)
+- **桥接映射预览、双链预检和回读** ✅ — `tools/Neo.Stack.Cli/`(`deploy-bridge-adapter`)
 - **排序器 / 批处理器 / 证明者 preflight** ✅ — `tools/Neo.Stack.Cli/`(`start-{sequencer,batcher,prover}`)
-- **批次提交 preflight** ✅ — `tools/Neo.Stack.Cli/`(`submit-batch`)
+- **批次检查、签名提交和确认** ✅ — `tools/Neo.Stack.Cli/`(`submit-batch`)
 - **配置健全性检查** ✅ — `tools/Neo.Stack.Cli/`(`validate`)
 - **声明式 L1 部署计划器** ✅ — `tools/Neo.Hub.Deploy/`(`scaffold` / `plan` / `verify`)
 - **Post-deploy 接线提示** ✅ — `tools/Neo.Hub.Deploy/`(`PostDeployActions`)

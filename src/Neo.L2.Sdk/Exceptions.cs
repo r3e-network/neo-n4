@@ -48,21 +48,27 @@ public sealed class L2RpcServerException : L2RpcException
 }
 
 /// <summary>
-/// Server returned a chainId that does NOT match the one the client was constructed with.
-/// Surfaces a config error (wrong endpoint, wrong chainId) rather than letting the caller
-/// silently consume cross-chain data.
+/// A chainId that does not match the one the client was constructed with. The server
+/// returned it, or a batch passed to a commitment method carries it. Surfaces a config
+/// error (wrong endpoint, wrong chainId, mixed-chain batches) rather than letting the
+/// caller silently consume cross-chain data.
 /// </summary>
 public sealed class L2RpcMismatchedChainIdException : L2RpcException
 {
     /// <summary>The chainId the client was constructed with.</summary>
     public uint Expected { get; }
 
-    /// <summary>The chainId the server returned in the response.</summary>
+    /// <summary>The chainId that did not match.</summary>
     public uint Got { get; }
 
-    /// <summary>Construct.</summary>
-    public L2RpcMismatchedChainIdException(string method, uint expected, uint got)
-        : base(method, $"server returned chainId {got}, expected {expected}")
+    /// <summary>
+    /// Construct. <paramref name="subject"/> names a caller-supplied value such as a batch;
+    /// when omitted, the server returned the chainId.
+    /// </summary>
+    public L2RpcMismatchedChainIdException(string method, uint expected, uint got, string? subject = null)
+        : base(method, subject is null
+            ? $"server returned chainId {got}, expected {expected}"
+            : $"{subject} has chainId {got}, expected {expected}")
     {
         Expected = expected;
         Got = got;

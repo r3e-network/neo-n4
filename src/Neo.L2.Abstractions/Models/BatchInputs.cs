@@ -23,6 +23,13 @@ public sealed record BatchBlockContext
 
     /// <summary>Network protocol magic the batch was produced under.</summary>
     public required uint Network { get; init; }
+
+    /// <summary>Copy the context with an independently owned committee hash.</summary>
+    public BatchBlockContext Snapshot()
+    {
+        ArgumentNullException.ThrowIfNull(SequencerCommitteeHash);
+        return this with { SequencerCommitteeHash = new UInt256(SequencerCommitteeHash.GetSpan()) };
+    }
 }
 
 /// <summary>

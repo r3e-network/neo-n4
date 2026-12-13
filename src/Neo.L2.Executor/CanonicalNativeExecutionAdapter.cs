@@ -15,7 +15,7 @@ namespace Neo.L2.Executor;
 
 /// <summary>Canonical N4-genesis V1 adapter for the restricted L1 inbox transition.</summary>
 /// <remarks>See <c>doc.md</c> §8 and <c>SPEC.md</c> “N4 genesis V1”.</remarks>
-public sealed class CanonicalL1MessageProcessor : IL1MessageProcessor
+public sealed class CanonicalL1MessageProcessor : IL1MessageProcessor, IBatchStateBinding<IL1MessageProcessor>
 {
     private const int L2BridgeId = -104;
     private const int BridgedNep17Id = -109;
@@ -28,7 +28,6 @@ public sealed class CanonicalL1MessageProcessor : IL1MessageProcessor
     private const byte PrefixDepositConsumed = 0x02;
     private const byte PrefixAuthorizedBridge = 0x03;
     private const byte KeyBridge = 0xfe;
-    private static readonly BigInteger MaxMintAmount = BigInteger.One << 128;
 
     private readonly IL2KeyValueStore _state;
 
@@ -37,6 +36,14 @@ public sealed class CanonicalL1MessageProcessor : IL1MessageProcessor
     {
         ArgumentNullException.ThrowIfNull(state);
         _state = state;
+    }
+
+    IL1MessageProcessor IBatchStateBinding<IL1MessageProcessor>.BindToBatch(
+        IL2KeyValueStore source, IL2KeyValueStore staged)
+    {
+        if (!ReferenceEquals(_state, source))
+            throw new InvalidOperationException("CanonicalL1MessageProcessor must use the transaction executor's state store");
+        return new CanonicalL1MessageProcessor(staged);
     }
 
     /// <inheritdoc />
@@ -115,9 +122,15 @@ public sealed class CanonicalL1MessageProcessor : IL1MessageProcessor
         var l2Decimals = mappingBytes[21];
         if (l2Asset == UInt160.Zero || l1Decimals > 18 || l2Decimals > 18)
             throw new InvalidDataException("Invalid L2 bridge asset mapping");
-        var l2Amount = ScaleAmount(deposit.Amount, l1Decimals, l2Decimals);
-        if (l2Amount <= BigInteger.Zero || l2Amount > MaxMintAmount)
-            throw new InvalidDataException("Deposit amount exceeds TokenManagement mint bounds");
+        BigInteger l2Amount;
+        try
+        {
+            l2Amount = AssetAmount.ToL2BridgeAmount(deposit.Amount, l1Decimals, l2Decimals);
+        }
+        catch (InvalidOperationException ex)
+        {
+            throw new InvalidDataException($"Invalid deposit amount: {ex.Message}", ex);
+        }
 
         if (state.Contains(Key(ContractManagementId, PrefixContract, deposit.L2Recipient.GetSpan().ToArray())))
             throw new NotSupportedException("N4 genesis V1 deposit recipients must not be contracts");
@@ -194,15 +207,6 @@ public sealed class CanonicalL1MessageProcessor : IL1MessageProcessor
         if (!canonical.AsSpan().SequenceEqual(bytes))
             throw new InvalidDataException("Non-canonical TokenManagement account state");
         return account;
-    }
-
-    private static BigInteger ScaleAmount(BigInteger amount, byte from, byte to)
-    {
-        if (to >= from) return amount * BigInteger.Pow(10, to - from);
-        var divisor = BigInteger.Pow(10, from - to);
-        var quotient = BigInteger.DivRem(amount, divisor, out var remainder);
-        if (!remainder.IsZero) throw new InvalidDataException("Inexact bridge decimal scaling");
-        return quotient;
     }
 
     private static void RequireNativeContract(ExecutionStateTransaction state, UInt160 hash)
@@ -300,8 +304,8 @@ public static class CanonicalNativeEffectsAdapter
                 if (sender == UInt160.Zero || recipient == UInt160.Zero || asset == UInt160.Zero
                     || l1Asset == UInt160.Zero || nonce == 0)
                     throw new InvalidDataException("Invalid WithdrawalEmitted event");
-                if (amount.ToByteArray(isUnsigned: true, isBigEndian: false).Length > 64)
-                    throw new InvalidDataException("Withdrawal amount exceeds 64 bytes");
+                if (amount.GetByteCount(isUnsigned: true) > MessageHasher.MaxWithdrawalAmountBytes)
+                    throw new InvalidDataException($"Withdrawal amount exceeds {MessageHasher.MaxWithdrawalAmountBytes} bytes");
                 if (!withdrawalNonces.Add((sender, nonce)))
                     throw new InvalidDataException("Duplicate WithdrawalEmitted nonce");
                 withdrawals.Add(new WithdrawalRequest

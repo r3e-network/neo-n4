@@ -23,6 +23,64 @@ public class UT_RpcTransactionSender
     }
 
     [TestMethod]
+    public async Task SimulateUnsigned_CapturesExactScriptAndNeverRequestsASignerOrBroadcast()
+    {
+        var script = new byte[] { 0x40 };
+        var handler = new ScriptedRpcHandler(Network) { OnRequest = _ => script[0] = 0x00 };
+        using var http = new HttpClient(handler);
+        using var rpc = new JsonRpcClient(Endpoint, http);
+        await RpcTransactionSender.SimulateUnsignedAsync(rpc, Network, script);
+        CollectionAssert.AreEqual(new[] { "getversion", "invokescript" }, handler.Methods);
+        var parameters = (JArray)handler.Requests[1]["params"]!;
+        Assert.AreEqual(1, parameters.Count);
+        Assert.AreEqual("QA==", parameters[0]!.AsString());
+    }
+
+    [TestMethod]
+    public async Task SimulateUnsigned_InvalidInputsAndCancellationDoNotContactRpc()
+    {
+        var handler = new ScriptedRpcHandler(Network);
+        using var http = new HttpClient(handler);
+        using var rpc = new JsonRpcClient(Endpoint, http);
+        await Assert.ThrowsExactlyAsync<ArgumentException>(async () =>
+            await RpcTransactionSender.SimulateUnsignedAsync(rpc, Network, ReadOnlyMemory<byte>.Empty));
+        await Assert.ThrowsExactlyAsync<OperationCanceledException>(async () =>
+            await RpcTransactionSender.SimulateUnsignedAsync(rpc, Network, new byte[] { 0x40 }, new CancellationToken(true)));
+        Assert.AreEqual(0, handler.Methods.Count);
+    }
+
+    [TestMethod]
+    public async Task PrepareInvocation_DefersSigningAndCannotBeConsumedTwice()
+    {
+        var handler = new ScriptedRpcHandler(Network);
+        using var http = new HttpClient(handler);
+        using var rpc = new JsonRpcClient(Endpoint, http);
+        using var signer = CreateSigner();
+        var sender = CreateSender(rpc, signer);
+        var script = new byte[] { 0x40 };
+        var pending = await sender.PrepareInvocationAsync(script);
+        script[0] = 0x00;
+        CollectionAssert.AreEqual(new[] { "getversion", "invokescript", "getblockcount", "calculatenetworkfee" }, handler.Methods);
+        var tx = await pending.SignAsync();
+        Assert.AreEqual((byte)0x40, tx.Script.Span[0]);
+        await Assert.ThrowsExactlyAsync<InvalidOperationException>(async () => await pending.SignAsync());
+        Assert.AreEqual(4, handler.Methods.Count);
+    }
+
+    [TestMethod]
+    public async Task PrepareInvocation_DoesNotCallSignerDuringFeeEstimation()
+    {
+        var handler = new ScriptedRpcHandler(Network);
+        using var http = new HttpClient(handler);
+        using var rpc = new JsonRpcClient(Endpoint, http);
+        using var signer = CreateSigner();
+        var sender = CreateSender(rpc, new ChangingSigner(signer, true));
+        var pending = await sender.PrepareInvocationAsync(new byte[] { 0x40 });
+        await Assert.ThrowsExactlyAsync<InvalidOperationException>(async () => await pending.SignAsync());
+        Assert.IsFalse(handler.Methods.Contains("sendrawtransaction"));
+    }
+
+    [TestMethod]
     public async Task SendInvocation_BuildsSignsBroadcastsAndConfirms()
     {
         var handler = new ScriptedRpcHandler(Network);
@@ -50,6 +108,84 @@ public class UT_RpcTransactionSender
             handler.Methods);
         Assert.AreEqual(signer.Account.ToString(),
             ((JObject)((JArray)handler.Requests[1]["params"]!)[1]![0]!)["account"]!.AsString());
+    }
+
+    [TestMethod]
+    public void ApplicationLog_RequiresMatchingTransactionAndEveryExecutionToHalt()
+    {
+        var hash = UInt256.Parse("0x" + new string('a', 64));
+        var executions = new JArray { new JObject { ["vmstate"] = "HALT" } };
+        var log = new JObject { ["txid"] = hash.ToString(), ["executions"] = executions };
+        Assert.AreEqual("HALT", RpcTransactionSender.ParseApplicationLog(log, hash).VmState);
+        Assert.ThrowsExactly<InvalidOperationException>(() => RpcTransactionSender.ParseApplicationLog(log, UInt256.Zero));
+        executions.Add(new JObject { ["vmstate"] = "FAULT", ["exception"] = "execution failed" });
+        var result = RpcTransactionSender.ParseApplicationLog(log, hash);
+        Assert.AreEqual("FAULT", result.VmState);
+        Assert.AreEqual("execution failed", result.Exception);
+    }
+
+    [TestMethod]
+    public async Task BuildSignedInvocation_CapturesScriptBeforeFirstRpc()
+    {
+        var source = new byte[] { 0x40 };
+        var handler = new ScriptedRpcHandler(Network)
+        {
+            OnRequest = method => source[0] = method == "getversion" ? (byte)0x11 : (byte)0x12,
+        };
+        using var http = new HttpClient(handler);
+        using var rpc = new JsonRpcClient(Endpoint, http);
+        using var signer = CreateSigner();
+        var tx = await CreateSender(rpc, signer).BuildSignedInvocationAsync(source);
+        var invoked = Convert.FromBase64String(((JArray)handler.Requests[1]["params"]!)[0]!.AsString());
+        CollectionAssert.AreEqual(new byte[] { 0x40 }, invoked);
+        CollectionAssert.AreEqual(invoked, tx.Script.ToArray());
+    }
+
+    [TestMethod]
+    [DataRow(true)]
+    [DataRow(false)]
+    public async Task SendInvocation_RejectsChangedSigningResultBeforeBroadcast(bool changeLength)
+    {
+        var handler = new ScriptedRpcHandler(Network);
+        using var http = new HttpClient(handler);
+        using var rpc = new JsonRpcClient(Endpoint, http);
+        using var signer = CreateSigner();
+        var sender = CreateSender(rpc, new ChangingSigner(signer, changeLength));
+        var error = await Assert.ThrowsExactlyAsync<InvalidOperationException>(async () =>
+            await sender.SendInvocationAsync(new byte[] { 0x40 }));
+        StringAssert.Contains(error.Message, changeLength ? "length" : "transaction");
+        Assert.IsFalse(handler.Methods.Contains("sendrawtransaction"));
+    }
+
+    [TestMethod]
+    public async Task BroadcastAndWait_UsesOneSnapshotForBroadcastConfirmationAndFees()
+    {
+        Transaction? pending = null;
+        var handler = new ScriptedRpcHandler(Network)
+        {
+            UseNeoHashObjectBroadcastResult = true,
+            OnRequest = method =>
+            {
+                if (pending is null) return;
+                if (method == "getversion") pending.Nonce ^= 1;
+                if (method == "getapplicationlog") pending.NetworkFee++;
+            },
+        };
+        using var http = new HttpClient(handler);
+        using var rpc = new JsonRpcClient(Endpoint, http);
+        using var signer = CreateSigner();
+        var sender = CreateSender(rpc, signer);
+        pending = await sender.BuildSignedInvocationAsync(new byte[] { 0x40 });
+        var hash = pending.Hash;
+        var fee = pending.NetworkFee;
+        var receipt = await sender.BroadcastAndWaitAsync(pending);
+        Assert.AreEqual(hash, receipt.TransactionHash);
+        Assert.AreEqual(fee, receipt.NetworkFee);
+        var send = handler.Requests.Single(request => request["method"]!.AsString() == "sendrawtransaction");
+        var bytes = Convert.FromBase64String(((JArray)send["params"]!)[0]!.AsString());
+        Assert.AreEqual(hash, bytes.AsSerializable<Transaction>().Hash);
+        var query = handler.Requests.Last();
+        Assert.AreEqual(hash.ToString(), ((JArray)query["params"]!)[0]!.AsString());
     }
 
     [TestMethod]
@@ -97,6 +233,73 @@ public class UT_RpcTransactionSender
             await sender.BuildSignedInvocationAsync(new byte[] { 0x40 }));
 
         Assert.AreEqual(-32603, error.Code);
+        Assert.IsFalse(handler.Methods.Contains("sendrawtransaction"));
+    }
+
+    [TestMethod]
+    [DataRow(true)]
+    [DataRow(false)]
+    public async Task BroadcastAndWait_ConfirmationDeadlineCoversRpcAndPollDelay(bool stallRpc)
+    {
+        var handler = new ScriptedRpcHandler(Network)
+        {
+            StallLog = stallRpc,
+            PendingApplicationLogs = 1,
+        };
+        using var http = new HttpClient(handler);
+        using var rpc = new JsonRpcClient(Endpoint, http);
+        using var signer = CreateSigner();
+        var sender = new RpcTransactionSender(rpc, signer, new RpcTransactionSenderOptions
+        {
+            ExpectedNetwork = Network,
+            ConfirmationPollInterval = TimeSpan.FromSeconds(30),
+            ConfirmationTimeout = TimeSpan.FromMilliseconds(100),
+        });
+        var transaction = await sender.BuildSignedInvocationAsync(new byte[] { 0x40 });
+        using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var error = await Assert.ThrowsExactlyAsync<TimeoutException>(
+            async () => await sender.BroadcastAndWaitAsync(transaction, guard.Token));
+        StringAssert.Contains(error.Message, transaction.Hash.ToString());
+        Assert.AreEqual(1, handler.Methods.Count(method => method == "getapplicationlog"));
+        Assert.AreEqual(1, handler.Methods.Count(method => method == "sendrawtransaction"));
+    }
+
+    [TestMethod]
+    public async Task BroadcastAndWait_CallerCancellationDuringConfirmation_IsNotTimeout()
+    {
+        using var cancellation = new CancellationTokenSource();
+        var handler = new ScriptedRpcHandler(Network)
+        {
+            StallLog = true,
+            OnRequest = method =>
+            {
+                if (method == "getapplicationlog") cancellation.Cancel();
+            },
+        };
+        using var http = new HttpClient(handler);
+        using var rpc = new JsonRpcClient(Endpoint, http);
+        using var signer = CreateSigner();
+        var sender = CreateSender(rpc, signer);
+        await Assert.ThrowsAsync<OperationCanceledException>(
+            async () => await sender.SendInvocationAsync(new byte[] { 0x40 }, cancellation.Token));
+        Assert.IsTrue(cancellation.IsCancellationRequested);
+    }
+
+    [TestMethod]
+    public async Task BroadcastAndWait_RequiresOneWitnessAndTheConfiguredScope()
+    {
+        var handler = new ScriptedRpcHandler(Network);
+        using var http = new HttpClient(handler);
+        using var rpc = new JsonRpcClient(Endpoint, http);
+        using var signer = CreateSigner();
+        var sender = CreateSender(rpc, signer);
+        var tx = await sender.BuildSignedInvocationAsync(new byte[] { 0x40 });
+        var original = tx.Witnesses;
+        tx.Witnesses = [original[0], original[0]];
+        await Assert.ThrowsExactlyAsync<ArgumentException>(async () => await sender.BroadcastAndWaitAsync(tx));
+        tx.Witnesses = original;
+        tx.Signers[0].Scopes = WitnessScope.Global;
+        await Assert.ThrowsExactlyAsync<ArgumentException>(async () => await sender.BroadcastAndWaitAsync(tx));
         Assert.IsFalse(handler.Methods.Contains("sendrawtransaction"));
     }
 
@@ -190,6 +393,10 @@ public class UT_RpcTransactionSender
         using var signer = CreateSigner();
 
         Assert.ThrowsExactly<ArgumentOutOfRangeException>(() => new RpcTransactionSender(
+            rpc, signer, new RpcTransactionSenderOptions { ExpectedNetwork = Network, ConfirmationTimeout = TimeSpan.MaxValue }));
+        Assert.ThrowsExactly<ArgumentOutOfRangeException>(() => new RpcTransactionSender(
+            rpc, signer, new RpcTransactionSenderOptions { ExpectedNetwork = Network, ConfirmationPollInterval = TimeSpan.MaxValue }));
+        Assert.ThrowsExactly<ArgumentOutOfRangeException>(() => new RpcTransactionSender(
             rpc,
             signer,
             new RpcTransactionSenderOptions
@@ -250,13 +457,31 @@ public class UT_RpcTransactionSender
             });
     }
 
+    private sealed class ChangingSigner(INeoTransactionSigner inner, bool changeLength) : INeoTransactionSigner
+    {
+        public UInt160 Account => inner.Account;
+        public WitnessScope Scope => inner.Scope;
+        public Witness CreatePlaceholderWitness() => inner.CreatePlaceholderWitness();
+
+        public async ValueTask<Witness> SignAsync(Transaction transaction, uint network,
+            CancellationToken cancellationToken = default)
+        {
+            if (!changeLength) transaction.NetworkFee++;
+            var witness = await inner.SignAsync(transaction, network, cancellationToken);
+            if (changeLength) witness.InvocationScript = witness.InvocationScript[1..];
+            return witness;
+        }
+    }
+
     private sealed class ScriptedRpcHandler(uint network) : HttpMessageHandler
     {
+        public Action<string>? OnRequest { get; init; }
         public List<string> Methods { get; } = [];
         public List<JObject> Requests { get; } = [];
         public string PreflightState { get; init; } = "HALT";
         public string ExecutionState { get; init; } = "HALT";
         public bool FailNetworkFee { get; init; }
+        public bool StallLog { get; init; }
         public int PendingApplicationLogs { get; set; }
         public JToken BroadcastResult { get; init; } = true;
         public bool UseNeoHashObjectBroadcastResult { get; init; }
@@ -271,6 +496,9 @@ public class UT_RpcTransactionSender
             var method = envelope["method"]!.AsString();
             Methods.Add(method);
             Requests.Add(envelope);
+            OnRequest?.Invoke(method);
+            if (StallLog && method == "getapplicationlog")
+                await Task.Delay(Timeout.InfiniteTimeSpan, cancellationToken);
 
             var response = new JObject();
             response["jsonrpc"] = "2.0";
@@ -344,6 +572,7 @@ public class UT_RpcTransactionSender
         {
             var result = new JObject();
             result["state"] = PreflightState;
+            result["script"] = ((JArray)Requests[^1]["params"]!)[0];
             result["gasconsumed"] = "0.10000000";
             result["exception"] = PreflightState == "HALT" ? null : "test preflight fault";
             return result;

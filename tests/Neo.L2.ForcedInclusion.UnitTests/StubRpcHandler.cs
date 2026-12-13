@@ -52,7 +52,7 @@ internal sealed class StubRpcHandler : HttpMessageHandler
         var contractHash = rpcParams[0]!.AsString();
         var contractMethod = rpcParams[1]!.AsString();
         var contractArgs = (JArray)rpcParams[2]!;
-        Captured.Add((contractMethod, contractHash, contractArgs));
+        lock (Captured) Captured.Add((contractMethod, contractHash, contractArgs));
 
         foreach (var handler in _responseHandlers)
         {

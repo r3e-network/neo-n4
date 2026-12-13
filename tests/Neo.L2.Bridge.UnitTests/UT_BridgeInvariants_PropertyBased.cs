@@ -209,9 +209,10 @@ public class UT_BridgeInvariants_PropertyBased
 
         ulong expectedAcceptedCount = 0;
         BigInteger expectedAcceptedSum = 0;
+        BigInteger actualMintSum = 0;
         var seenNonces = new HashSet<ulong>();
 
-        const uint L1ChainId = 1u;
+        const uint L1ChainId = 0u;
         const uint L2ChainId = 1001u;
 
         for (var step = 0; step < StepBudget; step++)
@@ -227,18 +228,13 @@ public class UT_BridgeInvariants_PropertyBased
                             nonce = (ulong)rng.NextInt64(1, long.MaxValue);
                         var amount = new BigInteger(rng.NextInt64(1, 1_000_000));
                         var msg = BuildDeposit(L1ChainId, L2ChainId, nonce, asset.L1Asset, RandomAddress(rng), amount);
-                        try
-                        {
-                            proc.Process(msg);
-                            expectedAcceptedCount++;
-                            expectedAcceptedSum += amount;
-                            seenNonces.Add(nonce);
-                        }
-                        catch
-                        {
-                            // Should not happen for fresh, well-formed deposits — but if it does,
-                            // the invariants below still hold (we just don't increment expected).
-                        }
+                        var mint = proc.Process(msg);
+                        Assert.AreEqual(amount, mint.Amount);
+                        Assert.AreEqual(nonce, mint.SourceNonce);
+                        expectedAcceptedCount++;
+                        expectedAcceptedSum += amount;
+                        actualMintSum += mint.Amount;
+                        seenNonces.Add(nonce);
                         break;
                     }
                 case 2: // replay a previously-accepted nonce — MUST reject without changing sum
@@ -256,7 +252,9 @@ public class UT_BridgeInvariants_PropertyBased
             }
         }
 
-        // Invariant: emitted DepositsProcessed counter == accepted count.
+        Assert.IsTrue(expectedAcceptedCount > 0);
+        Assert.AreEqual(expectedAcceptedSum, actualMintSum);
+        Assert.AreEqual(seenNonces.Count, proc.ConsumedCount);
         var counterValue = metrics.GetCounter(MetricNames.DepositsProcessed);
         Assert.AreEqual((long)expectedAcceptedCount, counterValue,
             $"seed 0x{seed:X8}: DepositsProcessed counter ({counterValue}) != accepted count ({expectedAcceptedCount})");

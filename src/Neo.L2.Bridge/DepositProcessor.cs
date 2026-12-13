@@ -1,3 +1,4 @@
+using Neo.L2.State;
 using Neo.L2.Telemetry;
 
 namespace Neo.L2.Bridge;
@@ -12,17 +13,11 @@ namespace Neo.L2.Bridge;
 /// </remarks>
 public sealed class DepositProcessor
 {
-    private const int MaxConsumedEntries = 1_000_000;
     private readonly AssetRegistry _registry;
     private IL2Metrics _metrics;
-    // In-memory replay dedup. This is a defense-in-depth soft cache only:
-    // authoritative deposit replay protection is the L2 native bridge contract's
-    // persistent PrefixDepositConsumed store (external/neo .../L2NativeContracts.cs),
-    // which rejects "deposit replayed" regardless of this set's contents. The set is
-    // bounded at MaxConsumedEntries; when exceeded, EvictIfNeeded removes the oldest
-    // entries first (FIFO, mirroring WithdrawalProcessor) so eviction is deterministic.
-    private readonly HashSet<(uint, ulong)> _consumed = new();
-    private readonly Queue<(uint, ulong)> _consumedOrder = new();
+    // Process-local deduplication. The native contract remains the authority
+    // for deposits across restarts and canonical branch changes.
+    private readonly NonceBitmap<uint> _consumed = new();
     private readonly Lock _gate = new();
 
     /// <summary>Identifier of the L2 chain this processor runs on.</summary>
@@ -58,100 +53,183 @@ public sealed class DepositProcessor
     public MintInstruction Process(CrossChainMessage message)
     {
         ArgumentNullException.ThrowIfNull(message);
-        MintInstruction instr;
+        MintInstruction instruction;
         try
         {
-            if (message.MessageType != MessageType.Deposit)
-                throw new ArgumentException($"Expected MessageType.Deposit, got {message.MessageType}", nameof(message));
-            if (message.TargetChainId != LocalChainId)
-                throw new ArgumentException($"Message targets chain {message.TargetChainId}, but local is {LocalChainId}", nameof(message));
-
-            // Decode + validate BEFORE marking the nonce consumed.
-            var payload = DepositPayload.Decode(message.Payload.Span);
-            if (payload.L2Recipient.Equals(UInt160.Zero))
-                throw new ArgumentException("Deposit L2Recipient must be non-zero.", nameof(message));
-            if (payload.Amount <= 0)
-                throw new ArgumentException("Deposit amount must be positive.", nameof(message));
-
-            if (!_registry.TryGetByL1(payload.L1Asset, LocalChainId, out var mapping) || mapping is null)
-                throw new InvalidOperationException($"No L2 asset mapping for L1 asset {payload.L1Asset}");
-            if (!mapping.Active)
-                throw new InvalidOperationException($"Asset mapping for {payload.L1Asset} is inactive");
-
-            // Scale to the L2 amount as part of validation — BEFORE consuming the nonce.
-            var l2Amount = mapping.ToL2Amount(payload.Amount);
-            if (l2Amount <= 0)
-                throw new ArgumentException("Scaled L2 deposit amount must be positive.", nameof(message));
-
-            // Atomic claim: if another thread already processed this nonce while we were
-            // validating, lose the race and throw. The successful thread still emits the
-            // mint instruction; the loser sees "already processed" and gives up.
+            instruction = Prepare(message);
             lock (_gate)
             {
-                var key = (message.SourceChainId, message.Nonce);
-                if (!_consumed.Add(key))
+                if (!_consumed.Add(message.SourceChainId, message.Nonce))
                     throw new InvalidOperationException(
                         $"Deposit ({message.SourceChainId},{message.Nonce}) was already processed");
-                _consumedOrder.Enqueue(key);
-                EvictIfNeeded();
             }
-
-            instr = new MintInstruction
-            {
-                L2Asset = mapping.L2Asset,
-                Recipient = payload.L2Recipient,
-                Amount = l2Amount,
-                SourceChainId = message.SourceChainId,
-                SourceNonce = message.Nonce,
-            };
         }
         catch (Exception ex) when (ex is not OutOfMemoryException)
         {
-            try { Volatile.Read(ref _metrics).IncrementCounter(MetricNames.DepositsRejected); } catch { }
+            Volatile.Read(ref _metrics).SafeIncrementCounter(MetricNames.DepositsRejected);
             throw;
         }
-        try { Volatile.Read(ref _metrics).IncrementCounter(MetricNames.DepositsProcessed); } catch { }
-        return instr;
-    }
-
-    /// <summary>True if a prior call to <see cref="Process"/> consumed this (source, nonce).</summary>
-    public bool HasConsumed(uint sourceChainId, ulong nonce)
-    {
-        lock (_gate)
-            return _consumed.Contains((sourceChainId, nonce));
+        Volatile.Read(ref _metrics).SafeIncrementCounter(MetricNames.DepositsProcessed);
+        return instruction;
     }
 
     /// <summary>
-    /// Soft in-memory consumed-nonce cache size (not the authoritative L2 native store).
+    /// Prepare up to <paramref name="maxMessages"/> previously unprocessed deposits in
+    /// source order. A failed validation leaves the entire selection available for retry.
+    /// This operation only peeks at the source. The batcher owns its reservations.
     /// </summary>
-    public int ConsumedCount
+    public IReadOnlyList<MintInstruction> ProcessReady(ISharedBridgeDepositSource source, int maxMessages)
     {
-        get
+        ValidateSource(source, maxMessages);
+        if (maxMessages == 0) return [];
+
+        var indexed = source as IIndexedDepositSource;
+        var limit = maxMessages;
+        while (true)
         {
-            lock (_gate)
-                return _consumed.Count;
+            // Never hold the processor lock when visiting a queue. Custom sources
+            // expose only a prefix, so expand that prefix if it contained claims.
+            var ready = indexed?.PeekUnprocessed(this, maxMessages) ?? source.Peek(limit).ToArray();
+            var issued = TryIssue(ready, maxMessages, indexed is null ? limit : null);
+            if (issued is not null) return issued;
+            if (indexed is null) limit = (int)Math.Min(int.MaxValue, 2L * limit);
         }
     }
 
-    // Evict oldest-first (FIFO) once the in-memory set exceeds capacity, matching
-    // WithdrawalProcessor.SealBatch's eviction. Authoritative replay protection is
-    // the L2 native PrefixDepositConsumed store, so dropping the oldest in-memory
-    // entries only weakens the soft pre-settlement cache, never double-mint safety.
-    private void EvictIfNeeded()
+    /// <summary>Discover finalized deposits and prepare local instructions without reserving a batch.</summary>
+    public async ValueTask<IReadOnlyList<MintInstruction>> ScanAndProcessReadyAsync(
+        ISharedBridgeDepositSource source, int maxMessages, CancellationToken cancellationToken = default)
     {
-        if (_consumed.Count <= MaxConsumedEntries) return;
-        var toEvict = _consumed.Count - MaxConsumedEntries / 2;
-        for (var i = 0; i < toEvict && _consumedOrder.Count > 0; i++)
+        ValidateSource(source, maxMessages);
+        cancellationToken.ThrowIfCancellationRequested();
+        if (maxMessages == 0) return [];
+        if (source is not IIndexedDepositSource indexed)
         {
-            var old = _consumedOrder.Dequeue();
-            _consumed.Remove(old);
+            await source.ScanAsync(cancellationToken).ConfigureAwait(false);
+            cancellationToken.ThrowIfCancellationRequested();
+            return ProcessReady(source, maxMessages);
         }
+
+        while (true)
+        {
+            var ready = await indexed.ScanAndPeekUnprocessedAsync(this, maxMessages, cancellationToken)
+                .ConfigureAwait(false);
+            cancellationToken.ThrowIfCancellationRequested();
+            var issued = TryIssue(ready, maxMessages, prefixLimit: null);
+            if (issued is not null) return issued;
+        }
+    }
+
+    private void ValidateSource(ISharedBridgeDepositSource source, int maxMessages)
+    {
+        ArgumentNullException.ThrowIfNull(source);
+        ArgumentOutOfRangeException.ThrowIfNegative(maxMessages);
+        if (source.ChainId != LocalChainId)
+            throw new ArgumentException("Deposit source belongs to another chain.", nameof(source));
+    }
+
+    // Null requests a new selection. An empty list means the source is exhausted.
+    private IReadOnlyList<MintInstruction>? TryIssue(
+        IReadOnlyList<CrossChainMessage> ready, int maxMessages, int? prefixLimit)
+    {
+        if (ready.Count == 0) return [];
+        List<MintInstruction> result;
+        try
+        {
+            lock (_gate)
+            {
+                // Built-in selections already have distinct nonces. Only custom
+                // prefix sources need a second pass to remove old claims.
+                var selected = ready;
+                if (prefixLimit is int limit)
+                {
+                    var pending = new List<CrossChainMessage>(Math.Min(ready.Count, maxMessages));
+                    var nonces = new HashSet<ulong>();
+                    foreach (var message in ready)
+                    {
+                        ArgumentNullException.ThrowIfNull(message);
+                        if (_consumed.Contains(message.SourceChainId, message.Nonce)) continue;
+                        if (!nonces.Add(message.Nonce))
+                            throw new InvalidDataException($"Duplicate ready deposit nonce {message.Nonce}");
+                        pending.Add(message);
+                        if (pending.Count == maxMessages) break;
+                    }
+                    if (pending.Count < maxMessages && ready.Count == limit && limit < int.MaxValue)
+                        return null;
+                    if (pending.Count == 0) return [];
+                    selected = pending;
+                }
+
+                result = new List<MintInstruction>(selected.Count);
+                foreach (var message in selected)
+                {
+                    // A concurrent claim invalidated the indexed selection.
+                    if (_consumed.Contains(message.SourceChainId, message.Nonce)) return null;
+                    result.Add(Prepare(message));
+                }
+                foreach (var instruction in result)
+                    _consumed.Add(instruction.SourceChainId, instruction.SourceNonce);
+            }
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            Volatile.Read(ref _metrics).SafeIncrementCounter(MetricNames.DepositsRejected);
+            throw;
+        }
+        Volatile.Read(ref _metrics).SafeIncrementCounter(MetricNames.DepositsProcessed, result.Count);
+        return result;
+    }
+
+    private MintInstruction Prepare(CrossChainMessage message)
+    {
+        if (message.MessageType != MessageType.Deposit)
+            throw new ArgumentException($"Expected MessageType.Deposit, got {message.MessageType}", nameof(message));
+        if (message.TargetChainId != LocalChainId || LocalChainId == 0)
+            throw new ArgumentException($"Message targets chain {message.TargetChainId}, but local is {LocalChainId}", nameof(message));
+        if (message.SourceChainId != 0 || message.Nonce == 0)
+            throw new ArgumentException("SharedBridge deposits require L1 source 0 and a positive nonce.", nameof(message));
+
+        var payload = DepositPayload.Decode(message.Payload.Span);
+        if (message.MessageHash is null || !MessageHasher.HashMessage(message).Equals(message.MessageHash))
+            throw new InvalidDataException($"Deposit {message.Nonce} has a non-canonical message hash.");
+        if (payload.L2Recipient.Equals(UInt160.Zero))
+            throw new ArgumentException("Deposit L2Recipient must be non-zero.", nameof(message));
+        if (payload.Amount <= 0)
+            throw new ArgumentException("Deposit amount must be positive.", nameof(message));
+
+        if (!_registry.TryGetByL1(payload.L1Asset, LocalChainId, out var mapping) || mapping is null)
+            throw new InvalidOperationException($"No L2 asset mapping for L1 asset {payload.L1Asset}");
+        if (!mapping.Active)
+            throw new InvalidOperationException($"Asset mapping for {payload.L1Asset} is inactive");
+
+        return new MintInstruction
+        {
+            L2Asset = mapping.L2Asset,
+            Recipient = payload.L2Recipient,
+            Amount = AssetAmount.ToL2BridgeAmount(payload.Amount, mapping.L1Decimals, mapping.L2Decimals),
+            SourceChainId = message.SourceChainId,
+            SourceNonce = message.Nonce,
+        };
+    }
+
+    /// <summary>True when this processor issued an instruction for the given deposit.</summary>
+    public bool HasConsumed(uint sourceChainId, ulong nonce)
+    {
+        lock (_gate)
+            return _consumed.Contains(sourceChainId, nonce);
+    }
+
+    /// <summary>Number of distinct deposits processed locally, saturating at Int32.MaxValue.</summary>
+    public int ConsumedCount
+    {
+        get { lock (_gate) return int.CreateSaturating(_consumed.Count); }
     }
 }
 
 /// <summary>
 /// What the bridge contract should do as a result of a single deposit message.
 /// </summary>
+/// <remarks>See doc.md §9.1 and §15.2.</remarks>
 public sealed record MintInstruction
 {
     /// <summary>L2 asset to mint.</summary>

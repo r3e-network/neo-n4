@@ -34,11 +34,77 @@ the [5-command path below](#quick-path-5-commands-to-a-running-l2) when you
 want fine-grained control (e.g. skipping the executor scaffold for chains that
 will use `ReferenceTransactionExecutor`).
 
+### Reusing a chain directory and checking genesis
+
+Run the preview from the repository root. It uses the built-in reference executor.
+The generated project has its own tests. To run custom logic, wire the executor
+into your host and use a proof profile that covers that logic. Template settings
+alone establish no throughput or confirmation-time guarantee.
+
+- `new-l2` needs empty executor and test directories. `create-chain` preserves
+  an existing matching config and refuses to overwrite edits. To continue from
+  an edited config, use `validate` and `init-l2`. Initialization reads `daMode`
+  from the config. An explicit `--da` must agree with it. The default `rollup`
+  uses NeoFS, while `zk-rollup` uses L1. `Local` is reserved for local storage.
+  If supplied, `milestonePerBlockMs` must be a positive 32-bit unsigned integer
+  and `validators` must be an array of nonempty public key strings. An empty
+  array is valid for scaffolding. Check the keys and committee against the
+  reviewed node configuration before launching a sequencer.
+- Run `neo-stack bootstrap-genesis --chain-id 1099 --output ./my-l2` after
+  reviewing the config. Check `genesis-manifest.json` against your trusted
+  deployment record. Registration automatically reads the local manifest
+  unless you specify `--genesis-manifest`. Any explicit `--genesis-state-root`
+  must match the selected manifest.
+- Registration and both settlement factories require a matching nonzero
+  `chainId` in a manifest. For a legacy root-only file, verify the root and
+  chain identity independently before adding the ID. The reader accepts
+  camelCase or PascalCase, rejects duplicate or ambiguous fields, and accepts
+  only version 1 when `schemaVersion` is present.
+- Stop the node before rechecking with `--force`. An existing manifest protects
+  a database whose root has moved past genesis. If a nonempty RocksDB has no
+  manifest, `--force` can replace its contents after saving a checkpoint at
+  `data/state.before-genesis-<id>`. Check that this is the intended directory
+  before proceeding. `--ephemeral` writes a manifest without persisting the
+  state and refuses a nonempty `data/state` directory.
+
+### Importing a deployment report
+
+`init-l2 --from-deploy-report` and `register-chain --from-deploy-report` can
+both install files by default. For a read-only preview, pass
+`register-chain --dry-run --from-deploy-report <file>`. With a report,
+an explicit network magic, registry, verifier, bridge or message adapter must
+match the report. You can choose another RPC endpoint on the same network.
+To use independent contract settings, omit the report and provide all four
+hashes. Verify the report against the intended network and chain first. It needs a matching
+`l2ChainId`, an HTTP(S) RPC URL and a single deployment entry per contract.
+A missing or null `blockIndex` means the deployment height is unknown.
+
+A report marked `dryRun: true` or containing a simulated deployment is usable
+only for `register-chain` previews. The preview writes no deployment files.
+`init-l2` and `register-chain --broadcast` reject simulated reports.
+
+For live reports the importer compares the generated JSON with existing
+`l1.deployed.json`, `l1.wireproduction-notes.json`, and each plugin's
+`config.json` and `config.from-deploy.json`. It reuses equivalent files
+without rewriting them. If a file differs, import into a fresh chain directory
+using a copy of the reviewed `chain.config.json` and compare the result with
+the active files. Keep overrides such as metrics ports and finality settings
+under operator review. Do not remove active settings to force an import.
+
+Missing files are staged beside their destinations and installed individually
+without overwriting existing files. If the process stops while publishing, keep
+the node stopped and repeat the same command with unchanged inputs to complete
+the set. Publication is atomic per file. A report alone does not establish that
+the contracts are live or that a registration transaction succeeded.
+
 ## Quick path: 5 commands to a running L2
 
 ```bash
 # 1. Generate config from a template (rollup / zk-rollup / validium / sidechain).
 neo-stack create-chain --chain-id 1099 --template rollup --output ./my-l2
+# Use a single named value per enum, for example L2RollupMode.
+# Registration checks --chain-id against this file even in plan-only mode.
+neo-stack validate ./my-l2/chain.config.json
 
 # 2. Review a Neo.CLI protocol config whose ValidatorsCount and genesis
 #    StandbyCommittee match chain.config.json validators, then initialize the
@@ -81,12 +147,13 @@ neo-stack start-batcher --chain-id 1099 --output ./my-l2 \
 ```
 
 Wallet-gated steps (#3, #4, and `submit-batch`) retain deterministic plan mode.
-With `--broadcast --rpc <url> --expected-network <magic>`, they sign through the
-shared signer boundary, run an `invokescript` preflight, calculate exact fees,
-broadcast, and wait for a HALT application log. The built-in CLI signer reads a
-WIF from `NEO_N4_OPERATOR_WIF`; production HSM/KMS integrations use the
-fail-closed `--signer-command` protocol without changing transaction
-construction. See [operator signer-command protocol](./operator-signer-command-protocol.md).
+For `--broadcast`, supply `--rpc <url>` and `--expected-network <magic>` or
+their chain-specific bridge equivalents. The sender checks the network,
+simulates the invocation, calculates fees, obtains a signature and broadcasts
+the signed transaction. It waits for every execution to report HALT.
+After a confirmation timeout, check the transaction hash before resubmitting.
+The built-in CLI signer reads a WIF from `NEO_N4_OPERATOR_WIF`. For production
+HSM/KMS integration see the [signer-command protocol](./operator-signer-command-protocol.md).
 
 ### Signed Operations: Complete Wallet Integration Walkthrough
 
@@ -111,8 +178,8 @@ export NEO_N4_OPERATOR_WIF="<your WIF string>"
 neo-stack create-chain --chain-id 1099 --template rollup --output ./my-l2
 neo-stack bootstrap-genesis --chain-id 1099 --output ./my-l2
 
-# Step 3: Plan the registration (dry-run; --rollup-hub sets default RollupHub target)
-neo-stack register-chain \
+# Preview the registration and its RollupHub target without writing files
+neo-stack register-chain --dry-run \
     --chain-id 1099 \
     --output ./my-l2 \
     --operator <sequencer-operator-hash> \
@@ -136,60 +203,127 @@ neo-stack register-chain \
     --rpc https://your-l1-rpc.example:10332 \
     --expected-network 894710606
 
-# Success output:
-# ✓ L2 chain 1099 registered successfully on L1
-#   Contract         : NeoHub.RollupHub @ 0x...
-#   Genesis state    : 0x...
-#   Verification     : RollupHub.isActive(1099) = true
+# Successful readback includes these lines
+#   Chain state     : active, 91 configuration bytes matched
+# RollupHub registration for chain 1099 verified.
 ```
+
+After HALT, the CLI runs one read-only script against RollupHub. It checks
+`isActive`, `getGenesisStateRoot` and the complete `getChainConfig` result
+in one VM snapshot. A later governance update can change the configuration
+while leaving the genesis root intact. If verification fails, inspect the
+printed transaction hash and current state before resubmitting.
+
+| Exit code | Registration readback |
+| --- | --- |
+| 15 | Chain is inactive or absent. |
+| 16 | Genesis root differs from the submitted root. |
+| 17 | Read failed or the response was malformed. |
+| 18 | Stored configuration differs from the submitted 91 bytes. |
+
+For a configuration change on a hub that supports the §3.2 ABI, use
+`updateChain(chainId, configBytes)` with the same chain ID in both arguments.
+The one-argument form reads the ID from the configuration. Both direct methods
+require the owner and are unavailable after governance lock. Neither changes
+the genesis root. Check your deployed manifest before choosing an overload.
+
+#### Registration labels and data availability
+
+`validate` and `register-chain` reject DA settings that RollupHub cannot register.
+Validity requires L1. Validium requires NeoFS, External or DAC. Sidechain,
+Settled and Optimistic allow all four public tiers. Local storage cannot be
+registered as public DA. These checks concern the security label and DA tier.
+Check [proof support](#choosing-a-proof-for-the-deployed-hub) separately.
 
 #### 2. Bridge Adapter Deployment (`neo-stack deploy-bridge-adapter --broadcast`)
 
-Configure asset mappings across L1 and L2:
+Run `neo-stack deploy-bridge-adapter --chain-id 1099` to list the five built-in
+L2 token IDs and decimal pairs. Supply all five mapping fields to preview
+one canonical 50-byte mapping. Use the L1 token hash from your deployment.
+
+Use `Nep17`, `Stablecoin` or `Rwa` for generic assets with 0–18 decimals on
+each side. Platform mappings require the exact L1 and L2 decimal pair
+shown by the CLI. SharedBridge checks these pairs on registration and when
+building a governance action. All three flags must be encoded as 0 or 1.
+Before upgrading an existing deployment, check stored mappings with
+`getMapping` and `AssetMappingSerializer.Decode`. The upgrade does not rewrite
+existing records. A registration can refresh flags, but cannot change the
+L2 token, asset type or decimals of a stored L1 mapping on that chain.
+
+For example, set `L1_USDT` to that hash and preview the platform USDT mapping.
 
 ```bash
-# Deploy to both sides (L1 SharedBridge + L2 native contracts)
-neo-stack deploy-bridge-adapter \
-    --chain-id 1099 \
-    --broadcast \
-    --rpc https://your-l1-rpc.example:10332 \
-    --expected-network 894710606 \
-    --bridge 0x<token-registry-hash> \
-    --side both \
-    --l1-asset 0x<nep17-asset-hash> \
-    --l2-asset 0x<l2-native-asset-hash> \
-    --asset-type PlatformUsdt \
-    --l1-decimals 6 \
-    --l2-decimals 6
-
-# For L2-only operations:
-neo-stack deploy-bridge-adapter \
-    --chain-id 1099 \
-    --broadcast \
-    --rpc https://your-l2-rpc.example:10332 \
-    --expected-network <l2-magic> \
-    --side l2 \
-    --l1-asset 0x<asset> \
-    --l2-asset 0x<asset> \
-    --asset-type PlatformUsdt \
-    --l1-decimals 6 \
-    --l2-decimals 6 \
-    --l2-owner <owner-script-hash> \
-    --l2-system-account <system-account-hash>
-
-# Success output:
-# ✓ L1 bridge adapter deployed for chain 1099:
-#   Contract         : NeoHub.SharedBridge @ 0x...
-#   Mapping          : 0x<hex>
+neo-stack deploy-bridge-adapter --chain-id 1099 --side both --dry-run \
+    --l1-asset "$L1_USDT" --l2-asset 0x694b40fda0e039baced2037593504862d7724024 \
+    --asset-type PlatformUsdt --l1-decimals 6 --l2-decimals 6
 ```
+
+Offline mode runs without network access or signing. For a devnet broadcast,
+provide the SharedBridge hash, both RPC URLs and both network magic values.
+The two `--*-wif-env` arguments name local environment variables.
+
+```bash
+neo-stack deploy-bridge-adapter --chain-id 1099 --side both --broadcast \
+    --bridge "$SHARED_BRIDGE" \
+    --l1-rpc "$L1_RPC" --l1-expected-network "$L1_MAGIC" --l1-wif-env L1_OPERATOR_WIF \
+    --l2-rpc "$L2_RPC" --l2-expected-network "$L2_MAGIC" --l2-wif-env L2_OPERATOR_WIF \
+    --l1-asset "$L1_USDT" --l2-asset 0x694b40fda0e039baced2037593504862d7724024 \
+    --asset-type PlatformUsdt --l1-decimals 6 --l2-decimals 6
+```
+
+Add `--l2-owner` and `--l2-system-account` together only to configure the native
+bridge before registration. Both chains must pass simulation and fee checks
+before either signature is requested. Both signatures precede the first send.
+The CLI confirms L1 and checks the SharedBridge mapping and reverse index before sending L2.
+It then checks both native asset lookups and both decimal values.
+
+**The transactions settle independently.** If a confirmation or readback fails,
+inspect the printed transaction hash and on-chain mapping first. If only L2 is
+missing, repeat the mapping fields with `--side l2` and the L2 connection and
+signer options. Omit `--bridge` and the L1 connection and signer options.
+Use `--side l1` for L1 alone. Each side still needs both asset IDs and decimal pairs.
+
+##### Check a deposit before signing
+
+Set `MAPPING_HEX` to the current 50-byte SharedBridge `getMapping` result in hex.
+For an offline rehearsal, use the hex after `Canonical SharedBridge mapping` in
+the adapter preview. With the platform USDT mapping above, 1,000,000 L1 units
+produce 1,000,000 L2 units.
+
+```bash
+neo-bridge deposit --bridge "$BRIDGE" --asset "$L1_USDT" --target-chain 1099 \
+    --recipient "$L2_RECIPIENT" --amount 1000000 --mapping "$MAPPING_HEX"
+```
+
+`--mapping` checks the asset, target chain, active flag and exact conversion offline.
+Omit it to build the same invocation without a mapping-specific estimate. Confirm
+both chains' current mappings before signing. The supplied hex is not sent to L1.
+
+SharedBridge checks the amount before allocating a nonce or requesting a transfer.
+For 8→6 decimals, use a multiple of 100 L1 units. A deposit of 101 would lose one
+unit and is rejected. The N4 genesis V1 limit is `2^128` **L2 smallest units per
+mint**. Split larger deposits into exactly representable amounts. A withdrawal
+record already carries the L1 payout, so use it unchanged when claiming.
 
 #### 3. Batch Submission (`neo-stack submit-batch --broadcast`)
 
-Submit batches to L1 `NeoHub.RollupHub` with automatic atomic finalization:
+`neo-stack submit-batch --file <path>` decodes the commitment offline and prints
+the planned method. A successful inspection does not verify the proof or check
+live hub state. Zk uses `submitAndFinalizeBatchV2`. Multisig uses `submitBatchV2`
+and leaves a pending batch unless you add `--atomic-finalize`.
+
+RollupHub limits the entire encoded commitment to 65,535 bytes, including its
+321-byte header. An otherwise decodable batch can exceed this limit. The CLI
+reports the reason in inspection mode and stops before signing in broadcast mode.
 
 ```bash
-# Validate the batch before broadcasting (dry-run)
+# Inspect the batch and the planned method offline
 neo-stack submit-batch --file ./my-l2/batches/batch-00000042.bin
+
+# Check the V2 inputs against the commitment without contacting L1
+neo-stack submit-batch --dry-run \
+    --file ./my-l2/batches/batch-00000042.bin \
+    --public-inputs ./my-l2/batches/batch-00000042.inputs.bin
 
 # Broadcast with ZK proof (atomic finalize automatically triggered)
 neo-stack submit-batch \
@@ -213,7 +347,24 @@ neo-stack submit-batch \
 #   Atomic finalize  : true
 ```
 
-Note: `--settlement-manager` remains accepted as a CLI alias for `--rollup-hub`, and `--l1-message-hash` permits the zero hash (`0x00...00`) when no L1->L2 messages are swept into the batch. L2RPC nodes also expose `getlatestbatchnumber` (`get_latest_batch_number` / `getLatestBatchNumber` in all four SDKs) for O(1) head discovery without binary probing.
+Use one of the following input sources in either inspection or broadcast mode.
+
+- `--public-inputs <path>` takes the exact 384 bytes returned by
+  `BatchSerializer.EncodePublicInputs(artifact.PublicInputs)`. Save these bytes
+  to a separate file from the same batch. The CLI checks the 12 shared fields,
+  queue count and binding consistency, and the complete V2 digest. It extracts
+  the two hashes and count for the usual four-argument contract call.
+- With `--l1-message-hash` and `--block-context-hash`, the CLI reconstructs
+  the V2 inputs locally when the forced count is zero. For a non-empty queue
+  the count alone cannot identify its entries. Use the file for offline checking
+  or let the required pre-signing simulation check the live queue on RollupHub.
+
+Combining a file with individual fields, supplying a legacy 352-byte file,
+or providing mismatched inputs fails with exit code 6. Offline validation cannot
+establish which transactions are currently at the L1 queue head. Never combine
+`--dry-run` with `--broadcast`.
+
+`--settlement-manager` remains accepted as a CLI alias for `--rollup-hub`, and `--l1-message-hash` permits the zero hash (`0x00...00`) when no L1->L2 messages are swept into the batch. L2RPC nodes also expose `getlatestbatchnumber` (`get_latest_batch_number` / `getLatestBatchNumber` in all four SDKs) for O(1) head discovery without binary probing.
 
 `--forced-inclusion-count` defaults to `0` and accepts at most 256 entries. Production
 broadcasts use the four-argument `submitBatchV2` / `submitAndFinalizeBatchV2` ABI:
@@ -284,7 +435,7 @@ Configure every production identity explicitly in
     "ExpectedNetwork": <l1-network-magic>,
     "SettlementManagerHash": "<real non-zero SettlementManager UInt160>",
     "ForcedInclusionHash": "<real non-zero ForcedInclusion UInt160>",
-    "OptimisticChallengeHash": "<real non-zero OptimisticChallenge UInt160>",
+    "OptimisticChallengeHash": "",
     "SharedBridgeHash": "<real non-zero SharedBridge UInt160>",
     "L2BridgeHash": "",
     "MessageRouterHash": "<real non-zero MessageRouter UInt160>",
@@ -296,10 +447,9 @@ Configure every production identity explicitly in
 
 Empty `L2BridgeHash` defaults to `NativeContract.L2Bridge.Hash` for N4 L2s.
 Empty `MessageRouterHash` leaves MessageRouter caller-supplied (or omitted).
-Empty `OptimisticChallengeHash` leaves challenge-window finalization to an out-of-band
-actor; when set, the settlement reconcile cadence submits the permissionless
-`FinalizeIfPastWindow` invocation once the on-chain window has expired, so optimistic
-batches reach `Finalized` without depending on an external driver.
+Leave `OptimisticChallengeHash` empty for the shipped RollupHub. The optional
+finalizer supports separate deployments with an existing challenge window.
+Setting a hash cannot enable optimistic submissions on RollupHub.
 
 The checked-in sample intentionally leaves the network and contract hashes unset.
 Production wiring rejects missing or relative/non-HTTP endpoints, missing network magic,
@@ -357,7 +507,7 @@ var forcedSource = settlementPlugin.WireProduction(
     messageRouterEventStore: messageRouterEventRocksDbStore,
     messageRouterDeploymentHeight: messageRouterDeployBlock);
 // With SharedBridgeHash configured, batchPlugin.DepositSource is the owned
-// RpcSharedBridgeDepositSource (Scan then Drain at seal). With MessageRouterHash
+// RpcSharedBridgeDepositSource (ScanAndDrainAsync at seal). With MessageRouterHash
 // configured, WireProduction owns RpcMessageRouter + L1ToL2Enqueued scanner.
 ```
 
@@ -583,14 +733,10 @@ security label set per `doc.md` §6 + §16.2):
 | `payment`    | L2RollupMode     | L1        | Zk         | Validity      | Permissionless   |
 | `enterprise` | SidechainMode    | NeoFS     | Multisig   | Sidechain     | OperatorAssisted |
 
-The `securityLevel` ⇄ `proofType` pairing each template emits is not a style
-choice: `SettlementManager.IsProofTypeCompatible` (NeoHub §3.2) rejects any pair
-outside the accepted set, so a mismatched config faults on the first
-`submitBatchV2`. `ProofRouting.AcceptsProofType` is the off-chain mirror of that
-rule and `neo-stack validate` warns when a config contradicts it. No level
-accepts `proofType: None` — the contract has no `None` row,
-`VerifierRegistry.WriteVerifier` rejects proof type `0`, and the batch prover
-refuses to build a `None` artifact.
+`RollupHub.IsProofTypeCompatible` enforces the security label in NeoHub §3.2.
+`ProofRouting.AcceptsProofType` mirrors that rule. No label accepts `proofType: None`.
+`neo-stack validate` also checks the routes in the default deployment plan.
+Warnings are informational, so check the output even when the command exits zero.
 
 All templates default to `sequencerModel: DbftCommittee` (Neo-native one-block
 finality). All can be edited post-`create-chain` — the JSON is operator
@@ -601,73 +747,24 @@ DeFi rollup / gaming chain / DEX validium / privacy sidechain), see
 [`samples/`](../samples/README.md). Each sample is verified end-to-end via
 `neo-l2-devnet --config samples/<name>.config.json`.
 
-### Optimistic-rollup operators: wire a fraud verifier
+### Choosing a proof for the deployed hub
 
-The shipped `rollup` template emits `proofType: Zk` under
-`securityLevel: Optimistic`: a validity proof over-delivers on the optimistic
-promise, so a batch is final once the proof verifies and no challenge window
-applies. To launch a genuinely optimistic chain, set `proofType: Optimistic`
-**and** register an Optimistic verifier route in `NeoHub.VerifierRegistry` before
-the deployer locks it. `neo-hub-deploy` registers only the Zk route and then
-locks the registry one-way, so an Optimistic commitment against that hub faults
-in `submitBatchV2` with `no verifier for proof type`.
+The default `Neo.Hub.Deploy` plan registers two routes on `ZkVerifier`. Check
+the actual deployment before submitting a batch, especially for custom plans.
 
-Once the route exists, `NeoHub.OptimisticChallenge` enforces a challenge window
-during which any party can submit a fraud proof: `submitBatchV2` opens the window,
-a `Challengeable` batch can only be finalized by `OptimisticChallenge` itself, and
-submission via `Challenge(chainId, batchNumber, challenger, fraudProofBytes,
-fraudVerifier)` delegates the actual cryptographic check to a contract identified
-by the `fraudVerifier` argument.
+- **Zk** uses `Sp1Groth16Verifier`. Check the program verification key against
+  the release manifest. `start-prover` launches the SP1 daemon. The `rollup`
+  template can keep `securityLevel: Optimistic` while submitting Zk proofs.
+- **Multisig** uses `MultisigVerifier` for Sidechain or Settled. Check the
+  registered sequencers and the configured quorum. Use committee attestations
+  for the `sidechain` and `enterprise` templates. The SP1 daemon cannot produce them.
 
-Expiry ownership: `FinalizeIfPastWindow` is permissionless but nobody calls it by
-accident — without a driver, expired batches stay `Challengeable` forever. The
-settlement plugin's reconcile cadence is the operator-side owner: configure
-`OptimisticChallengeHash` in the plugin config and `WireProduction` wires an
-`RpcSettlementWindowFinalizer` that submits the finalize invocation on the first
-reconciliation pass after the on-chain deadline passes. An accepted challenge deletes
-the window before finalize, so the driver cannot finalize a fraud-reverted batch.
-
-Two production-target deployment profiles are documented: the bundled restricted-v4
-profile and an operator-supplied custom executable-v4 profile. The default 6-step production bundle
-excludes the structural v1/v2 advisory contract and configures the restricted verifier with
-`[SettlementManager, replayDomain]`; live deployment therefore requires an
-explicit `--fraud-replay-domain`:
-
-  1. **Permissionless restricted v4**: the production bundle deploys
-     `NeoHub.RestrictedExecutionFraudVerifier` with
-     `[SettlementManager, replayDomain]`, then calls
-     `RegisterPermissionlessFraudProfile(chainId, verifier,
-     executorSemanticId, replayDomain)`. The shipped semantic id covers exactly
-     one existing-key Counter Increment transaction. It binds the canonical
-     committed header/roots, tx proof, canonical degenerate `[0,1]` transcript, claim id, and
-     old/new storage proofs against the committed pre/post roots, then executes
-     that transition. Correct committed execution returns false; a wrong
-     committed root returns true. Production smoke checks verify the deployed
-     settlement-manager hash, replay domain, semantic id, and exact profile.
-     This mode is not general NeoVM; unsupported semantics fail closed.
-  2. **Custom executable v4 verifier**: ship your own fraud verifier that
-     re-executes the disputed transaction on L1 with restricted state.
-     Replace the restricted verifier in the deploy bundle and register an exact
-     chain/semantic/replay-domain v4 profile. A custom verifier must consume the
-     committed batch header and executable witness; accepting self-asserted roots
-     or structural payloads is not a supported production profile.
-
-`GovernanceFraudVerifier` v1/v2 and the structural v3 decoder remain useful for
-offline audits and reason-coded diagnostics. They cannot authorize a revert or
-slash: `OptimisticChallenge.Challenge` requires v4 plus an exact registered
-executable profile before dispatch, even when the owner/governance witnesses.
-The deploy planner therefore never registers these legacy contracts and emits a
-fail-closed warning if a custom plan includes one.
-
-```
-# Security boundary: only exact registered executable v4 is state-changing;
-# v1/v2/v3 and mismatched v4 fail closed even with governance/owner witness.
-```
-
-`RegisterPermissionlessFraudVerifier` is disabled; all value-bearing challenges
-require the explicit v4 profile registration above.
-
----
+**Optimistic commitments are for local experiments.** The label table permits
+them for Sidechain, Settled and Optimistic. The current `RollupHub.SubmitBatchCore`
+rejects them before verification because no challenge window is wired. Adding a
+verifier alone cannot enable settlement. Use `OptimisticLocalHostComposition` to
+exercise the local workflow. A production rollout would require a hub that opens
+a challenge window, adjudicates disputes and enforces its deadline at finalization.
 
 ## Architecture: where custom logic plugs in
 
@@ -1075,14 +1172,9 @@ after a topological sort:
 dotnet run --project tools/Neo.Hub.Deploy -- scaffold \
     --output ./my-l2/deploy-plan.json
 
-# 2. Edit the plan to fill in OWNER_REPLACE_ME / BOND_ASSET_REPLACE_ME /
-#    GOVERNANCE_COUNCIL_REPLACE_ME / GOVERNANCE_THRESHOLD_REPLACE_ME
-#    placeholders (canonical GAS hash on the target L1, your operator
-#    multisig hash, etc.). The plan is JSON — diff-friendly + editable.
-
-# 3. Topo-sort + resolve $step:<name> placeholders against deterministic
-#    contract hashes derived from the deploy order. The output bundle is
-#    what your wallet feeds to ContractManagement.Deploy in order.
+# 2. Review OWNER_REPLACE_ME, GOVERNANCE_COUNCIL_REPLACE_ME and
+#    GOVERNANCE_THRESHOLD_REPLACE_ME. Supply real values for deployment.
+# 3. Preview the dependency order and print the post-deployment checklist.
 dotnet run --project tools/Neo.Hub.Deploy -- plan \
     --plan ./my-l2/deploy-plan.json \
     --output ./my-l2/deploy-bundle.json
@@ -1102,66 +1194,33 @@ dotnet run --project tools/Neo.Hub.Deploy -- deploy-testnet \
     --emergency-council <separate-account-or-script-hash>
 ```
 
-The live deployer rejects implicit 1-of-1 governance. It writes the exact council count and
-threshold into the deployment evidence report and reads both values back during smoke checks.
-`--gateway-program-vkey` / `--gateway-replay-domain` are the compiled Gateway guest program's
-32 verifying-key bytes and its replay domain — the same values the Gateway host publishes, i.e.
-the `verificationKeyId` and `replayDomain` arguments of
-`GatewayHostComposition.OpenSp1(chainDir, gatewayVk, signer, replayDomain, vk, …)`. The deployer
-registers them as the `MessageRouter` global-root profile and reads them back, so a Gateway host
-configured with the reported tuple cannot be rejected by the Router's governance gate.
+The live deployer requires an explicit governance council and threshold.
+It records both in the deployment report and checks them on chain.
+The batch and Gateway program keys have separate configuration locks.
+Supply the Gateway guest key and replay domain that the Gateway host will use.
+The required `--fraud-replay-domain` argument does not enable an Optimistic
+challenge window.
 
-The bundle's `Invocations` array is your wallet's deploy script — one
-`ContractManagement.Deploy` call per entry, in order. Each entry has a
-`Name`, the path to its `.nef` + `.manifest.json`, and the resolved
-`DeployData` (with all `$step:<name>` placeholders replaced by the hashes
-of contracts deployed earlier in the bundle).
+`plan` writes a preview with deterministic placeholder hashes. Resolve the
+real contract hashes before signing. The ordered checklist appears on standard
+output, separately from the JSON bundle. Invalid wiring leaves the prior output
+file intact. Use different files for `--plan` and `--output`.
 
-The bundle's "PostDeployActions" section surfaces the wiring steps that
-have to run AFTER all contracts are deployed (e.g.
-`SequencerBond.RegisterSlasher(OptimisticChallenge)` to break the
-bond↔challenge cycle, `ChainRegistry.SetGovernanceController` to enable
-§16.1 admission policy, `SettlementManager.SetGovernanceController` plus the irreversible
-`SettlementManager.LockGovernance` to remove hot-wallet rewiring/direct rollback,
-`SettlementManager.SetMessageRouter(MessageRouter)` to close the Gateway contract-witness path,
-the `MessageRouter` `SetGovernanceController` + `SetGlobalRootVerifier` + irreversible
-`LockGlobalRootGovernance` chain that makes cross-chain finality relay usable (`publishGlobalRoot`
-refuses its first publication while that lock is absent),
-the `OptimisticChallenge`/`MpcCommitteeVerifier`/`ExternalBridgeRegistry`
-`SetGovernanceController` + `LockGovernance` pairs that freeze who may prove a fraud, which
-committee may attest a foreign deposit, and which verifier a foreign chain routes to, and
-per-fraud-verifier informational notes
-naming which contract hash to pass as the `fraudVerifier` argument to
-`OptimisticChallenge.Challenge`).
-
-`ExternalBridgeEscrow.LockGovernance` freezes only the escrow's pointer to the registry, so the
-committee and dispatch tables must be locked separately — onboarding an additional foreign chain
-after those two locks requires `RegisterCommitteeWithMembersViaProposal` plus
-`UpgradeVerifierViaProposal`, not the instant owner calls.
-
-After the SettlementManager lock, emergency finalized-head rollback requires an exact
-`RevertBatchViaProposal(chainId,batchNumber,proposalId)` action that has reached the configured
-council threshold and timelock. `OptimisticChallenge` retains only its immediate
-`Challengeable`-batch fraud rollback path.
-
-> **Note on hashes**: the bundle's per-step `Hash` fields are
-> *deterministic stubs* derived from the step name (so `plan` is
-> reproducible without a wallet). The actual L1 contract hashes only
-> exist after your wallet calls `ContractManagement.Deploy`. The wallet
-> returns each real hash; combine those four hashes with the signed genesis root in the five
-> required `register-chain` flags below — NOT the stub hashes from the bundle.
-
-After all 5 deploys + post-deploy wiring complete, capture the
-**real on-chain** contract hashes and the signed genesis root into
-`register-chain`. Prefer the deploy evidence report so hashes are not hand-copied:
+For the default six contracts, the checklist follows the live deployer's order.
+It covers the forced-inclusion fee, both directions of the RollupHub and
+SharedBridge binding, governance targets, batch and Gateway verification keys,
+and committee quorum. Verify both proof routes and keys before locking the
+registry. The live command also sets the separately supplied emergency council.
+Use its deployment evidence and the signed genesis root to prepare registration.
 
 ```bash
-# From a neo-hub-deploy evidence JSON (e.g. docs/audit/testnet-deployment-*-live.json):
+# Offline rehearsal with a historical report. Verify current deployment details separately.
 neo-stack create-chain --chain-id 20260716 --output ./my-l2 --template zk-rollup
 neo-stack init-l2 --chain-id 20260716 --output ./my-l2 \
     --from-deploy-report docs/audit/testnet-deployment-20260716-live.json
-# Writes l1.deployed.json + L2Settlement/L2Batch plugin configs under Plugins/,
-# node/Plugins/, and batcher-node/Plugins/.
+# Installs l1.deployed.json, l1.wireproduction-notes.json and configs for
+# L2Settlement, L2Batch, L2Bridge, L2Prover, L2Metrics, L2DA and L2Gateway
+# under Plugins/, node/Plugins/ and batcher-node/Plugins/.
 neo-stack bootstrap-genesis --chain-id 20260716 --output ./my-l2
 # Writes data/state (RocksDB) + genesis-manifest.json with the SP1 initialStateRoot.
 neo-stack register-chain --chain-id 20260716 --output ./my-l2 \
@@ -1171,9 +1230,9 @@ neo-stack register-chain --chain-id 20260716 --output ./my-l2 \
 # Or pass the four hashes explicitly:
 neo-stack register-chain --chain-id 1099 --output ./my-l2 \
     --operator <deployer script hash or multisig> \
-    --verifier <VerifierRegistry hash> \
+    --verifier <ZkVerifier hash> \
     --bridge <SharedBridge hash> \
-    --message <MessageRouter hash> \
+    --message <SharedBridge hash> \
     --genesis-state-root <non-zero root from the signed deployment manifest>
 ```
 
@@ -1181,15 +1240,10 @@ That emits the canonical 91-byte `configBytes` and immutable genesis root your w
 `registerChain(chainId, configBytes, genesisStateRoot)`. The root must equal the value observed
 after reviewed genesis bootstrap and pinned in the signed deployment manifest; batch 1 is rejected
 unless its `preStateRoot` equals this on-chain trust anchor. It cannot be changed by config updates.
-`ChainRegistry.RegisterChain` (admission-mode 0) or
-`ChainRegistry.RegisterChainPublic` (admission-modes 1 + 2 — the §16.1
-3-phase flow gated by `GovernanceController.GetAdmissionMode`).
-
-Once `RegisterChain` returns, the L2 is alive — the sequencer +
-batcher + prover plugins start producing batches (`start-sequencer`
-/ `start-batcher` / `start-prover` from the 5-command path above), and
-each batch's commitment flows through `SettlementManager.SubmitBatchV2`
-on L1.
+RollupHub handles registration under the admission policy set by
+`GovernanceController`. Verify registration on chain, then start the sequencer,
+batcher and proof service appropriate to the selected proof type. Registration
+itself does not launch any process.
 
 ---
 
@@ -1318,10 +1372,9 @@ re-executed inside SP1. The proof therefore binds HALT/FAULT behavior, gas, rece
 storage/event effects, post-state, withdrawal/message roots, and settlement public inputs.
 Tampering with any bound byte breaks native validation or proof verification.
 
-The on-chain settlement transaction submits `<name>.proof.bin`,
-`<name>.proof.vk`, and the public-input commitment via
-`NeoHub.SettlementManager.SubmitBatchV2`. `VerifierRegistry` dispatches to
-the registered verifier and the chain finalizes if the proof verifies.
+The host packs the SP1 proof and verification key ID into the canonical batch
+commitment. `RollupHub.SubmitAndFinalizeBatchV2` verifies it through `ZkVerifier`
+and the registered SP1 verifier before finalizing.
 
 ### Verifying a proof off-chain before submission
 

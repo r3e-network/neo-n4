@@ -21,12 +21,13 @@ SHA-256 digests and the GitHub commit SHA when available.
 
 | Area | Canonical assertion |
 |---|---|
-| RPC method shape | All ten currently deployed L2 methods and the historical state-root overload use identical names, parameter order, and result semantics. |
+| RPC method shape | All ten L2 methods, the historical state-root overload, and the `getlatestbatchnumber` extension use identical names, parameter order, and result semantics. The shared vectors pin all eleven methods. |
 | Integer encoding | Every `u64` request value is a decimal JSON string; `u64::MAX` and values above `2^53` exercise lossless response decoding and reject unsafe JSON numbers. |
 | Canonical batch | A complete 324-byte commitment is decoded and re-encoded; the live fixture validator rejects an `encoded` value that differs from its structured fields. |
 | Hash endianness | `UInt256` wire bytes are little-endian and RPC display is the reversed 32-byte lowercase hex value with `0x`. |
 | Error mapping | Server error, response-id mismatch, and non-2.0 envelope map to the common server/protocol taxonomy. |
-| Pagination/serialization | Cursor nullability, page order, and identifiers above `2^53` survive a JSON round trip without loss. The current ten-method API is not paginated; this pins the generic envelope contract for future paginated methods. |
+| Exact commitment finality | `getl2batchstatus(chainId, batchNumber, true)` binds the status to `commitmentHash`, the Hash256 of the canonical encoded batch. Twelve shared scenarios cover same-height and proof-only replacement, inactive states with and without a hash, legacy responses without the field, and conflicting status names. |
+| Pagination/serialization | Cursor nullability, page order, and identifiers above `2^53` survive a JSON round trip without loss. The current eleven-method API is not paginated; this pins the generic envelope contract for future paginated methods. |
 | Signature/transaction | A real secp256r1 signature verifies over `networkMagicLE || txHash`; unsigned bytes, txid, invocation script, verification script, and full raw transaction round-trip. |
 | Live N3/N4 | Both nodes must satisfy `getversion`, `getblockcount`, and `getblockhash(0)` shapes; N4 additionally satisfies typed security-label/state-root calls and wrong-chain server-error mapping. |
 
@@ -55,6 +56,48 @@ The .NET project normally resolves the pinned `external/neo` submodule. A
 reviewer using an already checked-out r3e Neo fork can set `NEO_CORE_PATH` to
 its `src` directory without changing project files.
 
+## Isolated N3 and N4 nodes
+
+To exercise all four clients over HTTP without an operator deployment, use
+[the local runner](../scripts/ci/run_local_sdk_nodes.py). It needs the SDK
+toolchains and dependencies from the offline commands, .NET 10, Git, and
+local checkouts containing the revisions below. Run from the repository root.
+
+```bash
+python scripts/ci/run_local_sdk_nodes.py \
+  --neo-vm ../neo-vm --neo-node ../neo-node \
+  --output artifacts/local-sdk-nodes.json
+```
+
+Add `--solution` to keep both nodes up for `dotnet test Neo.L2.sln`. The
+runner reads Git objects from these checkouts and writes temporary build
+trees. It leaves the working copies unchanged. A shallow checkout must
+contain all three required commits.
+
+| Component | Revision |
+| --- | --- |
+| N3 core in `external/neo` | `0ac9442edfa022411b7e7d94d49f015f48f7eb2c` |
+| N3 VM in `neo-vm` | `6dee5238d65f79def3cea5d60f7276c38ab2a059` |
+| N3 RPC plugin in `neo-node` | `d1584fe074763d7da04a823ea1f8fc183afc3b26` |
+
+The N3 temporary build uses the 3.9.3 VM source because its original
+`3.9.3-CI00366` package was unavailable. The N4 host uses the current L2 core,
+the bridge GAS profile with zero genesis distribution, and the official
+RPC plugin. Both processes bind to loopback, use separate genesis blocks
+and run without peer discovery. Only the N4 RPC store is seeded. The test
+checks request and response compatibility, including proof byte transport.
+The sample proofs do not demonstrate settlement or proof validity.
+
+Before starting any SDK, the runner checks the five seeded lifecycle states
+over HTTP without an SDK. Finalized, Challengeable and Pending batches return
+their full commitment hash. Reverted and Unknown batches return neither a hash
+nor a batch or state root. The two-argument status query keeps its legacy
+response shape. A null, numeric or string third argument and an extra
+positional argument each return JSON-RPC `Invalid params` (`-32602`).
+
+The `neo-n4-sdk-local-nodes/v1` report records source revisions, genesis hashes
+and the language matrix. Keep it separate from the operator release evidence.
+
 ## Live-node contract
 
 Live execution requires an explicit enable switch, both endpoints, the N4
@@ -75,12 +118,24 @@ python3 scripts/ci/run_sdk_conformance.py \
   --output artifacts/sdk-conformance-live.json
 ```
 
-Without the complete environment, every language reports its three live tests
+Without the complete environment, every language reports its four live tests
 as skipped and the summary status is `skipped`. `--require-live` converts that
-state into a failure. When configured, each language verifies the fixture's
-network magic, genesis hash, minimum height, all eleven N4 RPC results, and the
-typed client/error path. This prevents a release lane from appearing green
-after running zero live assertions or from testing the wrong deployment.
+state into a failure. The four tests cover the N3 base node, the N4 base node,
+the typed L2 queries with wrong-chain failure mapping, and commitment finality.
+A language that discovers fewer than four fails even when every discovered test
+passes. When configured, each language verifies the fixture's network magic,
+genesis hash, minimum height, all eleven N4 RPC results, and the typed
+client/error path. It also confirms that the node reports the Hash256 of the
+exact encoded batch it returned and rejects a batch whose proof bytes differ.
+This prevents a release lane from appearing green after running zero live
+assertions or from testing the wrong deployment.
+
+Before starting a configured run, the runner checks that the two security
+queries agree, enum codes match their names (including `proofTypeName`),
+and returned batch, deposit and asset identities match their requests.
+Historical roots are compared with the batch only at the same height.
+All SDKs read one validated fixture snapshot. Changes to the original or
+snapshot fail the run and the report retains the initial digest.
 
 ## CI and release gate
 
@@ -104,7 +159,8 @@ The authoritative `doc.md` §14.1, `Neo.Plugins.L2Rpc`, the official RpcServer
 registration adapter, and all four SDKs now share the same ten-method ABI. It
 uses optional historical state-root selection, chain-bound proof queries,
 `(sourceChainId, nonce)` deposit identity, chain-bound bridged-asset lookup,
-and the §16.2 `getsecuritylabel` method. The shared vectors fail closed on
+and the §16.2 `getsecuritylabel` method, plus the `getlatestbatchnumber`
+extension. The shared vectors fail closed on
 parameter order, decimal-string `u64` encoding, JSON-RPC envelope/id, chain,
 batch, and deposit-identity drift. The decision matrix and local real-HTTP
 evidence are recorded in

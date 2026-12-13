@@ -96,14 +96,39 @@
 3. 使用同一执行语义（`Sp1StatefulNeoVmV1` 或已注册配置档）重放批次，核对 `preStateRoot → postStateRoot` 与链上 `RollupHub` 记录一致。
 4. 仅在字节级一致后恢复写入路径；不一致时升级为 P0 并禁止自动恢复。
 
-使用 `rocksdb-restore` 后如需回滚，先停止节点并找到输出中的
-`rocksdb.pre-restore-backup-<timestamp>-<id>` 目录。该目录不是 ZIP，不能传给
-`--snapshot-file`。将当前 `rocksdb` 移开，再把恢复前备份移回 `<target-dir>/rocksdb`，
-最后核对恢复的状态根；所有归档均不可用时才回退到从创世状态重放。
+先停机并保留原始数据的离线副本。若源库仍可读取，还可以创建 checkpoint。
+将 `$StateArchive` 和 `$StateSha256` 设为已核实的归档路径与独立保存的摘要。
+
+```powershell
+neo-stack rocksdb-backup --database-dir /var/lib/neo-l2/data/state --backup-dir /mnt/backups/pre-recovery/state --retention-days 7
+neo-stack rocksdb-restore --snapshot-file $StateArchive --expected-sha256 $StateSha256 --database-dir /var/lib/neo-l2/data/state
+```
+
+每次只恢复一个库。恢复后先确认各库的批次一致，并核对链 ID、证明工件和状态根。
+若需回滚，保持停机，另存替换库后把输出的 `state.pre-restore-backup-<timestamp>-<id>`
+目录移回 `/var/lib/neo-l2/data/state`。该目录不能传给 `--snapshot-file`。
+
+若所有快照均不可用，请在单独目录放入核实过的 `chain.config.json`，使用原链 ID 重建创世状态。
+
+```powershell
+neo-stack validate /srv/recovery/chain.config.json
+neo-stack init-l2 --chain-id $ChainId --output /srv/recovery
+neo-stack bootstrap-genesis --chain-id $ChainId --output /srv/recovery
+```
+
+创世根与链上登记值不一致时必须停止，核查链身份、执行配置和源数据，禁止改用重新注册来消除差异。
+创世初始化仅恢复创世状态。逐批重放需使用运维方的重放工具、已核实的批次数据和原执行配置。
+核对完成后，用实际链目录与程序路径分别执行各服务的 `--dry-run`，确认就绪后再逐个启动并监测最终化状态。
 
 ---
 
 ## 5. DA 层损坏恢复
+
+若使用本地 `PersistentDAWriter`，停机后可按实际配置恢复 DA 库。公共 DA 仍需单独向对应的服务核验。
+
+```powershell
+neo-stack rocksdb-restore --snapshot-file $DaArchive --expected-sha256 $DaSha256 --database-dir /var/lib/neo-l2/data/settlement/da
+```
 
 1. 确认损坏范围：对象丢失、校验失败、或检索超时。
 2. 若启用独立 reader（`IProductionDAReader`），以 reader 为准判断是否真不可用。
@@ -114,6 +139,29 @@
 ---
 
 ## 6. SP1 证明器状态机失步
+
+先定位失败阶段，保留见证库和回滚记录。
+
+- 批处理器启动时调用 `RestoreBatcherAsync`，显式本地恢复可用 `GetLatestDurableCheckpointAsync`。
+  两者均无需连接 L1。若有未完成的回滚，
+  核对保留见证、隔离归档、执行配置、消息源与强制交易队列。保留回滚标记和后继清单。
+  若其他进程正在写入见证库，等写入结束后再重试。
+- 在线 `GetLatestCheckpointAsync` 校验 L1 已记录的承诺、连续终局前缀和规范状态根。
+  已在 L1 出现的批次必须有本地证明清单。尚未上链的批次可继续生成和提交证明。
+  先检查 RPC 可用性及链配置。
+
+若本地数据确需恢复，先停止所有读写进程，并选择与执行状态和证明文件相同恢复点的归档及摘要。
+
+```powershell
+neo-stack rocksdb-restore --snapshot-file $WitnessArchive --expected-sha256 $WitnessSha256 --database-dir /var/lib/neo-l2/data/settlement/proof-witness
+```
+
+用原链目录和证明器程序重新启动。若部署自定义了 `--watch` 和 `--archive`，同时传入原目录。
+证明器守护进程处理排队的证明请求，结算服务负责与 L1 对账。恢复流量前检查两个进程。
+
+```powershell
+neo-stack start-prover --chain-id $ChainId --path $ChainDirectory --prover $ProverExecutable
+```
 
 1. 核对证明工件 `contentHash`、`publicInputHash`、VK id 与队列 manifest 是否一致。
 2. 确认 settlement 仅在字节级校验通过且幂等可重放后推进。

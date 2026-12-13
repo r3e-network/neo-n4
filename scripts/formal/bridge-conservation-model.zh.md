@@ -2,7 +2,7 @@
 
 SharedBridge 每 (chainId, asset) escrow 记账的归纳安全模型。这是手写抽象，**不是**
 C#/NeoVM 验证器。模型针对 `Deposit`、`FinalizeWithdrawal*`/`ConsumeAndPayout` 与
-`Credit/DebitLockedBalance`（NeoHub.SharedBridgeContract 265–297、538–575 行）
+`Credit/DebitLockedBalance`（见 `SharedBridgeContract.EscrowAndMessaging.cs`）
 的 locked-balance 账本。
 
 ## 已建立的性质
@@ -16,9 +16,16 @@ C#/NeoVM 验证器。模型针对 `Deposit`、`FinalizeWithdrawal*`/`ConsumeAndP
 - 三个负向对照在移除余额守卫、重放保护或 deposit-credit 对应时构造反例
   （超额支付、双花、凭空 mint）。
 
-`verify_bridge.py` 共 14 项义务：初始检查、两类转移的不变量/守恒/payout 与非负
-locked 检查、排空至零可达性，以及 3 个 SAT 负向对照，全部通过。
-`bridge-conservation-result.json` 记录求解器、源码/脚本/规范哈希和信任假设。
+## 存款精度
+
+两端精度在 0 到 18 之间，共有 37 种精度差。模型逐一检查是否存在某个整数金额，使
+L1 的存款判断与 N4 的精确换算结果不一致。升精度时先缩小上限，降精度时要求余数为零。
+参考公式要求铸造量为正、不超过 `2^128`，且与原 L1 金额等值。两个负向对照分别模拟
+向下取整和在 L1 单位上套用 L2 上限。
+
+`verify_bridge.py` 执行 53 项检查，其中 5 项为负向对照。原有托管账本模型覆盖所有正数
+入账，包含通过新校验的存款。`verify_end_to_end_conservation.py` 的三链聚合模型假定已
+精确换算，统一使用 L1 最小单位，避免直接比较精度不同的原始余额。
 
 ## 边界与限制
 

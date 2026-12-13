@@ -2,9 +2,6 @@ using System;
 using System.Collections.Generic;
 using System.Threading;
 using System.Threading.Tasks;
-using Neo.Cryptography;
-using Neo.Extensions;
-using Neo.IO;
 using Neo.L2.Executor.Effects;
 using Neo.L2.Executor.Receipts;
 using Neo.L2.Executor.State;
@@ -51,16 +48,13 @@ namespace Neo.L2.Executor;
 /// wire a collector that decodes domain-specific events into withdrawals/messages.
 /// </para>
 /// </remarks>
-public sealed class ApplicationEngineTransactionExecutor : ITransactionExecutor
+public sealed class ApplicationEngineTransactionExecutor : INeoTransactionExecutor
 {
-    private const int MaxTrackedNonces = 100_000;
     private readonly IL2KeyValueStore _state;
     private readonly INotificationCollector _collector;
     private readonly ProtocolSettings _settings;
     private readonly long _gasLimit;
-    private readonly HashSet<(UInt160 Sender, uint Nonce)> _consumedNonces = new();
-    private readonly Queue<(UInt160 Sender, uint Nonce)> _nonceOrder = new();
-    private readonly Lock _nonceGate = new();
+    private readonly TransactionNonceWindow _nonces = new();
 
     /// <inheritdoc />
     public TransactionEffectsProfile EffectsProfile => TransactionEffectsProfile.CanonicalNativeV1;
@@ -101,63 +95,45 @@ public sealed class ApplicationEngineTransactionExecutor : ITransactionExecutor
     }
 
     /// <inheritdoc />
-    public async ValueTask<TransactionExecutionResult> ExecuteAsync(
+    public ValueTask<TransactionExecutionResult> ExecuteAsync(
         ReadOnlyMemory<byte> serializedTx,
         BatchBlockContext batchContext,
         L2BlockContext blockContext,
         CancellationToken cancellationToken = default)
+        => INeoTransactionExecutor.ExecuteSingleAsync(this, serializedTx, batchContext, blockContext, cancellationToken);
+
+    IL2KeyValueStore INeoTransactionExecutor.State => _state;
+
+    async ValueTask<TransactionExecutionResult> INeoTransactionExecutor.ExecuteDecodedAsync(
+        Transaction tx,
+        UInt256 expectedHash,
+        BatchBlockContext batchContext,
+        L2BlockContext blockContext,
+        NeoBatchTransaction? batch,
+        CancellationToken cancellationToken)
     {
-        cancellationToken.ThrowIfCancellationRequested();
-        ArgumentNullException.ThrowIfNull(batchContext);
-        ArgumentNullException.ThrowIfNull(blockContext);
-
-        // Pre-hash the bytes — the receipt's TxHash field needs to match what the
-        // batch sealer expects regardless of whether deserialization succeeds.
-        var rawTxHash = new UInt256(Crypto.Hash256(serializedTx.Span));
-
-        Transaction tx;
-        try
-        {
-            tx = serializedTx.ToArray().AsSerializable<Transaction>();
-        }
-        catch (Exception ex)
-        {
-            // Malformed transaction — return a Failed receipt without running anything.
-            // Same semantics as Neo's mempool reject.
-            return Failed(rawTxHash, $"deserialize failed: {ex.Message}");
-        }
-
         // Neo rejects a transaction once the executing height exceeds ValidUntilBlock. The L2
         // block this transaction belongs to is known exactly here, so the check is per-block;
         // the guest enforces the same obligation batch-wide against last_block.
         if (tx.ValidUntilBlock < blockContext.BlockIndex)
         {
-            return Failed(tx.Hash,
+            return TransactionExecutionResult.Failed(expectedHash,
                 $"transaction expired: ValidUntilBlock={tx.ValidUntilBlock} < block {blockContext.BlockIndex}");
         }
 
-        // Object-lifetime duplicate-nonce defense: (sender, nonce) pairs already seen by THIS
-        // executor instance are rejected. It is neither batch-scoped nor durable — a host that
-        // builds an executor per batch loses cross-batch detection, and a process-lifetime
-        // executor retains one entry per distinct pair. The durable replay authorities are the
-        // native contracts' state-backed per-(sourceChain, nonce) keys for inbox messages and
-        // the committed transaction hashes recorded in the durable batch artifacts.
-        var nonceKey = (tx.Sender, tx.Nonce);
-        lock (_nonceGate)
+        using var reservation = _nonces.TryReserve(tx.Sender, tx.Nonce, batch);
+        if (reservation is null)
+            return TransactionExecutionResult.Failed(expectedHash, $"duplicate nonce: sender={tx.Sender}, nonce={tx.Nonce}");
+
+        TransactionExecutionResult Fault(string reason, long gasConsumed = 0)
         {
-            if (!_consumedNonces.Add(nonceKey))
-            {
-                return Failed(tx.Hash, $"duplicate nonce: sender={tx.Sender}, nonce={tx.Nonce}");
-            }
-            _nonceOrder.Enqueue(nonceKey);
-            while (_nonceOrder.Count > MaxTrackedNonces)
-                _consumedNonces.Remove(_nonceOrder.Dequeue());
+            cancellationToken.ThrowIfCancellationRequested();
+            INeoTransactionExecutor.ValidateIdentity(tx, expectedHash, _collector is not NoEffectsCollector);
+            reservation.Consume();
+            return TransactionExecutionResult.Failed(expectedHash, reason, gasConsumed);
         }
 
-        // Both ApplicationEngine and RISC-V stage mutations in the same read-through
-        // transaction overlay. This keeps receipt effects and committed bytes sourced
-        // from one immutable transition set.
-        using var stateTransaction = new ExecutionStateTransaction(_state);
+        using var stateTransaction = new ExecutionStateTransaction(batch?.State ?? _state);
         var cache = new L2DataCacheAdapter(stateTransaction);
         var persistingBlock = BuildPersistingBlock(blockContext);
 
@@ -172,29 +148,22 @@ public sealed class ApplicationEngineTransactionExecutor : ITransactionExecutor
                 settings: _settings,
                 gas: _gasLimit);
         }
-        catch (OperationCanceledException)
-        {
-            ReleaseNonceReservation(nonceKey);
-            throw;
-        }
-        catch (Exception ex) when (ex is DllNotFoundException or EntryPointNotFoundException)
-        {
-            ReleaseNonceReservation(nonceKey);
-            throw;
-        }
-        catch (Exception ex)
+        catch (Exception ex) when (ex is not (OutOfMemoryException or OperationCanceledException
+            or DllNotFoundException or EntryPointNotFoundException))
         {
             // Engine construction itself can throw on a malformed script; treat as FAULT.
-            return Failed(tx.Hash, $"engine setup failed: {ex.Message}");
+            return Fault($"engine setup failed: {ex.Message}");
         }
 
         using (engine)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             if (engine.State != VMState.HALT)
             {
-                return Failed(tx.Hash, engine.FaultException?.Message ?? "VM fault", engine.FeeConsumed);
+                return Fault(engine.FaultException?.Message ?? "VM fault", engine.FeeConsumed);
             }
 
+            TransactionExecutionResult result;
             try
             {
                 // DataCache.Commit only stages into stateTransaction. Nothing reaches the
@@ -206,64 +175,36 @@ public sealed class ApplicationEngineTransactionExecutor : ITransactionExecutor
                 var (withdrawals, messages) = await _collector
                     .CollectAsync(tx, effects.Notifications)
                     .ConfigureAwait(false);
-                stateTransaction.Commit();
 
-                return new TransactionExecutionResult
+                result = new TransactionExecutionResult
                 {
                     Receipt = new Receipt
                     {
-                        TxHash = tx.Hash,
+                        TxHash = expectedHash,
                         Success = true,
                         GasConsumed = engine.FeeConsumed,
                         StorageDeltaHash = effects.StorageHash,
                         EventsHash = effects.EventsHash,
                     },
-                    TxHash = tx.Hash,
+                    TxHash = expectedHash,
                     Withdrawals = withdrawals,
                     Messages = messages,
                     Effects = effects,
                 };
             }
-            catch (OperationCanceledException)
+            catch (Exception ex) when (ex is not (OutOfMemoryException or OperationCanceledException))
             {
-                stateTransaction.Rollback();
-                ReleaseNonceReservation(nonceKey);
-                throw;
+                return Fault($"effect collection failed: {ex.Message}", engine.FeeConsumed);
             }
-            catch (Exception ex)
-            {
-                stateTransaction.Rollback();
-                return Failed(tx.Hash, $"effect commit failed: {ex.Message}", engine.FeeConsumed);
-            }
-        }
-    }
 
-    private void ReleaseNonceReservation((UInt160 Sender, uint Nonce) nonceKey)
-    {
-        lock (_nonceGate)
-        {
-            _consumedNonces.Remove(nonceKey);
+            // Storage errors invalidate execution of the batch. Never seal a
+            // conflict or a failed rollback as a deterministic VM fault.
+            cancellationToken.ThrowIfCancellationRequested();
+            INeoTransactionExecutor.ValidateIdentity(tx, expectedHash, _collector is not NoEffectsCollector);
+            stateTransaction.Commit();
+            reservation.Consume();
+            return result;
         }
-    }
-
-    private static TransactionExecutionResult Failed(UInt256 hash, string reason, long gasConsumed = 0)
-    {
-        return new TransactionExecutionResult
-        {
-            Receipt = new Receipt
-            {
-                TxHash = hash,
-                Success = false,
-                GasConsumed = gasConsumed,
-                StorageDeltaHash = UInt256.Zero,
-                EventsHash = UInt256.Zero,
-            },
-            TxHash = hash,
-            Withdrawals = Array.Empty<WithdrawalRequest>(),
-            Messages = Array.Empty<CrossChainMessage>(),
-            Effects = CanonicalExecutionEffects.Empty,
-            FailureReason = reason,
-        };
     }
 
     private static Block BuildPersistingBlock(L2BlockContext blockContext)

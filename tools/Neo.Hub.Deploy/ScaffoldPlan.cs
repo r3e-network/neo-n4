@@ -142,53 +142,54 @@ public static class ScaffoldPlan
         var gc = bundle.Invocations.FirstOrDefault(i => i.Name == "GovernanceController");
         var sharedBridge = bundle.Invocations.FirstOrDefault(i => i.Name == "SharedBridge");
 
+        var dedicated = bundle.Invocations.FirstOrDefault(i => i.Name == "Sp1Groth16Verifier");
+        var multisig = bundle.Invocations.FirstOrDefault(i => i.Name == "MultisigVerifier");
+        // Only recommend final configuration locks for the complete six-contract
+        // bundle. A custom plan may still need to register additional routes.
+        var standard = bundle.Invocations.Count == 6 && rollupHub is not null && sharedBridge is not null
+            && zkVerifier is not null && dedicated is not null && gc is not null && multisig is not null;
+
+        if (standard)
+            yield return "RollupHub.SetFee(<FORCED_INCLUSION_FEE>)  # positive amount in GAS smallest units";
         if (rollupHub is not null && gc is not null)
-        {
-            yield return $"{rollupHub.Name}.SetGovernanceController({gc.Name})  # bind RollupHub to GovernanceController";
-        }
+            yield return "RollupHub.SetGovernanceController(GovernanceController)";
         if (sharedBridge is not null && rollupHub is not null)
-        {
-            yield return $"{sharedBridge.Name}.SetSettlementManager({rollupHub.Name})  # bind SharedBridge to RollupHub";
-        }
+            yield return "SharedBridge.SetSettlementManager(RollupHub)";
         if (sharedBridge is not null && gc is not null)
-        {
-            yield return $"{sharedBridge.Name}.SetEmergencyManager({gc.Name})  # bind SharedBridge to GovernanceController emergency pause";
-        }
+            yield return "SharedBridge.SetEmergencyManager(GovernanceController)";
+        if (sharedBridge is not null && rollupHub is not null)
+            yield return "RollupHub.SetSharedBridge(SharedBridge)";
+
         if (zkVerifier is not null)
         {
-            var dedicated = bundle.Invocations.FirstOrDefault(i => i.Name == "Sp1Groth16Verifier");
+            yield return "ZkVerifier.RegisterVerificationKey(ProofSystem.Sp1=1, <SP1_PROGRAM_VK_FROM_RELEASE_MANIFEST>, allowed=true)";
             if (dedicated is not null)
-                yield return $"{zkVerifier.Name}.RegisterProofVerifier(ProofSystem.Sp1=1, {dedicated.Name}, allowed=true)  # bind the real SP1 Groth16 verifier";
-            yield return $"{zkVerifier.Name}.RegisterVerificationKey(ProofSystem.Sp1=1, <SP1_PROGRAM_VK_FROM_RELEASE_MANIFEST>, allowed=true)  # supply the real VK from the audited SP1 release manifest";
-            yield return $"{zkVerifier.Name}.DisableEnvelopeOnlyPermanently(ProofSystem.Sp1=1)  # irreversible production gate: SP1 batches must verify real math";
+                yield return "ZkVerifier.RegisterProofVerifier(ProofSystem.Sp1=1, Sp1Groth16Verifier, allowed=true)";
+            yield return "ZkVerifier.DisableEnvelopeOnlyPermanently(ProofSystem.Sp1=1)  # irreversible";
+        }
+        if (standard)
+        {
+            yield return "ZkVerifier.LockProofSystemConfiguration(ProofSystem.Sp1=1, <SP1_PROGRAM_VK_FROM_RELEASE_MANIFEST>)";
+            yield return "ZkVerifier.RegisterVerificationKey(ProofSystem.Sp1=1, <GATEWAY_PROGRAM_VK>, allowed=true)";
+            yield return "ZkVerifier.LockGatewayProofSystemConfiguration(ProofSystem.Sp1=1, <GATEWAY_PROGRAM_VK>)";
+            yield return "GovernanceController.RegisterGovernanceTarget(RollupHub)";
+            yield return "GovernanceController.RegisterGovernanceTarget(SharedBridge)";
         }
 
-        // Wire the MULTISIG attestation route.
-        //
-        // The multisig verifier lives in its own slot on the ZkVerifier (`RegisterMultisigVerifier`),
-        // because the reserved proof-system byte 0 is rejected by `RegisterProofVerifier` —
-        // routing through the proof-system key space would leave the multisig route
-        // permanently unserved. Without these two calls every multisig commitment would
-        // verify as `false` and no committee-attested batch could settle.
-        var multisigVerifier = bundle.Invocations.FirstOrDefault(i => i.Name == "MultisigVerifier");
-        if (multisigVerifier is not null)
+        if (multisig is not null)
         {
             if (gc is not null)
-            {
-                // The multisig verifier checks each signer's registration against the
-                // GovernanceController's sequencer set, so the two must be bound.
-                yield return $"{multisigVerifier.Name}.SetGovernanceController({gc.Name})  # bind the multisig verifier to the GovernanceController sequencer set";
-            }
-            // The verifier deploys with DefaultMinQuorum = 1: a SINGLE registered
-            // sequencer's signature finalizes a committee-attested batch. The whole point
-            // of the M-of-N route is committee attestation, so the quorum MUST be raised
-            // deliberately — without this hint an operator could finish the wiring
-            // checklist and silently run a 1-of-N committee.
-            yield return $"{multisigVerifier.Name}.SetMinQuorum(<COMMITTEE_MULTISIG_QUORUM>)  # raise above the default 1: without this a single sequencer finalizes batches (1-of-N committee)";
+                yield return "MultisigVerifier.SetGovernanceController(GovernanceController)";
+            yield return "MultisigVerifier.SetMinQuorum(<COMMITTEE_MULTISIG_QUORUM>)  # live deployment uses 2, contract starts at 1";
+            if (standard)
+                yield return "MultisigVerifier.LockGovernance()";
             if (zkVerifier is not null)
-            {
-                yield return $"{zkVerifier.Name}.RegisterMultisigVerifier({multisigVerifier.Name}, allowed=true)  # bind the multisig attestation verifier";
-            }
+                yield return "ZkVerifier.RegisterMultisigVerifier(MultisigVerifier, allowed=true)";
+        }
+        if (standard)
+        {
+            yield return "GovernanceController.RegisterGovernanceTarget(MultisigVerifier)";
+            yield return "ZkVerifier.LockRegistry()  # irreversible, verify both routes and keys first";
         }
 
         var chainReg = bundle.Invocations.FirstOrDefault(i => i.Name == "ChainRegistry");

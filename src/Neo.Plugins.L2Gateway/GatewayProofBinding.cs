@@ -156,7 +156,7 @@ public static class GatewayProofBindingSerializer
         {
             var constituent = constituents[i]
                 ?? throw new ArgumentException($"constituents[{i}] is null", nameof(constituents));
-            leaves[i] = new UInt256(Crypto.Hash256(BatchSerializer.Encode(constituent)));
+            leaves[i] = BatchSerializer.ComputeCommitmentHash(constituent);
         }
         return Neo.L2.State.MerkleTree.ComputeRoot(leaves);
     }

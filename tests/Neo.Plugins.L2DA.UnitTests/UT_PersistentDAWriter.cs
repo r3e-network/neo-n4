@@ -40,6 +40,24 @@ public class UT_PersistentDAWriter
     }
 
     [TestMethod]
+    public async Task Republish_IsIdempotentAndNeverOverwritesConflictingBytes()
+    {
+        using var store = new InMemoryKeyValueStore();
+        using var writer = new PersistentDAWriter(store);
+        var request = new DAPublishRequest { ChainId = 1001, BatchNumber = 1, Payload = new byte[] { 1, 2 } };
+        var first = await writer.PublishAsync(request);
+        var second = await writer.PublishAsync(request);
+        Assert.AreEqual(first.Commitment, second.Commitment);
+        Assert.AreEqual(1L, store.Count);
+        Assert.IsTrue(await writer.IsAvailableAsync(writer.CreateReceipt(first.Commitment)));
+        var damaged = new byte[] { 3, 4 };
+        store.Put(first.Commitment.GetSpan(), damaged);
+        Assert.IsFalse(await writer.IsAvailableAsync(writer.CreateReceipt(first.Commitment)));
+        await Assert.ThrowsExactlyAsync<InvalidDataException>(() => writer.PublishAsync(request).AsTask());
+        CollectionAssert.AreEqual(damaged, store.Get(first.Commitment.GetSpan()));
+    }
+
+    [TestMethod]
     public async Task Persistence_DataSurvivesAcrossWriterInstances()
     {
         // The whole point: data published via one writer instance is visible via a

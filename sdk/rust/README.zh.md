@@ -1,5 +1,27 @@
 # neo-n4-sdk
 
+## 批次最终确认
+
+以下示例为客户端及其克隆设置自定义请求头。单次请求超时为 30 秒，等待最终确认的 120 秒总时限包含请求与轮询间隔。空链返回 `None`。
+
+```rust
+use neo_n4_sdk::{L2RpcClient, Result};
+use reqwest::header::{HeaderMap, HeaderValue};
+use std::time::Duration;
+
+async fn check_latest() -> Result<()> {
+    let mut headers = HeaderMap::new();
+    headers.insert("x-client", HeaderValue::from_static("indexer"));
+    let rpc = L2RpcClient::with_headers(
+        "http://node.example:30332", 1099, Duration::from_secs(30), headers,
+    )?;
+    if let Some(batch) = rpc.get_latest_batch_number().await? {
+        rpc.wait_for_batch_finality(batch, Duration::from_secs(120), Duration::from_millis(500)).await?;
+    }
+    Ok(())
+}
+```
+
 <!-- N4-CRATE-VISUAL-GUIDE-ZH:START -->
 ## 技术可视化指南
 

@@ -259,6 +259,59 @@ public class UT_ProofWitnessArtifact
     }
 
     [TestMethod]
+    public void TransactionHasher_DecodeOwnsBuffersAndPreservesUnsignedIdAcrossWitnesses()
+    {
+        var valid = SampleSignedTransaction(42).ToArray();
+        byte[] signed = [.. valid[..^2], 2, 0x11, 0x22, 1, 0x33];
+        var decoded = TransactionHasher.Decode(signed);
+        var expected = TransactionHasher.Hash(valid);
+        Assert.AreEqual(expected, TransactionHasher.Hash(signed));
+        Array.Clear(signed);
+
+        Assert.AreEqual(expected, decoded.Hash);
+        CollectionAssert.AreEqual(new byte[] { 0x01 }, decoded.Script.ToArray());
+        CollectionAssert.AreEqual(new byte[] { 0x11, 0x22 }, decoded.Witnesses[0].InvocationScript.ToArray());
+        CollectionAssert.AreEqual(new byte[] { 0x33 }, decoded.Witnesses[0].VerificationScript.ToArray());
+    }
+
+    [TestMethod]
+    public void TransactionHasher_MatchesCoreAcrossWitnessCountsAndVarIntBoundaries()
+    {
+        var transaction = TransactionHasher.Decode(SampleSignedTransaction(42));
+        foreach (var count in new[] { 1, 2, 16 })
+        {
+            transaction.Signers = Enumerable.Range(0, count).Select(index =>
+                new Neo.Network.P2P.Payloads.Signer
+                {
+                    Account = H160((byte)(index + 1)),
+                    Scopes = Neo.Network.P2P.Payloads.WitnessScope.CalledByEntry,
+                }).ToArray();
+            foreach (var length in new[] { 0, 1, 252, 253, 1024 })
+            {
+                transaction.Witnesses = Enumerable.Range(0, count).Select(index =>
+                    new Neo.Network.P2P.Payloads.Witness
+                    {
+                        InvocationScript = new byte[length],
+                        VerificationScript = new byte[(index + 1) % 2 == 0 ? 253 : 252],
+                    }).ToArray();
+                var bytes = Neo.Extensions.IO.ISerializableExtensions.ToArray(transaction);
+                Assert.AreEqual(transaction.Hash, TransactionHasher.Hash(bytes), $"count={count}, length={length}");
+            }
+        }
+    }
+
+    [TestMethod]
+    public void TransactionHasher_RejectsTrailingBytesAndNonMinimalWitnessCount()
+    {
+        var valid = SampleSignedTransaction(42).ToArray();
+        CollectionAssert.AreEqual(new byte[] { 1, 0, 0 }, valid[^3..]);
+        byte[] trailing = [.. valid, 0];
+        byte[] nonMinimal = [.. valid[..^3], 0xFD, 1, 0, 0, 0];
+        Assert.ThrowsExactly<ArgumentException>(() => TransactionHasher.Hash(trailing));
+        Assert.ThrowsExactly<ArgumentException>(() => TransactionHasher.Hash(nonMinimal));
+    }
+
+    [TestMethod]
     public void TransactionHasher_RejectsEmptyAndOversizedBeforeParsing()
     {
         Assert.ThrowsExactly<ArgumentException>(() => TransactionHasher.Hash(ReadOnlyMemory<byte>.Empty));

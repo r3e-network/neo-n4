@@ -2,6 +2,7 @@ using System;
 using System.Buffers.Binary;
 using System.Linq;
 using System.Net.Http;
+using System.Threading;
 using System.Threading.Tasks;
 using Neo;
 using Neo.L2;
@@ -35,6 +36,222 @@ public class UT_RpcMessageRouter
             rpc, RouterHash, TestChainId, genesisNonces,
             cacheTtl: TimeSpan.Zero);
         return (router, stub, rpc);
+    }
+
+    private static byte[] EncodeCall(ulong nonce, int payloadSize = 1)
+        => EncodeMessage(0, TestChainId, nonce, RouterHash, RouterHash, (byte)MessageType.Call, new byte[payloadSize]);
+
+    private static void EraseHash(UInt256 value)
+    {
+        var reader = new Neo.IO.MemoryReader(new byte[UInt256.Length]);
+        value.Deserialize(ref reader);
+    }
+
+    [TestMethod]
+    public async Task DequeueL1Messages_ReservationSurvivesReturnedPayloadMutation()
+    {
+        var (router, stub, rpc) = Build(1);
+        using var client = rpc;
+        using var owner = router;
+        stub.Register((_, _, _) => StubRpcHandler.ByteArrayBase64(EncodeCall(1)));
+        var selected = (await router.DequeueL1MessagesAsync(TestChainId, 1)).Single();
+        System.Runtime.InteropServices.MemoryMarshal.AsMemory(selected.Payload).Span[0] = 42;
+        router.ReleaseL1MessageReservations([RpcMessageRouter.DecodeMessage(EncodeCall(1))]);
+        Assert.AreEqual(0, router.ReservedInboundNonceCount);
+        Assert.AreEqual(1, router.KnownInboundNonceCount);
+    }
+
+    [TestMethod]
+    public void ConfirmL1Messages_RepeatedConfirmationUsesIndependentHash()
+    {
+        var (router, _, rpc) = Build(1);
+        using var client = rpc;
+        using var owner = router;
+        var first = RpcMessageRouter.DecodeMessage(EncodeCall(1));
+        router.ConfirmL1MessagesConsumed([first]);
+        EraseHash(first.MessageHash);
+        router.ConfirmL1MessagesConsumed([RpcMessageRouter.DecodeMessage(EncodeCall(1))]);
+        Assert.AreEqual(0, router.KnownInboundNonceCount);
+    }
+
+    [TestMethod]
+    public async Task DequeueL1Messages_OnlyReadsRequestedUnreservedPrefix()
+    {
+        var (router, stub, rpc) = Build(Enumerable.Range(1, 256).Reverse().Select(i => (ulong)i).ToArray());
+        using var client = rpc;
+        using var owner = router;
+        stub.Register((_, _, args) => StubRpcHandler.ByteArrayBase64(
+            EncodeCall(ulong.Parse(args[1]!["value"]!.AsString()))));
+
+        var first = await router.DequeueL1MessagesAsync(TestChainId, 3);
+        CollectionAssert.AreEqual(new ulong[] { 1, 2, 3 }, first.Select(m => m.Nonce).ToArray());
+        Assert.AreEqual(3, stub.Captured.Count);
+        var second = await router.DequeueL1MessagesAsync(TestChainId, 1);
+        Assert.AreEqual(4UL, second.Single().Nonce);
+        Assert.AreEqual(4, stub.Captured.Count);
+        router.ConfirmL1MessagesConsumed(second);
+        router.ReleaseL1MessageReservations(first);
+        Assert.AreEqual(255, router.KnownInboundNonceCount);
+        Assert.AreEqual(1UL, (await router.DequeueL1MessagesAsync(TestChainId, 1)).Single().Nonce);
+        Assert.AreEqual(5, stub.Captured.Count);
+    }
+
+    [TestMethod]
+    public async Task DequeueL1Messages_FaultBeyondQuotaOnlyAffectsItsOwnTurn()
+    {
+        var (router, stub, rpc) = Build(2, 1);
+        using var client = rpc;
+        using var owner = router;
+        stub.Register((_, _, args) => args[1]!["value"]!.AsString() == "2"
+            ? StubRpcHandler.Fault("second call unavailable")
+            : StubRpcHandler.ByteArrayBase64(EncodeCall(1)));
+        var first = await router.DequeueL1MessagesAsync(TestChainId, 1);
+        Assert.AreEqual(1UL, first.Single().Nonce);
+        router.ConfirmL1MessagesConsumed(first);
+        await Assert.ThrowsExactlyAsync<RpcContractReadException>(
+            () => router.DequeueL1MessagesAsync(TestChainId, 1).AsTask());
+        Assert.AreEqual(0, router.ReservedInboundNonceCount);
+        Assert.AreEqual(1, router.KnownInboundNonceCount);
+    }
+
+    [TestMethod]
+    public async Task DequeueL1Messages_RechecksLowerNonceDiscoveredDuringRead()
+    {
+        var (router, stub, rpc) = Build(9);
+        using var client = rpc;
+        using var owner = router;
+        stub.Register((_, _, args) =>
+        {
+            var nonce = ulong.Parse(args[1]!["value"]!.AsString());
+            if (nonce == 9) router.RegisterInboundNonce(2);
+            return StubRpcHandler.ByteArrayBase64(EncodeCall(nonce));
+        });
+        var first = await router.DequeueL1MessagesAsync(TestChainId, 1);
+        Assert.AreEqual(2UL, first.Single().Nonce);
+        Assert.AreEqual(9UL, (await router.DequeueL1MessagesAsync(TestChainId, 1)).Single().Nonce);
+    }
+
+    [TestMethod]
+    [DataRow("empty")]
+    [DataRow("oversized")]
+    [DataRow("integer")]
+    [DataRow("missing")]
+    public async Task DequeueL1Messages_RejectsInvalidStorageWithoutPartialReservations(string invalid)
+    {
+        var (router, stub, rpc) = Build(1, 2);
+        using var client = rpc;
+        using var owner = router;
+        var repaired = false;
+        stub.Register((_, _, args) =>
+        {
+            var nonce = ulong.Parse(args[1]!["value"]!.AsString());
+            if (nonce == 1 || repaired) return StubRpcHandler.ByteArrayBase64(EncodeCall(nonce, 65_474));
+            return invalid switch
+            {
+                "empty" => StubRpcHandler.ByteArrayBase64([]),
+                "oversized" => StubRpcHandler.ByteArrayBase64(EncodeCall(nonce, 65_475)),
+                "integer" => new Neo.Json.JObject { ["type"] = "Integer", ["value"] = Convert.ToBase64String(EncodeCall(nonce)) },
+                _ => new Neo.Json.JObject { ["type"] = "Any" },
+            };
+        });
+
+        await Assert.ThrowsExactlyAsync<InvalidDataException>(
+            () => router.DequeueL1MessagesAsync(TestChainId, 2).AsTask());
+        Assert.AreEqual(0, router.ReservedInboundNonceCount);
+        Assert.AreEqual(2, router.KnownInboundNonceCount);
+        repaired = true;
+        var messages = await router.DequeueL1MessagesAsync(TestChainId, 2);
+        Assert.AreEqual(2, messages.Count);
+        Assert.AreEqual(65_474, messages[1].Payload.Length);
+    }
+
+    [TestMethod]
+    public async Task DequeueL1Messages_ConcurrentReadersShareTheRequestLimitAndReserveDisjointPrefixes()
+    {
+        var stub = new StubRpcHandler();
+        stub.Register((_, _, args) => StubRpcHandler.ByteArrayBase64(EncodeCall(
+            ulong.Parse(args[1]!["value"]!.AsString()))));
+        var blocker = new BlockingReads(stub);
+        using var http = new HttpClient(blocker);
+        using var rpc = new JsonRpcClient(new Uri(Endpoint), http);
+        using var router = new RpcMessageRouter(rpc, RouterHash, TestChainId,
+            Enumerable.Range(1, 32).Select(i => (ulong)i));
+        var first = router.DequeueL1MessagesAsync(TestChainId, 17).AsTask();
+        var second = router.DequeueL1MessagesAsync(TestChainId, 15).AsTask();
+        var outstanding = blocker.Started;
+        blocker.Release.TrySetResult();
+        await Task.WhenAll(first, second);
+        Assert.IsTrue(outstanding is > 0 and <= 8, $"Observed {outstanding} concurrent requests");
+        Assert.AreEqual(32, blocker.Started);
+        CollectionAssert.AreEqual(Enumerable.Range(1, 32).Select(i => (ulong)i).ToArray(),
+            (await first).Concat(await second).Select(m => m.Nonce).ToArray());
+    }
+
+    [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public async Task DequeueL1Messages_PartialRetryReusesOnlyValidWindows(bool invalidate)
+    {
+        var stub = new StubRpcHandler();
+        using var http = new HttpClient(stub);
+        using var rpc = new JsonRpcClient(new Uri(Endpoint), http);
+        using var router = new RpcMessageRouter(rpc, RouterHash, TestChainId,
+            Enumerable.Range(1, 9).Select(i => (ulong)i), cacheTtl: TimeSpan.FromMinutes(1));
+        var fail = true;
+        stub.Register((_, _, args) =>
+        {
+            var nonce = ulong.Parse(args[1]!["value"]!.AsString());
+            return fail && nonce == 9
+                ? StubRpcHandler.Fault("retry")
+                : StubRpcHandler.ByteArrayBase64(EncodeCall(nonce));
+        });
+
+        await Assert.ThrowsExactlyAsync<RpcContractReadException>(
+            () => router.DequeueL1MessagesAsync(TestChainId, 9).AsTask());
+        Assert.AreEqual(0, router.ReservedInboundNonceCount);
+        Assert.AreEqual(9, stub.Captured.Count);
+        if (invalidate) router.InvalidateInboundCache();
+        fail = false;
+        var result = await router.DequeueL1MessagesAsync(TestChainId, 9);
+        Assert.AreEqual(invalidate ? 18 : 10, stub.Captured.Count);
+        CollectionAssert.AreEqual(Enumerable.Range(1, 9).Select(i => (ulong)i).ToArray(),
+            result.Select(m => m.Nonce).ToArray());
+    }
+
+    [TestMethod]
+    public async Task DequeueL1Messages_CancellationReleasesReaderAndDoesNotReservePartialResults()
+    {
+        var stub = new StubRpcHandler();
+        stub.Register((_, _, args) => StubRpcHandler.ByteArrayBase64(EncodeCall(
+            ulong.Parse(args[1]!["value"]!.AsString()))));
+        var blocker = new BlockingReads(stub);
+        using var http = new HttpClient(blocker);
+        using var rpc = new JsonRpcClient(new Uri(Endpoint), http);
+        using var router = new RpcMessageRouter(rpc, RouterHash, TestChainId, [1, 2]);
+        using var cancellation = new CancellationTokenSource();
+        var pending = router.DequeueL1MessagesAsync(TestChainId, 2, cancellation.Token).AsTask();
+        cancellation.Cancel();
+        await Assert.ThrowsAsync<OperationCanceledException>(() => pending);
+        Assert.AreEqual(0, router.ReservedInboundNonceCount);
+        Assert.AreEqual(2, router.KnownInboundNonceCount);
+        blocker.Release.TrySetResult();
+        Assert.AreEqual(2, (await router.DequeueL1MessagesAsync(TestChainId, 2)).Count);
+    }
+
+    private sealed class BlockingReads(HttpMessageHandler inner) : DelegatingHandler(inner)
+    {
+        private readonly Lock _stubGate = new();
+        internal readonly TaskCompletionSource Release = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        internal int Started;
+
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken token)
+        {
+            Interlocked.Increment(ref Started);
+            await Release.Task.WaitAsync(token);
+            Task<HttpResponseMessage> result;
+            lock (_stubGate) result = base.SendAsync(request, token);
+            return await result;
+        }
     }
 
     [TestMethod]
@@ -72,13 +289,7 @@ public class UT_RpcMessageRouter
     [TestMethod]
     public async Task DequeueL1Messages_ReturnsAscendingNonce_GivenOutOfOrderInput()
     {
-        // Pins the documented invariant at RpcMessageRouter.cs:167 — the dequeue
-        // returns nonces in strict ascending order. If the L2 batcher consumed
-        // nonce 7 before 3, the L1 replay-protection state (which assumes
-        // per-source-chain monotonic processing) could permanently brick nonce 3.
-        // Input genesisNonces deliberately scrambled so the test fails for the
-        // right reason if the OrderBy(m => m.Nonce) ever regresses to "natural
-        // dictionary order" or "first-emitted".
+        // Discovery order must not determine the message sequence in a batch.
         var sender = UInt160.Parse("0x" + new string('1', 40));
         var receiver = UInt160.Parse("0x" + new string('2', 40));
         var (router, stub, rpc) = Build(genesisNonces: new ulong[] { 5, 3, 8, 1, 7 });
@@ -337,24 +548,38 @@ public class UT_RpcMessageRouter
     }
 
     [TestMethod]
-    public async Task EnqueueOutbound_AppendsToOutbox()
+    public async Task EnqueueOutbound_WrongSourceDoesNotStageEitherDestination()
     {
         var (router, _, rpc) = Build();
-        using var _ = rpc;
-        var msg = new CrossChainMessage
-        {
-            SourceChainId = TestChainId,
-            TargetChainId = 1,
-            Nonce = 5,
-            Sender = UInt160.Zero,
-            Receiver = UInt160.Zero,
-            MessageType = MessageType.Withdraw,
-            Payload = new byte[] { 0xCA },
-            MessageHash = UInt256.Zero,
-        };
-        await router.EnqueueOutboundAsync(new[] { msg });
-        // L2->L1 message (target=1, the L1 sentinel) lands in the L2->L1 bucket.
-        Assert.AreEqual(1, router.Outbox.L2ToL1Count + router.Outbox.L2ToL2Count);
+        using var client = rpc;
+        using var owner = router;
+        var valid = MessageBuilder.Build(TestChainId, 0, 1, RouterHash, RouterHash, MessageType.Call, new byte[] { 7 });
+        var foreign = MessageBuilder.Build(777, 888, 2, RouterHash, RouterHash, MessageType.Call, new byte[] { 8 });
+        await Assert.ThrowsExactlyAsync<System.IO.InvalidDataException>(() =>
+            router.EnqueueOutboundAsync([valid, foreign]).AsTask());
+        Assert.AreEqual(0, router.Outbox.L2ToL1Count + router.Outbox.L2ToL2Count);
+        Assert.ThrowsExactly<System.IO.InvalidDataException>(() => router.Outbox.Add(foreign));
+        await router.EnqueueOutboundAsync([valid]);
+        Assert.AreEqual(valid.MessageHash, router.Outbox.L2ToL1Root);
+        Assert.IsNull(await router.GetMessageProofAsync(valid.MessageHash));
+    }
+
+    [TestMethod]
+    public async Task EnqueueOutbound_OnlyChainZeroRoutesToL1()
+    {
+        var (router, _, rpc) = Build();
+        using var client = rpc;
+        using var owner = router;
+        var peer = MessageBuilder.Build(TestChainId, 1, 5, RouterHash, RouterHash, MessageType.Event, new byte[] { 0xCA });
+        var l1 = MessageBuilder.Build(TestChainId, 0, 6, RouterHash, RouterHash, MessageType.Call, new byte[] { 0xCB });
+        await router.EnqueueOutboundAsync([peer]);
+        Assert.AreEqual(UInt256.Zero, router.Outbox.L2ToL1Root);
+        Assert.AreEqual(peer.MessageHash, router.Outbox.L2ToL2Root);
+        await router.EnqueueOutboundAsync([l1]);
+        Assert.AreEqual(1, router.Outbox.L2ToL1Count);
+        Assert.AreEqual(1, router.Outbox.L2ToL2Count);
+        Assert.AreEqual(l1.MessageHash, router.Outbox.L2ToL1Root);
+        Assert.AreEqual(peer.MessageHash, router.Outbox.L2ToL2Root);
     }
 
     [TestMethod]
@@ -483,6 +708,26 @@ public class UT_RpcMessageRouter
         {
             if (Directory.Exists(dir))
                 Directory.Delete(dir, recursive: true);
+        }
+    }
+
+    [TestMethod]
+    public void OpenFromChainDirectory_InvalidScanLimitDoesNotLockEventStore()
+    {
+        var dir = Directory.CreateTempSubdirectory("neo-router-retry-");
+        try
+        {
+            using var http = new HttpClient(new StubRpcHandler());
+            using var rpc = new JsonRpcClient(new Uri(Endpoint), http);
+            Assert.ThrowsExactly<ArgumentOutOfRangeException>(() => RpcMessageRouter.OpenFromChainDirectory(
+                dir.FullName, rpc, RouterHash, TestChainId, startHeight: 10, maximumBlocksPerScan: 0));
+            using var router = RpcMessageRouter.OpenFromChainDirectory(
+                dir.FullName, rpc, RouterHash, TestChainId, startHeight: 10);
+            Assert.AreEqual(0, router.KnownInboundNonceCount);
+        }
+        finally
+        {
+            dir.Delete(recursive: true);
         }
     }
 

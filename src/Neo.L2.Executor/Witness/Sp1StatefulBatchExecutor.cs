@@ -3,6 +3,7 @@ using System.Security.Cryptography;
 using System.Text;
 using Neo.Cryptography;
 using Neo.L2.Batch;
+using Neo.L2.Executor.Effects;
 using Neo.L2.Persistence;
 using Neo.L2.State;
 
@@ -34,17 +35,7 @@ public sealed class Sp1StatefulBatchExecutor :
     private readonly TimeSpan _executionTimeout;
     private readonly ISp1NativeExecutionProcess _process;
     private readonly SemaphoreSlim _executionGate = new(1, 1);
-    private Sp1NativeExecutionOutputV1? _hotPathNativeOutput;
-    private UInt256? _hotPathPayloadHash;
-    private UInt256? _hotPathStateWitnessHash;
-    private string? _stagedDirectory;
-    private string? _stagedExecutablePath;
     private int _disposedInt;
-    private bool _disposed
-    {
-        get => Volatile.Read(ref _disposedInt) != 0;
-        set => Volatile.Write(ref _disposedInt, value ? 1 : 0);
-    }
 
     /// <summary>Create a fail-closed executor for one pinned native SP1 runtime binary.</summary>
     public Sp1StatefulBatchExecutor(
@@ -147,13 +138,10 @@ public sealed class Sp1StatefulBatchExecutor :
                 cancellationToken).ConfigureAwait(false);
             ValidateOutput(
                 payload,
-                BuildPublicInputs(payload, output.ExecutionResult, payloadBytes),
+                expectedPublicInputs: null,
                 payloadBytes,
                 snapshot.Witness.Span,
                 output);
-            _hotPathNativeOutput = output;
-            _hotPathPayloadHash = new UInt256(Crypto.Hash256(payloadBytes));
-            _hotPathStateWitnessHash = new UInt256(Crypto.Hash256(snapshot.Witness.Span));
             return new ProofWitnessExecutionResult
             {
                 ExecutionResult = output.ExecutionResult,
@@ -165,8 +153,7 @@ public sealed class Sp1StatefulBatchExecutor :
         }
         finally
         {
-            TryDeleteDirectory(invocationDirectory);
-            _executionGate.Release();
+            await FinishInvocationAsync(invocationDirectory).ConfigureAwait(false);
         }
     }
 
@@ -194,64 +181,44 @@ public sealed class Sp1StatefulBatchExecutor :
                     ProofWitnessArtifactSerializer.Encode(artifact)))
                 throw new InvalidOperationException(
                     "SP1 state transition requires the exact durable proof artifact");
-            if (_stateSource.CaptureCurrentRoot().Equals(artifact.ExecutionResult.PostStateRoot)) return;
-            var current = _stateSource.CaptureCurrent();
-            if (current.StateRoot.Equals(artifact.ExecutionResult.PostStateRoot)) return;
-            if (!current.StateRoot.Equals(artifact.ExecutionPayload.PreStateRoot))
-                throw new InvalidDataException(
-                    "SP1 state root is neither the artifact pre-state nor post-state");
-            if (!current.Witness.Span.SequenceEqual(artifact.StateWitness.Span))
+            var current = _stateSource.CaptureForReplay(
+                durableArtifact.ExecutionPayload.PreStateRoot, durableArtifact.ExecutionResult.PostStateRoot);
+            if (current is null) return;
+            if (!current.Witness.Span.SequenceEqual(durableArtifact.StateWitness.Span))
                 throw new InvalidDataException(
                     "SP1 durable artifact state witness differs from current pre-state");
 
-            var payloadBytes = ExecutionPayloadSerializer.Encode(artifact.ExecutionPayload);
-            var payloadHash = new UInt256(Crypto.Hash256(payloadBytes));
-            var stateWitnessHash = new UInt256(Crypto.Hash256(artifact.StateWitness.Span));
-            Sp1NativeExecutionOutputV1 output;
-            if (_hotPathNativeOutput is not null
-                && _hotPathPayloadHash is not null
-                && _hotPathStateWitnessHash is not null
-                && _hotPathPayloadHash.Equals(payloadHash)
-                && _hotPathStateWitnessHash.Equals(stateWitnessHash)
-                && _hotPathNativeOutput.ExecutionResult.Equals(artifact.ExecutionResult)
-                && _hotPathNativeOutput.Effects.Span.SequenceEqual(artifact.Effects.Span))
-            {
-                output = _hotPathNativeOutput;
-            }
-            else
-            {
-                output = await ExecuteNativeAsync(
-                    invocationDirectory,
-                    payloadBytes,
-                    artifact.StateWitness,
-                    cancellationToken).ConfigureAwait(false);
-                ValidateOutput(
-                    artifact.ExecutionPayload,
-                    artifact.PublicInputs,
-                    payloadBytes,
-                    artifact.StateWitness.Span,
-                    output);
-                if (!output.ExecutionResult.Equals(artifact.ExecutionResult)
-                    || !output.Effects.Span.SequenceEqual(artifact.Effects.Span))
-                    throw new InvalidDataException(
-                        "replayed SP1 execution differs from the durable proof artifact");
-            }
+            // Replay from the durable artifact even in the process that produced it.
+            // The already-committed root check above keeps retries idempotent.
+            var payloadBytes = ExecutionPayloadSerializer.Encode(durableArtifact.ExecutionPayload);
+            var output = await ExecuteNativeAsync(
+                invocationDirectory,
+                payloadBytes,
+                durableArtifact.StateWitness,
+                cancellationToken).ConfigureAwait(false);
+            ValidateOutput(
+                durableArtifact.ExecutionPayload,
+                durableArtifact.PublicInputs,
+                payloadBytes,
+                durableArtifact.StateWitness.Span,
+                output);
+            if (!output.ExecutionResult.Equals(durableArtifact.ExecutionResult)
+                || !output.Effects.Span.SequenceEqual(durableArtifact.Effects.Span))
+                throw new InvalidDataException(
+                    "replayed SP1 execution differs from the durable proof artifact");
 
+            cancellationToken.ThrowIfCancellationRequested();
             var committedRoot = _stateSource.CommitTransition(
-                artifact.ExecutionPayload.PreStateRoot,
-                artifact.ExecutionResult.PostStateRoot,
+                durableArtifact.ExecutionPayload.PreStateRoot,
+                durableArtifact.ExecutionResult.PostStateRoot,
                 output.PostStateWitness);
-            if (!committedRoot.Equals(artifact.ExecutionResult.PostStateRoot))
+            if (!committedRoot.Equals(durableArtifact.ExecutionResult.PostStateRoot))
                 throw new InvalidDataException(
                     "committed SP1 state root differs from the durable proof artifact");
-            _hotPathNativeOutput = null;
-            _hotPathPayloadHash = null;
-            _hotPathStateWitnessHash = null;
         }
         finally
         {
-            TryDeleteDirectory(invocationDirectory);
-            _executionGate.Release();
+            await FinishInvocationAsync(invocationDirectory).ConfigureAwait(false);
         }
     }
 
@@ -293,7 +260,7 @@ public sealed class Sp1StatefulBatchExecutor :
 
     private static void ValidateOutput(
         ExecutionPayloadV1 payload,
-        PublicInputs expectedPublicInputs,
+        PublicInputs? expectedPublicInputs,
         ReadOnlySpan<byte> payloadBytes,
         ReadOnlySpan<byte> stateWitnessBytes,
         Sp1NativeExecutionOutputV1 output)
@@ -308,13 +275,15 @@ public sealed class Sp1StatefulBatchExecutor :
         if (!output.ExecutionSemanticId.Equals(ExecutionSemanticIds.Sp1StatefulNeoVmV1))
             throw new InvalidDataException("Native SP1 result uses a different execution semantic");
         var publicInputs = BuildPublicInputs(payload, output.ExecutionResult, payloadBytes);
-        if (!BatchSerializer.EncodePublicInputs(publicInputs).AsSpan().SequenceEqual(
-            BatchSerializer.EncodePublicInputs(expectedPublicInputs)))
+        if (expectedPublicInputs is not null &&
+            !BatchSerializer.EncodePublicInputs(publicInputs).AsSpan().SequenceEqual(
+                BatchSerializer.EncodePublicInputs(expectedPublicInputs)))
             throw new InvalidDataException(
                 "Native SP1 result differs from the expected canonical public inputs");
         if (!output.PublicInputHash.Equals(StateRootCalculator.HashPublicInputs(publicInputs)))
             throw new InvalidDataException(
                 "Native SP1 result public-input hash differs from the canonical batch inputs");
+        CanonicalBatchEffectsValidator.Validate(payload, output.ExecutionResult, output.Effects.Span);
     }
 
     private static PublicInputs BuildPublicInputs(
@@ -348,27 +317,12 @@ public sealed class Sp1StatefulBatchExecutor :
         ReadOnlyMemory<byte> stateWitness,
         CancellationToken cancellationToken)
     {
-        ObjectDisposedException.ThrowIf(_disposed, this);
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposedInt) != 0, this);
         CreatePrivateDirectory(invocationDirectory, "native SP1 invocation directory");
-        if (_stagedExecutablePath is null || !File.Exists(_stagedExecutablePath))
-        {
-            if (_stagedDirectory is not null) TryDeleteDirectory(_stagedDirectory);
-            _stagedDirectory = Path.Combine(
-                Path.GetTempPath(), "neo-n4-sp1-staged-" + Guid.NewGuid().ToString("N"));
-            CreatePrivateDirectory(_stagedDirectory, "native SP1 staged directory");
-            var stagedExecutable = Path.Combine(
-                _stagedDirectory,
-                OperatingSystem.IsWindows()
-                    ? "neo-zkvm-executor.exe"
-                    : "neo-zkvm-executor");
-            await CopyPinnedExecutableAsync(
-                _executablePath,
-                stagedExecutable,
-                _executableSha256,
-                cancellationToken).ConfigureAwait(false);
-            _stagedExecutablePath = stagedExecutable;
-        }
-        var invocationExecutable = _stagedExecutablePath;
+        var invocationExecutable = Path.Combine(invocationDirectory,
+            OperatingSystem.IsWindows() ? "neo-zkvm-executor.exe" : "neo-zkvm-executor");
+        await CopyPinnedExecutableAsync(
+            _executablePath, invocationExecutable, _executableSha256, cancellationToken).ConfigureAwait(false);
         var payloadPath = Path.Combine(invocationDirectory, "payload.bin");
         var stateWitnessPath = Path.Combine(invocationDirectory, "pre-state.bin");
         var outputPath = Path.Combine(invocationDirectory, "result.bin");
@@ -477,24 +431,24 @@ public sealed class Sp1StatefulBatchExecutor :
             FileShare.Read,
             bufferSize: 64 * 1024,
             FileOptions.Asynchronous | FileOptions.SequentialScan);
-        if (stream.CanSeek && stream.Length > maximumLength)
+        if (!stream.CanSeek)
+            throw new InvalidDataException("Native SP1 execution result must be a regular file");
+        var length = stream.Length;
+        if (length > maximumLength)
             throw new InvalidDataException(
                 $"Native SP1 execution result exceeds {maximumLength} bytes");
-        using var ms = new MemoryStream();
-        var buffer = new byte[Math.Min(64 * 1024, maximumLength + 1)];
-        while (true)
+        var bytes = GC.AllocateUninitializedArray<byte>((int)length);
+        try
         {
-            var remaining = ((long)maximumLength - ms.Length) + 1L;
-            var toRead = (int)Math.Min(buffer.Length, remaining);
-            var read = await stream.ReadAsync(buffer.AsMemory(0, toRead), cancellationToken)
-                .ConfigureAwait(false);
-            if (read == 0) break;
-            if (ms.Length + read > maximumLength)
-                throw new InvalidDataException(
-                    $"Native SP1 execution result exceeds {maximumLength} bytes");
-            ms.Write(buffer, 0, read);
+            await stream.ReadExactlyAsync(bytes, cancellationToken).ConfigureAwait(false);
         }
-        return ms.ToArray();
+        catch (EndOfStreamException exception)
+        {
+            throw new InvalidDataException("Native SP1 execution result truncated during read", exception);
+        }
+        if (stream.Length != length)
+            throw new InvalidDataException("Native SP1 execution result changed during read");
+        return bytes;
     }
 
     private static string NormalizeDiagnostic(string diagnostic)
@@ -528,35 +482,42 @@ public sealed class Sp1StatefulBatchExecutor :
             throw new InvalidDataException($"{description} permissions must not allow group or world access");
     }
 
-    private static void TryDeleteDirectory(string path)
+    private async ValueTask FinishInvocationAsync(string path)
     {
-        if (!Directory.Exists(path)) return;
-        try { Directory.Delete(path, recursive: true); }
-        catch (IOException) { }
-        catch (UnauthorizedAccessException) { }
+        try
+        {
+            if (!Directory.Exists(path)) return;
+            // Windows can keep the copied image open briefly after process exit.
+            // Cleanup must also run after cancellation and preserve the execution result.
+            for (var attempt = 0; ; attempt++)
+            {
+                try
+                {
+                    Directory.Delete(path, recursive: true);
+                    return;
+                }
+                catch (DirectoryNotFoundException) { return; }
+                catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+                {
+                    if (!OperatingSystem.IsWindows() || attempt >= 7) return;
+                    await Task.Delay(10 << attempt).ConfigureAwait(false);
+                }
+            }
+        }
+        finally
+        {
+            _executionGate.Release();
+        }
     }
 
     /// <inheritdoc />
     public void Dispose()
     {
         if (Interlocked.Exchange(ref _disposedInt, 1) != 0) return;
-        var acquired = false;
-        try
-        {
-            _executionGate.Wait();
-            acquired = true;
-            if (_stagedDirectory is not null)
-            {
-                TryDeleteDirectory(_stagedDirectory);
-                _stagedDirectory = null;
-                _stagedExecutablePath = null;
-            }
-        }
-        finally
-        {
-            if (acquired) _executionGate.Release();
-            _executionGate.Dispose();
-        }
+        // Calls that passed the initial disposed check may still be queued. Let
+        // them acquire the gate and observe disposal before doing any work.
+        _executionGate.Wait();
+        _executionGate.Release();
     }
 }
 

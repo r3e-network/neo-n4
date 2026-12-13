@@ -1,3 +1,7 @@
+using Neo.Cryptography;
+using Neo.L2.Batch;
+using Neo.L2.Persistence;
+using Neo.Network.P2P.Payloads;
 using Neo.L2.Executor.Receipts;
 using Neo.L2.Executor.Effects;
 
@@ -63,12 +67,76 @@ public interface ITransactionExecutor
         CancellationToken cancellationToken = default);
 }
 
+/// <summary>Built-in Neo executors can run transactions decoded before any batch writes.</summary>
+/// <remarks>See <c>doc.md</c> §7.2, §8.1 and §8.5.</remarks>
+internal interface INeoTransactionExecutor : ITransactionExecutor
+{
+    IL2KeyValueStore State { get; }
+
+    ValueTask<TransactionExecutionResult> ExecuteDecodedAsync(
+        Transaction transaction, UInt256 expectedHash, BatchBlockContext batchContext, L2BlockContext blockContext,
+        NeoBatchTransaction? batch, CancellationToken cancellationToken);
+
+    // The Neo ID is cached. Writing through a nested signer or script buffer
+    // can leave that cache unchanged, so reserialize after external callbacks.
+    static void ValidateIdentity(Transaction transaction, UInt256 expectedHash, bool rehash)
+    {
+        if (!expectedHash.Equals(transaction.Hash)
+            || (rehash && !expectedHash.Equals(Neo.Network.P2P.Helper.CalculateHash(transaction))))
+            throw new InvalidOperationException("Execution adapter returned an inconsistent transaction hash");
+    }
+
+    static async ValueTask<TransactionExecutionResult> ExecuteSingleAsync(
+        INeoTransactionExecutor executor, ReadOnlyMemory<byte> serializedTx,
+        BatchBlockContext batchContext, L2BlockContext blockContext, CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        ArgumentNullException.ThrowIfNull(batchContext);
+        ArgumentNullException.ThrowIfNull(blockContext);
+
+        Transaction transaction;
+        try
+        {
+            transaction = TransactionHasher.Decode(serializedTx);
+        }
+        catch (ArgumentException ex)
+        {
+            // Standalone diagnostic calls retain their raw-byte failure receipt.
+            // Batch execution rejects undecodable input before reaching this path.
+            return TransactionExecutionResult.Failed(
+                new UInt256(Crypto.Hash256(serializedTx.Span)), $"deserialize failed: {ex.Message}");
+        }
+
+        var expectedHash = new UInt256(transaction.Hash.GetSpan());
+        return await executor.ExecuteDecodedAsync(
+                transaction, expectedHash, batchContext.Snapshot(), blockContext, null, cancellationToken)
+            .ConfigureAwait(false);
+    }
+}
+
 /// <summary>
 /// Output of a single transaction. Both successful and failed transactions return one of
 /// these; failures get <see cref="Receipt.Success"/>=false and bubble back to the batch root.
 /// </summary>
 public sealed record TransactionExecutionResult
 {
+    internal static TransactionExecutionResult Failed(UInt256 hash, string reason, long gasConsumed = 0)
+        => new()
+        {
+            Receipt = new Receipt
+            {
+                TxHash = hash,
+                Success = false,
+                GasConsumed = gasConsumed,
+                StorageDeltaHash = UInt256.Zero,
+                EventsHash = UInt256.Zero,
+            },
+            TxHash = hash,
+            Withdrawals = [],
+            Messages = [],
+            FailureReason = reason,
+        };
+
     /// <summary>The receipt produced.</summary>
     public required Receipt Receipt { get; init; }
 

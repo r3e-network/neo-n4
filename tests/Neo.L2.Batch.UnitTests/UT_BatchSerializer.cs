@@ -25,6 +25,45 @@ public class UT_BatchSerializer
     };
 
     [TestMethod]
+    [DataRow(0)]
+    [DataRow(703)]
+    [DataRow(704)]
+    [DataRow(60_000)]
+    [DataRow(1_048_576)]
+    public void CommitmentHash_MatchesCanonicalEncodingIncludingProof(int size)
+    {
+        var bytes = new byte[size];
+        var batch = Sample(bytes);
+        var hash = BatchSerializer.ComputeCommitmentHash(batch);
+        Assert.AreEqual(new UInt256(Neo.Cryptography.Crypto.Hash256(BatchSerializer.Encode(batch))), hash);
+        if (size == 0) return;
+        bytes[^1] = 1;
+        Assert.AreNotEqual(hash, BatchSerializer.ComputeCommitmentHash(batch));
+    }
+
+    [TestMethod]
+    public void CommitmentHash_RejectsOversizedOrMalformedInput()
+    {
+        Assert.ThrowsExactly<ArgumentException>(() => BatchSerializer.ComputeCommitmentHash(Sample(new byte[1_048_577])));
+        Assert.ThrowsExactly<ArgumentNullException>(() => BatchSerializer.ComputeCommitmentHash(Sample() with { TxRoot = null! }));
+    }
+
+    [TestMethod]
+    public void Encoders_RejectReversedBlockRangesBeforeWriting()
+    {
+        var c = Sample() with { FirstBlock = ulong.MaxValue, LastBlock = ulong.MaxValue - 1 };
+        var inputs = PublicInputs.FromCommitment(c, UInt256.Zero, H('a'), 0, ForcedQueueBinding.Compute(c.ChainId, 0, []));
+        var buffer = Enumerable.Repeat((byte)0x5A, 512).ToArray();
+        var expected = buffer.ToArray();
+        Assert.ThrowsExactly<ArgumentException>(() => BatchSerializer.Encode(c));
+        Assert.ThrowsExactly<ArgumentException>(() => BatchSerializer.WriteTo(c, buffer));
+        Assert.ThrowsExactly<ArgumentException>(() => BatchSerializer.EncodePublicInputs(inputs));
+        Assert.ThrowsExactly<ArgumentException>(() => BatchSerializer.EncodePublicInputsV1(inputs with { ForcedQueueBinding = null }));
+        Assert.ThrowsExactly<ArgumentException>(() => PublicInputsSerializer.WriteTo(inputs, buffer));
+        CollectionAssert.AreEqual(expected, buffer);
+    }
+
+    [TestMethod]
     public void Commitment_Decode_RejectsOversizedProofWithMatchingBufferLength()
     {
         const int length = 1024 * 1024 + 1;
@@ -371,6 +410,106 @@ public class UT_BatchSerializer
         Assert.AreEqual(0x2222_2222_2222_2222UL, System.Buffers.Binary.BinaryPrimitives.ReadUInt64LittleEndian(bytes.AsSpan(20, 8)));
         CollectionAssert.AreEqual(inputs.PreStateRoot.GetSpan().ToArray(), bytes[28..60]);
         CollectionAssert.AreEqual(inputs.BlockContextHash.GetSpan().ToArray(), bytes[316..348]);
+    }
+
+    /// <summary>Hand-assemble the pinned 384-byte V2 public-input preimage at literal offsets.</summary>
+    internal static byte[] BuildPinnedV2Preimage(PublicInputs inputs) =>
+        BuildPinnedPreimage(inputs, includeForcedQueueBinding: true);
+
+    /// <summary>
+    /// Hand-assemble the pinned public-input preimage at literal offsets.
+    /// </summary>
+    /// <remarks>
+    /// Deliberately shares no code with <see cref="BatchSerializer"/> or the shared
+    /// serializer it delegates to: every field is written at an absolute offset, so a field
+    /// swap, offset shift or endianness flip in production cannot be mirrored into the
+    /// expectation the way a round-trip or same-encoder cross-check mirrors it.
+    /// </remarks>
+    internal static byte[] BuildPinnedPreimage(PublicInputs inputs, bool includeForcedQueueBinding)
+    {
+        var expected = new byte[includeForcedQueueBinding ? 384 : 352];
+        System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(expected.AsSpan(0, 4), inputs.ChainId);
+        System.Buffers.Binary.BinaryPrimitives.WriteUInt64LittleEndian(expected.AsSpan(4, 8), inputs.BatchNumber);
+        System.Buffers.Binary.BinaryPrimitives.WriteUInt64LittleEndian(expected.AsSpan(12, 8), inputs.FirstBlock);
+        System.Buffers.Binary.BinaryPrimitives.WriteUInt64LittleEndian(expected.AsSpan(20, 8), inputs.LastBlock);
+        inputs.PreStateRoot.GetSpan().CopyTo(expected.AsSpan(28, 32));
+        inputs.PostStateRoot.GetSpan().CopyTo(expected.AsSpan(60, 32));
+        inputs.TxRoot.GetSpan().CopyTo(expected.AsSpan(92, 32));
+        inputs.ReceiptRoot.GetSpan().CopyTo(expected.AsSpan(124, 32));
+        inputs.WithdrawalRoot.GetSpan().CopyTo(expected.AsSpan(156, 32));
+        inputs.L2ToL1MessageRoot.GetSpan().CopyTo(expected.AsSpan(188, 32));
+        inputs.L2ToL2MessageRoot.GetSpan().CopyTo(expected.AsSpan(220, 32));
+        inputs.L1MessageHash.GetSpan().CopyTo(expected.AsSpan(252, 32));
+        inputs.DACommitment.GetSpan().CopyTo(expected.AsSpan(284, 32));
+        inputs.BlockContextHash.GetSpan().CopyTo(expected.AsSpan(316, 32));
+        System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(expected.AsSpan(348, 4), inputs.ForcedInclusionCount);
+        if (includeForcedQueueBinding)
+            inputs.ForcedQueueBinding!.GetSpan().CopyTo(expected.AsSpan(352, 32));
+        return expected;
+    }
+
+    [TestMethod]
+    public void PublicInputs_V2Layout_MatchesIndependentlyAssembledPreimage()
+    {
+        // Every field carries a distinct value, so any swap between the ten root slots is
+        // visible in the byte comparison rather than collapsing into an equal encoding.
+        var inputs = new PublicInputs
+        {
+            ChainId = 0x01020304,
+            BatchNumber = 0x05060708090A0B0CUL,
+            FirstBlock = 0x1112131415161718UL,
+            LastBlock = 0x191A1B1C1D1E1F20UL,
+            PreStateRoot = H('a'),
+            PostStateRoot = H('b'),
+            TxRoot = H('c'),
+            ReceiptRoot = H('d'),
+            WithdrawalRoot = H('e'),
+            L2ToL1MessageRoot = H('f'),
+            L2ToL2MessageRoot = H('0'),
+            L1MessageHash = H('1'),
+            DACommitment = H('2'),
+            BlockContextHash = H('3'),
+            ForcedInclusionCount = 0x0A0B0C0D,
+            ForcedQueueBinding = H('4'),
+        };
+
+        var expected = BuildPinnedV2Preimage(inputs);
+
+        CollectionAssert.AreEqual(expected, BatchSerializer.EncodePublicInputs(inputs));
+        Assert.AreEqual(
+            new UInt256(Neo.Cryptography.Crypto.Hash256(expected)),
+            Neo.L2.State.StateRootCalculator.HashPublicInputs(inputs));
+    }
+
+    [TestMethod]
+    public void PublicInputs_V1Layout_MatchesIndependentlyAssembledPreimage()
+    {
+        // The legacy submitBatch entry point still hashes the 352-byte domain on chain, so
+        // the V1 prefix needs the same absolute-offset oracle as V2.
+        var inputs = new PublicInputs
+        {
+            ChainId = 0x01020304,
+            BatchNumber = 0x05060708090A0B0CUL,
+            FirstBlock = 0x1112131415161718UL,
+            LastBlock = 0x191A1B1C1D1E1F20UL,
+            PreStateRoot = H('a'),
+            PostStateRoot = H('b'),
+            TxRoot = H('c'),
+            ReceiptRoot = H('d'),
+            WithdrawalRoot = H('e'),
+            L2ToL1MessageRoot = H('f'),
+            L2ToL2MessageRoot = H('0'),
+            L1MessageHash = H('1'),
+            DACommitment = H('2'),
+            BlockContextHash = H('3'),
+            ForcedInclusionCount = 0,
+            ForcedQueueBinding = null,
+        };
+
+        var expected = BuildPinnedPreimage(inputs, includeForcedQueueBinding: false);
+
+        Assert.AreEqual(352, expected.Length);
+        CollectionAssert.AreEqual(expected, BatchSerializer.EncodePublicInputsV1(inputs));
     }
 
     [TestMethod]

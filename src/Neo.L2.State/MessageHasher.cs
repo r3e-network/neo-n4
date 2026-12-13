@@ -16,7 +16,10 @@ namespace Neo.L2.State;
 /// </remarks>
 public static class MessageHasher
 {
-    /// <summary>Maximum variable message payload accepted by the canonical decoder.</summary>
+    /// <summary>Maximum length of the canonical unsigned withdrawal amount.</summary>
+    public const int MaxWithdrawalAmountBytes = 64;
+
+    /// <summary>Maximum payload accepted by the canonical message codec.</summary>
     public const int MaxMessagePayloadBytes = 1024 * 1024;
 
     /// <summary>Compute the leaf hash for a <see cref="CrossChainMessage"/>.</summary>
@@ -48,11 +51,14 @@ public static class MessageHasher
         return buffer;
     }
 
-    private static void ValidateMessage(CrossChainMessage message)
+    internal static void ValidateMessage(CrossChainMessage message)
     {
         ArgumentNullException.ThrowIfNull(message);
         ArgumentNullException.ThrowIfNull(message.Sender);
         ArgumentNullException.ThrowIfNull(message.Receiver);
+        if (!Enum.IsDefined(message.MessageType))
+            throw new ArgumentException($"Unsupported message type: {message.MessageType}", nameof(message));
+        ArgumentOutOfRangeException.ThrowIfGreaterThan(message.Payload.Length, MaxMessagePayloadBytes);
     }
 
     private static void WriteMessage(CrossChainMessage message, Span<byte> span)
@@ -131,24 +137,26 @@ public static class MessageHasher
     /// </remarks>
     public static UInt256 HashWithdrawal(WithdrawalRequest withdrawal)
     {
-        var amountBytes = PrepareWithdrawalAmountBytes(withdrawal);
-        var size = 4 + 20 + 20 + 20 + 8 + 20 + 20 + 4 + amountBytes.Length;
+        var amountLength = WithdrawalAmountLength(withdrawal);
+        var size = WithdrawalHeaderSize + amountLength;
         Span<byte> span = stackalloc byte[size];
-        WriteWithdrawal(withdrawal, amountBytes, span);
+        WriteWithdrawal(withdrawal, amountLength, span);
         return Hash256Span(span);
     }
 
     /// <summary>Encode the canonical withdrawal-hash preimage.</summary>
     public static byte[] EncodeWithdrawal(WithdrawalRequest withdrawal)
     {
-        var amountBytes = PrepareWithdrawalAmountBytes(withdrawal);
-        var size = 4 + 20 + 20 + 20 + 8 + 20 + 20 + 4 + amountBytes.Length;
+        var amountLength = WithdrawalAmountLength(withdrawal);
+        var size = WithdrawalHeaderSize + amountLength;
         var buffer = new byte[size];
-        WriteWithdrawal(withdrawal, amountBytes, buffer);
+        WriteWithdrawal(withdrawal, amountLength, buffer);
         return buffer;
     }
 
-    private static byte[] PrepareWithdrawalAmountBytes(WithdrawalRequest withdrawal)
+    private const int WithdrawalHeaderSize = 4 + 20 + 20 + 20 + 8 + 20 + 20 + 4;
+
+    private static int WithdrawalAmountLength(WithdrawalRequest withdrawal)
     {
         ArgumentNullException.ThrowIfNull(withdrawal);
         ArgumentNullException.ThrowIfNull(withdrawal.EmittingContract);
@@ -156,13 +164,13 @@ public static class MessageHasher
         ArgumentNullException.ThrowIfNull(withdrawal.L1Recipient);
         ArgumentNullException.ThrowIfNull(withdrawal.L2Asset);
         ArgumentNullException.ThrowIfNull(withdrawal.L1Asset);
-        var amountBytes = withdrawal.Amount.ToByteArray(isUnsigned: true, isBigEndian: false);
-        if (amountBytes.Length > 64)
-            throw new ArgumentException("Withdrawal amount exceeds 64 bytes", nameof(withdrawal));
-        return amountBytes;
+        var length = withdrawal.Amount.GetByteCount(isUnsigned: true);
+        if (length > MaxWithdrawalAmountBytes)
+            throw new ArgumentException($"Withdrawal amount exceeds {MaxWithdrawalAmountBytes} bytes", nameof(withdrawal));
+        return length;
     }
 
-    private static void WriteWithdrawal(WithdrawalRequest withdrawal, byte[] amountBytes, Span<byte> span)
+    private static void WriteWithdrawal(WithdrawalRequest withdrawal, int amountLength, Span<byte> span)
     {
         var pos = 0;
         BinaryPrimitives.WriteUInt32LittleEndian(span.Slice(pos, 4), withdrawal.ChainId); pos += 4;
@@ -172,17 +180,16 @@ public static class MessageHasher
         BinaryPrimitives.WriteUInt64LittleEndian(span.Slice(pos, 8), withdrawal.Nonce); pos += 8;
         withdrawal.L1Asset.GetSpan().CopyTo(span.Slice(pos, 20)); pos += 20;
         withdrawal.L1Recipient.GetSpan().CopyTo(span.Slice(pos, 20)); pos += 20;
-        BinaryPrimitives.WriteInt32LittleEndian(span.Slice(pos, 4), amountBytes.Length); pos += 4;
-        amountBytes.AsSpan().CopyTo(span.Slice(pos, amountBytes.Length)); pos += amountBytes.Length;
-
-        if (pos != span.Length) throw new InvalidOperationException("HashWithdrawal internal length mismatch");
+        BinaryPrimitives.WriteInt32LittleEndian(span.Slice(pos, 4), amountLength); pos += 4;
+        if (!withdrawal.Amount.TryWriteBytes(span[pos..], out var written, isUnsigned: true, isBigEndian: false)
+            || written != amountLength || pos + written != span.Length)
+            throw new InvalidOperationException("HashWithdrawal internal length mismatch");
     }
 
     /// <summary>Decode a canonical withdrawal-hash preimage.</summary>
     public static WithdrawalRequest DecodeWithdrawal(ReadOnlySpan<byte> bytes)
     {
-        const int fixedSize = 4 + 20 + 20 + 20 + 8 + 20 + 20 + 4;
-        if (bytes.Length < fixedSize)
+        if (bytes.Length < WithdrawalHeaderSize)
             throw new InvalidDataException("withdrawal buffer is truncated");
         var position = 0;
         var chainId = BinaryPrimitives.ReadUInt32LittleEndian(bytes.Slice(position, 4)); position += 4;
@@ -193,7 +200,7 @@ public static class MessageHasher
         var l1Asset = new UInt160(bytes.Slice(position, 20)); position += 20;
         var l1Recipient = new UInt160(bytes.Slice(position, 20)); position += 20;
         var amountLength = BinaryPrimitives.ReadInt32LittleEndian(bytes.Slice(position, 4)); position += 4;
-        if (amountLength <= 0 || amountLength > 64 || position + amountLength != bytes.Length)
+        if (amountLength <= 0 || amountLength > MaxWithdrawalAmountBytes || position + amountLength != bytes.Length)
             throw new InvalidDataException($"invalid withdrawal amount length {amountLength}");
         if (amountLength > 1 && bytes[position + amountLength - 1] == 0)
             throw new InvalidDataException("non-canonical withdrawal amount encoding has trailing zero bytes");

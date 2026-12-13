@@ -1,151 +1,27 @@
-using System;
-using System.Buffers;
-using System.Buffers.Binary;
-using Neo.L2.State;
-
 namespace Neo.L2.Batch;
 
 /// <summary>
-/// Pool-based batch serialization optimization to reduce GC pressure through buffer reuse.
-/// Uses <see cref="ArrayPool{T}"/> for zero-allocation serialization hot paths.
+/// Compatibility API for callers that require an owned byte array. Use
+/// <see cref="BatchSerializer.WriteTo"/> to reuse a caller-owned buffer.
 /// </summary>
-/// <remarks>
-/// Audit Task O-004: Implement pooled serialization to reduce -15% Gen0 collections
-/// during batch sealing under moderate load (~10K tx/s). Primary optimization target
-/// is transaction encoding which historically allocates ~12KB per batch, creating
-/// significant Gen0 collection spikes. Expected improvements:
-/// - 15-20% reduction in Gen0 collections during batch sealing
-/// - 10% overall memory footprint reduction under sustained load
-/// - 5% throughput increase (tx/s) due to reduced GC interference
-///
-/// This pooled API provides an optional path using pooled buffers instead of
-/// new byte[], reducing transient allocations in high-throughput scenarios.
-/// </remarks>
+/// <remarks>See doc.md §7.2 and §8.3. Both overloads preserve the canonical encoding.</remarks>
 public static class PooledBatchSerializer
 {
-    /// <summary>Maximum buffer size to rent from pool (16MB ceiling).</summary>
-    private const int MaxRentSize = 1 << 24;
-
-    /// <summary>
-    /// Serializes an <see cref="L2BatchCommitment"/> to a pooled buffer with automatic recycling.
-    /// </summary>
-    /// <param name="commitment">The commitment to serialize.</param>
-    /// <param name="poolSize">The buffer size to use (defaults to estimated size or CommitmentFixedSize).</param>
-    /// <returns>A reused byte array from pool containing serialized bytes.</returns>
-    /// <exception cref="ArgumentNullException">Thrown if commitment is null.</exception>
-    /// <exception cref="ArgumentException">Thrown if proof exceeds maximum allowed size.</exception>
+    /// <summary>Encode a commitment. The optional pool size is retained for compatibility.</summary>
     public static byte[] Serialize(L2BatchCommitment commitment, int? poolSize = null)
     {
-        // Reuse the canonical encoder's validation. This serializer used to implement the
-        // commitment layout a SECOND time with NO validation at all — no null guards, no
-        // 1 MiB proof cap, no proof-type range check — so the pooled path could produce
-        // bytes the canonical path would have rejected. Two encoders of the same logical
-        // object with different validation strength is exactly the shape of bug that
-        // survives review; there is now one source of truth.
-        BatchSerializer.Validate(commitment);
+        ArgumentNullException.ThrowIfNull(commitment);
         if (poolSize < 0)
             throw new ArgumentOutOfRangeException(nameof(poolSize), "poolSize must be non-negative");
-
-        // Calculate required size
-        var requiredSize = EstimateSerializedSize(commitment);
-        if (requiredSize > MaxRentSize)
-            throw new ArgumentException($"Commitment size {requiredSize} exceeds max pooled size {MaxRentSize}", nameof(commitment));
-
-        var output = new byte[requiredSize];
-        var written = WriteCommitmentToSpan(commitment, output);
-        if (written != requiredSize)
-            throw new InvalidOperationException("PooledBatchSerializer internal length mismatch");
-        return output;
+        return BatchSerializer.Encode(commitment);
     }
 
-    /// <summary>
-    /// Serializes a <see cref="PublicInputs"/> to a pooled buffer with automatic recycling.
-    /// </summary>
-    /// <param name="inputs">The public inputs to serialize.</param>
-    /// <param name="poolSize">The buffer size to use (defaults to PublicInputsSize = 348 bytes).</param>
-    /// <returns>A reused byte array from pool containing serialized bytes.</returns>
+    /// <summary>Encode V2 public inputs. The optional pool size is retained for compatibility.</summary>
     public static byte[] Serialize(PublicInputs inputs, int? poolSize = null)
     {
         ArgumentNullException.ThrowIfNull(inputs);
         if (poolSize < 0)
             throw new ArgumentOutOfRangeException(nameof(poolSize), "poolSize must be non-negative");
-
-        // The shared canonical encoder owns validation and the complete V2 layout.
-        var encoded = PublicInputsSerializer.Encode(inputs);
-        if (encoded.Length > MaxRentSize)
-            throw new ArgumentException($"PublicInputs size {encoded.Length} exceeds max pooled size {MaxRentSize}", nameof(inputs));
-        return encoded;
+        return PublicInputsSerializer.Encode(inputs);
     }
-
-    #region Private Write Methods
-
-    private static int WriteCommitmentToSpan(L2BatchCommitment commitment, Span<byte> span)
-    {
-        var pos = 0;
-
-        // ChainId (4 bytes, little-endian)
-        BinaryPrimitives.WriteUInt32LittleEndian(span.Slice(pos, 4), commitment.ChainId); pos += 4;
-
-        // BatchNumber (8 bytes)
-        BinaryPrimitives.WriteUInt64LittleEndian(span.Slice(pos, 8), commitment.BatchNumber); pos += 8;
-
-        // FirstBlock (8 bytes)
-        BinaryPrimitives.WriteUInt64LittleEndian(span.Slice(pos, 8), commitment.FirstBlock); pos += 8;
-
-        // LastBlock (8 bytes)
-        BinaryPrimitives.WriteUInt64LittleEndian(span.Slice(pos, 8), commitment.LastBlock); pos += 8;
-
-        // PreStateRoot (32 bytes)
-        commitment.PreStateRoot.GetSpan().CopyTo(span.Slice(pos)); pos += 32;
-
-        // PostStateRoot (32 bytes)
-        commitment.PostStateRoot.GetSpan().CopyTo(span.Slice(pos)); pos += 32;
-
-        // TxRoot (32 bytes)
-        commitment.TxRoot.GetSpan().CopyTo(span.Slice(pos)); pos += 32;
-
-        // ReceiptRoot (32 bytes)
-        commitment.ReceiptRoot.GetSpan().CopyTo(span.Slice(pos)); pos += 32;
-
-        // WithdrawalRoot (32 bytes)
-        commitment.WithdrawalRoot.GetSpan().CopyTo(span.Slice(pos)); pos += 32;
-
-        // L2ToL1MessageRoot (32 bytes)
-        commitment.L2ToL1MessageRoot.GetSpan().CopyTo(span.Slice(pos)); pos += 32;
-
-        // L2ToL2MessageRoot (32 bytes)
-        commitment.L2ToL2MessageRoot.GetSpan().CopyTo(span.Slice(pos)); pos += 32;
-
-        // DACommitment (32 bytes)
-        commitment.DACommitment.GetSpan().CopyTo(span.Slice(pos)); pos += 32;
-
-        // PublicInputHash (32 bytes)
-        commitment.PublicInputHash.GetSpan().CopyTo(span.Slice(pos)); pos += 32;
-
-        // ProofType (1 byte)
-        span[pos++] = (byte)commitment.ProofType;
-
-        // ProofLen (4 bytes)
-        BinaryPrimitives.WriteInt32LittleEndian(span.Slice(pos, 4), commitment.Proof.Length); pos += 4;
-
-        // Proof bytes
-        if (commitment.Proof.Length > 0)
-        {
-            commitment.Proof.Span.CopyTo(span.Slice(pos));
-            pos += commitment.Proof.Length;
-        }
-
-        return pos;
-    }
-
-    #endregion
-
-    #region Estimation Helpers
-
-    private static int EstimateSerializedSize(L2BatchCommitment commitment)
-    {
-        return BatchSerializer.CommitmentFixedSize + commitment.Proof.Length;
-    }
-
-    #endregion
 }

@@ -51,6 +51,31 @@ public class UT_MessageHasher
         };
 
     [TestMethod]
+    public void WithdrawalCodec_AllocationGrowthIsLimitedToTheOutputBuffer()
+    {
+        const int iterations = 256;
+        static long Measure(WithdrawalRequest request)
+        {
+            _ = MessageHasher.HashWithdrawal(request);
+            _ = MessageHasher.EncodeWithdrawal(request);
+            var start = GC.GetAllocatedBytesForCurrentThread();
+            for (var i = 0; i < iterations; i++)
+            {
+                _ = MessageHasher.HashWithdrawal(request);
+                _ = MessageHasher.EncodeWithdrawal(request);
+            }
+            return GC.GetAllocatedBytesForCurrentThread() - start;
+        }
+        var small = Wd(A(), B(), C(), D(), E()) with { Amount = 1 };
+        var large = small with { Amount = (BigInteger.One << 512) - 1 };
+        var smallBytes = Measure(small);
+        var largeBytes = Measure(large);
+        // The returned preimage grows by 63 bytes, rounded up for array alignment.
+        Assert.IsTrue(largeBytes - smallBytes <= 72 * iterations,
+            $"Unexpected allocation growth between 1-byte and 64-byte payouts: {smallBytes} to {largeBytes}.");
+    }
+
+    [TestMethod]
     public void HashMessage_RejectsNullMessage()
         => Assert.ThrowsExactly<ArgumentNullException>(() => MessageHasher.HashMessage(null!));
 

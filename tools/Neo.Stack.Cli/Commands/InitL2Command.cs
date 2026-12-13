@@ -10,6 +10,8 @@ internal static class InitL2Command
 {
     public static int Run(string[] args)
     {
+        if (!ArgUtil.ValidateOptions(args, ["--chain-id", "--da", "--output", "--path", "--from-deploy-report", "--node-config", "--batcher-node-config"]))
+            return 1;
         var rawChainId = ArgUtil.Get(args, "--chain-id", "1001");
         if (!uint.TryParse(rawChainId, out var parsedChainId))
         {
@@ -20,7 +22,6 @@ internal static class InitL2Command
         // operator sees the misconfig at init time, not when the L2 first tries to
         // route a cross-chain message.
         var chainId = Neo.L2.ChainIdValidator.ValidateL2(parsedChainId, "--chain-id");
-        var da = ArgUtil.Get(args, "--da", "neofs");
         // Accept either --path or --output; create-chain uses --output, so a script
         // that strings the subcommands together can reuse one flag.
         var outputFlag = ArgUtil.Get(args, "--output", "");
@@ -47,6 +48,13 @@ internal static class InitL2Command
             return 2;
         }
 
+        if (!ChainConfigPreflight.TryRead(configPath, chainId, out var fields, out var chainConfigJson)) return 2;
+        if (!ChainConfigPreflight.TryResolveDa(fields.Da, ArgUtil.Get(args, "--da", ""), out var da))
+            return 1;
+
+        if (fields.Proof is { } proof)
+            ChainConfigPreflight.ReportProofRoute(proof, fields.Security);
+
         var nodeConfigDestination = Path.Combine(path, "node", "config.json");
         if (!TryLoadReviewedConfig(
                 args,
@@ -70,27 +78,21 @@ internal static class InitL2Command
             return 3;
         }
 
-        Directory.CreateDirectory(Path.Combine(path, "data"));
-        Directory.CreateDirectory(Path.Combine(path, "batcher-data"));
-        Directory.CreateDirectory(Path.Combine(path, "logs"));
-        Directory.CreateDirectory(Path.Combine(path, "Plugins"));
-        Directory.CreateDirectory(Path.Combine(path, "node", "Plugins"));
-        Directory.CreateDirectory(Path.Combine(path, "batcher-node", "Plugins"));
-        Directory.CreateDirectory(Path.Combine(path, "prover", "inbox"));
-        Directory.CreateDirectory(Path.Combine(path, "prover", "archive"));
-        // Canonical WireProduction RocksDB roots (empty until the host opens them).
-        NeoHubDeployReport.EnsureSettlementStoreDirectories(path);
-        if (nodeConfigBytes is not null)
+        string[] directories =
+        [
+            "data", "batcher-data", "logs", "Plugins", "node", Path.Combine("node", "Plugins"),
+            "batcher-node", Path.Combine("batcher-node", "Plugins"), "prover",
+            Path.Combine("prover", "inbox"), Path.Combine("prover", "archive"),
+        ];
+        foreach (var relative in directories)
         {
-            File.WriteAllBytes(nodeConfigDestination, nodeConfigBytes);
-        }
-        if (batcherConfigBytes is not null)
-        {
-            File.WriteAllBytes(batcherConfigDestination, batcherConfigBytes);
+            var directory = Path.Combine(path, relative);
+            if (!File.Exists(directory)) continue;
+            Console.Error.WriteLine($"Expected a chain directory but found a file at '{directory}'.");
+            return 3;
         }
 
-        // Optional: materialize L1 deploy hashes + plugin configs as soon as the node
-        // layout exists, so WireProduction hosts do not wait until register-chain.
+        // Check the report before creating directories or copying reviewed node settings.
         var deployReportPath = ArgUtil.Get(args, "--from-deploy-report", "");
         IReadOnlyList<string>? deployArtifacts = null;
         if (deployReportPath.Length > 0)
@@ -100,17 +102,31 @@ internal static class InitL2Command
                 var report = NeoHubDeployReport.Load(deployReportPath);
                 if (report.L2ChainId != chainId)
                 {
-                    Console.Error.WriteLine(
-                        $"--chain-id {chainId} differs from deploy report l2ChainId {report.L2ChainId}");
+                    Console.Error.WriteLine($"--chain-id {chainId} differs from deploy report l2ChainId {report.L2ChainId}");
                     return 4;
                 }
-                deployArtifacts = report.WriteOperatorArtifacts(path);
+                deployArtifacts = report.WriteOperatorArtifacts(
+                    path, chainConfigJson, initializeNodePlugins: true, fallbackDaMode: da);
             }
             catch (Exception ex)
             {
-                Console.Error.WriteLine($"failed to load --from-deploy-report: {ex.Message}");
+                Console.Error.WriteLine($"failed to import --from-deploy-report: {ex.Message}");
                 return 4;
             }
+        }
+
+        try
+        {
+            foreach (var relative in directories)
+                Directory.CreateDirectory(Path.Combine(path, relative));
+            if (deployArtifacts is null) NeoHubDeployReport.EnsureSettlementStoreDirectories(path);
+            if (nodeConfigBytes is not null) InstallConfig(nodeConfigDestination, nodeConfigBytes);
+            if (batcherConfigBytes is not null) InstallConfig(batcherConfigDestination, batcherConfigBytes);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            Console.Error.WriteLine($"Failed to prepare Neo.CLI layout: {ex.Message}");
+            return 3;
         }
 
         Console.WriteLine($"Initialized L2 node at {path}");
@@ -125,10 +141,10 @@ internal static class InitL2Command
         {
             Console.WriteLine($"  L1 deploy  = {deployReportPath}");
             foreach (var artifact in deployArtifacts.Distinct(StringComparer.Ordinal))
-                Console.WriteLine($"  wrote      = {path}/{artifact}");
+                Console.WriteLine($"  verified   = {Path.Combine(path, artifact)}");
         }
         // Operator host composition roots (no Neo.CLI required for local Multisig/Optimistic/Zk).
-        Console.WriteLine("  host open  = MultisigLocalHostComposition.Open / OptimisticLocalHostComposition.Open / ZkLocalHostComposition.Open");
+        Console.WriteLine("  host open  = MultisigLocalHostComposition.Open / ZkLocalHostComposition.Open / OptimisticLocalHostComposition.Open (local experiments only)");
         Console.WriteLine("  host ready = LocalHost.IsOperatorReady / GetOperatorStatusAsync (see wireproduction notes)");
         Console.WriteLine("  host batch = LocalHost.BatcherConfiguredChainId / SettlementConfiguredChainId / NextExpectedBlock / NextBatchNumber");
         Console.WriteLine("               PendingSealedBatchNumber / MaxBlocksPerBatch / SettlementConfiguredProofType");
@@ -188,6 +204,20 @@ internal static class InitL2Command
         return 0;
     }
 
+    private static void InstallConfig(string destination, byte[] bytes)
+    {
+        var temp = destination + $".tmp-{Guid.NewGuid():N}";
+        try
+        {
+            File.WriteAllBytes(temp, bytes);
+            File.Move(temp, destination, overwrite: false);
+        }
+        finally
+        {
+            if (File.Exists(temp)) File.Delete(temp);
+        }
+    }
+
     private static bool TryLoadReviewedConfig(
         string[] args,
         string option,
@@ -200,26 +230,41 @@ internal static class InitL2Command
         var configuredSource = ArgUtil.Get(args, option, "");
         if (configuredSource.Length == 0) return true;
 
-        var sourcePath = Path.GetFullPath(configuredSource);
-        if (!File.Exists(sourcePath))
-        {
-            error = $"Neo.CLI config not found: {sourcePath}";
-            return false;
-        }
         try
         {
+            var sourcePath = Path.GetFullPath(configuredSource);
+            if (!File.Exists(sourcePath))
+            {
+                error = $"Neo.CLI config not found: {sourcePath}";
+                return false;
+            }
             configBytes = File.ReadAllBytes(sourcePath);
-            using var _ = JsonDocument.Parse(configBytes);
+            // Windows editors may include a UTF-8 BOM. Skip it only for parsing and
+            // preserve the reviewed bytes when comparing and copying the file.
+            var json = configBytes.AsMemory();
+            if (json.Span.StartsWith(System.Text.Encoding.UTF8.Preamble))
+                json = json[System.Text.Encoding.UTF8.Preamble.Length..];
+            using var document = JsonDocument.Parse(json, L2ChainConfigJsonReader.DocumentOptions);
+            if (document.RootElement.ValueKind != JsonValueKind.Object)
+                throw new JsonException("Expected a JSON object at the root.");
+            if (Directory.Exists(destinationPath))
+            {
+                error = $"Expected a Neo.CLI configuration file, found directory: {destinationPath}";
+                return false;
+            }
+            if (File.Exists(destinationPath))
+            {
+                if (!File.ReadAllBytes(destinationPath).AsSpan().SequenceEqual(configBytes))
+                {
+                    error = $"Refusing to overwrite existing Neo.CLI config: {destinationPath}";
+                    return false;
+                }
+                configBytes = null;
+            }
         }
-        catch (Exception exception) when (exception is IOException or JsonException)
+        catch (Exception exception) when (exception is IOException or JsonException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
         {
-            error = $"Invalid Neo.CLI config: {exception.Message}";
-            return false;
-        }
-        if (File.Exists(destinationPath)
-            && !File.ReadAllBytes(destinationPath).SequenceEqual(configBytes))
-        {
-            error = $"Refusing to overwrite existing Neo.CLI config: {destinationPath}";
+            error = $"Invalid Neo.CLI config for {option}: {exception.Message}";
             return false;
         }
         return true;

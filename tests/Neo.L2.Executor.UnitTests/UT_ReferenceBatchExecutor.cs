@@ -84,6 +84,36 @@ public class UT_ReferenceBatchExecutor
     }
 
     [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public async Task BatchPreflight_RejectsInvalidTimelineOrCancellationBeforeApplyingInbox(bool cancel)
+    {
+        var processor = new StubL1MessageProcessor();
+        var executor = new ReferenceBatchExecutor(
+            new ReferenceTransactionExecutor(), new DerivedPostStateRootOracle(), processor);
+        var request = new BatchExecutionRequest
+        {
+            ChainId = 1001, BatchNumber = 1, PreStateRoot = UInt256.Zero,
+            Transactions = [new byte[] { 1 }],
+            BlockContext = SampleContext(),
+            BlockTimeline = SingleBlockTimeline(cancel ? 1 : 2),
+            L1MessagesConsumed = [new CrossChainMessage
+            {
+                SourceChainId = 0, TargetChainId = 1001, Nonce = 1,
+                Sender = UInt160.Zero, Receiver = UInt160.Zero, MessageType = MessageType.Deposit,
+                Payload = ReadOnlyMemory<byte>.Empty, MessageHash = UInt256.Zero,
+            }],
+        };
+
+        if (cancel)
+            await Assert.ThrowsExactlyAsync<OperationCanceledException>(
+                () => executor.ApplyBatchAsync(request, new CancellationToken(true)).AsTask());
+        else
+            await Assert.ThrowsExactlyAsync<InvalidOperationException>(() => executor.ApplyBatchAsync(request).AsTask());
+        Assert.AreEqual(0, processor.Applied.Count);
+    }
+
+    [TestMethod]
     public async Task L1Messages_AppliedInOrder()
     {
         var processor = new StubL1MessageProcessor();
@@ -172,6 +202,28 @@ public class UT_ReferenceBatchExecutor
     }
 
     [TestMethod]
+    [DataRow(true)]
+    [DataRow(false)]
+    public async Task CanonicalNativeEffects_RejectWrongIdentityOrEffectsOnFault(bool wrongIdentity)
+    {
+        var txHash = new UInt256(Cryptography.Crypto.Hash256(new byte[] { 0x44 }));
+        var effects = UT_CanonicalNativeExecutionAdapter.OutboundEffects();
+        var executor = new ReferenceBatchExecutor(
+            new MismatchedCanonicalEffectsExecutor(txHash, effects, effects.EventsHash,
+                receiptTxHash: wrongIdentity ? UInt256.Zero : txHash, success: wrongIdentity),
+            new DerivedPostStateRootOracle());
+
+        var exception = await Assert.ThrowsExactlyAsync<InvalidOperationException>(() =>
+            executor.ApplyBatchAsync(new BatchExecutionRequest
+            {
+                ChainId = 1099, BatchNumber = 1, PreStateRoot = UInt256.Zero,
+                Transactions = [new byte[] { 0x44 }], L1MessagesConsumed = [],
+                BlockContext = SampleContext(), BlockTimeline = SingleBlockTimeline(1),
+            }).AsTask());
+        StringAssert.Contains(exception.Message, wrongIdentity ? "transaction hash" : "FAULT");
+    }
+
+    [TestMethod]
     public async Task CanonicalNativeEffects_RejectReceiptMismatch()
     {
         var transactionHash = new UInt256(Cryptography.Crypto.Hash256(new byte[] { 0x44 }));
@@ -198,7 +250,9 @@ public class UT_ReferenceBatchExecutor
     private sealed class MismatchedCanonicalEffectsExecutor(
         UInt256 txHash,
         Executor.Effects.CanonicalExecutionEffects effects,
-        UInt256 receiptEventsHash) : ITransactionExecutor
+        UInt256 receiptEventsHash,
+        UInt256? receiptTxHash = null,
+        bool success = true) : ITransactionExecutor
     {
         public TransactionEffectsProfile EffectsProfile => TransactionEffectsProfile.CanonicalNativeV1;
 
@@ -212,8 +266,8 @@ public class UT_ReferenceBatchExecutor
                 TxHash = txHash,
                 Receipt = new Receipt
                 {
-                    TxHash = txHash,
-                    Success = true,
+                    TxHash = receiptTxHash ?? txHash,
+                    Success = success,
                     GasConsumed = 1,
                     StorageDeltaHash = effects.StorageHash,
                     EventsHash = receiptEventsHash,
@@ -323,7 +377,121 @@ public class UT_ReferenceBatchExecutor
             }));
     }
 
-    private sealed class StaticGasExecutor(long gas) : ITransactionExecutor
+    [TestMethod]
+    [DataRow("wrong-chain")]
+    [DataRow("stale-hash")]
+    [DataRow("repeated")]
+    public async Task ApplyBatch_RejectsInvalidExecutorDeclaredMessages(string defect)
+    {
+        var account = UInt160.Parse("0x" + new string('1', 40));
+        var message = Messaging.MessageBuilder.Build(defect == "wrong-chain" ? 1002u : 1001u,
+            0, 1, account, account, MessageType.Call, new byte[] { 42 });
+        if (defect == "stale-hash") message = message with { Payload = new byte[] { 11 } };
+        var executor = new ReferenceBatchExecutor(new StaticGasExecutor(1, message), new DerivedPostStateRootOracle());
+        await Assert.ThrowsExactlyAsync<InvalidDataException>(() =>
+            executor.ApplyBatchAsync(new BatchExecutionRequest
+            {
+                ChainId = 1001, BatchNumber = 1, PreStateRoot = UInt256.Zero,
+                Transactions = new ReadOnlyMemory<byte>[] { new byte[] { 1 }, new byte[] { 2 } },
+                L1MessagesConsumed = [], BlockContext = SampleContext(), BlockTimeline = SingleBlockTimeline(2),
+            }).AsTask());
+    }
+
+    [TestMethod]
+    public async Task ApplyBatch_ZeroChainFailsBeforeInboxApplication()
+    {
+        var processor = new StubL1MessageProcessor();
+        var executor = new ReferenceBatchExecutor(new ReferenceTransactionExecutor(),
+            new DerivedPostStateRootOracle(), processor);
+        var account = UInt160.Parse("0x" + new string('1', 40));
+        var incoming = Messaging.MessageBuilder.Build(0, 1001, 1, account, account, MessageType.Call, new byte[] { 1 });
+        await Assert.ThrowsExactlyAsync<InvalidDataException>(() =>
+            executor.ApplyBatchAsync(new BatchExecutionRequest
+            {
+                ChainId = 0, BatchNumber = 1, PreStateRoot = UInt256.Zero, Transactions = [],
+                L1MessagesConsumed = [incoming], BlockContext = SampleContext(), BlockTimeline = [],
+            }).AsTask());
+        Assert.AreEqual(0, processor.Applied.Count);
+    }
+
+    private static WithdrawalRequest DeclaredWithdrawal(ulong nonce)
+    {
+        var account = UInt160.Parse("0x" + new string('1', 40));
+        return new WithdrawalRequest
+        {
+            ChainId = 1001, Nonce = nonce, EmittingContract = account, L2Sender = account,
+            L1Recipient = account, L1Asset = account, L2Asset = account, Amount = 10,
+        };
+    }
+
+    private static async Task<UInt256> DeclaredWithdrawalRoot(params WithdrawalRequest[][] payouts)
+    {
+        var executor = new ReferenceBatchExecutor(
+            new StaticGasExecutor(1, payouts: payouts), new DerivedPostStateRootOracle());
+        var result = await executor.ApplyBatchAsync(new BatchExecutionRequest
+        {
+            ChainId = 1001, BatchNumber = 1, PreStateRoot = UInt256.Zero,
+            Transactions = Enumerable.Range(0, payouts.Length)
+                .Select(i => new ReadOnlyMemory<byte>(new byte[] { (byte)i })).ToArray(),
+            L1MessagesConsumed = [], BlockContext = SampleContext(), BlockTimeline = SingleBlockTimeline(payouts.Length),
+        });
+        return result.WithdrawalRoot;
+    }
+
+    [TestMethod]
+    [DataRow("wrong-chain")]
+    [DataRow("emitter")]
+    [DataRow("sender")]
+    [DataRow("recipient")]
+    [DataRow("asset-l1")]
+    [DataRow("asset-l2")]
+    [DataRow("zero")]
+    [DataRow("negative")]
+    [DataRow("oversize")]
+    public async Task DeclaredWithdrawals_RejectInvalidPayouts(string defect)
+    {
+        var valid = DeclaredWithdrawal(2);
+        var invalid = defect switch
+        {
+            "wrong-chain" => valid with { ChainId = 1002 },
+            "emitter" => valid with { EmittingContract = UInt160.Zero },
+            "sender" => valid with { L2Sender = UInt160.Zero },
+            "recipient" => valid with { L1Recipient = UInt160.Zero },
+            "asset-l1" => valid with { L1Asset = UInt160.Zero },
+            "asset-l2" => valid with { L2Asset = UInt160.Zero },
+            "zero" => valid with { Amount = 0 },
+            "negative" => valid with { Amount = -1 },
+            _ => valid with { Amount = BigInteger.One << 512 },
+        };
+        await Assert.ThrowsExactlyAsync<InvalidDataException>(() =>
+            DeclaredWithdrawalRoot([DeclaredWithdrawal(1)], [invalid]));
+    }
+
+    [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public async Task DeclaredWithdrawals_RejectReusedSenderNonceAcrossAmounts(bool sameTransaction)
+    {
+        var first = DeclaredWithdrawal(7);
+        var second = first with { Amount = first.Amount + 1 };
+        await Assert.ThrowsExactlyAsync<InvalidDataException>(() => sameTransaction
+            ? DeclaredWithdrawalRoot([first, second])
+            : DeclaredWithdrawalRoot([first], [second]));
+    }
+
+    [TestMethod]
+    public async Task DeclaredWithdrawals_PreserveCanonicalOrderForDifferentSenders()
+    {
+        var first = DeclaredWithdrawal(7);
+        var second = first with { L2Sender = UInt160.Parse("0x" + new string('2', 40)) };
+        var third = DeclaredWithdrawal(8);
+        var expected = new Neo.L2.State.MerkleTree(
+            new[] { first, second, third }.Select(Neo.L2.State.MessageHasher.HashWithdrawal).ToArray());
+        Assert.AreEqual(expected.Root, await DeclaredWithdrawalRoot([first, second], [third]));
+    }
+
+    private sealed class StaticGasExecutor(
+        long gas, CrossChainMessage? outbound = null, WithdrawalRequest[][]? payouts = null) : ITransactionExecutor
     {
         public TransactionEffectsProfile EffectsProfile => TransactionEffectsProfile.ExecutorDeclared;
         public ValueTask<TransactionExecutionResult> ExecuteAsync(
@@ -342,8 +510,8 @@ public class UT_ReferenceBatchExecutor
                     StorageDeltaHash = UInt256.Zero,
                     EventsHash = UInt256.Zero,
                 },
-                Withdrawals = [],
-                Messages = [],
+                Withdrawals = payouts is null ? [] : payouts[serializedTx.Span[0]],
+                Messages = outbound is null ? [] : [outbound],
             });
     }
 
@@ -626,7 +794,7 @@ public class UT_ReferenceBatchExecutor
         Assert.ThrowsExactly<ArgumentNullException>(() => bad.Hash());
     }
 
-    private sealed class BlockContextCapturingExecutor : ITransactionExecutor
+    private sealed class BlockContextCapturingExecutor(Action? onExecute = null) : ITransactionExecutor
     {
         private readonly ReferenceTransactionExecutor _inner = new();
 
@@ -636,8 +804,30 @@ public class UT_ReferenceBatchExecutor
             ReadOnlyMemory<byte> serializedTx, BatchBlockContext batchContext, L2BlockContext blockContext, CancellationToken cancellationToken = default)
         {
             Observed.Add(blockContext);
+            onExecute?.Invoke();
             return _inner.ExecuteAsync(serializedTx, batchContext, blockContext, cancellationToken);
         }
+    }
+
+    [TestMethod]
+    public async Task BlockTimeline_UsesValidatedEntriesAfterCallerReplacesAnArrayElement()
+    {
+        var timeline = new[]
+        {
+            new L2BatchBlock { BlockIndex = 500, BlockTimestamp = 1_700_000_000_000, TransactionCount = 1 },
+            new L2BatchBlock { BlockIndex = 501, BlockTimestamp = 1_700_000_001_000, TransactionCount = 1 },
+        };
+        var capturing = new BlockContextCapturingExecutor(() => timeline[1] = timeline[0]);
+        var executor = new ReferenceBatchExecutor(capturing, new DerivedPostStateRootOracle());
+        await executor.ApplyBatchAsync(new BatchExecutionRequest
+        {
+            ChainId = 1001, BatchNumber = 1, PreStateRoot = UInt256.Zero,
+            Transactions = [new byte[] { 1 }, new byte[] { 2 }], L1MessagesConsumed = [],
+            BlockContext = SampleContext(), BlockTimeline = timeline,
+        });
+
+        Assert.AreEqual(501UL, capturing.Observed[1].BlockIndex);
+        Assert.AreEqual(1_700_000_001_000UL, capturing.Observed[1].BlockTimestamp);
     }
 
     [TestMethod]

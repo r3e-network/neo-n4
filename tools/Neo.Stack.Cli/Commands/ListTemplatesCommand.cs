@@ -18,6 +18,8 @@ internal static class ListTemplatesCommand
 {
     public static int Run(string[] args)
     {
+        if (!ArgUtil.ValidateOptions(args, ["--template"]))
+            return 1;
         var nameFilter = ArgUtil.Get(args, "--template", "");
         if (nameFilter.Length > 0)
         {

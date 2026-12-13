@@ -3,7 +3,7 @@ using System.Numerics;
 namespace Neo.L2.Bridge.UnitTests;
 
 [TestClass]
-public class UT_Bridge
+public partial class UT_Bridge
 {
     private const uint LocalChain = 1001;
     private static readonly UInt160 NeoL1 = UInt160.Parse("0x" + new string('9', 40));
@@ -126,6 +126,91 @@ public class UT_Bridge
     }
 
     [TestMethod]
+    public void Registry_Register_RejectsMergingTwoMappingsWithoutChangingEitherIndex()
+    {
+        var r = RegistryWithGas();
+        var other = GasMapping() with
+        {
+            L1Asset = UInt160.Parse("0x" + new string('5', 40)),
+            L2Asset = UInt160.Parse("0x" + new string('6', 40)),
+        };
+        r.Register(other);
+        Assert.ThrowsExactly<InvalidOperationException>(() => r.Register(GasMapping() with { L2Asset = other.L2Asset }));
+        Assert.AreEqual(2, r.Count);
+        foreach (var expected in new[] { GasMapping(), other })
+        {
+            Assert.IsTrue(r.TryGetByL1(expected.L1Asset, LocalChain, out var forward));
+            Assert.IsTrue(r.TryGetByL2(expected.L2Asset, LocalChain, out var reverse));
+            Assert.AreEqual(expected, forward);
+            Assert.AreEqual(expected, reverse);
+        }
+    }
+
+    [TestMethod]
+    public void Registry_Register_RejectsInvalidTypeAndPrecisionBeforeReplacingMapping()
+    {
+        var r = RegistryWithGas();
+        Assert.ThrowsExactly<ArgumentOutOfRangeException>(() => r.Register(GasMapping() with { AssetType = (AssetType)8 }));
+        Assert.ThrowsExactly<ArgumentException>(() => r.Register(GasMapping() with { L1Decimals = 6 }));
+        Assert.IsTrue(r.TryGetByL1(GasL1, LocalChain, out var forward));
+        Assert.IsTrue(r.TryGetByL2(GasL2, out var reverse));
+        Assert.AreEqual(GasMapping(), forward);
+        Assert.AreEqual(forward, reverse);
+    }
+
+    [TestMethod]
+    public void Registry_SetActive_ScopesUpdatesAcrossRepointedChains()
+    {
+        var r = RegistryWithGas();
+        var other = GasMapping() with { L2ChainId = LocalChain + 1 };
+        var third = GasMapping() with { L2ChainId = LocalChain + 2 };
+        r.Register(other);
+        r.Register(third);
+        var snapshot = r.Snapshot();
+        Assert.IsTrue(r.SetActive(GasL2, false));
+        foreach (var original in snapshot)
+        {
+            Assert.IsTrue(original.Active);
+            Assert.IsTrue(r.TryGetByL1(GasL1, original.L2ChainId, out var forward));
+            Assert.IsTrue(r.TryGetByL2(GasL2, original.L2ChainId, out var reverse));
+            Assert.AreEqual(original with { Active = false }, forward);
+            Assert.AreEqual(forward, reverse);
+            Assert.AreNotSame(forward!.L2Asset, reverse!.L2Asset);
+        }
+        Assert.IsTrue(r.SetActive(GasL2, LocalChain, true));
+        Assert.IsTrue(r.TryGetByL2(GasL2, other.L2ChainId, out var paused));
+        Assert.IsFalse(paused!.Active);
+        var moved = other with { L2Asset = UInt160.Parse("0x" + new string('5', 40)), Active = false };
+        r.Register(moved);
+        Assert.IsFalse(r.TryGetByL2(GasL2, other.L2ChainId, out _));
+        Assert.IsTrue(r.SetActive(GasL2, true));
+        Assert.IsTrue(r.TryGetByL1(GasL1, moved.L2ChainId, out var untouched));
+        Assert.AreEqual(moved, untouched);
+        Assert.IsTrue(r.TryGetByL2(GasL2, third.L2ChainId, out var resumed));
+        Assert.AreEqual(third, resumed);
+        Assert.AreEqual(3, r.Count);
+    }
+
+    [TestMethod]
+    public void Registry_Register_MovingFirstChainPreservesRemainingReverseLookup()
+    {
+        var r = RegistryWithGas();
+        var other = GasMapping() with { L2ChainId = LocalChain + 1 };
+        r.Register(other);
+        Assert.IsTrue(r.SetActive(GasL2, other.L2ChainId, false));
+        var newAsset = UInt160.Parse("0x" + new string('5', 40));
+        r.Register(GasMapping() with { L2Asset = newAsset });
+        Assert.IsTrue(r.TryGetByL2(GasL2, out var remaining));
+        Assert.AreEqual(other with { Active = false }, remaining);
+        Assert.IsFalse(r.TryGetByL2(GasL2, LocalChain, out _));
+        Assert.IsTrue(r.TryGetByL2(newAsset, LocalChain, out _));
+        r.Register(other with { L2Asset = newAsset });
+        Assert.IsFalse(r.TryGetByL2(GasL2, out _));
+        Assert.IsFalse(r.SetActive(GasL2, true));
+        Assert.AreEqual(2, r.Count);
+    }
+
+    [TestMethod]
     public void Registry_Register_RepointL2Asset_RemovesOrphan()
     {
         // Regression: previously when (L1Asset, L2ChainId) was repointed to a different
@@ -198,6 +283,83 @@ public class UT_Bridge
     }
 
     [TestMethod]
+    [DataRow(8, 6)]
+    [DataRow(18, 0)]
+    [DataRow(8, 8)]
+    [DataRow(0, 8)]
+    [DataRow(0, 18)]
+    public void BridgeAmounts_RejectInvalidConversionWithoutConsumingNonce(int from, int to)
+    {
+        var registry = new AssetRegistry();
+        var mapping = GasMapping() with { AssetType = AssetType.Nep17, L1Decimals = (byte)from, L2Decimals = (byte)to };
+        registry.Register(mapping);
+        var deposits = new DepositProcessor(LocalChain, registry);
+        var withdrawals = new WithdrawalProcessor(LocalChain, registry);
+        var factor = BigInteger.Pow(10, Math.Abs(to - from));
+        var limit = BigInteger.One << 128;
+        var largest = from > to ? limit * factor : limit / factor;
+        var step = from > to ? factor : BigInteger.One;
+        var request = new WithdrawalRequest
+        {
+            ChainId = LocalChain,
+            EmittingContract = Neo.SmartContract.Native.NativeContract.L2Bridge.Hash,
+            L2Sender = Sender,
+            L1Recipient = Recipient,
+            L2Asset = GasL2,
+            L1Asset = GasL1,
+            Amount = largest,
+            Nonce = 1,
+        };
+        CrossChainMessage Deposit(BigInteger amount)
+        {
+            var message = new CrossChainMessage
+            {
+                SourceChainId = 0,
+                TargetChainId = LocalChain,
+                Nonce = 1,
+                Sender = Sender,
+                Receiver = request.EmittingContract,
+                MessageType = MessageType.Deposit,
+                Payload = new DepositPayload { L1Asset = GasL1, L2Recipient = Recipient, Amount = amount }.Encode(),
+                MessageHash = UInt256.Zero,
+            };
+            return message with { MessageHash = MessageHasher.HashMessage(message) };
+        }
+        if (from > to)
+        {
+            Assert.ThrowsExactly<InvalidOperationException>(() => deposits.Process(Deposit(factor + 1)));
+            Assert.ThrowsExactly<InvalidOperationException>(() => withdrawals.Stage(request with { Amount = factor + 1 }));
+        }
+        Assert.ThrowsExactly<InvalidOperationException>(() => deposits.Process(Deposit(largest + step)));
+        Assert.ThrowsExactly<InvalidOperationException>(() => withdrawals.Stage(request with { Amount = largest + step }));
+        Assert.IsFalse(deposits.HasConsumed(0, 1));
+        Assert.AreEqual(0, withdrawals.StagedCount);
+        var mint = deposits.Process(Deposit(largest));
+        Assert.AreEqual(from > to ? limit : largest * factor, mint.Amount);
+        Assert.AreEqual(largest, mapping.ToL1Amount(mint.Amount));
+        var leaf = withdrawals.Stage(request);
+        var (root, tree) = withdrawals.SealBatch();
+        Assert.AreEqual(MessageHasher.HashWithdrawal(request), leaf);
+        Assert.AreEqual(leaf, root);
+        Assert.AreEqual(request, tree.GetWithdrawal(0));
+    }
+
+    [TestMethod]
+    public void WithdrawalProcessor_RejectsZeroEmitterAndSenderBeforeStaging()
+    {
+        var proc = new WithdrawalProcessor(LocalChain, RegistryWithGas());
+        var request = new WithdrawalRequest
+        {
+            ChainId = LocalChain, EmittingContract = Neo.SmartContract.Native.NativeContract.L2Bridge.Hash,
+            L2Sender = Sender, L1Recipient = Recipient, L2Asset = GasL2, L1Asset = GasL1, Amount = 1, Nonce = 1,
+        };
+        Assert.ThrowsExactly<ArgumentException>(() => proc.Stage(request with { EmittingContract = UInt160.Zero }));
+        Assert.ThrowsExactly<ArgumentException>(() => proc.Stage(request with { L2Sender = UInt160.Zero }));
+        Assert.AreEqual(0, proc.StagedCount);
+        Assert.AreEqual(MessageHasher.HashWithdrawal(request), proc.Stage(request));
+    }
+
+    [TestMethod]
     public void DepositProcessor_MintsForKnownAsset()
     {
         var registry = RegistryWithGas();
@@ -209,17 +371,8 @@ public class UT_Bridge
             L2Recipient = Recipient,
             Amount = new BigInteger(1_000_000),
         };
-        var msg = new CrossChainMessage
-        {
-            SourceChainId = 0,
-            TargetChainId = LocalChain,
-            Nonce = 7,
-            Sender = Sender,
-            Receiver = Recipient,
-            MessageType = MessageType.Deposit,
-            Payload = payload.Encode(),
-            MessageHash = UInt256.Parse("0x" + new string('a', 64)),
-        };
+        var msg = Neo.L2.Messaging.MessageBuilder.Build(
+            0, LocalChain, 7, Sender, Recipient, MessageType.Deposit, payload.Encode());
 
         var instr = proc.Process(msg);
         Assert.AreEqual(GasL2, instr.L2Asset);
@@ -240,17 +393,8 @@ public class UT_Bridge
             L2Recipient = Recipient,
             Amount = new BigInteger(2),
         };
-        var msg = new CrossChainMessage
-        {
-            SourceChainId = 0,
-            TargetChainId = LocalChain,
-            Nonce = 8,
-            Sender = Sender,
-            Receiver = Recipient,
-            MessageType = MessageType.Deposit,
-            Payload = payload.Encode(),
-            MessageHash = UInt256.Zero,
-        };
+        var msg = Neo.L2.Messaging.MessageBuilder.Build(
+            0, LocalChain, 8, Sender, Recipient, MessageType.Deposit, payload.Encode());
 
         var instr = proc.Process(msg);
 
@@ -264,17 +408,8 @@ public class UT_Bridge
         var registry = RegistryWithGas();
         var proc = new DepositProcessor(LocalChain, registry);
         var payload = new DepositPayload { L1Asset = GasL1, L2Recipient = Recipient, Amount = 1 };
-        var msg = new CrossChainMessage
-        {
-            SourceChainId = 0,
-            TargetChainId = LocalChain,
-            Nonce = 1,
-            Sender = Sender,
-            Receiver = Recipient,
-            MessageType = MessageType.Deposit,
-            Payload = payload.Encode(),
-            MessageHash = UInt256.Zero,
-        };
+        var msg = Neo.L2.Messaging.MessageBuilder.Build(
+            0, LocalChain, 1, Sender, Recipient, MessageType.Deposit, payload.Encode());
         proc.Process(msg);
         Assert.ThrowsExactly<InvalidOperationException>(() => proc.Process(msg));
     }
@@ -293,7 +428,7 @@ public class UT_Bridge
         WithdrawalRequest Mk(ulong nonce) => new()
         {
             ChainId = LocalChain,
-            EmittingContract = UInt160.Zero,
+            EmittingContract = Neo.SmartContract.Native.NativeContract.L2Bridge.Hash,
             L2Sender = Sender,
             L1Recipient = Recipient,
             L2Asset = GasL2,
@@ -320,7 +455,7 @@ public class UT_Bridge
         var bad = new WithdrawalRequest
         {
             ChainId = 1U,
-            EmittingContract = UInt160.Zero,
+            EmittingContract = Neo.SmartContract.Native.NativeContract.L2Bridge.Hash,
             L2Sender = null!,  // ← null
             L1Recipient = Recipient,
             L2Asset = GasL2,
@@ -338,7 +473,7 @@ public class UT_Bridge
         var bad = new WithdrawalRequest
         {
             ChainId = 1U,
-            EmittingContract = UInt160.Zero,
+            EmittingContract = Neo.SmartContract.Native.NativeContract.L2Bridge.Hash,
             L2Sender = Sender,
             L1Recipient = null!,  // ← null
             L2Asset = GasL2,
@@ -386,7 +521,7 @@ public class UT_Bridge
         var bad = new WithdrawalRequest
         {
             ChainId = 1U,
-            EmittingContract = UInt160.Zero,
+            EmittingContract = Neo.SmartContract.Native.NativeContract.L2Bridge.Hash,
             L2Sender = Sender,
             L1Recipient = Recipient,
             L2Asset = null!,
@@ -578,17 +713,8 @@ public class UT_Bridge
     {
         var proc = new DepositProcessor(LocalChain, new AssetRegistry());
         var payload = new DepositPayload { L1Asset = GasL1, L2Recipient = Recipient, Amount = 1 };
-        var msg = new CrossChainMessage
-        {
-            SourceChainId = 0,
-            TargetChainId = LocalChain,
-            Nonce = 1,
-            Sender = Sender,
-            Receiver = Recipient,
-            MessageType = MessageType.Deposit,
-            Payload = payload.Encode(),
-            MessageHash = UInt256.Zero,
-        };
+        var msg = Neo.L2.Messaging.MessageBuilder.Build(
+            0, LocalChain, 1, Sender, Recipient, MessageType.Deposit, payload.Encode());
         Assert.ThrowsExactly<InvalidOperationException>(() => proc.Process(msg));
     }
 
@@ -603,17 +729,8 @@ public class UT_Bridge
         var registry = new AssetRegistry();
         var proc = new DepositProcessor(LocalChain, registry);
         var payload = new DepositPayload { L1Asset = GasL1, L2Recipient = Recipient, Amount = 1 };
-        var msg = new CrossChainMessage
-        {
-            SourceChainId = 0,
-            TargetChainId = LocalChain,
-            Nonce = 42,
-            Sender = Sender,
-            Receiver = Recipient,
-            MessageType = MessageType.Deposit,
-            Payload = payload.Encode(),
-            MessageHash = UInt256.Zero,
-        };
+        var msg = Neo.L2.Messaging.MessageBuilder.Build(
+            0, LocalChain, 42, Sender, Recipient, MessageType.Deposit, payload.Encode());
 
         // Attempt 1 — asset not registered yet.
         Assert.ThrowsExactly<InvalidOperationException>(() => proc.Process(msg));
@@ -637,7 +754,7 @@ public class UT_Bridge
         WithdrawalRequest Mk(ulong nonce) => new()
         {
             ChainId = LocalChain,
-            EmittingContract = UInt160.Zero,
+            EmittingContract = Neo.SmartContract.Native.NativeContract.L2Bridge.Hash,
             L2Sender = Sender,
             L1Recipient = Recipient,
             L2Asset = GasL2,
@@ -674,7 +791,7 @@ public class UT_Bridge
         var req = new WithdrawalRequest
         {
             ChainId = LocalChain,
-            EmittingContract = UInt160.Zero,
+            EmittingContract = Neo.SmartContract.Native.NativeContract.L2Bridge.Hash,
             L2Sender = Sender,
             L1Recipient = Recipient,
             L2Asset = GasL2,
@@ -744,7 +861,7 @@ public class UT_Bridge
         var req = new WithdrawalRequest
         {
             ChainId = LocalChain,
-            EmittingContract = UInt160.Zero,
+            EmittingContract = Neo.SmartContract.Native.NativeContract.L2Bridge.Hash,
             L2Sender = Sender,
             L1Recipient = Recipient,
             L2Asset = NeoL2,
@@ -766,7 +883,7 @@ public class UT_Bridge
         var req = new WithdrawalRequest
         {
             ChainId = LocalChain + 1,
-            EmittingContract = UInt160.Zero,
+            EmittingContract = Neo.SmartContract.Native.NativeContract.L2Bridge.Hash,
             L2Sender = Sender,
             L1Recipient = Recipient,
             L2Asset = GasL2,

@@ -47,24 +47,22 @@ dotnet run --project tools/Neo.L2.Devnet -- 5
 应当看到：
 
 ```
-┌─────────────────────────────────────────────┐
-│  Neo Elastic Network — devnet runner v0.2    │
-│  chainId = 1001, batches =  5                      │
-└─────────────────────────────────────────────┘
-
+Neo Elastic Network — devnet runner (chainId=1001, batches=5)
 [persist] in-memory stores (devnet default — data lost on restart)
 
 [wire] asset registry: 5 platform mappings (NEO 0→8, GAS/USDT/USDC/BTC fixed decimals; sample GAS L1=0x11111111…1111 → L2=0xf684fdbd…ee28)
-[wire] 4 validators, attestation threshold = 3
-[wire] sequencer committee: 3 active members
+[wire] route = Optimistic (sequencer-signed attestation over the canonical public inputs)
 [wire] keyed state store + oracle (0 initial entries)
+[wire] sequencer committee: 3 active members
 [wire] DA writer = NeoFsLikeDAWriter (mode=NeoFS)
+[wire] tx executor = ReferenceTransactionExecutor (no-op smoke-test default — pass --executor riscv for NeoVM2/RISC-V, --executor counter for the sample custom-executor demo, or --executor neovm for legacy NeoVM compatibility)
+[wire] in-memory metrics (l2. canonical naming)
 
 ────── batch #1 ──────
-  [deposit] minted 1000000 → Alice (nonce=1)
+  [deposit] minted 1000000 → Alice (nonce=1) via SharedBridgeDepositRecord
   [withdraw] staged 10000 from Alice → Bob (nonce=1)
   [DA]   layer=NeoFS commitment=0xc7a1cb54…7819b6
-  [seal] preRoot=0x00000000…000000 postRoot=0xe863d100…d70776 verify=True
+  [seal] preRoot=0x00000000…000000 postRoot=0xb27e9548…51d165 verify=True
 […]
 ✅ devnet run complete.
 ```
@@ -79,8 +77,8 @@ dotnet run --project tools/Neo.L2.Devnet -- 5
 - **`KeyedStateStore`** 存放真实的 (asset, holder) → 余额映射；每个批次的
   `preStateRoot` 等于上一个批次的 `postStateRoot`(状态根连续性得到保证)。
 - 每个批次将其负载发布给 **DA writer**,产生的承诺被绑入证明的 public inputs。
-- **Stage-0 多签证明器**签名规范 public-input 字节；**`AttestationVerifier`**
-  校验 3-of-4 签名。
+- 默认由 **Optimistic** 路径的排序器对规范公共输入签名，`OptimisticVerifier` 负责核验。
+  侧链模板使用 3/4 多签，ZK 模板只演示模拟证明。
 - **Alice 的净余额**在结尾与预期总和进行对账。
 
 ### 持久化 devnet（重启后状态保留）
@@ -89,16 +87,32 @@ dotnet run --project tools/Neo.L2.Devnet -- 5
 
 ```bash
 dotnet run --project tools/Neo.L2.Devnet -- 5 --data-dir /tmp/neo-l2-devnet1
-# [persist] RocksDB-backed stores at /tmp/neo-l2-devnet1 (data survives restart)
-
-# 用 0 批次再跑 —— 委员会 + 状态会从磁盘上恢复
+# 以只读方式核验所有批次和当前状态
 dotnet run --project tools/Neo.L2.Devnet -- 0 --data-dir /tmp/neo-l2-devnet1
-# [wire] sequencer committee: 3 active members  (no re-registration)
-# [wire] keyed state store + oracle (5 initial entries)
+# [persist] verified batch 5, last block 5, root ...
+
+# 追加第 6、7 批
+dotnet run --project tools/Neo.L2.Devnet -- 2 --data-dir /tmp/neo-l2-devnet1
+#   alice balance:    27720000 (expected 27720000)
 ```
 
-`<path>/` 下的目录结构：`state/`、`rpc-proofs/`、`sequencer/`、`da/`。生产部署的接线请见
-[`docs/persistence.md`](./persistence.md)。
+首次运行请选择新目录。PowerShell 用户可将示例中的路径统一替换为 `"$env:TEMP\neo-l2-devnet1"`。
+重启时沿用原来的 `--config` 和 `--executor`。核验前请停止写入。批次数为 0 时必须指定
+`--data-dir`。程序在内存中重放 Reference 和 Counter 演示，逐批核对承诺。
+NeoVM 和 RISC-V 演示只核对固定 `RET` 交易及其预期结果，无需启动虚拟机。
+运行结束时，RPC 摘要会显示已核验的最新提款叶哈希。旧目录、证明缺失及中断处理见[恢复说明](./persistence.md)。
+
+### 核对链配置
+
+编辑后执行 `neo-stack validate <path>/chain.config.json`。运行 `init-l2`、`register-chain`、
+`start-*` 和指定目录的 `deploy-bridge-adapter` 时，使用与文件一致的非零 `chainId`。
+同一 JSON 对象中的键必须唯一。Devnet 预览允许省略可选标签，显式标签必须是大小写匹配的单个枚举名称。
+字段有误时，命令会在打开存储前报错。在 Windows 上，`init-l2` 接受带或不带 BOM 的 UTF-8 节点配置文件，复制时保留原始字节。
+
+`[configured preview] getsecuritylabel` 显示链配置预览。紧接着的 `devnet DA` 行显示本次运行
+实际使用的 DA 模式、回执类型和存储介质。指定 `--data-dir` 时使用本地 RocksDB。
+省略该参数时数据保存在内存中，除非显式选择 Local，否则使用 NeoFS 模拟器。
+Devnet 不会向外部 DA 网络发布数据。
 
 ## 第 4 步 —— 生成 NeoHub 部署 bundle
 

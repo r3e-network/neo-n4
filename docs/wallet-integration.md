@@ -1,431 +1,130 @@
-# Wallet Integration Patterns
+# Wallet integration
 
-This page describes how operators integrate transaction signers with the Neo Elastic Network's L1 transaction surface for settlement operations. It covers both automated workflow integration (`INeoTransactionSigner`) and manual signing workflows (CLI hex output).
+For a deposit or withdrawal, use `neo-bridge` to prepare a SharedBridge
+invocation and review it in your wallet. The CLI never signs or broadcasts.
+For operator transactions, see [Operator signing](#operator-signing).
 
-## Production Signers
+## Prepare a deposit
 
-The framework ships with three production-ready `INeoTransactionSigner` implementations designed for different security postures and deployment scenarios:
+The Bash examples assume the CLI is on your path and the variables refer to
+your deployment. From a checkout, run
+`dotnet run --project tools/Neo.L2.Bridge.Cli -- withdraw --help` for the
+withdrawal options. Substitute any subcommand for `withdraw`.
 
-| Signer | Security Level | Performance | Complexity | Use Case |
-|--------|----------------|-------------|------------|----------|
-| **LocalKey** | ★☆☆ | 0ms latency | Low | Development, testing |
-| **AwsKms** | ★★☆ | 5-50ms | Medium | AWS infrastructure |
-| **AzureKeyVault** | ★★☆ | 5-50ms | Medium | Azure infrastructure |
-| **HsmCli** | ★★★ | Variable | High | External HSM devices |
-
-## Quick Setup
-
-### Local Testing (Devnet Only)
-
-```bash
-# Export a test key WIF to environment variable
-export NEO_N4_OPERATOR_WIF="<your-wif-here>"
-
-# Use the local signer for development
-dotnet run --project tools/Neo.Stack.Cli -- start-batcher \
-  --settlement-manager 0xaaaa...aaaa \
-  --signer-type local
-```
-
-⚠️ **Never use `LocalKeyTransactionSigner` with private keys on production systems.** The `--signer-type local` option is for development environments only.
-
-### AWS Cloud KMS
-
-#### IAM Permissions
-
-Attach this policy to your EC2 instance role or ECS task role:
-
-```json
-{
-    "Version": "2012-10-17",
-    "Statement": [
-        {
-            "Effect": "Allow",
-            "Action": [
-                "kms:GetPublicKey",
-                "kms:Sign"
-            ],
-            "Resource": "arn:aws:kms:us-east-1:123456789012:key/your-key-id"
-        }
-    ]
-}
-```
-
-#### Setup Steps
-
-1. **Create KMS Key**: AWS Console → Key Management Service → Create key
-   - Choose RSA-2048 signature algorithm
-   - Set key rotation to every year (default)
-   - Enable key version 1 as immediate state
-
-2. **Configure Environment Variables**:
-   ```bash
-   export AWS_REGION="us-east-1"
-   export NEO_N4_KMS_KEY_ID="arn:aws:kms:us-east-1:123456789012:key/your-key-id"
-   export NEO_N4_KMS_SIG_CACHE_TTL="30"  # seconds
-   ```
-
-3. **Deploy Transaction Signer**:
-   ```csharp
-   using Neo.L2.Settlement.Rpc;
-   
-   // Automatically configured via AWS credential chain
-   var signer = new AwsKmsTransactionSigner(
-       keyId: GetEnvironmentVariable("NEO_N4_KMS_KEY_ID"),
-       region: RegionEndpoint.GetBySystemName(GetEnvironmentVariable("AWS_REGION")),
-       scope: WitnessScope.Global,  // Required for native contract calls
-       signatureCacheDuration: TimeSpan.FromSeconds(30),
-       logger: loggingFactory.CreateLogger<AwsKmsTransactionSigner>(),
-       metrics: telemetryService.GetMetrics()
-   );
-   ```
-
-4. **Monitor Key Status**:
-   ```bash
-   # Check if key is enabled before batch processing
-   dotnet run --project src/Neo.L2.Settlement.Rpc -- check-kms-status --key-id <your-key-id>
-   ```
-
-#### Performance Characteristics
-
-- **Latency**: 5-50ms per signature (AWS regional proximity dependent)
-- **Throughput**: ~20 signatures/sec average (batched requests optimize throughput)
-- **Failure modes**: Network timeout (retryable), key disabled (requires manual intervention)
-
----
-
-### Azure Key Vault
-
-#### RBAC Configuration
-
-Assign these roles to the managed identity or service principal:
+Use hexadecimal `UInt160` script hashes for contracts, assets and accounts.
+`BRIDGE` is the L1 SharedBridge hash. `CHAIN_ID` is the registered L2 ID.
+Amounts are integers in the L1 asset's smallest units. To preview the exact L2
+mint amount offline, supply the current 50-byte SharedBridge `getMapping`
+result as hexadecimal `MAPPING_HEX`. Omitting `--mapping` skips that check.
 
 ```bash
-# Key Operations Permission (required for signing)
-az role assignment create \
-  --assignee <managed-identity-object-id> \
-  --role "Key Crypto Officer" \
-  --scope /subscriptions/<sub-id>/resourceGroups/<rg-name>/providers/Microsoft.KeyVault/vaults/<vault-name>/keys/<key-name>/sign
+neo-bridge deposit --bridge "$BRIDGE" --asset "$L1_ASSET" \
+  --target-chain "$CHAIN_ID" --recipient "$L2_RECIPIENT" \
+  --amount "$DEPOSIT_AMOUNT" --mapping "$MAPPING_HEX"
 ```
 
-#### Setup Steps
-
-1. **Create Key Vault Key**: 
-   ```bash
-   az keyvault key create \
-     --vault-name my-keyvault \
-     --name my-signing-key \
-     --ops Sign Verify Encrypt Decrypt WrapKey UnwrapKey \
-     --key-size 2048 \
-     --protection software \  # Or HSM if available
-     --expires 2027-01-01
-   ```
-
-2. **Configure Managed Identity**:
-   ```bash
-   export AZURE_KEY_VAULT_URL="https://my-keyvault.vault.azure.net/"
-   export AZURE_CLIENT_ID="<managed-identity-client-id>"
-   ```
-
-3. **Initialize Signer**:
-   ```csharp
-   using Neo.L2.Settlement.Rpc;
-   
-   var signer = new AzureKeyVaultTransactionSigner(
-       keyName: "my-signing-key",
-       vaultUrl: new Uri(Environment.GetEnvironmentVariable("AZURE_KEY_VAULT_URL")),
-       scope: WitnessScope.Global,
-       signatureCacheDuration: TimeSpan.FromSeconds(30),
-       clientId: Environment.GetEnvironmentVariable("AZURE_CLIENT_ID")
-   );
-   ```
-
-4. **Verify Signing Operations**:
-   ```csharp
-   var status = await signer.CheckKeyStatusAsync();
-   Debug.Assert(status == KeyVaultKeyStatus.SigningEnabled);
-   ```
-
-#### Performance Characteristics
-
-- **Latency**: 10-60ms per signature (depends on geo-replication)
-- **Throughput**: ~15 signatures/sec sustained
-- **Failure modes**: Authentication failure (credential renewal required), Vault network restriction (check firewall rules)
-
----
-
-### External HSM CLI
-
-#### Protocol Specification
-
-```json
-// Input (stdin):
-{
-  "tx": "<base64-encoded-transaction-hash>",
-  "network": 853326581,
-  "timestamp": 1694214000
-}
-
-// Output (stdout):
-{
-  "success": true,
-  "signature": "<base64-encoded-ecdsa-signature>",
-  "error": null
-}
-
-// Exit codes:
-// 0 = success
-// 1 = failure (signature error, device unavailable)
-// 2 = timeout/error (network issue, process crash)
-```
-
-#### Example Implementation (Python)
-
-```python
-#!/usr/bin/env python3
-import json
-import sys
-import argparse
-from cryptography.hazmat.primitives import hashes
-from cryptography.hazmat.backends import default_backend
-from neo_client import get_hsm_signer  # Your HSM client library
-
-def main():
-    try:
-        request_json = sys.stdin.read().strip()
-        request = json.loads(request_json)
-        
-        tx_hash_hex = bytes.fromhex(base64.b64decode(request["tx"]).hex())
-        hsm_signer = get_hsm_signer()
-        
-        signature = hsm_signer.sign_digest(tx_hash_hex, digest_algorithm=hashes.SHA256())
-        
-        response = {
-            "success": True,
-            "signature": base64.b64encode(signature).decode('utf-8'),
-            "error": None
-        }
-        
-        print(json.dumps(response))
-        sys.exit(0)
-        
-    except Exception as e:
-        response = {
-            "success": False,
-            "signature": None,
-            "error": str(e)
-        }
-        print(json.dumps(response))
-        sys.exit(1)
-
-if __name__ == "__main__":
-    main()
-```
-
-#### Usage
+The transaction sender is the depositor. Check that its witness scope covers
+both SharedBridge and the asset contract called by the bridge. Check the
+mapping and target account, then follow [Wallet review](#wallet-review).
+After the L1 transaction succeeds, use the deposit nonce from its event to
+query the destination L2. Source ID `0` denotes L1.
 
 ```bash
-export NEO_N4_HSM_COMMAND="/path/to/hsm-sign.sh"
-export NEO_N4_HSM_ARGS="--provider nfast --slot 0"
-
-# Test connection
-echo '{"tx":"<base64-tx-hash>","network":853326581,"timestamp":<unix-time>}' | $NEO_N4_HSM_COMMAND
-
-# Use in application
-var signer = new HsmCliTransactionSigner(
-    hsmCommand: Environment.GetEnvironmentVariable("NEO_N4_HSM_COMMAND"),
-    args: Environment.GetEnvironmentVariable("NEO_N4_HSM_ARGS"),
-    publicKeyBytes: ExtractPublicKeyFromHsm(),
-    commandTimeout: TimeSpan.FromSeconds(5)
-);
+neo-bridge query-deposit --endpoint "$L2_RPC" --chain-id "$CHAIN_ID" \
+  --source-chain 0 --nonce "$DEPOSIT_NONCE"
 ```
 
-#### Security Considerations
+Read `consumedOnL2` and `includedInBatch` separately. An untracked deposit
+does not establish that the L1 transaction failed. Check its receipt before
+considering another deposit.
 
-- File permissions must be `0600` for scripts and executables
-- Process memory should be locked (`mlockall()`) to prevent swap leakage
-- Validate all input/output JSON with strict schema validation
-- Clear sensitive buffers from memory after each operation
+## Check a withdrawal
 
----
+Use the withdrawal leaf and batch number from the L2 record. Obtain
+`WITHDRAWAL_ROOT` independently from the finalized L1 commitment for this
+chain and batch. Both hashes use hexadecimal `UInt256` format.
 
-## Comparison Matrix
-
-| Feature | LocalKey | AwsKms | AzureKeyVault | HsmCli |
-|---------|----------|--------|---------------|--------|
-| **Cost** | Free | ~$1/mo per key | ~$3/mo per key | Hardware cost + integration |
-| **Security** | Private key on host | KMS-managed secrets | HSM-backed keys | External HSM device |
-| **Availability** | Depends on host | 99.9% SLA | 99.9% SLA | Depends on vendor |
-| **Compliance** | PCI-DSS ❌ | SOC 2 ✅ | FedRAMP ✅ | Depends on device |
-| **Latency** | 0ms | 5-50ms | 10-60ms | 50-500ms |
-| **Scalability** | Limited by host | Auto-scale | Auto-scale | Per-device limits |
-| **Audit Trail** | Manual logs | CloudWatch | Azure Monitor | Vendor-specific |
-| **Recovery Time** | N/A | <5 min | <10 min | 1-2 hours |
-
----
-
-## Performance Benchmarks
-
-### Local Key (Baseline)
-
-```
-Operations:      1000 signatures
-Total time:      0.5ms (instantaneous)
-Throughput:      2,000,000 sig/sec
-Memory usage:    0.1 MB
-CPU usage:       0.1%
+```bash
+neo-bridge audit-withdrawal --endpoint "$L2_RPC" --chain-id "$CHAIN_ID" \
+  --leaf "$LEAF" --batch "$BATCH" --withdrawal-root "$WITHDRAWAL_ROOT"
 ```
 
-### AWS KMS (us-east-1)
+- With only `--leaf` and the connection options, the audit checks the leaf
+  and proof structure. It cannot establish inclusion without a root.
+- `--batch` verifies inclusion against the L2 batch and reports its status.
+  An inclusion check can succeed while a batch is still pending.
+- `--withdrawal-root` verifies inclusion against the supplied root. With
+  `--batch`, both roots must agree. A root alone cannot establish finality.
 
-```
-Operations:      1000 signatures
-Total time:      45.3ms avg (5-50ms range)
-Throughput:      22,000 sig/sec
-Network calls:   1000 (no cache) / 100 (with cache)
-P99 latency:     89ms
-Error rate:      0.05%
-```
+Deposit queries and audits without a batch also call `getsecuritylevel` to
+check the L2 identity. The deposit and proof responses omit the destination ID.
 
-### Azure Key Vault (East US)
+## Prepare a withdrawal
 
-```
-Operations:      1000 signatures
-Total time:      52.7ms avg (10-60ms range)
-Throughput:      19,000 sig/sec
-Network calls:   1000 (no cache) / 100 (with cache)
-P99 latency:     124ms
-Error rate:      0.12%
-```
+Use the emitting contract, sender, L2 asset and withdrawal nonce from the
+same withdrawal. `L1_AMOUNT` is the payout after precision conversion.
+`L1_MAGIC` is the network magic of the N3 RPC endpoint. It serves a different
+purpose from `CHAIN_ID`.
 
-### HSM CLI (External Device)
-
-```
-Operations:      100 signatures
-Total time:      12.5sec avg (125ms per signature)
-Throughput:      800 sig/sec
-Process spawns:  100 (one per invocation)
-P99 latency:     245ms
-Error rate:      2.3%
+```bash
+neo-bridge withdraw --bridge "$BRIDGE" --chain-id "$CHAIN_ID" --batch "$BATCH" \
+  --emitting-contract "$EMITTER" --l2-sender "$L2_SENDER" --l2-asset "$L2_ASSET" \
+  --withdrawal-nonce "$WITHDRAWAL_NONCE" --asset "$L1_ASSET" \
+  --recipient "$L1_RECIPIENT" --amount "$L1_AMOUNT" --proof-endpoint "$L2_RPC" \
+  --withdrawal-root "$WITHDRAWAL_ROOT" --l1-rpc "$L1_RPC" \
+  --l1-expected-network "$L1_MAGIC"
 ```
 
----
+The CLI requires the L2 RPC to report `Finalized`, reconstructs the leaf,
+and verifies the Merkle path against the batch withdrawal root. It derives
+the leaf index from the proof. Optional `--leaf` and `--leaf-index` values
+must match. Two additional checks are shown above.
 
-## Failure Mode Testing
+1. `--withdrawal-root` pins the expected root. Without it, the batch status
+   and root come from the L2 endpoint. Compare the printed root with the
+   finalized L1 commitment before signing.
+2. Supply `--l1-rpc` and `--l1-expected-network` together to check `getversion`
+   and run the exact unsigned script with `invokescript`. The response must
+   echo the script and report `HALT` without an exception. Omit both options
+   to skip simulation. A valid proof can still refer to a paid withdrawal.
+   State may change between simulation and execution.
 
-### Network Partition Tolerance
+## Wallet review
 
-All KMS signers implement circuit breaker patterns:
+1. On success, copy only the final hex line into a wallet that supports
+   invocation scripts. Review the decoded call, network, bridge, chain,
+   assets, recipient, amounts and fees. Check the batch and nonce for a withdrawal.
+2. If the wallet cannot display the intended call, stop and verify the bytes
+   before signing. After submission, retain the transaction hash and check the
+   execution result and events before retrying.
 
-```csharp
-try {
-    var witness = await signer.SignAsync(transaction, network);
-} catch (AmazonKeyManagementServiceException ex) when (ex.IsTransient()) {
-    // Exponential backoff retry up to 5 attempts
-    return RetryWithBackoff(() => signer.SignAsync(transaction, network));
-}
-catch (RequestFailedException ex) when (ex.Status == 403) {
-    // Access denied - check RBAC configuration
-    throw new InvalidOperationException($"RBAC misconfigured for key {_keyId}", ex);
-}
-```
+| Exit | How to proceed |
+| --- | --- |
+| 0 | Review the script or read the reported query or audit result. |
+| 1 | Check arguments with the subcommand's `--help`. |
+| 2 | Check the record, batch status, leaf, path and root. Wait if finalization is pending. |
+| 3 | Inspect the RPC or simulation error. Verify endpoint, network and prior payout status. |
 
-### Signature Cache Fallback
+## Operator signing
 
-When KMS becomes temporarily unavailable:
+`neo-stack register-chain`, `deploy-bridge-adapter` and `submit-batch` can
+broadcast with explicit `--broadcast`. Review the plan first. For a devnet,
+`--wif-env` names an environment variable. For an external signer, use
+`--signer-command`, `--signer-account`, `--signer-verification-script` and
+`--signer-placeholder-invocation-script`. Use the appropriate `--l1-*` and
+`--l2-*` options for the two sides of a bridge deployment.
+See the [operator signer protocol](./operator-signer-command-protocol.md)
+and [launch guide](./launching-an-l2.md) for parameters and network checks.
 
-```csharp
-// Cached signatures provide continuity during transient outages
-if (_signatureCache.TryGetValue(cacheKey, out var cached)) {
-    _logger?.LogDebug("Signature cache hit, skipping KMS call");
-    _metrics?.IncrementCounter("aws_kms.signature_cache_hit");
-    
-    return new Witness
-    {
-        InvocationScript = cached.Signature,
-        VerificationScript = Contract.CreateSignatureRedeemScript(_publicKeyHash),
-    };
-}
-```
+The two process interfaces have different response formats.
 
-### Disaster Recovery Procedures
+| Caller | What the adapter returns |
+| --- | --- |
+| `neo-stack --signer-command` | Base64 `invocationScript` containing the complete witness invocation script, matching the placeholder's serialized size. |
+| `HsmCliTransactionSigner` in `Neo.L2.Settlement.Rpc` | JSON with `success` and a Base64 `signature` containing 64 bytes of raw P-256 signature data, or `success: false` and `error`. |
 
-#### Key Rotation Workflow
-
-```csharp
-// 1. Create new KMS key version or new key entirely
-var newKeyId = await kmsClient.CreateKeyAsync(...);
-
-// 2. Register new key in governance proposal
-await governanceController.RegisterNewSigningKey(
-    keyId: newKeyId,
-    threshold: 3,  // Multi-sig approval
-    timelock: TimeSpan.FromDays(7)
-);
-
-// 3. Monitor new key adoption
-var migrationProgress = await monitor.GetMigrationProgress(newKeyId);
-if (migrationProgress >= 0.95) {
-    // 4. Invalidate old key cache
-    signer.InvalidateSignatureCache();
-    
-    // 5. Deprecate old key
-    await kmsClient.DeprecateKeyAsync(oldKeyId);
-}
-```
-
----
-
-## Telemetry Metrics
-
-All signers emit standardized metrics tracked via `IL2Metrics`:
-
-```protobuf
-// Counter: number of successful signing operations
-MetricName: l2.signing.success
-Labels: signer_type="aws_kms" | azure_keyvault | hsm_cli | local_key
-
-// Histogram: signing latency in milliseconds
-MetricName: l2.signing.latency_ms  
-Labels: signer_type, algorithm="ECDSA-SHA256"
-
-// Counter: cache hits vs total requests
-MetricName: l2.signing.cache_hits
-Labels: signer_type, cache_result="hit" | "miss"
-
-// Gauge: current signature cache size
-MetricName: l2.signing.cache_size
-Labels: signer_type
-```
-
----
-
-## Operational Runbook
-
-### Daily Checks
-
-- [ ] Verify KMS endpoint availability: `kubectl exec aws-health-check`
-- [ ] Check key rotation dates: `aws kms list-keys --rotation-status Enabled`
-- [ ] Review error rates: Grafana → Dashboard → "KMS Signing Errors"
-- [ ] Monitor cache effectiveness: `avg(l2_signing_cache_hits_total{l2_signing_cache_misses_total}) * 100`
-
-### Weekly Maintenance
-
-- [ ] Rotate temporary credentials (service account tokens every 7 days)
-- [ ] Review audit logs for unusual access patterns (>3 standard deviations)
-- [ ] Update dependency versions: `npm outdated && npm update`
-
-### Quarterly Tasks
-
-- [ ] Full disaster recovery drill (simulate key loss scenario)
-- [ ] Compliance review (SOC 2 report reconciliation)
-- [ ] Performance baseline comparison (re-test benchmarks after any major change)
-- [ ] Architecture review (assess scalability for projected growth)
-
----
-
-## Related Documentation
-
-- [`docs/security-model.md`](docs/security-model.md) — threat model coverage
-- [`SECURITY.md`](SECURITY.md) — security guidelines and vulnerability reporting
-- [`docs/operator-signer-command-protocol.md`](docs/operator-signer-command-protocol.md) — CLI integration spec
+The .NET HSM client sends `signData` (Base64), `network` and `timestamp`
+(Unix seconds) on stdin and verifies the signature locally. Applications
+can also use `LocalKeyTransactionSigner` or implement `INeoTransactionSigner`.
+This build excludes `AwsKmsTransactionSigner` and has no built-in Azure
+Key Vault signer. A provider-specific adapter can implement the operator protocol.

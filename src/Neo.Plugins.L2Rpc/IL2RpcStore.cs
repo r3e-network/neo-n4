@@ -43,6 +43,12 @@ public interface IL2RpcStore
     /// <summary>Look up the lifecycle status of a batch.</summary>
     BatchStatus GetBatchStatus(ulong batchNumber);
 
+    /// <summary>Read status and Hash256 of the exact encoded commitment in one snapshot.</summary>
+    /// <remarks>See doc.md §14.1. Unknown and reverted heights have no hash.
+    /// Stores that cannot guarantee a consistent pair must reject this query.</remarks>
+    (BatchStatus Status, UInt256? CommitmentHash) GetBatchStatusWithCommitmentHash(ulong batchNumber)
+        => throw new NotSupportedException("This RPC store cannot read status and commitment hash atomically.");
+
     /// <summary>The latest finalized state root for the chain.</summary>
     UInt256 GetLatestStateRoot();
 

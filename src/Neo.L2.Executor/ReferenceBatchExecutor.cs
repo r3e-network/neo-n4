@@ -1,4 +1,5 @@
-using Neo.L2.Executor.Receipts;
+using Neo.L2.Batch;
+using Neo.Network.P2P.Payloads;
 using Neo.L2.Messaging;
 using Neo.L2.Persistence;
 using Neo.L2.State;
@@ -12,18 +13,14 @@ namespace Neo.L2.Executor;
 /// portions of the proving spec (<see cref="IL2BatchExecutor"/>).
 /// </summary>
 /// <remarks>
-/// See SPEC.md for the full determinism contract. The class is production-quality.
+/// See <c>doc.md</c> §7.3, §8.1 and the executor specification.
 /// <para>
-/// <b>Pre-state validation is the caller's responsibility.</b> SPEC.md §"Error handling"
-/// makes an invalid <see cref="BatchExecutionRequest.PreStateRoot"/> a fatal protocol error
-/// ("the calling batcher MUST NOT seal a batch"). This executor does not re-derive the
-/// store's current state root and compare it against <c>request.PreStateRoot</c>: the
-/// <see cref="IPostStateRootOracle"/> abstraction it is given only resolves the post-batch
-/// root and (for the test <see cref="DerivedPostStateRootOracle"/>) does not read live state
-/// at all. A batcher that feeds this executor MUST verify that the store it is executing
-/// against actually corresponds to <c>request.PreStateRoot</c> before sealing — e.g. by
-/// computing the state-store oracle's root before applying the batch and rejecting on
-/// mismatch.
+/// The built-in NeoVM and RISC-V executors validate the requested pre-state
+/// root and stage a full batch against one private snapshot when used with
+/// a state-backed oracle. The oracle and any active inbox processor must
+/// support <see cref="IBatchStateBinding{T}"/> for the same atomic store.
+/// Custom transaction executors own their state and rollback protocol. The
+/// synthetic <see cref="DerivedPostStateRootOracle"/> cannot verify pre-state.
 /// </para>
 /// <para>
 /// The behavior of <see cref="BatchExecutionResult.PostStateRoot"/> is determined entirely by
@@ -75,62 +72,110 @@ public sealed class ReferenceBatchExecutor : IL2BatchExecutor
         CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(request);
+        cancellationToken.ThrowIfCancellationRequested();
+        ArgumentNullException.ThrowIfNull(request.Transactions);
+        ArgumentNullException.ThrowIfNull(request.L1MessagesConsumed);
+        ArgumentNullException.ThrowIfNull(request.PreStateRoot);
+        ArgumentNullException.ThrowIfNull(request.BlockContext);
 
-        // 1. Apply L1 messages first (per SPEC.md §"Execution order" #1).
-        if (request.L1MessagesConsumed.Count > 0)
+        // Reject malformed requests before the inbox processor can modify state.
+        var preStateRoot = new UInt256(request.PreStateRoot.GetSpan());
+        var context = request.BlockContext.Snapshot();
+        ChainIdValidator.ValidateL2(request.ChainId);
+        ArgumentNullException.ThrowIfNull(request.BlockTimeline);
+        var timeline = request.BlockTimeline.ToArray();
+        var transactionCount = request.Transactions.Count;
+        BlockTimelineValidator.Validate(timeline, transactionCount, blockContext: context);
+
+        // Capture the complete transaction order before any stateful callback.
+        // The canonical decoder already owns the script and witness buffers.
+        var neo = _txExecutor as INeoTransactionExecutor;
+        var decoded = neo is null ? null : new Transaction[transactionCount];
+        var custom = neo is null ? new ReadOnlyMemory<byte>[transactionCount] : null;
+        var captured = request.Transactions as BatchItems<ReadOnlyMemory<byte>>;
+        for (var index = 0; index < transactionCount; index++)
         {
-            if (_l1Processor is null)
-                throw new InvalidOperationException(
-                    "A canonical IL1MessageProcessor is required for a non-empty L1 inbox");
-            for (var index = 0; index < request.L1MessagesConsumed.Count; index++)
+            cancellationToken.ThrowIfCancellationRequested();
+            // Both paths below take ownership of the bytes they keep. Read a
+            // batch-owned item directly to avoid an intermediate public copy.
+            var bytes = captured?.ReadOwned(index) ?? request.Transactions[index];
+            if (decoded is null)
             {
-                if (request.L1MessagesConsumed[index] is null)
-                    throw new ArgumentException(
-                        $"L1MessagesConsumed[{index}] is null",
-                        nameof(request));
+                custom![index] = bytes.ToArray();
+                continue;
             }
-            await _l1Processor.ApplyBatchAsync(
-                request.ChainId,
-                request.L1MessagesConsumed,
-                cancellationToken).ConfigureAwait(false);
+            try
+            {
+                decoded[index] = TransactionHasher.Decode(bytes);
+            }
+            catch (ArgumentException ex)
+            {
+                throw new InvalidDataException($"Transactions[{index}] is not a canonical Neo transaction", ex);
+            }
+        }
+
+        // Bindings and root computations can yield. Hold the submitted message
+        // order and payload bytes independently of the caller across those awaits.
+        var messages = request.L1MessagesConsumed.ToArray();
+        if (messages.Length != 0 && _l1Processor is null)
+            throw new InvalidOperationException(
+                "A canonical IL1MessageProcessor is required for a non-empty L1 inbox");
+        for (var index = 0; index < messages.Length; index++)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var message = messages[index] ?? throw new ArgumentException(
+                $"L1MessagesConsumed[{index}] is null", nameof(request));
+            if (request.L1MessagesConsumed is not BatchItems<CrossChainMessage>)
+                messages[index] = message.Snapshot();
+        }
+
+        var inbox = messages.Length == 0 ? null : _l1Processor;
+        using var batch = neo is null ? null : await NeoBatchTransaction.BeginAsync(
+            neo.State, _postStateRootOracle, inbox, preStateRoot, context,
+            cancellationToken).ConfigureAwait(false);
+
+        // 1. Apply L1 messages first (per SPEC.md "Execution order" #1).
+        var processor = batch is null ? inbox : batch.Inbox;
+        if (processor is not null)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            await processor.ApplyBatchAsync(request.ChainId, messages, cancellationToken).ConfigureAwait(false);
         }
 
         // 2. Apply transactions in order, collecting receipts + side effects.
-        var receipts = new List<Receipt>(request.Transactions.Count);
-        var txHashes = new List<UInt256>(request.Transactions.Count);
-        var withdrawalTree = new WithdrawalTree();
-        var outbox = new L2Outbox();
-        var withdrawalNonces = new HashSet<(UInt160 Sender, ulong Nonce)>();
-        var messageNonces = new HashSet<(UInt160 Sender, ulong Nonce)>();
-        var messageHashes = new HashSet<UInt256>();
+        var receipts = new MerkleTree.StreamingRoot(transactionCount);
+        var transactions = new MerkleTree.StreamingRoot(transactionCount);
+        var effects = new BatchEffects(request.ChainId);
         long totalGas = 0;
 
-        // Per-block attribution: fail closed on a timeline that does not describe the sealed
-        // transaction list, then walk it so every transaction executes under its own L2 block's
-        // index and timestamp. Revalidated here even though the sealer validated it already —
-        // hand-assembled requests reach this seam too. The cursor skips zero-transaction blocks:
-        // they host no execution, so no transaction may inherit their header.
-        BlockTimelineValidator.Validate(
-            request.BlockTimeline, request.Transactions.Count, blockContext: request.BlockContext);
+        // The cursor skips zero-transaction blocks. Each transaction must run
+        // under the header of its own L2 block.
         var timelineCursor = -1;
         var remainingInBlock = 0;
         L2BlockContext? currentBlock = null;
         AdvanceBlockCursor();
 
-        foreach (var serializedTx in request.Transactions)
+        for (var index = 0; index < transactionCount; index++)
         {
-            var result = await _txExecutor.ExecuteAsync(serializedTx, request.BlockContext, currentBlock!, cancellationToken).ConfigureAwait(false)
+            cancellationToken.ThrowIfCancellationRequested();
+            var transaction = decoded?[index];
+            // Callbacks can retain the decoded transaction and reuse mutable Neo
+            // hashes. Compare with an independent ID and retain only owned leaves.
+            var expectedHash = transaction is null ? null : new UInt256(transaction.Hash.GetSpan());
+            var txContext = context.Snapshot();
+            var execution = transaction is null
+                ? _txExecutor.ExecuteAsync(custom![index], txContext, currentBlock!, cancellationToken)
+                : neo!.ExecuteDecodedAsync(transaction, expectedHash!, txContext, currentBlock!, batch, cancellationToken);
+            var result = await execution.ConfigureAwait(false)
                 ?? throw new InvalidOperationException("ITransactionExecutor.ExecuteAsync returned null");
-            // Defensive: even with `required` on the record fields, individual fields can
-            // be null. Receipt would NRE on the .Hash() call below; TxHash would NRE in
-            // MerkleTree.ComputeRoot. Surface as a clear contract violation. Same
-            // iter-171/172 callee-contract pattern.
             ArgumentNullException.ThrowIfNull(result.Receipt);
             ArgumentNullException.ThrowIfNull(result.TxHash);
+            if (!result.TxHash.Equals(result.Receipt.TxHash)
+                || (expectedHash is not null && !expectedHash.Equals(result.TxHash)))
+                throw new InvalidOperationException($"Transactions[{index}] returned an inconsistent transaction hash");
             if (result.Receipt.GasConsumed < 0)
                 throw new InvalidDataException("Receipt gas consumed cannot be negative");
-            receipts.Add(result.Receipt);
-            txHashes.Add(result.TxHash);
+            AppendCommitments(transactions, receipts, result);
             try
             {
                 totalGas = checked(totalGas + result.Receipt.GasConsumed);
@@ -162,55 +207,48 @@ public sealed class ReferenceBatchExecutor : IL2BatchExecutor
             {
                 var canonical = CanonicalNativeEffectsAdapter.Derive(request.ChainId, result.Effects);
                 foreach (var withdrawal in canonical.Withdrawals)
-                {
-                    if (!withdrawalNonces.Add((withdrawal.L2Sender, withdrawal.Nonce)))
-                        throw new InvalidDataException(
-                            $"Duplicate withdrawal nonce {withdrawal.Nonce} for sender {withdrawal.L2Sender} in batch");
-                    withdrawalTree.Add(withdrawal);
-                }
+                    effects.AddWithdrawal(withdrawal);
                 foreach (var message in canonical.Messages)
-                {
-                    if (!messageNonces.Add((message.Sender, message.Nonce))
-                        || !messageHashes.Add(message.MessageHash))
-                        throw new InvalidDataException(
-                            $"Duplicate outbound message nonce {message.Nonce} for sender {message.Sender} in batch");
-                    outbox.Add(message);
-                }
+                    effects.AddNativeMessage(message);
                 continue;
             }
 
-            AddExecutorDeclaredEffects(result, withdrawalTree, outbox);
+            effects.AddDeclared(result);
         }
 
         // 3. Compute the four batch-level roots.
-        var txRoot = MerkleTree.ComputeRoot(txHashes);
-        var receiptRoot = MerkleTree.ComputeRoot(receipts.Select(r => r.Hash()).ToArray());
+        var txRoot = transactions.Finish();
+        var receiptRoot = receipts.Finish();
 
-        // 4. Resolve post-state root via the oracle.
-        var postStateRoot = await _postStateRootOracle
-            .ResolveAsync(request.PreStateRoot, receiptRoot, request.BlockContext, cancellationToken)
-            .ConfigureAwait(false);
+        // 4. Bind the root and the final atomic publication to exactly the same state.
+        batch?.Freeze();
+        var postStateRoot = await (batch?.Oracle ?? _postStateRootOracle)
+            .ResolveAsync(preStateRoot, new UInt256(receiptRoot.GetSpan()), context, cancellationToken)
+            .ConfigureAwait(false)
+            ?? throw new InvalidOperationException("IPostStateRootOracle returned a null post-state root");
 
-        return new BatchExecutionResult
+        var batchResult = new BatchExecutionResult
         {
-            PostStateRoot = postStateRoot,
+            PostStateRoot = new UInt256(postStateRoot.GetSpan()),
             ReceiptRoot = receiptRoot,
-            WithdrawalRoot = withdrawalTree.Root,
-            L2ToL1MessageRoot = outbox.L2ToL1Root,
-            L2ToL2MessageRoot = outbox.L2ToL2Root,
+            WithdrawalRoot = effects.WithdrawalRoot,
+            L2ToL1MessageRoot = effects.L2ToL1Root,
+            L2ToL2MessageRoot = effects.L2ToL2Root,
             TxRoot = txRoot,
             GasConsumed = totalGas,
         };
+        batch?.Commit(cancellationToken);
+        return batchResult;
 
         // Position the cursor on the next block that hosts transactions. With the timeline
         // validated (counts sum to the transaction count, all counts non-negative), any
         // remaining transaction finds a non-exhausted entry with a positive count.
         void AdvanceBlockCursor()
         {
-            while (timelineCursor + 1 < request.BlockTimeline.Count)
+            while (timelineCursor + 1 < timeline.Length)
             {
                 timelineCursor++;
-                var next = request.BlockTimeline[timelineCursor];
+                var next = timeline[timelineCursor];
                 if (next.TransactionCount == 0) continue;
                 currentBlock = new L2BlockContext
                 {
@@ -224,6 +262,15 @@ public sealed class ReferenceBatchExecutor : IL2BatchExecutor
         }
     }
 
+    private static void AppendCommitments(
+        MerkleTree.StreamingRoot transactions, MerkleTree.StreamingRoot receipts, TransactionExecutionResult result)
+    {
+        Span<byte> hash = stackalloc byte[UInt256.Length];
+        result.Receipt.WriteHash(hash);
+        receipts.Append(hash);
+        transactions.Append(result.TxHash.GetSpan());
+    }
+
     private static void ValidateCanonicalNativeEffects(TransactionExecutionResult result)
     {
         if (result.Effects is null)
@@ -232,6 +279,10 @@ public sealed class ReferenceBatchExecutor : IL2BatchExecutor
         if (result.Effects.StorageChanges is null || result.Effects.Events is null)
             throw new InvalidOperationException(
                 $"ITransactionExecutor returned incomplete canonical effects for tx {result.TxHash}");
+
+        if (!result.Receipt.Success &&
+            (result.Effects.StorageChanges.Count != 0 || result.Effects.Events.Count != 0))
+            throw new InvalidOperationException($"FAULT transaction {result.TxHash} returned canonical effects");
 
         var storageHash = Effects.CanonicalEffectsHasher.HashStorage(result.Effects.StorageChanges);
         var eventsHash = Effects.CanonicalEffectsHasher.HashEvents(result.Effects.Events);
@@ -243,31 +294,54 @@ public sealed class ReferenceBatchExecutor : IL2BatchExecutor
                 $"ITransactionExecutor canonical effects do not match receipt {result.TxHash}");
     }
 
-    private static void AddExecutorDeclaredEffects(
-        TransactionExecutionResult result,
-        WithdrawalTree withdrawalTree,
-        L2Outbox outbox)
+    // Most batches carry neither payouts nor messages. Keep their empty roots
+    // independent without allocating trees, locks or nonce sets for those batches.
+    private struct BatchEffects(uint chainId)
     {
-        var withdrawals = result.Withdrawals
-            ?? throw new InvalidOperationException(
-                $"ITransactionExecutor returned null result.Withdrawals for tx {result.TxHash}");
-        var messages = result.Messages
-            ?? throw new InvalidOperationException(
-                $"ITransactionExecutor returned null result.Messages for tx {result.TxHash}");
+        private WithdrawalTree? _withdrawals;
+        private L2Outbox? _outbox;
+        private HashSet<(UInt160 Sender, ulong Nonce)>? _nativeNonces;
+        private L2Outbox Outbox => _outbox ??= new L2Outbox(chainId);
 
-        for (var index = 0; index < withdrawals.Count; index++)
+        public readonly UInt256 WithdrawalRoot => _withdrawals?.Root ?? new UInt256();
+        public readonly UInt256 L2ToL1Root => _outbox?.L2ToL1Root ?? new UInt256();
+        public readonly UInt256 L2ToL2Root => _outbox?.L2ToL2Root ?? new UInt256();
+
+        public void AddWithdrawal(WithdrawalRequest withdrawal)
+            => (_withdrawals ??= new WithdrawalTree(chainId)).Add(withdrawal);
+
+        public void AddNativeMessage(CrossChainMessage message)
         {
-            var withdrawal = withdrawals[index]
-                ?? throw new InvalidOperationException(
-                    $"ITransactionExecutor returned null result.Withdrawals[{index}] for tx {result.TxHash}");
-            withdrawalTree.Add(withdrawal);
+            _nativeNonces ??= [];
+            if (!_nativeNonces.Add((message.Sender, message.Nonce)))
+                throw new InvalidDataException(
+                    $"Duplicate outbound message nonce {message.Nonce} for sender {message.Sender} in batch");
+            Outbox.Add(message);
         }
-        for (var index = 0; index < messages.Count; index++)
+
+        public void AddDeclared(TransactionExecutionResult result)
         {
-            var message = messages[index]
+            var withdrawals = result.Withdrawals
                 ?? throw new InvalidOperationException(
-                    $"ITransactionExecutor returned null result.Messages[{index}] for tx {result.TxHash}");
-            outbox.Add(message);
+                    $"ITransactionExecutor returned null result.Withdrawals for tx {result.TxHash}");
+            var messages = result.Messages
+                ?? throw new InvalidOperationException(
+                    $"ITransactionExecutor returned null result.Messages for tx {result.TxHash}");
+
+            for (var index = 0; index < withdrawals.Count; index++)
+            {
+                var withdrawal = withdrawals[index]
+                    ?? throw new InvalidOperationException(
+                        $"ITransactionExecutor returned null result.Withdrawals[{index}] for tx {result.TxHash}");
+                AddWithdrawal(withdrawal);
+            }
+            for (var index = 0; index < messages.Count; index++)
+            {
+                var message = messages[index]
+                    ?? throw new InvalidOperationException(
+                        $"ITransactionExecutor returned null result.Messages[{index}] for tx {result.TxHash}");
+                Outbox.Add(message);
+            }
         }
     }
 }

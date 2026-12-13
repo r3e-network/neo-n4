@@ -1,4 +1,6 @@
 using System;
+using System.IO;
+using System.Net.Http;
 using System.Threading.Tasks;
 using Neo.L2.Sdk;
 using Neo.L2.State;
@@ -13,12 +15,20 @@ namespace Neo.L2.Bridge.Cli.Commands;
 /// </summary>
 internal static class AuditWithdrawalCommand
 {
-    public static async Task<int> RunAsync(string[] args)
+    public static async Task<int> RunAsync(string[] args, HttpClient? httpClient = null)
     {
+        if (!Args.ValidateValueOptions(args, "--endpoint", "--chain-id", "--leaf", "--batch", "--withdrawal-root")
+            || !Args.TryGetWithdrawalRoot(args, out var expectedRoot)) return 1;
         var endpoint = Args.RequireString(args, "--endpoint");
         var chainId = Args.RequireUInt(args, "--chain-id");
         var leaf = Args.RequireUInt256(args, "--leaf");
         if (endpoint is null || chainId is null || leaf is null) return 1;
+
+        if (leaf == UInt256.Zero)
+        {
+            Console.Error.WriteLine("--leaf must be non-zero.");
+            return 1;
+        }
 
         ulong? batchNumber = null;
         if (Args.Get(args, "--batch") is not null)
@@ -32,66 +42,32 @@ internal static class AuditWithdrawalCommand
             }
         }
 
+        using var client = Args.CreateClient(endpoint, chainId.Value, httpClient);
+        if (client is null) return 1;
         try
         {
-            using var client = new L2RpcClient(endpoint, chainId.Value);
-            var bytes = await client.GetWithdrawalProofAsync(leaf);
-            if (bytes is null)
-            {
-                Console.Error.WriteLine($"❌ leaf {leaf} not found on chain {chainId}");
-                Console.Error.WriteLine($"   (proof not yet generated, or the L2 endpoint doesn't track proofs for this leaf)");
-                return 2;
-            }
-            DecodedMerkleProof decoded;
-            try
-            {
-                decoded = MerkleProofDecoder.DecodeWithHeader(bytes);
-            }
-            catch (InvalidDataException ex)
-            {
-                Console.Error.WriteLine($"❌ malformed proof: {ex.Message}");
-                return 2;
-            }
-            if (!decoded.Leaf.Equals(leaf))
-            {
-                Console.Error.WriteLine($"❌ proof header leaf {decoded.Leaf} does not match requested leaf {leaf}");
-                return 2;
-            }
-
-            if (batchNumber is not null)
-            {
-                var batchView = await client.GetBatchAsync(batchNumber.Value);
-                if (batchView is null)
-                {
-                    Console.Error.WriteLine($"❌ batch {batchNumber.Value} not found on chain {chainId}");
-                    return 2;
-                }
-                var merkleProof = new MerkleProof
-                {
-                    Leaf = decoded.Leaf,
-                    LeafIndex = decoded.LeafIndex,
-                    PathBitmap = decoded.PathBitmap,
-                    Siblings = decoded.Siblings,
-                };
-                if (!MerkleTree.Verify(merkleProof, batchView.WithdrawalRoot))
-                {
-                    Console.Error.WriteLine(
-                        $"❌ Merkle inclusion verification failed against batch {batchNumber.Value} withdrawalRoot {batchView.WithdrawalRoot}");
-                    return 2;
-                }
-            }
-
+            var (proof, root, status) = await WithdrawalProofReader.ReadAsync(
+                client, leaf, batchNumber, expectedRoot, requireFinalized: false);
             Console.WriteLine($"withdrawal proof for leaf {leaf}");
-            Console.WriteLine($"  proof bytes      = {bytes.Length}");
-            Console.WriteLine($"  leaf index       = {decoded.LeafIndex}");
-            Console.WriteLine($"  Merkle depth     = {decoded.Siblings.Count}");
-            for (var i = 0; i < decoded.Siblings.Count; i++)
-                Console.WriteLine($"  sibling[{i}] = {decoded.Siblings[i]}");
-            Console.WriteLine();
-            Console.WriteLine(batchNumber is not null
-                ? $"✅ proof verified against batch {batchNumber.Value} withdrawalRoot; submit via `neo-bridge withdraw` for L1 settlement"
-                : $"✅ proof header & structure valid; supply --batch <N> to verify inclusion against withdrawalRoot");
+            Console.WriteLine($"  chain            = {chainId}");
+            Console.WriteLine($"  proof bytes      = {MerkleProofSerializer.HeaderSize + UInt256.Length * proof.Siblings.Count}");
+            Console.WriteLine($"  leaf index       = {proof.LeafIndex}");
+            Console.WriteLine($"  Merkle depth     = {proof.Siblings.Count}");
+            for (var i = 0; i < proof.Siblings.Count; i++)
+                Console.WriteLine($"  sibling[{i}] = {proof.Siblings[i]}");
+            if (batchNumber is not null)
+                Console.WriteLine($"  batch {batchNumber} status reported by L2 RPC = {status}");
+            Console.WriteLine(root is null
+                ? "Proof structure only. Supply --batch or --withdrawal-root to verify inclusion."
+                : $"Merkle inclusion verified against withdrawal root {root}.");
+            if (status != BatchStatus.Finalized)
+                Console.WriteLine("Finality has not been established for this withdrawal.");
             return 0;
+        }
+        catch (InvalidDataException ex)
+        {
+            Console.Error.WriteLine(ex.Message);
+            return 2;
         }
         catch (L2RpcException ex)
         {

@@ -1,4 +1,5 @@
 using System.Globalization;
+using System.Linq;
 using System.Net.Http.Json;
 using System.Text.Json;
 using System.Text.RegularExpressions;
@@ -54,6 +55,45 @@ public sealed partial class UT_SdkConformance_Live
         using var wrongClient = new L2RpcClient(configuration.N4RpcUrl, wrongChainId);
         await Assert.ThrowsExactlyAsync<L2RpcServerException>(
             async () => await wrongClient.GetSecurityLabelAsync());
+    }
+
+    [TestMethod]
+    public async Task N4Node_CommitmentFinalityBindsProofBytes()
+    {
+        var configuration = RequireConfiguration();
+        using var client = new L2RpcClient(configuration.N4RpcUrl, configuration.N4ChainId);
+        var sample = configuration.N4Fixture.GetProperty("cases").EnumerateArray()
+            .Single(c => c.GetProperty("name").GetString() == "batch");
+        var height = ReadUInt64(sample.GetProperty("params")[1]);
+        var batch = await client.GetBatchAsync(height);
+        Assert.IsNotNull(batch);
+        var encoded = Convert.FromHexString(sample.GetProperty("result").GetProperty("encoded").GetString()!);
+        CollectionAssert.AreEqual(encoded, batch.EncodedWireFormat);
+        var digest = new UInt256(Neo.Cryptography.Crypto.Hash256(encoded)).ToString();
+        var number = height.ToString(CultureInfo.InvariantCulture);
+        var raw = await RawRpcAsync(configuration.N4RpcUrl, "getl2batchstatus",
+            JsonSerializer.SerializeToElement(new object[] { configuration.N4ChainId, number, true }));
+        Assert.AreEqual(configuration.N4ChainId, raw.GetProperty("chainId").GetUInt32());
+        Assert.AreEqual(number, raw.GetProperty("batchNumber").GetString());
+        Assert.AreEqual(digest, raw.GetProperty("commitmentHash").GetString());
+        var status = await client.GetCommitmentStatusAsync(batch);
+        Assert.IsTrue(raw.GetProperty("status").GetByte() is 1 or 2 or 3);
+        Assert.IsTrue(status.Status is BatchStatus.Pending or BatchStatus.Challengeable or BatchStatus.Finalized);
+        var timeout = TimeSpan.FromSeconds(5);
+        var interval = TimeSpan.FromMilliseconds(50);
+        if (status.Status == BatchStatus.Finalized)
+            Assert.AreEqual(BatchStatus.Finalized, (await client.WaitForCommitmentFinalityAsync(batch, timeout, interval)).Status);
+
+        var proof = (byte[])batch.Proof.Clone();
+        proof[^1] ^= 1;
+        encoded[^1] ^= 1;
+        var other = batch with { Proof = proof, EncodedWireFormat = encoded };
+        var queryError = await Assert.ThrowsExactlyAsync<L2RpcProtocolException>(
+            () => client.GetCommitmentStatusAsync(other));
+        var waitError = await Assert.ThrowsExactlyAsync<L2RpcProtocolException>(
+            () => client.WaitForCommitmentFinalityAsync(other, timeout, interval));
+        StringAssert.Contains(queryError.Message, "commitmentHash mismatch");
+        StringAssert.Contains(waitError.Message, "commitmentHash mismatch");
     }
 
     private static async Task AssertTypedCaseAsync(L2RpcClient client, JsonElement testCase)

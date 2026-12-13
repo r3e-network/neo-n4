@@ -289,19 +289,19 @@ public class UT_OperatorTransactionBroadcaster
     }
 
     [TestMethod]
-    public async Task Broadcast_CommandSignerRejectsExplicitWifSelection()
+    [DataRow(true)]
+    [DataRow(false)]
+    public async Task Broadcast_CommandSignerRejectsExplicitWifSelection(bool equalsSyntax)
     {
         var handler = new RpcHandler(Network);
         using var http = new HttpClient(handler);
 
+        var command = Environment.ProcessPath ?? throw new InvalidOperationException("Missing test host path.");
+        string[] options = equalsSyntax
+            ? [$"--signer-command={command}", "--wif-env=TEST_OPERATOR_WIF"]
+            : ["--signer-command", command, "--wif-env", "TEST_OPERATOR_WIF"];
         var result = await OperatorTransactionBroadcaster.BroadcastAsync(
-            new[]
-            {
-                "--rpc", "http://localhost:10332",
-                "--expected-network", Network.ToString(),
-                "--signer-command", Environment.ProcessPath ?? throw new InvalidOperationException("Missing test host path."),
-                "--wif-env", "TEST_OPERATOR_WIF",
-            },
+            ["--rpc", "http://localhost:10332", "--expected-network", Network.ToString(), .. options],
             new byte[] { 0x40 },
             "test operation",
             http);

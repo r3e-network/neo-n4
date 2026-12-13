@@ -30,12 +30,12 @@ internal static class Program
                 "create-chain" => CreateChainCommand.Run(rest),
                 "init-l2" => InitL2Command.Run(rest),
                 "bootstrap-genesis" => BootstrapGenesisCommand.Run(rest),
-                "register-chain" => await RegisterChainCommand.RunAsync(rest),
-                "deploy-bridge-adapter" => await DeployBridgeAdapterCommand.RunAsync(rest),
+                "register-chain" => await RegisterChainCommand.RunAsync(rest, cancellationToken: shutdown.Token),
+                "deploy-bridge-adapter" => await DeployBridgeAdapterCommand.RunAsync(rest, cancellationToken: shutdown.Token),
                 "start-sequencer" => await StartSequencerCommand.RunAsync(rest, cancellationToken: shutdown.Token),
                 "start-batcher" => await StartBatcherCommand.RunAsync(rest, cancellationToken: shutdown.Token),
                 "start-prover" => await StartProverCommand.RunAsync(rest, cancellationToken: shutdown.Token),
-                "submit-batch" => await SubmitBatchCommand.RunAsync(rest),
+                "submit-batch" => await SubmitBatchCommand.RunAsync(rest, cancellationToken: shutdown.Token),
                 "validate" => ValidateChainConfigCommand.Run(rest),
                 "scaffold-executor" => ScaffoldExecutorCommand.Run(rest),
                 "new-l2" => NewL2Command.Run(rest),
@@ -88,8 +88,8 @@ internal static class Program
               deploy-bridge-adapter Configure canonical asset mappings on L1 and L2
               start-sequencer       Start the L2 sequencer (dBFT committee)
               start-batcher         Start the batcher
-              start-prover          Start the prover
-              submit-batch          Validate or sign+broadcast a sealed batch to NeoHub
+              start-prover          Start the SP1 prover for proofType=Zk
+              submit-batch          Inspect or sign+broadcast a sealed batch to NeoHub
               validate              Sanity-check a chain.config.json (enum names, required fields)
               scaffold-executor     Generate a starter custom-ITransactionExecutor project
               new-l2                Composite: create-chain + init-l2 + scaffold-executor --with-tests
@@ -97,6 +97,28 @@ internal static class Program
               rocksdb-backup        Create compressed snapshot backup of RocksDB data directory
               rocksdb-restore       Restore RocksDB data from a compressed snapshot archive
               help                  Show this message
+
+            Chain setup:
+              neo-stack new-l2 --name MyChain --chain-id 1099 --template rollup --output ./my-l2
+              neo-stack validate ./my-l2/chain.config.json
+              neo-stack bootstrap-genesis --chain-id 1099 --output ./my-l2
+              create-chain preserves existing configurations. To initialize an existing chain,
+              use init-l2 with the same chain ID and directory. If supplied, --da must match daMode.
+              bootstrap-genesis --force verifies a recorded genesis. Without a manifest it
+              checkpoints any prior RocksDB data before replacing it with genesis.
+              Use --ephemeral only for a preview without durable state.
+              --from-deploy-report verifies existing JSON and installs only missing files.
+              If settings differ, import in a fresh directory to compare them.
+              register-chain --dry-run previews a report without installing files.
+              Dry-run reports are for register-chain previews only. They cannot be broadcast.
+
+            Offline RocksDB maintenance (stop all users of the database first):
+              neo-stack rocksdb-backup --database-dir ./my-l2/data/state --backup-dir ./backups
+              neo-stack rocksdb-restore --snapshot-file <archive.zip> --database-dir ./recovered/data/state
+              For <node>/rocksdb, use --node-data-dir <node> on backup or --target-dir <node> on restore.
+              --retention-days only records metadata. Each backup covers one RocksDB store.
+              Restore checks the adjacent .sha256 file when present. Use --expected-sha256 <hex>
+              to verify against a digest saved separately.
 
             Signed L1 execution:
               Add --broadcast --rpc <url> --expected-network <magic> and set
@@ -106,7 +128,19 @@ internal static class Program
               (nested NEP-17). Production adapters use --signer-command with
               --signer-account, --signer-verification-script, and
               --signer-placeholder-invocation-script.
-              Bridge mapping uses the corresponding --l1-* and --l2-* options.
+              deploy-bridge-adapter --chain-id <id> [--side l1|l2|both] lists platform IDs.
+              Preview one mapping with --l1-asset <hash> --l2-asset <hash> --asset-type <name>
+              --l1-decimals <n> --l2-decimals <n> [--dry-run]. Broadcast requires
+              --bridge <SharedBridge> --l1-rpc <url> --l1-expected-network <magic> for L1,
+              --l2-rpc <url> --l2-expected-network <magic> for L2, and corresponding
+              --l1-* or --l2-* signer options. L2 configuration requires both --l2-owner
+              and --l2-system-account. Both sides preflight first, then confirm separately.
+              submit-batch --file <path> [--dry-run] inspects a commitment offline.
+              Use --public-inputs <384-byte V2 file> to check all inputs, or supply
+              --l1-message-hash and --block-context-hash with an optional
+              --forced-inclusion-count (defaults to zero). Zk submits
+              and finalizes together. Multisig requires --atomic-finalize for the
+              same behavior. RollupHub rejects Optimistic proofs.
 
             Operator processes:
               init-l2 accepts --node-config and --batcher-node-config and installs

@@ -23,6 +23,271 @@ public class UT_BatchBuilder
         GasConsumed = 999_999,
     };
 
+    private static UInt256 Marker() => UInt256.Parse("0x" + new string('7', 64));
+
+    private static void ClearHash(UInt256 value)
+    {
+        var reader = new Neo.IO.MemoryReader(new byte[UInt256.Length]);
+        value.Deserialize(ref reader);
+    }
+
+    private static void ClearAddress(UInt160 value)
+    {
+        var reader = new Neo.IO.MemoryReader(new byte[UInt160.Length]);
+        value.Deserialize(ref reader);
+    }
+
+    private static void Overwrite(ReadOnlyMemory<byte> bytes)
+        => System.Runtime.InteropServices.MemoryMarshal.AsMemory(bytes).Span.Clear();
+
+    private static CrossChainMessage Inbox(byte[] payload)
+    {
+        var message = new CrossChainMessage
+        {
+            SourceChainId = 0, TargetChainId = 1001, Nonce = 1, MessageType = MessageType.Call,
+            Sender = UInt160.Parse("0x" + new string('1', 40)),
+            Receiver = UInt160.Parse("0x" + new string('2', 40)),
+            MessageHash = new UInt256(), Payload = payload,
+        };
+        return message with { MessageHash = Neo.L2.State.MessageHasher.HashMessage(message) };
+    }
+
+    private static BatchBuilder Staged()
+    {
+        var forced = SampleSignedTransaction(1);
+        var inbox = Inbox([3, 4]);
+        var withdrawal = new WithdrawalRequest
+        {
+            ChainId = 1001, Nonce = 1, L2Sender = inbox.Sender, EmittingContract = inbox.Sender,
+            L2Asset = inbox.Sender, L1Recipient = inbox.Receiver, L1Asset = inbox.Receiver, Amount = 10,
+        };
+        return new BatchBuilder(1001, 1, 100, Marker())
+            .AddForcedTransaction(1, TransactionHasher.Hash(forced), forced)
+            .AddBlock(100, SampleContext().FirstBlockTimestamp)
+            .AddTransaction(SampleSignedTransaction(2))
+            .ConsumeL1Message(inbox)
+            .AddWithdrawal(withdrawal)
+            .AddL2ToL1Message(inbox with { SourceChainId = 1001, TargetChainId = 0 })
+            .AddL2ToL2Message(inbox with { SourceChainId = 1001, TargetChainId = 1002 })
+            .WithBlockContext(SampleContext());
+    }
+
+    [TestMethod]
+    [DataRow(1)]
+    [DataRow(3)]
+    [DataRow(17)]
+    [DataRow(256)]
+    public void ForcedProofs_SameCanonicalPathsForStagedAndImportedBatches(int count)
+    {
+        var builder = new BatchBuilder(1001, 2, 100, Marker());
+        var hashes = new List<UInt256>();
+        for (var i = 0; i < count; i++)
+        {
+            var bytes = SampleSignedTransaction((uint)i);
+            var hash = TransactionHasher.Hash(bytes);
+            hashes.Add(new UInt256(hash.GetSpan()));
+            builder.AddForcedTransaction(7UL + (ulong)i, hash, bytes);
+            ClearHash(hash);
+            Overwrite(bytes);
+        }
+        var tail = SampleSignedTransaction(900);
+        hashes.Add(TransactionHasher.Hash(tail));
+        var batch = builder.AddBlock(100, SampleContext().FirstBlockTimestamp)
+            .AddTransaction(tail).WithBlockContext(SampleContext()).SealArtifact();
+        var tree = new Neo.L2.State.MerkleTree(hashes);
+        Assert.AreEqual(count, batch.ForcedInclusions.Count);
+        for (var i = 0; i < count; i++)
+        {
+            var proof = batch.ForcedInclusions[i];
+            Assert.AreEqual(7UL + (ulong)i, proof.Nonce);
+            Assert.AreEqual((uint)i, proof.LeafIndex);
+            Assert.AreEqual(hashes[i], proof.TxHash);
+            CollectionAssert.AreEqual(tree.GetProof(i).Siblings.ToArray(), proof.Siblings.ToArray());
+        }
+        var payload = batch.ToExecutionPayload();
+        Assert.AreEqual(payload, ExecutionPayloadSerializer.Decode(ExecutionPayloadSerializer.Encode(payload)));
+    }
+
+    [TestMethod]
+    [DataRow("leaf")]
+    [DataRow("path")]
+    [DataRow("index")]
+    [DataRow("nonce")]
+    public void ForcedProofs_RejectInconsistentExternalProofs(string field)
+    {
+        var first = SampleSignedTransaction(1);
+        var second = SampleSignedTransaction(2);
+        var batch = new BatchBuilder(1001, 2, 100, Marker())
+            .AddForcedTransaction(3, TransactionHasher.Hash(first), first)
+            .AddForcedTransaction(4, TransactionHasher.Hash(second), second)
+            .AddBlock(100, SampleContext().FirstBlockTimestamp)
+            .WithBlockContext(SampleContext()).SealArtifact();
+        var proofs = batch.ForcedInclusions.ToArray();
+        proofs[1] = field switch
+        {
+            "leaf" => proofs[1] with { TxHash = Marker() },
+            "path" => proofs[1] with { Siblings = [Marker()] },
+            "index" => proofs[1] with { LeafIndex = 0 },
+            "nonce" => proofs[1] with { Nonce = 3 },
+            _ => throw new ArgumentOutOfRangeException(nameof(field)),
+        };
+        Assert.ThrowsExactly<ArgumentException>(() => new SealedBatch(
+            1001, 2, 100, 100, Marker(), batch.Transactions, [], SampleContext(), proofs));
+    }
+
+    [TestMethod]
+    [DataRow("inputs")]
+    [DataRow("batch")]
+    [DataRow("request")]
+    public void Builder_CapturesBytesAddressesAndRootsWhenStaged(string source)
+    {
+        var data = new byte[] { 1, 2 };
+        var payload = new byte[] { 3, 4 };
+        var root = Marker();
+        var context = SampleContext();
+        var message = Inbox(payload);
+        var builder = new BatchBuilder(1001, 1, 100, root)
+            .AddBlock(100, context.FirstBlockTimestamp).AddTransaction(data)
+            .ConsumeL1Message(message).WithBlockContext(context);
+        switch (source)
+        {
+            case "inputs":
+                Overwrite(data);
+                ClearAddress(message.Sender);
+                Overwrite(payload);
+                ClearHash(root);
+                ClearHash(context.SequencerCommitteeHash);
+                break;
+            case "batch":
+                ClearHash(builder.Batch.PreStateRoot);
+                Overwrite(builder.Batch.Transactions[0]);
+                Overwrite(builder.Batch.L1MessagesConsumed[0].Payload);
+                ClearHash(builder.Batch.BlockContext!.SequencerCommitteeHash);
+                break;
+            case "request":
+                var request = builder.ToExecutionRequest();
+                Overwrite(request.Transactions.Single());
+                ClearAddress(request.L1MessagesConsumed.Single().Sender);
+                ClearHash(request.PreStateRoot);
+                ClearHash(request.BlockContext.SequencerCommitteeHash);
+                break;
+        }
+        var sealedBatch = builder.SealArtifact();
+        CollectionAssert.AreEqual(new byte[] { 1, 2 }, sealedBatch.Transactions[0].ToArray());
+        Assert.AreEqual(Inbox([3, 4]), sealedBatch.L1Messages.Single());
+        Assert.AreEqual(Marker(), sealedBatch.PreStateRoot);
+        Assert.AreEqual(SampleContext(), sealedBatch.BlockContext);
+    }
+
+    [TestMethod]
+    public void Builder_ExecutionRequestKeepsOriginalCountsAndTimeline()
+    {
+        var builder = Staged();
+        var request = builder.ToExecutionRequest();
+        builder.AddBlock(101, SampleContext().LastBlockTimestamp)
+            .AddTransaction(SampleSignedTransaction(3)).ConsumeL1Message(Inbox([5]));
+        Assert.AreEqual(2, request.Transactions.Count);
+        Assert.AreEqual(2, request.Transactions.ToArray().Length);
+        Assert.AreEqual(1, request.L1MessagesConsumed.Count);
+        Assert.AreEqual(2, request.BlockTimeline.Single().TransactionCount);
+        Assert.ThrowsExactly<ArgumentOutOfRangeException>(() => _ = request.Transactions[2]);
+        Assert.AreEqual(3, builder.SealArtifact().Transactions.Count);
+    }
+
+    [TestMethod]
+    [DataRow("root")]
+    [DataRow("context")]
+    [DataRow("forced")]
+    [DataRow("sibling")]
+    [DataRow("transaction")]
+    [DataRow("message")]
+    [DataRow("request")]
+    [DataRow("payload")]
+    public void SealedBatch_PublicReadsCannotRewriteCanonicalPayload(string source)
+    {
+        var batch = Staged().SealArtifact();
+        var expected = ExecutionPayloadSerializer.Encode(batch.ToExecutionPayload());
+        switch (source)
+        {
+            case "root": ClearHash(batch.PreStateRoot); break;
+            case "context": ClearHash(batch.BlockContext.SequencerCommitteeHash); break;
+            case "forced": ClearHash(batch.ForcedInclusions.Single().TxHash); break;
+            case "sibling": ClearHash(batch.ForcedInclusions[0].Siblings.Single()); break;
+            case "transaction": Overwrite(batch.Transactions.First()); break;
+            case "message": ClearAddress(batch.L1Messages[0].Receiver); break;
+            case "request":
+                var request = batch.ToExecutionRequest();
+                ClearHash(request.PreStateRoot);
+                Overwrite(request.L1MessagesConsumed[0].Payload);
+                Overwrite(request.Transactions[0]);
+                break;
+            case "payload":
+                var payload = batch.ToExecutionPayload();
+                ClearHash(payload.BlockContext.SequencerCommitteeHash);
+                ClearHash(payload.ForcedInclusions[0].TxHash);
+                Overwrite(payload.Transactions[1]);
+                break;
+        }
+        CollectionAssert.AreEqual(expected, ExecutionPayloadSerializer.Encode(batch.ToExecutionPayload()));
+        Assert.AreEqual(Staged().ToExecutionRequest(), batch.ToExecutionRequest());
+    }
+
+    [TestMethod]
+    public void SealedBatch_ProtectsDeclaredEffects()
+    {
+        var batch = Staged().SealArtifact();
+        ClearAddress(batch.Withdrawals![0].L1Recipient);
+        Overwrite(batch.L2ToL1Messages!.Single().Payload);
+        ClearHash(batch.L2ToL2Messages![0].MessageHash);
+        var expected = Staged().SealArtifact();
+        Assert.AreEqual(expected.Withdrawals!.Single(), batch.Withdrawals.Single());
+        Assert.AreEqual(expected.L2ToL1Messages!.Single(), batch.L2ToL1Messages!.Single());
+        Assert.AreEqual(expected.L2ToL2Messages!.Single(), batch.L2ToL2Messages.Single());
+    }
+
+    [TestMethod]
+    public void SealArtifact_TimelineFailureAllowsCorrectionAndRetry()
+    {
+        var builder = Staged().WithBlockContext(SampleContext() with
+        {
+            FirstBlockTimestamp = SampleContext().FirstBlockTimestamp + 1,
+        });
+        Assert.ThrowsExactly<InvalidOperationException>(() => builder.SealArtifact());
+        Assert.IsFalse(builder.Batch.IsSealed);
+        var batch = builder.WithBlockContext(SampleContext()).SealArtifact();
+        Assert.AreEqual(SampleContext(), batch.BlockContext);
+        Assert.ThrowsExactly<InvalidOperationException>(() => builder.WithBlockContext(SampleContext()));
+    }
+
+    [TestMethod]
+    public void Commitment_RejectsMissingRootBeforeSealing()
+    {
+        var builder = Staged();
+        var result = SampleResult() with { ReceiptRoot = null! };
+        Assert.ThrowsExactly<ArgumentNullException>(() =>
+            builder.Seal(result, Marker(), Marker(), ProofType.Multisig, new byte[] { 1 }));
+        Assert.IsFalse(builder.Batch.IsSealed);
+        Assert.AreEqual(SampleResult().ReceiptRoot,
+            builder.Seal(SampleResult(), Marker(), Marker(), ProofType.Multisig, new byte[] { 1 }).ReceiptRoot);
+    }
+
+    [TestMethod]
+    public void Commitment_CopiesProofAndAllRootInputs()
+    {
+        var result = SampleResult();
+        var da = Marker();
+        var inputs = Marker();
+        var proof = new byte[] { 7, 8 };
+        var commitment = Staged().Seal(result, da, inputs, ProofType.Multisig, proof);
+        var expected = BatchSerializer.Encode(commitment);
+        ClearHash(da);
+        ClearHash(inputs);
+        foreach (var hash in new[] { result.PostStateRoot, result.ReceiptRoot, result.WithdrawalRoot,
+            result.TxRoot, result.L2ToL1MessageRoot, result.L2ToL2MessageRoot }) ClearHash(hash);
+        Overwrite(proof);
+        CollectionAssert.AreEqual(expected, BatchSerializer.Encode(commitment));
+    }
+
     [TestMethod]
     public void Builder_AccumulatesBlocksTransactionsAndMessages()
     {

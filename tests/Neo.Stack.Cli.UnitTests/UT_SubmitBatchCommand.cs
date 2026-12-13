@@ -8,6 +8,7 @@ using Neo;
 using Neo.Extensions.VM;
 using Neo.L2;
 using Neo.L2.Batch;
+using Neo.L2.State;
 using Neo.Json;
 using Neo.Stack.Cli.Commands;
 using Neo.Wallets;
@@ -46,24 +47,45 @@ public class UT_SubmitBatchCommand
         return new UInt256(bytes);
     }
 
-    private static L2BatchCommitment SampleCommitment(uint chainId = 1099, ulong batchNum = 42) => new()
+    private static L2BatchCommitment SampleCommitment(uint chainId = 1099, ulong batchNum = 42)
     {
-        ChainId = chainId,
-        BatchNumber = batchNum,
-        FirstBlock = 100,
-        LastBlock = 150,
-        PreStateRoot = H(1),
-        PostStateRoot = H(2),
-        TxRoot = H(3),
-        ReceiptRoot = H(4),
-        WithdrawalRoot = H(5),
-        L2ToL1MessageRoot = H(6),
-        L2ToL2MessageRoot = H(7),
-        DACommitment = H(8),
-        PublicInputHash = H(9),
-        ProofType = ProofType.Multisig,
-        Proof = new byte[] { 0xDE, 0xAD, 0xBE, 0xEF },
-    };
+        var batch = new L2BatchCommitment
+        {
+            ChainId = chainId,
+            BatchNumber = batchNum,
+            FirstBlock = 100,
+            LastBlock = 150,
+            PreStateRoot = H(1),
+            PostStateRoot = H(2),
+            TxRoot = H(3),
+            ReceiptRoot = H(4),
+            WithdrawalRoot = H(5),
+            L2ToL1MessageRoot = H(6),
+            L2ToL2MessageRoot = H(7),
+            DACommitment = H(8),
+            PublicInputHash = UInt256.Zero,
+            ProofType = ProofType.Multisig,
+            Proof = new byte[] { 0xDE, 0xAD, 0xBE, 0xEF },
+        };
+        return Bind(batch, Inputs(batch));
+    }
+
+    private static PublicInputs Inputs(L2BatchCommitment batch, int count = 0)
+    {
+        var entries = Enumerable.Range(0, count).Select(i => ((ulong)i, H((byte)i))).ToArray();
+        return PublicInputs.FromCommitment(batch, UInt256.Parse("0x" + new string('b', 64)),
+            UInt256.Parse("0x" + new string('c', 64)), (uint)count, ForcedQueueBinding.Compute(batch.ChainId, 0, entries));
+    }
+
+    private static L2BatchCommitment Bind(L2BatchCommitment batch, PublicInputs inputs) =>
+        batch with { PublicInputHash = StateRootCalculator.HashPublicInputs(inputs) };
+
+    private string WriteInputs(PublicInputs inputs)
+    {
+        var path = Path.Combine(_tempDir, "inputs.bin");
+        File.WriteAllBytes(path, BatchSerializer.EncodePublicInputs(inputs));
+        return path;
+    }
 
     private string WriteBatch(L2BatchCommitment commitment)
     {
@@ -84,7 +106,7 @@ public class UT_SubmitBatchCommand
         StringAssert.Contains(output, "batchNumber   : 42");
         StringAssert.Contains(output, "blocks        : 100-150");
         StringAssert.Contains(output, "proofType     : Multisig");
-        StringAssert.Contains(output, "Validation passed");
+        StringAssert.Contains(output, "Planned RollupHub method: submitBatchV2");
     }
 
     [TestMethod]
@@ -107,6 +129,143 @@ public class UT_SubmitBatchCommand
             }));
         Assert.AreEqual(2, rc);
         StringAssert.Contains(stderr, "batch file not found");
+    }
+
+    [TestMethod]
+    [DataRow(ProofType.None, 1, "no verifier")]
+    [DataRow(ProofType.Optimistic, 1, "challenge window")]
+    [DataRow(ProofType.Multisig, 0, "empty proof")]
+    [DataRow(ProofType.Zk, 65536 - BatchSerializer.CommitmentFixedSize, "65535")]
+    public async Task SubmitBatch_UnsupportedEnvelope_IsInspectableButNeverBroadcast(
+        ProofType proof, int length, string reason)
+    {
+        var path = WriteBatch(SampleCommitment() with { ProofType = proof, Proof = new byte[length] });
+        var handler = new RpcHandler();
+        using var http = new HttpClient(handler);
+        var (rc, output, _) = await CaptureBoth(() => SubmitBatchCommand.RunAsync(["--file", path], http));
+        Assert.AreEqual(0, rc);
+        StringAssert.Contains(output, reason);
+        Assert.IsFalse(output.Contains("--broadcast"));
+        Assert.IsFalse(output.Contains("Validation passed"));
+
+        var (exit, _, stderr) = await CaptureBoth(() => SubmitBatchCommand.RunAsync(
+            ["--file", path, "--broadcast", "--atomic-finalize"], http));
+        Assert.AreEqual(4, exit);
+        StringAssert.Contains(stderr, reason);
+        Assert.AreEqual(0, handler.Methods.Count);
+    }
+
+    [TestMethod]
+    [DataRow(0)]
+    [DataRow(2)]
+    [DataRow(256)]
+    public async Task SubmitBatch_PublicInputFile_VerifiesOfflineWithoutRpc(int count)
+    {
+        var batch = SampleCommitment();
+        var inputs = Inputs(batch, count);
+        var handler = new RpcHandler();
+        using var http = new HttpClient(handler);
+        var (rc, output, _) = await CaptureBoth(() => SubmitBatchCommand.RunAsync(
+            ["--dry-run", "--file", WriteBatch(Bind(batch, inputs)), "--public-inputs=" + WriteInputs(inputs)], http));
+        Assert.AreEqual(0, rc);
+        StringAssert.Contains(output, $"V2 public inputs match the commitment. Forced entries: {count}");
+        Assert.AreEqual(0, handler.Methods.Count);
+    }
+
+    [TestMethod]
+    [DataRow(0)]
+    [DataRow(BatchSerializer.LegacyPublicInputsSize)]
+    [DataRow(BatchSerializer.PublicInputsSize - 1)]
+    [DataRow(BatchSerializer.PublicInputsSize + 1)]
+    public async Task SubmitBatch_PublicInputFile_RequiresExactV2Length(int length)
+    {
+        var file = Path.Combine(_tempDir, "bad-inputs.bin");
+        File.WriteAllBytes(file, new byte[length]);
+        var (rc, _, error) = await CaptureBoth(() => SubmitBatchCommand.RunAsync(
+            ["--file", WriteBatch(SampleCommitment()), "--public-inputs", file]));
+        Assert.AreEqual(6, rc);
+        StringAssert.Contains(error, "384 bytes");
+    }
+
+    [TestMethod]
+    public async Task SubmitBatch_InvalidPublicInputs_StopBeforeRpc()
+    {
+        var batch = SampleCommitment();
+        var inputs = Inputs(batch);
+        var path = WriteBatch(batch);
+        var handler = new RpcHandler();
+        using var http = new HttpClient(handler);
+        foreach (var candidate in new[]
+        {
+            inputs with { BlockContextHash = UInt256.Zero },
+            inputs with { ChainId = 99 },
+            inputs with { DACommitment = H(12) },
+            inputs with { L1MessageHash = UInt256.Zero },
+            Inputs(batch, 2),
+        })
+        {
+            var (rc, _, error) = await CaptureBoth(() => SubmitBatchCommand.RunAsync(
+                ["--file", path, "--broadcast", "--rollup-hub", "0x" + new string('a', 40),
+                 "--public-inputs", WriteInputs(candidate)], http));
+            Assert.AreEqual(6, rc);
+            Assert.IsTrue(error.Contains("inputs") || error.Contains("BlockContextHash"));
+        }
+        Assert.AreEqual(0, handler.Methods.Count);
+    }
+
+    [TestMethod]
+    public async Task SubmitBatch_HashFlags_RejectMismatchAndExplainQueueDependency()
+    {
+        var path = WriteBatch(SampleCommitment());
+        string[] args = ["--file", path, "--l1-message-hash", UInt256.Zero.ToString(),
+                         "--block-context-hash", H(9).ToString()];
+        var (rc, _, error) = await CaptureBoth(() => SubmitBatchCommand.RunAsync(args));
+        Assert.AreEqual(6, rc);
+        StringAssert.Contains(error, "PublicInputHash mismatch");
+        var (plan, output, _) = await CaptureBoth(() => SubmitBatchCommand.RunAsync(
+            [.. args, "--forced-inclusion-count", "2"]));
+        Assert.AreEqual(0, plan);
+        StringAssert.Contains(output, "Cannot check PublicInputHash offline");
+        Assert.IsFalse(output.Contains("inputs match"));
+    }
+
+    [TestMethod]
+    public async Task SubmitBatch_RejectsAmbiguousOptionsBeforeSigning()
+    {
+        var batch = SampleCommitment();
+        var path = WriteBatch(batch);
+        var inputs = WriteInputs(Inputs(batch));
+        Assert.AreEqual(6, await SubmitBatchCommand.RunAsync(
+            ["--file", path, "--public-inputs", inputs, "--forced-inclusion-count", "0"]));
+        Assert.AreEqual(1, await SubmitBatchCommand.RunAsync(["--file", path, "--dry-run", "--broadcast"]));
+        Assert.AreEqual(10, await SubmitBatchCommand.RunAsync(["--file", path, "--dry-run", "--rpc", "invalid"]));
+        Assert.AreEqual(12, await SubmitBatchCommand.RunAsync(["--file", path, "--dry-run", "--witness-scope", "128"]));
+        Assert.AreEqual(1, await SubmitBatchCommand.RunAsync(["--file", path, "--dry-rnu", "--broadcast"]));
+        Assert.AreEqual(1, await SubmitBatchCommand.RunAsync(["--file", path, "--file=" + path]));
+        Assert.AreEqual(1, await SubmitBatchCommand.RunAsync(["--file", path, "--rollup-hub", "x", "--settlement-manager", "y"]));
+        Assert.AreEqual(130, await SubmitBatchCommand.RunAsync(["--file", path, "--broadcast"],
+            cancellationToken: new System.Threading.CancellationToken(true)));
+    }
+
+    [TestMethod]
+    public async Task SubmitBatch_OversizedFile_RejectsBeforeDecoding()
+    {
+        var path = Path.Combine(_tempDir, "oversize.bin");
+        using (var file = File.Create(path)) file.SetLength(BatchSerializer.MaxCommitmentSize + 1L);
+        var (rc, _, error) = await CaptureBoth(() => SubmitBatchCommand.RunAsync(["--file", path]));
+        Assert.AreEqual(4, rc);
+        StringAssert.Contains(error, "encoding limit");
+    }
+
+    [TestMethod]
+    public async Task SubmitBatch_AtomicPlan_ReportsMethodAndLimitsOfInspection()
+    {
+        var path = WriteBatch(SampleCommitment());
+        var (rc, output, _) = await CaptureBoth(() => SubmitBatchCommand.RunAsync(
+            ["--file", path, "--atomic-finalize"]));
+        Assert.AreEqual(0, rc);
+        StringAssert.Contains(output, "submitAndFinalizeBatchV2");
+        StringAssert.Contains(output, "have not been verified");
     }
 
     [TestMethod]
@@ -223,7 +382,9 @@ public class UT_SubmitBatchCommand
     [TestMethod]
     public async Task SubmitBatch_BroadcastAcceptsZeroL1MessageHash_ForEmptyInboxBatches()
     {
-        var path = WriteBatch(SampleCommitment());
+        var batch = SampleCommitment();
+        var inputs = Inputs(batch) with { L1MessageHash = UInt256.Zero, BlockContextHash = UInt256.Parse("0x" + new string('b', 64)) };
+        var path = WriteBatch(Bind(batch, inputs));
         var handler = new RpcHandler();
         using var http = new HttpClient(handler);
         var environmentVariable = $"NEO_N4_TEST_WIF_{Guid.NewGuid():N}";
@@ -318,11 +479,19 @@ public class UT_SubmitBatchCommand
     }
 
     [TestMethod]
-    public async Task SubmitBatch_MultisigProofUsesTwoStepSubmitMethod()
+    [DataRow(false)]
+    [DataRow(true)]
+    public async Task SubmitBatch_MultisigProofUsesTwoStepSubmitMethod(bool useInputFile)
     {
         // Non-ZK proofs keep the two-step V2 path unless --atomic-finalize is requested.
         // The supplied count must be the fourth contract argument, not silently replaced by zero.
-        var path = WriteBatch(SampleCommitment(chainId: 1099, batchNum: 42));
+        var batch = SampleCommitment();
+        var inputs = Inputs(batch, 7);
+        var path = WriteBatch(Bind(batch, inputs));
+        string[] inputArgs = useInputFile
+            ? ["--public-inputs", WriteInputs(inputs)]
+            : ["--l1-message-hash", inputs.L1MessageHash.ToString(), "--block-context-hash",
+               inputs.BlockContextHash.ToString(), "--forced-inclusion-count", "7"];
 
         var handler = new RpcHandler();
         using var http = new HttpClient(handler);
@@ -333,18 +502,16 @@ public class UT_SubmitBatchCommand
 
         try
         {
-            var rc = await SubmitBatchCommand.RunAsync(new[]
-            {
+            var rc = await SubmitBatchCommand.RunAsync(
+            [
                 "--file", path,
                 "--broadcast",
                 "--settlement-manager", "0x" + new string('a', 40),
-                "--l1-message-hash", "0x" + new string('b', 64),
-                "--block-context-hash", "0x" + new string('c', 64),
-                "--forced-inclusion-count", "7",
+                .. inputArgs,
                 "--rpc", "http://localhost:10332",
                 "--expected-network", "894710606",
                 "--wif-env", environmentVariable,
-            }, http);
+            ], http);
 
             Assert.AreEqual(0, rc, "multisig batch submission should succeed");
             AssertSettlementScript(handler, path, "submitBatchV2", forcedInclusionCount: 7);
@@ -397,7 +564,7 @@ public class UT_SubmitBatchCommand
         }, http));
 
         Assert.AreEqual(0, rc);
-        StringAssert.Contains(output, "Validation passed");
+        StringAssert.Contains(output, "Planned RollupHub method: submitBatchV2");
         Assert.AreEqual(0, handler.Methods.Count, "plan mode must not issue a single RPC call");
     }
 
@@ -445,6 +612,9 @@ public class UT_SubmitBatchCommand
 /// </summary>
 internal sealed class RpcHandler : HttpMessageHandler
 {
+    public Func<JObject>? Readback { get; init; }
+    public byte[]? PreflightScript { get; private set; }
+
     public List<string> Methods { get; } = [];
 
     public string? LastScript { get; private set; }
@@ -468,12 +638,14 @@ internal sealed class RpcHandler : HttpMessageHandler
             var scriptBase64 = invokeParams[0]!.AsString();
             LastScriptBytes = Convert.FromBase64String(scriptBase64);
             LastScript = Encoding.UTF8.GetString(LastScriptBytes);
+            if (invokeParams.Count == 2) PreflightScript = LastScriptBytes;
         }
 
         var response = new JObject();
         response["jsonrpc"] = "2.0";
         response["id"] = envelope["id"];
-        response["result"] = Result(method);
+        response["result"] = method == "invokescript" && envelope["params"] is JArray { Count: 1 } && Readback is not null
+            ? Readback() : Result(method);
         return new HttpResponseMessage(HttpStatusCode.OK)
         {
             Content = new StringContent(response.ToString(), Encoding.UTF8, "application/json"),

@@ -56,6 +56,21 @@ public sealed record L2BatchCommitment
     /// <summary>Proof bytes whose interpretation depends on <see cref="ProofType"/>.</summary>
     public required ReadOnlyMemory<byte> Proof { get; init; }
 
+    /// <summary>Detach all roots and proof bytes before sharing a commitment with another component.</summary>
+    public L2BatchCommitment Snapshot() => this with
+    {
+        PreStateRoot = new UInt256(PreStateRoot.GetSpan()),
+        PostStateRoot = new UInt256(PostStateRoot.GetSpan()),
+        TxRoot = new UInt256(TxRoot.GetSpan()),
+        ReceiptRoot = new UInt256(ReceiptRoot.GetSpan()),
+        WithdrawalRoot = new UInt256(WithdrawalRoot.GetSpan()),
+        L2ToL1MessageRoot = new UInt256(L2ToL1MessageRoot.GetSpan()),
+        L2ToL2MessageRoot = new UInt256(L2ToL2MessageRoot.GetSpan()),
+        DACommitment = new UInt256(DACommitment.GetSpan()),
+        PublicInputHash = new UInt256(PublicInputHash.GetSpan()),
+        Proof = Proof.ToArray(),
+    };
+
     /// <inheritdoc />
     public bool Equals(L2BatchCommitment? other)
     {

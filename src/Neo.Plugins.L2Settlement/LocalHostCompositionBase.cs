@@ -488,15 +488,18 @@ public abstract partial class LocalHostCompositionBase : IDisposable
     }
 
     /// <summary>
-    /// Scan then mint ready SharedBridge deposits not yet consumed by
-    /// <see cref="DepositProcessor"/> (peek-only on the deposit source).
+    /// Scan and prepare local mint instructions. The batcher retains ownership of the source queue.
     /// </summary>
     public async ValueTask<IReadOnlyList<MintInstruction>> ScanAndProcessReadyDepositsAsync(
         int maxMessages = 64,
         CancellationToken cancellationToken = default)
     {
-        await ScanSharedBridgeDepositsAsync(cancellationToken).ConfigureAwait(false);
-        return ProcessReadyDeposits(maxMessages);
+        ArgumentOutOfRangeException.ThrowIfNegative(maxMessages);
+        cancellationToken.ThrowIfCancellationRequested();
+        if (maxMessages == 0) return [];
+        if (Bridge.DepositSource is not { } source) return [];
+        return await Bridge.DepositProcessor.ScanAndProcessReadyAsync(source, maxMessages, cancellationToken)
+            .ConfigureAwait(false);
     }
 
     /// <summary>
@@ -535,9 +538,9 @@ public abstract partial class LocalHostCompositionBase : IDisposable
         uint? nowUnixSeconds = null)
     {
         ArgumentOutOfRangeException.ThrowIfNegative(depositPeekLimit);
-        var pending = await GetPendingCountAsync(cancellationToken).ConfigureAwait(false);
         var recovery = await GetRecoveryStatusAsync(cancellationToken).ConfigureAwait(false);
-        var checkpoint = await GetLatestDurableCheckpointAsync(cancellationToken)
+        var pending = recovery.PendingCount;
+        var checkpoint = await Settlement.GetCheckpointForStatusAsync(cancellationToken)
             .ConfigureAwait(false);
         var now = nowUnixSeconds
             ?? (uint)DateTimeOffset.UtcNow.ToUnixTimeSeconds();
@@ -561,6 +564,7 @@ public abstract partial class LocalHostCompositionBase : IDisposable
             .ConfigureAwait(false);
         var initialStateRoot = await GetInitialStateRootAsync(cancellationToken).ConfigureAwait(false);
         var readyDeposits = PeekSharedBridgeDeposits(depositPeekLimit);
+        var outbox = MessageOutbox?.GetSnapshot();
         return new LocalHostOperatorStatus
         {
             ChainId = ChainId,
@@ -629,10 +633,10 @@ public abstract partial class LocalHostCompositionBase : IDisposable
             LatestRpcStateRoot = GetLatestRpcStateRoot(),
             BridgeAssetCount = Bridge.Registry.Count,
             MetricsEntryCount = CaptureMetricsSnapshot().TotalEntries,
-            MessageOutboxL2ToL1Count = MessageOutbox?.L2ToL1Count ?? 0,
-            MessageOutboxL2ToL2Count = MessageOutbox?.L2ToL2Count ?? 0,
-            MessageOutboxL2ToL1Root = MessageOutboxL2ToL1Root,
-            MessageOutboxL2ToL2Root = MessageOutboxL2ToL2Root,
+            MessageOutboxL2ToL1Count = outbox?.L2ToL1Count ?? 0,
+            MessageOutboxL2ToL2Count = outbox?.L2ToL2Count ?? 0,
+            MessageOutboxL2ToL1Root = outbox?.L2ToL1Root ?? new UInt256(),
+            MessageOutboxL2ToL2Root = outbox?.L2ToL2Root ?? new UInt256(),
             StagedWithdrawalCount = Bridge.WithdrawalProcessor.StagedCount,
             Recovery = recovery,
             TrackedForcedInclusionNonceCount = tracked.Count,
@@ -701,9 +705,9 @@ public abstract partial class LocalHostCompositionBase : IDisposable
         CancellationToken cancellationToken = default,
         uint? nowUnixSeconds = null)
     {
-        var pending = await GetPendingCountAsync(cancellationToken).ConfigureAwait(false);
         var recovery = await GetRecoveryStatusAsync(cancellationToken).ConfigureAwait(false);
-        var checkpoint = await GetLatestDurableCheckpointAsync(cancellationToken)
+        var pending = recovery.PendingCount;
+        var checkpoint = await Settlement.GetCheckpointForStatusAsync(cancellationToken)
             .ConfigureAwait(false);
         var now = nowUnixSeconds
             ?? (uint)DateTimeOffset.UtcNow.ToUnixTimeSeconds();
@@ -739,7 +743,7 @@ public abstract partial class LocalHostCompositionBase : IDisposable
     public async ValueTask<bool> IsBatcherCheckpointAlignedAsync(
         CancellationToken cancellationToken = default)
     {
-        var checkpoint = await GetLatestDurableCheckpointAsync(cancellationToken)
+        var checkpoint = await Settlement.GetCheckpointForStatusAsync(cancellationToken)
             .ConfigureAwait(false);
         return LocalHostOperatorStatus.AreBatcherAndCheckpointAligned(
             LastAcknowledgedBatchNumber, checkpoint?.BatchNumber);
@@ -752,8 +756,8 @@ public abstract partial class LocalHostCompositionBase : IDisposable
     public async ValueTask<bool> IsSettlementRuntimeIdleAsync(
         CancellationToken cancellationToken = default)
     {
-        var pending = await GetPendingCountAsync(cancellationToken).ConfigureAwait(false);
         var recovery = await GetRecoveryStatusAsync(cancellationToken).ConfigureAwait(false);
+        var pending = recovery.PendingCount;
         return LocalHostOperatorStatus.IsSettlementRuntimeIdle(pending, recovery);
     }
 
@@ -910,12 +914,12 @@ public abstract partial class LocalHostCompositionBase : IDisposable
     /// <summary>
     /// Current L2→L1 message-tree root from the local outbox, or zero when unwired/empty.
     /// </summary>
-    public UInt256 MessageOutboxL2ToL1Root => MessageOutbox?.L2ToL1Root ?? UInt256.Zero;
+    public UInt256 MessageOutboxL2ToL1Root => MessageOutbox?.L2ToL1Root ?? new UInt256();
 
     /// <summary>
     /// Current L2→L2 message-tree root from the local outbox, or zero when unwired/empty.
     /// </summary>
-    public UInt256 MessageOutboxL2ToL2Root => MessageOutbox?.L2ToL2Root ?? UInt256.Zero;
+    public UInt256 MessageOutboxL2ToL2Root => MessageOutbox?.L2ToL2Root ?? new UInt256();
 
     /// <summary>
     /// Enqueue outbound cross-chain messages into the wired MessageRouter outbox
@@ -1444,27 +1448,16 @@ public abstract partial class LocalHostCompositionBase : IDisposable
         => Bridge.DepositProcessor.Process(message);
 
     /// <summary>
-    /// Peek ready SharedBridge deposits and mint any not yet consumed by
-    /// <see cref="DepositProcessor"/>. Non-mutating on the deposit source (peek only);
-    /// batcher <c>Drain</c>/<c>ConfirmConsumed</c> remains the inclusion path.
+    /// Return up to <paramref name="maxMessages"/> new mint instructions in source order.
+    /// Validation failure leaves all selected deposits retryable. This only peeks at the
+    /// source. The batcher retains ownership of reservations and durable confirmation.
     /// </summary>
     public IReadOnlyList<MintInstruction> ProcessReadyDeposits(int maxMessages = 64)
     {
         ArgumentOutOfRangeException.ThrowIfNegative(maxMessages);
-        if (maxMessages == 0)
-            return Array.Empty<MintInstruction>();
-        var ready = PeekSharedBridgeDeposits(maxMessages);
-        if (ready.Count == 0)
-            return Array.Empty<MintInstruction>();
-        List<MintInstruction>? minted = null;
-        foreach (var message in ready)
-        {
-            if (HasConsumedDeposit(message.SourceChainId, message.Nonce))
-                continue;
-            minted ??= new List<MintInstruction>(ready.Count);
-            minted.Add(ProcessDeposit(message));
-        }
-        return minted is null ? Array.Empty<MintInstruction>() : minted;
+        return Bridge.DepositSource is { } source
+            ? Bridge.DepositProcessor.ProcessReady(source, maxMessages)
+            : [];
     }
 
     /// <summary>

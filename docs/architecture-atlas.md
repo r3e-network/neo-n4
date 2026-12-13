@@ -61,7 +61,7 @@ they go deeper on specific topics:
 | [external-bridge-evm-chains.md](./external-bridge-evm-chains.md) | Onboarding a new EVM chain in 5 steps                       |
 | [persistence.md](./persistence.md)                               | `IL2KeyValueStore` + RocksDB durability story               |
 | [telemetry.md](./telemetry.md)                                   | `IL2Metrics` + Prometheus exposition + `/metrics` endpoint  |
-| [wallet-integration.md](./wallet-integration.md)                 | How operator wallets sign the structured plans              |
+| [wallet-integration.md](./wallet-integration.md)                 | Bridge script review and operator signing              |
 | [spec-gap-plan.md](./spec-gap-plan.md)                           | Remaining gaps vs `doc.md` master spec                      |
 | [plan-application-engine-and-mpt.md](./plan-application-engine-and-mpt.md) | Phase-4 ApplicationEngine + MPT integration plan |
 | [getting-started.md](./getting-started.md)                       | Quick-start for first-time users                            |

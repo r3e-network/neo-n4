@@ -72,9 +72,9 @@ public abstract partial class LocalHostCompositionBase
         CancellationToken cancellationToken = default,
         uint? nowUnixSeconds = null)
     {
-        var pending = await GetPendingCountAsync(cancellationToken).ConfigureAwait(false);
         var recovery = await GetRecoveryStatusAsync(cancellationToken).ConfigureAwait(false);
-        var checkpoint = await GetLatestDurableCheckpointAsync(cancellationToken)
+        var pending = recovery.PendingCount;
+        var checkpoint = await Settlement.GetCheckpointForStatusAsync(cancellationToken)
             .ConfigureAwait(false);
         var now = nowUnixSeconds
             ?? (uint)DateTimeOffset.UtcNow.ToUnixTimeSeconds();

@@ -17,7 +17,7 @@ import z3
 
 ROOT = Path(__file__).resolve().parents[2]
 CONTRACT = ROOT / "contracts/NeoHub.RollupHub/RollupHubContract.cs"
-REVIEWED_SOURCE_SHA256 = "1b2d2f6babebc94d41b5fb2badeb253e1770a248bb1b6aae334f42d7c6d81859"
+REVIEWED_SOURCE_SHA256 = "e35266a1348450f607ad34c4abf556f06d89e480d284d2131fb4a156804ef2c6"
 
 
 def source_digest(path):
@@ -63,7 +63,7 @@ def invariant(state):
         z3.Implies(state.genesis_set, state.root != 0))
 
 
-def register_chain(state, root_in, active_in):
+def register_chain(state, root_in, active_in, target, embedded):
     # Atomic 3-arg entry. Fresh registration sets registered+genesis together.
     # Idempotent re-registration may refresh the active bit only while the already
     # registered genesis root is unchanged; a zero root and a different root are rejected.
@@ -73,11 +73,11 @@ def register_chain(state, root_in, active_in):
         genesis_set=z3.BoolVal(True),
         root=z3.If(state.registered, state.root, root_in),
         active=active_in)
-    return root_guard, next_state
+    return z3.And(root_guard, target != 0, target == embedded), next_state
 
 
-def update_chain(state, active_in):
-    guard = state.registered
+def update_chain(state, active_in, target, embedded):
+    guard = z3.And(state.registered, target == embedded)
     return guard, replace(state, active=active_in)
 
 
@@ -94,6 +94,17 @@ def obligations():
     partial = ChainState(z3.BoolVal(True), z3.BoolVal(False), z3.BitVecVal(0, 256), z3.BoolVal(True))
     different = ChainState(z3.BoolVal(True), z3.BoolVal(True), root_in, z3.BoolVal(True))
 
+    # The explicit ID must agree with the first four bytes of the config. The
+    # legacy update derives its target from the same bytes (target == embedded).
+    target, embedded = z3.BitVecs("target embedded", 32)
+    register = register_chain(s, root_in, active_in, target, embedded)
+    update = update_chain(s, active_in, target, embedded)
+    yield "register_rejects_l1", z3.And(register[0], target == 0), z3.unsat
+    yield "register_rejects_mismatched_chain", z3.And(register[0], target != embedded), z3.unsat
+    yield "update_rejects_mismatched_chain", z3.And(update[0], target != embedded), z3.unsat
+    yield "negative_control_update_without_id_check", z3.And(
+        invariant(s), s.registered, target != 0, embedded != 0, target != embedded), z3.sat
+
     # Initial state satisfies the invariant.
     yield "initial_invariant", z3.Not(invariant(init)), z3.unsat
     # IsActive structurally requires a registered genesis root (definition sound).
@@ -101,8 +112,7 @@ def obligations():
 
     for name, (guard, next_state) in zip(
             ("register", "update", "resume", "pause"),
-            (register_chain(s, root_in, active_in),
-             update_chain(s, active_in),
+            (register, update,
              update_active(s, True),
              update_active(s, False))):
         premise = z3.And(invariant(s), guard)
@@ -152,6 +162,7 @@ def run(source=CONTRACT):
               "solver": z3.get_version_string(), "obligations": [], "status": "failed",
               "trustedAssumptions": [
                   "handwritten C#/NeoVM correspondence, not an extracted transition relation",
+                  "32-bit target and embedded IDs, legacy updates derive the target from config bytes",
                   "one registration entry: RegisterChain(chainId, configBytes, genesisStateRoot)",
                   "idempotent re-registration may refresh config; the genesis root is immutable",
                   "atomic fault rollback, no reentrancy or hidden storage writers",

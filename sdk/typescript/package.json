@@ -16,6 +16,8 @@
   ],
   "scripts": {
     "build": "tsc",
+    "explorer:sync": "node scripts/explorer.mjs",
+    "explorer:check": "tsc -p ../web-explorer/tsconfig.json && node scripts/explorer.mjs --check",
     "test": "vitest run",
     "test:watch": "vitest"
   },

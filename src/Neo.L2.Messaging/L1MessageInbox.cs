@@ -11,8 +11,8 @@ namespace Neo.L2.Messaging;
 public sealed class L1MessageInbox
 {
     private readonly Lock _gate = new();
-    private readonly Queue<CrossChainMessage> _pending = new();
-    private readonly HashSet<(uint, ulong)> _pendingKeys = new();
+    // ValueTuple compares the unsigned source first and the nonce second.
+    private readonly SortedDictionary<(uint Source, ulong Nonce), CrossChainMessage> _pending = new();
     private readonly Dictionary<(uint, ulong), CrossChainMessage> _reserved = new();
     private readonly Dictionary<(uint, ulong), UInt256> _consumed = new();
 
@@ -45,9 +45,8 @@ public sealed class L1MessageInbox
                 throw new InvalidOperationException($"Message ({key.SourceChainId},{key.Nonce}) was already consumed");
             if (_reserved.ContainsKey(key))
                 throw new InvalidOperationException($"Message ({key.SourceChainId},{key.Nonce}) is already reserved");
-            if (!_pendingKeys.Add(key))
+            if (!_pending.TryAdd(key, message.Snapshot()))
                 throw new InvalidOperationException($"Message ({key.SourceChainId},{key.Nonce}) is already pending");
-            _pending.Enqueue(message);
         }
     }
 
@@ -65,38 +64,24 @@ public sealed class L1MessageInbox
         if (max == 0) return Array.Empty<CrossChainMessage>();
         lock (_gate)
         {
-            var pendingCount = _pending.Count;
-            var n = Math.Min(max, pendingCount);
+            var n = Math.Min(max, _pending.Count);
             if (n == 0) return Array.Empty<CrossChainMessage>();
 
-            var fifo = _pending.ToArray();
-            var sorted = (CrossChainMessage[])fifo.Clone();
-            Array.Sort(sorted, static (a, b) =>
-            {
-                var chainCompare = a.SourceChainId.CompareTo(b.SourceChainId);
-                return chainCompare != 0 ? chainCompare : a.Nonce.CompareTo(b.Nonce);
-            });
-
+            var drainAll = n == _pending.Count;
             var result = new CrossChainMessage[n];
-            var selected = new HashSet<(uint, ulong)>();
-            for (var i = 0; i < n; i++)
+            var index = 0;
+            foreach (var pair in _pending)
             {
-                result[i] = sorted[i];
-                var key = (result[i].SourceChainId, result[i].Nonce);
-                selected.Add(key);
-                _pendingKeys.Remove(key);
-                _reserved.Add(key, result[i]);
+                result[index++] = pair.Value;
+                if (index == n) break;
             }
-
-            _pending.Clear();
-            if (n < pendingCount)
+            foreach (var message in result)
             {
-                foreach (var msg in fifo)
-                {
-                    if (!selected.Contains((msg.SourceChainId, msg.Nonce)))
-                        _pending.Enqueue(msg);
-                }
+                var key = (message.SourceChainId, message.Nonce);
+                if (!drainAll) _pending.Remove(key);
+                _reserved.Add(key, message.Snapshot());
             }
+            if (drainAll) _pending.Clear();
             return result;
         }
     }
@@ -111,7 +96,6 @@ public sealed class L1MessageInbox
         lock (_gate)
         {
             var seenKeys = new HashSet<(uint, ulong)>();
-            var pendingLookup = _pending.ToDictionary(m => (m.SourceChainId, m.Nonce));
             var toConsume = new List<((uint, ulong) Key, UInt256 MessageHash, bool WasPending)>(messages.Count);
 
             foreach (var message in messages)
@@ -131,22 +115,85 @@ public sealed class L1MessageInbox
                 if (_reserved.TryGetValue(key, out var reserved) && !reserved.Equals(message))
                     throw new InvalidDataException(
                         $"L1 message ({key.Item1},{key.Item2}) differs from its reservation");
-                if (pendingLookup.TryGetValue(key, out var pending) && !pending.Equals(message))
+                if (_pending.TryGetValue(key, out var pending) && !pending.Equals(message))
                     throw new InvalidDataException(
                         $"L1 message ({key.Item1},{key.Item2}) differs from its ready entry");
 
-                toConsume.Add((key, message.MessageHash, pending is not null));
+                toConsume.Add((key, new UInt256(message.MessageHash.GetSpan()), pending is not null));
             }
 
-            var removePending = false;
             foreach (var (key, messageHash, wasPending) in toConsume)
             {
-                removePending |= wasPending;
-                _pendingKeys.Remove(key);
+                if (wasPending) _pending.Remove(key);
                 _reserved.Remove(key);
                 _consumed.Add(key, messageHash);
             }
-            if (removePending) RebuildPendingFromKeys();
+        }
+    }
+
+    internal void ConfirmValidatedCalls(ValidatedL1Calls calls)
+    {
+        lock (_gate)
+        {
+            var additions = 0;
+            foreach (var (nonce, hash) in calls.Items)
+            {
+                var key = (0u, nonce);
+                if (_consumed.TryGetValue(key, out var prior))
+                {
+                    if (!prior.Equals(hash))
+                        throw new InvalidDataException($"L1 message (0,{nonce}) conflicts with its consumed hash");
+                    continue;
+                }
+
+                // The public in-memory inbox accepts synthetic messages. Their
+                // declared hash alone cannot establish equality with a durable call.
+                if ((_reserved.TryGetValue(key, out var current) || _pending.TryGetValue(key, out current))
+                    && (!current.MessageHash.Equals(hash) || !State.MessageHasher.HashMessage(current).Equals(hash)))
+                    throw new InvalidDataException($"L1 message (0,{nonce}) conflicts with the inbox");
+                additions++;
+            }
+
+            if (additions == 0) return;
+            _consumed.EnsureCapacity(checked(_consumed.Count + additions));
+            foreach (var (nonce, hash) in calls.Items)
+            {
+                var key = (0u, nonce);
+                if (_pending.Count != 0) _pending.Remove(key);
+                _reserved.Remove(key);
+                _consumed.TryAdd(key, hash);
+            }
+        }
+    }
+
+    internal void RestoreRevertedCalls(uint chainId, IReadOnlyList<CrossChainMessage> messages)
+    {
+        ArgumentNullException.ThrowIfNull(messages);
+        var snapshot = messages.ToArray();
+        lock (_gate)
+        {
+            var seen = new HashSet<ulong>();
+            for (var i = 0; i < snapshot.Length; i++)
+            {
+                var message = snapshot[i];
+                if (message is null || message.SourceChainId != 0 || message.TargetChainId != chainId
+                    || message.MessageType != MessageType.Call || !seen.Add(message.Nonce)
+                    || !State.MessageHasher.HashMessage(message).Equals(message.MessageHash))
+                    throw new InvalidDataException("Invalid or duplicate reverted L1 call");
+                var key = (message.SourceChainId, message.Nonce);
+                if ((_consumed.TryGetValue(key, out var hash) && !hash.Equals(message.MessageHash))
+                    || (_reserved.TryGetValue(key, out var reserved) && !reserved.Equals(message))
+                    || (_pending.TryGetValue(key, out var pending) && !pending.Equals(message)))
+                    throw new InvalidDataException($"Reverted call {message.Nonce} conflicts with the inbox");
+                snapshot[i] = message.Snapshot();
+            }
+            foreach (var message in snapshot)
+            {
+                var key = (message.SourceChainId, message.Nonce);
+                _consumed.Remove(key);
+                _reserved.Remove(key);
+                _pending.TryAdd(key, message);
+            }
         }
     }
 
@@ -177,7 +224,7 @@ public sealed class L1MessageInbox
                 if (!reserved.Equals(message))
                     throw new InvalidDataException(
                         $"L1 message ({key.Item1},{key.Item2}) differs from its reservation");
-                if (_pendingKeys.Contains(key))
+                if (_pending.ContainsKey(key))
                     throw new InvalidOperationException(
                         $"L1 message ({key.Item1},{key.Item2}) is already ready");
                 toRelease.Add((key, reserved));
@@ -186,8 +233,7 @@ public sealed class L1MessageInbox
             foreach (var (key, reserved) in toRelease)
             {
                 _reserved.Remove(key);
-                _pendingKeys.Add(key);
-                _pending.Enqueue(reserved);
+                _pending.Add(key, reserved);
             }
         }
     }
@@ -197,14 +243,5 @@ public sealed class L1MessageInbox
     {
         lock (_gate)
             return _consumed.ContainsKey((sourceChainId, nonce));
-    }
-
-    private void RebuildPendingFromKeys()
-    {
-        var remaining = _pending
-            .Where(message => _pendingKeys.Contains((message.SourceChainId, message.Nonce)))
-            .ToArray();
-        _pending.Clear();
-        foreach (var message in remaining) _pending.Enqueue(message);
     }
 }

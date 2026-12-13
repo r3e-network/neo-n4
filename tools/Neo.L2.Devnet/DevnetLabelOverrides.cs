@@ -10,6 +10,7 @@ namespace Neo.L2.Devnet;
 /// the NeoFS-backed defaults; operators supply <c>--config</c> to preview a
 /// template-specific label end-to-end.
 /// </summary>
+/// <remarks>See doc.md §14.2 and §16.2.</remarks>
 public readonly record struct DevnetLabelOverrides(
     SecurityLevel SecurityLevel,
     ProofType ProofKind,
@@ -40,34 +41,43 @@ public readonly record struct DevnetLabelOverrides(
     /// returns <see cref="Defaults"/> — devnet should still run rather than abort, so
     /// an operator hits a clear "falling back" diagnostic instead of a stack trace.
     /// </summary>
-    public static DevnetLabelOverrides ReadFromConfig(string? configPath)
+    public static DevnetLabelOverrides ReadFromConfig(string? configPath) =>
+        ReadFromConfig(configPath, requireReadable: false);
+
+    internal static DevnetLabelOverrides ReadFromConfig(string? configPath, bool requireReadable)
     {
         if (configPath is null) return Defaults;
 
         if (!File.Exists(configPath))
         {
+            if (requireReadable) throw new FileNotFoundException($"--config '{configPath}' not found");
             Console.Error.WriteLine($"--config '{configPath}' not found; falling back to defaults");
             return Defaults;
         }
         try
         {
             var json = File.ReadAllText(configPath);
-            using var doc = System.Text.Json.JsonDocument.Parse(json);
+            using var doc = System.Text.Json.JsonDocument.Parse(json, L2ChainConfigJsonReader.DocumentOptions);
             var root = doc.RootElement;
             if (root.ValueKind != System.Text.Json.JsonValueKind.Object)
                 throw new InvalidOperationException($"expected JSON object root, got {root.ValueKind}");
 
-            // Each field is optional — missing or invalid → use the default for that
-            // dimension. ParseEnumOrDefault is the per-field fallback; a missing or
-            // malformed proofType falls back to the floor route the (possibly
-            // overridden) security level accepts, never to a hardcoded kind.
+            // A partial preview may omit labels. Explicit CLI values must be valid.
+            T Label<T>(string field, T fallback) where T : struct, Enum
+            {
+                if (!requireReadable) return ParseEnumOrDefault(root, field, fallback);
+                return root.TryGetProperty(field, out _)
+                    ? L2ChainConfigJsonReader.ParseEnum<T>(root, field)
+                    : fallback;
+            }
+
             var chainId = Defaults.ChainId;
             if (root.TryGetProperty("chainId", out var cid))
             {
                 if (cid.ValueKind != System.Text.Json.JsonValueKind.Number || !cid.TryGetUInt32(out chainId) || chainId == 0)
                     throw new InvalidOperationException($"chainId must be a positive unsigned 32-bit integer, got {cid}");
             }
-            var securityLevel = ParseEnumOrDefault(root, "securityLevel", Defaults.SecurityLevel);
+            var securityLevel = Label("securityLevel", Defaults.SecurityLevel);
             var gatewayEnabled = false;
             if (root.TryGetProperty("gatewayEnabled", out var ge))
             {
@@ -77,17 +87,18 @@ public readonly record struct DevnetLabelOverrides(
             }
             return new DevnetLabelOverrides(
                 securityLevel,
-                ParseEnumOrDefault(root, "proofType", FloorRoute(securityLevel)),
-                ParseEnumOrDefault(root, "daMode", Defaults.DAMode),
+                Label("proofType", FloorRoute(securityLevel)),
+                Label("daMode", Defaults.DAMode),
                 gatewayEnabled,
-                ParseEnumOrDefault(root, "sequencerModel", Defaults.Sequencer),
-                ParseEnumOrDefault(root, "exitModel", Defaults.Exit))
+                Label("sequencerModel", Defaults.Sequencer),
+                Label("exitModel", Defaults.Exit))
             {
                 ChainId = chainId,
             };
         }
         catch (Exception ex)
         {
+            if (requireReadable) throw new InvalidDataException($"Cannot load --config '{configPath}': {ex.Message}", ex);
             Console.Error.WriteLine($"--config parse failed ({ex.Message}); falling back to defaults");
             return Defaults;
         }
@@ -116,7 +127,7 @@ public readonly record struct DevnetLabelOverrides(
         if (!root.TryGetProperty(field, out var prop)) return fallback;
         if (prop.ValueKind != System.Text.Json.JsonValueKind.String) return fallback;
         var name = prop.GetString();
-        return Enum.TryParse<T>(name, ignoreCase: false, out var value) && Enum.IsDefined(value)
+        return L2ChainConfigJsonReader.TryParseLabel<T>(name, out var value)
             ? value
             : fallback;
     }

@@ -3,315 +3,1172 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>Neo Elastic Network — Web Explorer</title>
+  <title>Neo N4 — Web Explorer</title>
   <style>
     * { box-sizing: border-box; }
-    body { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; max-width: 1100px; margin: 2em auto; padding: 1em; color: #1a1a1a; background: #f7f7f8; }
-    h1 { margin-top: 0; }
-    nav { display: flex; gap: 0.5em; margin-bottom: 1em; flex-wrap: wrap; }
-    nav button { padding: 0.5em 1em; cursor: pointer; border: 1px solid #ccc; background: #fff; border-radius: 4px; }
-    nav button.active { background: #1a1a1a; color: #fff; border-color: #1a1a1a; }
-    .panel { background: #fff; padding: 1.5em; border: 1px solid #e0e0e0; border-radius: 6px; }
-    .config { display: grid; grid-template-columns: 140px 1fr; gap: 0.5em; align-items: center; margin-bottom: 1em; padding-bottom: 1em; border-bottom: 1px solid #eee; }
-    .config label { font-weight: bold; }
-    .config input { padding: 0.4em; border: 1px solid #ccc; border-radius: 3px; font-family: inherit; }
-    .actions { display: flex; gap: 0.5em; flex-wrap: wrap; margin-bottom: 1em; }
-    .actions input { padding: 0.4em; border: 1px solid #ccc; border-radius: 3px; font-family: inherit; flex: 1; min-width: 150px; }
-    .actions button { padding: 0.5em 1em; cursor: pointer; border: 1px solid #1a1a1a; background: #1a1a1a; color: #fff; border-radius: 3px; }
-    .actions button:hover { background: #333; }
-    pre.output { background: #f0f0f0; padding: 1em; border-radius: 4px; overflow-x: auto; min-height: 100px; white-space: pre-wrap; word-break: break-all; }
-    pre.output.ok { border-left: 4px solid #0a7d20; }
-    pre.output.err { border-left: 4px solid #c01010; color: #c01010; }
-    .label-grid { display: grid; grid-template-columns: 200px 1fr; gap: 0.5em; }
-    .label-grid div:nth-child(odd) { font-weight: bold; }
-    .hidden { display: none; }
-    footer { margin-top: 2em; color: #666; font-size: 0.9em; }
+    [hidden] { display: none !important; }
+    body { font: 15px/1.5 system-ui, sans-serif; max-width: 1050px; margin: 0 auto; padding: 42px 28px; color: #16211e; background: #f6f8f7; }
+    h1, h2, p { margin: 0; }
+    h1 { font-size: 28px; letter-spacing: -.8px; }
+    h1 span { color: #097354; }
+    h2 { font-size: 21px; letter-spacing: -.4px; }
+    p, footer { color: #52615d; margin-top: 6px; }
+    code, pre, input, textarea { font: 14px/1.55 ui-monospace, Consolas, monospace; }
+    .row, nav { display: flex; gap: 12px; flex-wrap: wrap; align-items: end; }
+    .row, form, nav, footer, details, .cancel { margin-top: 20px; }
+    label { display: grid; gap: 6px; font-size: 14px; font-weight: 600; min-width: 0; flex: 1 1 180px; }
+    label.wide { flex: 4 1 360px; }
+    input, textarea, select, button { background: white; color: inherit; border: 1px solid #b8c2be; border-radius: 5px; padding: 9px 13px; min-height: 44px; }
+    input, select, textarea { width: 100%; min-width: 0; }
+    textarea { field-sizing: content; resize: vertical; overflow-wrap: anywhere; }
+    @supports not (field-sizing: content) {
+      textarea { min-height: 96px; }
+    }
+    button, select { font: 600 14px/1.3 system-ui, sans-serif; cursor: pointer; }
+    button:hover { background: #edf2f0; }
+    button.primary, nav button[aria-pressed="true"] { background: #172823; border-color: #172823; color: white; }
+    button.primary:hover, nav button[aria-pressed="true"]:hover { background: #25473d; }
+    :focus-visible { outline: 3px solid #068362; outline-offset: 3px; }
+    nav { gap: 6px; margin: 28px 0 12px; }
+    nav button { border-color: transparent; background: transparent; }
+    .panel { background: #fff; padding: 26px; border: 1px solid #d8e0dd; border-radius: 8px; }
+    .output { margin: 20px 0 0; background: #f3f6f5; padding: 16px; border-radius: 4px; white-space: pre-wrap; overflow-wrap: anywhere; border-left: 3px solid #8a9993; }
+    .output[data-state="done"] { border-color: #09835e; }
+    .output[data-state="error"] { border-color: #b83c29; background: #fff5f2; color: #9f2d1c; }
+    summary { cursor: pointer; font-weight: 600; }
+    details pre { max-height: 300px; overflow: auto; }
+    footer { font-size: 14px; }
+    @media (max-width: 650px) {
+      body { padding: 20px 14px; }
+      h1 { font-size: 24px; }
+      .panel { padding: 17px; }
+      nav { display: grid; grid-template-columns: repeat(4, 1fr); gap: 2px; margin-top: 18px; }
+      nav button { padding: 8px 2px; }
+      .row { gap: 10px; }
+      .row label, .row button { flex-basis: 100%; }
+      input, select, textarea { font-size: 16px; }
+      .output { font-size: 13px; padding: 12px; }
+    }
   </style>
 </head>
 <body>
-  <h1>Neo Elastic Network — Web Explorer</h1>
-  <p>Static HTML + bundled JS SDK. Talks directly to any L2 node running <code>Neo.Plugins.L2Rpc</code>.</p>
-
-  <div class="config">
-    <label for="endpoint">Endpoint:</label>
-    <input id="endpoint" type="text" value="http://localhost:30332" placeholder="http://node.example:30332">
-    <label for="chain-id">Chain ID:</label>
-    <input id="chain-id" type="number" value="1099">
-  </div>
-
-  <nav>
-    <button data-tab="explore" class="active">Explore</button>
-    <button data-tab="bridge">Bridge</button>
-    <button data-tab="faucet">Faucet</button>
-    <button data-tab="audit">Audit</button>
+  <header>
+    <h1><span>Neo N4</span> Web Explorer</h1>
+    <p>Inspect batches, trace bridge transfers and check state roots on an L2 node.</p>
+    <div class="row" id="config">
+      <label class="wide">L2 RPC endpoint<input id="endpoint" type="url" spellcheck="false" value="http://localhost:30332"></label>
+      <label>Chain ID<input id="chain-id" inputmode="numeric" value="1099"></label>
+    </div>
+  </header>
+  <nav aria-label="Explorer tools">
+    <button data-tab="explore" aria-controls="tab-explore" aria-pressed="true">Explore</button>
+    <button data-tab="bridge" aria-controls="tab-bridge" aria-pressed="false">Bridge</button>
+    <button data-tab="faucet" aria-controls="tab-faucet" aria-pressed="false">Faucet</button>
+    <button data-tab="audit" aria-controls="tab-audit" aria-pressed="false">Audit</button>
   </nav>
-
-  <!-- Explore tab -->
-  <div id="tab-explore" class="panel">
-    <h2>Block Explorer</h2>
-    <div class="actions">
-      <button onclick="exploreLabel()">Security label</button>
-      <button onclick="exploreLatestRoot()">Latest state root</button>
-      <input id="explore-batch" type="number" placeholder="batch number">
-      <button onclick="exploreBatch()">Get batch</button>
+  <main>
+  <section id="tab-explore" class="panel">
+    <h2>Batch explorer</h2>
+    <p>The latest sealed batch may still be pending. Check its status before using its roots.</p>
+    <form id="batch-form" class="row">
+      <label>Batch number<input id="explore-batch" inputmode="numeric" placeholder="Enter a batch number"></label>
+      <button class="primary">Get batch</button>
+      <button type="button" id="latest">Latest batch</button>
+    </form>
+    <div class="row">
+      <button id="root">Latest finalized root</button>
+      <button id="label">Security label</button>
     </div>
-    <pre id="explore-output" class="output">(idle)</pre>
-  </div>
-
-  <!-- Bridge tab -->
-  <div id="tab-bridge" class="panel hidden">
-    <h2>Bridge UI</h2>
-    <p>Builds canonical SharedBridge invocation hex. Paste into your wallet of choice (NeoLine / Neon / cold signer) for signing + broadcast.</p>
-    <div class="actions">
-      <input id="bridge-deposit-asset" placeholder="L1 asset hash (UInt160)">
-      <input id="bridge-deposit-recipient" placeholder="L2 recipient (UInt160)">
-      <input id="bridge-deposit-amount" type="number" placeholder="amount (datoshi)">
-      <button onclick="bridgeQueryDeposit()">Query deposit status</button>
+    <button type="button" class="cancel" id="explore-cancel" hidden>Cancel</button>
+    <pre id="explore-output" role="status" class="output" hidden></pre>
+    <details id="batch-data" hidden>
+      <summary>Batch fields and proof</summary>
+      <pre class="output" id="batch-json"></pre>
+    </details>
+  </section>
+  <section id="tab-bridge" class="panel" hidden>
+    <h2>Bridge</h2>
+    <div class="row">
+      <label>Action
+        <select id="bridge-task">
+          <option value="track">Track a deposit</option>
+          <option value="withdrawal">Verify a withdrawal</option>
+          <option value="deposit">Prepare a deposit command</option>
+        </select>
+      </label>
     </div>
-    <p><em>Note: invocation-script encoding requires a Neo VM script-builder library. This UI surfaces the L2-side deposit-status query; for L1 invocation hex, use <code>neo-bridge deposit</code> from the .NET CLI (paste-into-wallet hex).</em></p>
-    <div class="actions">
-      <input id="bridge-deposit-source" placeholder="source chainId">
-      <input id="bridge-deposit-nonce" placeholder="deposit nonce">
-    </div>
-    <pre id="bridge-output" class="output">(idle)</pre>
-  </div>
-
-  <!-- Faucet tab -->
-  <div id="tab-faucet" class="panel hidden">
-    <h2>Faucet</h2>
-    <p>Same drip surface as <code>neo-l2-faucet</code> CLI. Tracks rate-limit history in browser localStorage so the request UI is honest about the cooldown.</p>
-    <div class="actions">
-      <input id="faucet-recipient" placeholder="L2 recipient (UInt160)">
-      <button onclick="faucetCheck()">Check eligibility</button>
-      <button onclick="faucetClaim()">Claim drip</button>
-    </div>
-    <pre id="faucet-output" class="output">(idle)</pre>
-  </div>
-
-  <!-- Audit tab -->
-  <div id="tab-audit" class="panel hidden">
-    <h2>State-Root Continuity Audit</h2>
-    <p>Same audit as <code>neo-l2-explore audit</code>: walks recent batches and asserts each batch's preStateRoot equals the previous batch's postStateRoot.</p>
-    <div class="actions">
-      <input id="audit-from" type="number" placeholder="from batch (e.g. 1)">
-      <input id="audit-count" type="number" placeholder="batch count" value="5">
-      <button onclick="runAudit()">Run audit</button>
-    </div>
-    <pre id="audit-output" class="output">(idle)</pre>
-  </div>
-
-  <footer>
-    Wraps the <code>@neo-n4/sdk</code> TypeScript SDK (vendored inline below). No build tooling — drop into any static-file host.
-    Wallet integration: emit canonical hex via <code>neo-bridge</code>, sign in your wallet of choice (NEP-6, Ledger, NeoLine), broadcast through any Neo RPC.
-  </footer>
-
-  <script type="module">
-    /**
-     * Inline JS SDK — distilled from sdk/typescript/src/index.ts.
-     * Same wire shape, same 4-class error taxonomy.
-     */
-    class L2RpcError extends Error {
-      constructor(method, message) { super(`${method}: ${message}`); this.name = new.target.name; this.method = method; }
-    }
-    class L2RpcTransportError extends L2RpcError {}
-    class L2RpcProtocolError extends L2RpcError {}
-    class L2RpcServerError extends L2RpcError {
-      constructor(method, code, msg) { super(method, `server error ${code}: ${msg}`); this.code = code; }
-    }
-    class L2RpcMismatchedChainIdError extends L2RpcError {
-      constructor(method, expected, got) { super(method, `server returned chainId ${got}, expected ${expected}`); this.expected = expected; this.got = got; }
-    }
-
-    function u64Wire(value, field) {
-      if (typeof value === "number" && (!Number.isSafeInteger(value) || value < 0))
-        throw new RangeError(`${field} must be a non-negative safe integer or bigint`);
-      const text = String(value);
-      if (!/^(0|[1-9][0-9]*)$/.test(text) || BigInt(text) > 0xffff_ffff_ffff_ffffn)
-        throw new RangeError(`${field} must fit u64`);
-      return text;
-    }
-
-    class L2RpcClient {
-      constructor(endpoint, chainId) {
-        const u = new URL(endpoint);
-        if (!["http:", "https:"].includes(u.protocol)) throw new Error(`endpoint scheme ${u.protocol} must be http(s)`);
-        if (!Number.isInteger(chainId) || chainId <= 0 || chainId > 0xffff_ffff)
-          throw new Error("chainId must be a non-zero u32");
-        this.endpoint = u.toString();
-        this.chainId = chainId;
-        this.nextId = 0;
-      }
-      async call(method, params) {
-        const id = ++this.nextId;
-        let response;
-        try {
-          response = await fetch(this.endpoint, {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ jsonrpc: "2.0", method, params, id }),
-          });
-        } catch (e) { throw new L2RpcTransportError(method, e.message); }
-        if (!response.ok) throw new L2RpcTransportError(method, `http ${response.status}`);
-        const env = await response.json().catch(e => { throw new L2RpcProtocolError(method, e.message); });
-        if (env?.jsonrpc !== "2.0") throw new L2RpcProtocolError(method, "response jsonrpc must be '2.0'");
-        if (!Number.isSafeInteger(env.id) || env.id !== id)
-          throw new L2RpcProtocolError(method, `response id ${env.id} ≠ request id ${id}`);
-        if (env.error) throw new L2RpcServerError(method, env.error.code ?? -32603, env.error.message ?? "rpc error");
-        return env.result ?? null;
-      }
-      assertChainId(obj, method) {
-        if (!Number.isInteger(obj?.chainId) || obj.chainId !== this.chainId)
-          throw new L2RpcMismatchedChainIdError(method, this.chainId, obj?.chainId);
-      }
-      async getBatch(batchNumber) {
-        const requestedBatch = u64Wire(batchNumber, "batchNumber");
-        const r = await this.call("getl2batch", [this.chainId, requestedBatch]);
-        if (r === null) return null;
-        this.assertChainId(r, "getl2batch");
-        if (r.batchNumber !== requestedBatch)
-          throw new L2RpcProtocolError("getl2batch", `response batchNumber ${r.batchNumber} ≠ request ${requestedBatch}`);
-        return r;
-      }
-      async getLatestStateRoot() { return this.call("getl2stateroot", [this.chainId]); }
-      async getStateRootAt(batch) { return this.call("getl2stateroot", [this.chainId, u64Wire(batch, "batchNumber")]); }
-      async getDepositStatus(srcChain, nonce) {
-        if (!Number.isInteger(srcChain) || srcChain < 0 || srcChain > 0xffff_ffff)
-          throw new RangeError("sourceChainId must fit u32");
-        const requestedNonce = u64Wire(nonce, "nonce");
-        const r = await this.call("getl1depositstatus", [srcChain, requestedNonce]);
-        if (r === null) return null;
-        if (r.sourceChainId !== srcChain)
-          throw new L2RpcMismatchedChainIdError("getl1depositstatus", srcChain, r.sourceChainId);
-        if (r.nonce !== requestedNonce)
-          throw new L2RpcProtocolError("getl1depositstatus", `response nonce ${r.nonce} ≠ request ${requestedNonce}`);
-        return r;
-      }
-      async getSecurityLabel() {
-        const r = await this.call("getsecuritylabel", [this.chainId]);
-        this.assertChainId(r, "getsecuritylabel");
-        return r;
-      }
-    }
-
-    /* ─── tab switching ─── */
-    document.querySelectorAll("nav button").forEach(b => {
-      b.addEventListener("click", () => {
-        document.querySelectorAll("nav button").forEach(x => x.classList.remove("active"));
-        b.classList.add("active");
-        document.querySelectorAll(".panel").forEach(p => p.classList.add("hidden"));
-        document.getElementById(`tab-${b.dataset.tab}`).classList.remove("hidden");
-      });
-    });
-
-    /* ─── shared helpers ─── */
-    function client() {
-      const ep = document.getElementById("endpoint").value;
-      const id = parseInt(document.getElementById("chain-id").value, 10);
-      return new L2RpcClient(ep, id);
-    }
-    function show(id, text, ok = true) {
-      const el = document.getElementById(id);
-      el.textContent = text;
-      el.classList.toggle("ok", ok);
-      el.classList.toggle("err", !ok);
-    }
-    async function safe(id, op) {
-      show(id, "Loading...");
-      try {
-        const result = await op();
-        show(id, JSON.stringify(result, (_k, v) => typeof v === "bigint" ? v.toString() : v, 2), true);
-      } catch (e) { show(id, `❌ ${e.name}: ${e.message}`, false); }
-    }
-
-    /* ─── tab handlers (exported to window so onclick= works) ─── */
-    window.exploreLabel = () => safe("explore-output", () => client().getSecurityLabel());
-    window.exploreLatestRoot = () => safe("explore-output", () => client().getLatestStateRoot());
-    window.exploreBatch = () => {
-      const n = document.getElementById("explore-batch").value;
-      if (!n) return show("explore-output", "❌ enter a batch number", false);
-      safe("explore-output", () => client().getBatch(BigInt(n)));
-    };
-    window.bridgeQueryDeposit = () => {
-      const src = document.getElementById("bridge-deposit-source").value;
-      const nonce = document.getElementById("bridge-deposit-nonce").value;
-      if (!src || !nonce) return show("bridge-output", "❌ enter source chainId + nonce", false);
-      safe("bridge-output", () => client().getDepositStatus(Number(src), BigInt(nonce)));
-    };
-
-    /* ─── faucet uses localStorage ───
-     * Mirrors the .NET FaucetJournal/FaucetPolicy pattern but runs in the browser
-     * (UI honesty about cooldown). The actual drip emits canonical invocation hex
-     * via neo-l2-faucet CLI; the web UI just shows the operator-facing rate-limit
-     * status they'll hit.
-     */
-    const FAUCET_KEY = "neo-l2-faucet-history";
-    const FAUCET_COOLDOWN_S = 3600;
-    function faucetHistory() { try { return JSON.parse(localStorage.getItem(FAUCET_KEY) ?? "{}"); } catch { return {}; } }
-    function saveFaucetHistory(h) { localStorage.setItem(FAUCET_KEY, JSON.stringify(h)); }
-    window.faucetCheck = () => {
-      const r = document.getElementById("faucet-recipient").value;
-      if (!r) return show("faucet-output", "❌ enter recipient", false);
-      const h = faucetHistory();
-      const last = h[r];
-      if (!last) return show("faucet-output", `recipient ${r}: never received a drip`, true);
-      const elapsed = Math.floor(Date.now() / 1000) - last.lastDripUnix;
-      const remaining = FAUCET_COOLDOWN_S - elapsed;
-      if (remaining > 0) {
-        show("faucet-output", `recipient ${r}: cooldown active (${remaining}s remaining)\nlastDripUnix=${last.lastDripUnix}\ntotalDripped=${last.totalDripped}\ncount=${last.count}`, false);
-      } else {
-        show("faucet-output", `recipient ${r}: eligible. Prior drips: count=${last.count} totalDripped=${last.totalDripped}`, true);
-      }
-    };
-    window.faucetClaim = () => {
-      const r = document.getElementById("faucet-recipient").value;
-      if (!r) return show("faucet-output", "❌ enter recipient", false);
-      const h = faucetHistory();
-      const now = Math.floor(Date.now() / 1000);
-      const last = h[r];
-      if (last && (now - last.lastDripUnix) < FAUCET_COOLDOWN_S) {
-        const remaining = FAUCET_COOLDOWN_S - (now - last.lastDripUnix);
-        return show("faucet-output", `❌ cooldown active: ${remaining}s remaining`, false);
-      }
-      h[r] = {
-        lastDripUnix: now,
-        totalDripped: ((last?.totalDripped ?? 0) + 100_000_000),
-        count: (last?.count ?? 0) + 1,
-      };
-      saveFaucetHistory(h);
-      show("faucet-output", `✅ drip recorded locally (1 GAS / 100M datoshi)\n\nNext step (off-browser): run\n  neo-l2-faucet drip --bridge <hash> --asset <hash> \\\n                       --target-chain ${document.getElementById("chain-id").value} \\\n                       --recipient ${r} --amount 100000000\nto get the actual deposit invocation hex (paste into Neo wallet to broadcast).`, true);
-    };
-
-    /* ─── audit ─── */
-    window.runAudit = async () => {
-      const fromStr = document.getElementById("audit-from").value;
-      const countStr = document.getElementById("audit-count").value;
-      if (!fromStr || !countStr) return show("audit-output", "❌ enter from + count", false);
-      const from = BigInt(fromStr);
-      const count = parseInt(countStr, 10);
-      show("audit-output", "Running audit...");
-      try {
-        const c = client();
-        const lines = [];
-        let prev = null;
-        for (let i = 0; i < count; i++) {
-          const n = from + BigInt(i);
-          const b = await c.getBatch(n);
-          if (b === null) { lines.push(`#${n}: NOT SEALED YET (audit aborted)`); break; }
-          if (prev) {
-            const ok = b.preStateRoot === prev.postStateRoot;
-            lines.push(`#${n}: ${ok ? "✅" : "❌"} preStateRoot=${b.preStateRoot.slice(0, 18)}... ${ok ? "==" : "≠"} prev.postStateRoot=${prev.postStateRoot.slice(0, 18)}...`);
-            if (!ok) {
-              show("audit-output", lines.join("\n") + "\n\n❌ State-root continuity violation detected.", false);
-              return;
-            }
-          } else {
-            lines.push(`#${n}: postStateRoot=${b.postStateRoot.slice(0, 18)}... (start)`);
-          }
-          prev = b;
-        }
-        show("audit-output", lines.join("\n") + "\n\n✅ State-root continuity holds across all checked batches.", true);
-      } catch (e) { show("audit-output", `❌ ${e.name}: ${e.message}`, false); }
-    };
+    <form id="track">
+      <p>Use the nonce from the L1 deposit event. Source chain 0 is L1.</p>
+      <div class="row">
+        <label>Source chain ID<input id="bridge-deposit-source" inputmode="numeric" value="0"></label>
+        <label>Deposit nonce<input id="bridge-deposit-nonce" inputmode="numeric"></label>
+        <button class="primary">Query deposit status</button>
+      </div>
+    </form>
+    <form id="withdrawal" hidden>
+      <p>Check inclusion against the batch root. For an independent check, enter the root from the finalized L1 commitment.</p>
+      <div class="row">
+        <label>Batch number<input id="withdrawal-batch" inputmode="numeric"></label>
+        <label class="wide">Withdrawal leaf hash<textarea rows="1" autocapitalize="off" id="withdrawal-leaf" spellcheck="false" placeholder="0x… · 32 bytes"></textarea></label>
+      </div>
+      <div class="row">
+        <label class="wide">Expected withdrawal root (optional)<textarea rows="1" autocapitalize="off" id="withdrawal-root" spellcheck="false" placeholder="0x… · 32 bytes"></textarea></label>
+        <button class="primary">Verify inclusion</button>
+      </div>
+    </form>
+    <form id="deposit" hidden>
+      <p>Use 20-byte script hashes. Run the command in your terminal to build an unsigned script for wallet review.</p>
+      <div class="row">
+        <label>L1 SharedBridge<textarea rows="1" autocapitalize="off" id="bridge-hash" spellcheck="false"></textarea></label>
+        <label>L1 asset<textarea rows="1" autocapitalize="off" id="bridge-deposit-asset" spellcheck="false"></textarea></label>
+      </div>
+      <div class="row">
+        <label class="wide">L2 recipient<textarea rows="1" autocapitalize="off" id="bridge-deposit-recipient" spellcheck="false"></textarea></label>
+        <label>Amount in L1 smallest units<input id="bridge-deposit-amount" inputmode="numeric"></label>
+        <button class="primary">Build command</button>
+      </div>
+    </form>
+    <button type="button" class="cancel" id="bridge-cancel" hidden>Cancel</button>
+    <pre id="bridge-output" role="status" class="output" hidden></pre>
+    <div id="bridge-copy" class="row" hidden></div>
+  </section>
+  <section id="tab-faucet" class="panel" hidden>
+    <h2>Testnet faucet</h2>
+    <p>Prepare operator commands for 1 GAS. Use the existing <code>./faucet-journal</code> directory. The CLI checks eligibility. A browser reminder only tracks time on this device.</p>
+    <form id="faucet-form">
+      <div class="row">
+        <label>L1 SharedBridge<textarea rows="1" autocapitalize="off" id="faucet-bridge" spellcheck="false"></textarea></label>
+        <label>L1 GAS hash<textarea rows="1" autocapitalize="off" id="faucet-asset" spellcheck="false"></textarea></label>
+        <label>L2 recipient<textarea rows="1" autocapitalize="off" id="faucet-recipient" spellcheck="false"></textarea></label>
+      </div>
+      <div class="row">
+        <button class="primary">Build faucet commands</button>
+        <button type="button" id="reminder">Start one-hour reminder</button>
+      </div>
+    </form>
+    <button type="button" class="cancel" id="faucet-cancel" hidden>Cancel</button>
+    <pre id="faucet-output" role="status" class="output" hidden></pre>
+    <div id="faucet-copy" class="row" hidden></div>
+  </section>
+  <section id="tab-audit" class="panel" hidden>
+    <h2>State-root continuity</h2>
+    <p>Compare each batch’s pre-state root with the previous post-state root. This checks continuity only. It cannot establish finality.</p>
+    <form id="audit-form" class="row">
+      <label>First batch<input id="audit-from" inputmode="numeric" value="1"></label>
+      <label>Batch count (2–1,000)<input id="audit-count" inputmode="numeric" value="5"></label>
+      <button class="primary">Run audit</button>
+    </form>
+    <button type="button" class="cancel" id="audit-cancel" hidden>Cancel</button>
+    <pre id="audit-output" role="status" class="output" hidden></pre>
+  </section>
+  </main>
+  <footer>Queries go directly to your node. This page never signs or broadcasts transactions.</footer>
+  <!-- Generated from main.ts and the TypeScript SDK. Run npm run explorer:sync in sdk/typescript. -->
+  <script type="module" id="explorer">
+// src/index.ts
+/**
+* @neo-n4/sdk — typed TypeScript client for the Neo Elastic Network L2 RPC surface.
+* Wire-compatible with any node running Neo.Plugins.L2Rpc (doc.md §14.1 plus getlatestbatchnumber).
+*
+* Mirrors the .NET reference SDK in src/Neo.L2.Sdk: same method names, same
+* 4-way exception split, same chainId cross-check.
+*/
+var SecurityLevel = /* @__PURE__ */ function(SecurityLevel) {
+	SecurityLevel[SecurityLevel["Sidechain"] = 0] = "Sidechain";
+	SecurityLevel[SecurityLevel["Settled"] = 1] = "Settled";
+	SecurityLevel[SecurityLevel["Optimistic"] = 2] = "Optimistic";
+	SecurityLevel[SecurityLevel["Validity"] = 3] = "Validity";
+	SecurityLevel[SecurityLevel["Validium"] = 4] = "Validium";
+	return SecurityLevel;
+}({});
+var DAMode = /* @__PURE__ */ function(DAMode) {
+	DAMode[DAMode["L1"] = 0] = "L1";
+	DAMode[DAMode["NeoFS"] = 1] = "NeoFS";
+	DAMode[DAMode["External"] = 2] = "External";
+	DAMode[DAMode["DAC"] = 3] = "DAC";
+	/**
+	* Local filesystem DA — a development-only mode.
+	*
+	* The C# `DAMode.Local` value is `byte.MaxValue` (255), which is OUTSIDE the range of the
+	* four production modes above. It must be represented here explicitly, otherwise a node
+	* running in local-DA mode would return 255 and the SDK would hand the caller a bare
+	* number that no enum member describes.
+	*/
+	DAMode[DAMode["Local"] = 255] = "Local";
+	return DAMode;
+}({});
+var SequencerModel = /* @__PURE__ */ function(SequencerModel) {
+	SequencerModel[SequencerModel["Centralized"] = 0] = "Centralized";
+	SequencerModel[SequencerModel["DbftCommittee"] = 1] = "DbftCommittee";
+	/**
+	* Permissionless decentralized sequencer set — anyone may propose ordering.
+	*
+	* Named to match the authoritative C# `SequencerModel.Decentralized`. The previous
+	* "PoSRotation" name described a DIFFERENT model (proof-of-stake rotation), so the SDK
+	* was advertising a sequencer model the chain does not actually run.
+	*/
+	SequencerModel[SequencerModel["Decentralized"] = 2] = "Decentralized";
+	return SequencerModel;
+}({});
+var ExitModel = /* @__PURE__ */ function(ExitModel) {
+	ExitModel[ExitModel["Permissionless"] = 0] = "Permissionless";
+	ExitModel[ExitModel["Delayed"] = 1] = "Delayed";
+	ExitModel[ExitModel["OperatorAssisted"] = 2] = "OperatorAssisted";
+	return ExitModel;
+}({});
+var ProofType = /* @__PURE__ */ function(ProofType) {
+	ProofType[ProofType["None"] = 0] = "None";
+	ProofType[ProofType["Multisig"] = 1] = "Multisig";
+	ProofType[ProofType["Optimistic"] = 2] = "Optimistic";
+	ProofType[ProofType["Zk"] = 3] = "Zk";
+	return ProofType;
+}({});
+var BatchStatus = /* @__PURE__ */ function(BatchStatus) {
+	BatchStatus[BatchStatus["Unknown"] = 0] = "Unknown";
+	BatchStatus[BatchStatus["Pending"] = 1] = "Pending";
+	BatchStatus[BatchStatus["Challengeable"] = 2] = "Challengeable";
+	BatchStatus[BatchStatus["Finalized"] = 3] = "Finalized";
+	BatchStatus[BatchStatus["Reverted"] = 4] = "Reverted";
+	return BatchStatus;
+}({});
+var L2RpcError = class extends Error {
+	method;
+	constructor(method, message) {
+		super(`${method}: ${message}`);
+		this.method = method;
+		this.name = new.target.name;
+	}
+};
+/** HTTP-layer failure (timeout, connection refused, non-2xx). Retry-safe. */
+var L2RpcTransportError = class extends L2RpcError {};
+/** JSON-RPC envelope or parse failure (bad shape, mismatched id). NOT retry-safe. */
+var L2RpcProtocolError = class extends L2RpcError {};
+/** Server returned a JSON-RPC error response. Carries the int code. */
+var L2RpcServerError = class extends L2RpcError {
+	code;
+	data;
+	/**
+	* @param data The server's `data` field, when present.
+	*
+	* Neo's `RpcError.ToJson()` carries the actionable detail (e.g. the parameter-validation
+	* message) in `data`. Exposing it lets callers branch on the real cause instead of
+	* parsing the combined message string.
+	*/
+	constructor(method, code, message, data) {
+		super(method, `server error ${code}: ${message}`);
+		this.code = code;
+		this.data = data;
+	}
+};
+/** Server's chainId differs from the client's. Config error — don't retry. */
+var L2RpcMismatchedChainIdError = class extends L2RpcError {
+	expected;
+	got;
+	/** `subject` names a caller-supplied value such as a batch. Omit it when the server returned the chainId. */
+	constructor(method, expected, got, subject) {
+		super(method, subject === void 0 ? `server returned chainId ${got}, expected ${expected}` : `${subject} has chainId ${got}, expected ${expected}`);
+		this.expected = expected;
+		this.got = got;
+	}
+};
+/**
+* Production client for an L2 node's RPC endpoint. Thread-safe: each call gets
+* its own monotonic JSON-RPC id. Constructor validates the endpoint URL +
+* rejects non-http(s) schemes so misconfiguration surfaces early.
+*/
+var L2RpcClient = class {
+	endpoint;
+	chainId;
+	fetchImpl;
+	timeoutMs;
+	defaultHeaders;
+	nextId = 0;
+	constructor(opts) {
+		if (!opts.endpoint) throw new Error("endpoint required");
+		let url;
+		try {
+			url = new URL(opts.endpoint);
+		} catch (e) {
+			throw new Error(`invalid endpoint URL: ${e.message}`);
+		}
+		if (url.protocol !== "http:" && url.protocol !== "https:") throw new Error(`endpoint scheme '${url.protocol}' must be http(s):`);
+		if (!url.hostname) throw new Error("endpoint URL must contain a hostname");
+		if (url.username || url.password) throw new Error("endpoint URL must not contain userinfo credentials");
+		const timeoutMs = opts.timeoutMs ?? 3e4;
+		if (typeof timeoutMs !== "number" || !Number.isFinite(timeoutMs) || timeoutMs <= 0) throw new Error(`timeoutMs must be a positive finite number; got ${String(opts.timeoutMs)}`);
+		requireU32(opts.chainId, "chainId", false);
+		this.endpoint = url;
+		this.chainId = opts.chainId;
+		this.fetchImpl = opts.fetch ?? globalThis.fetch.bind(globalThis);
+		this.timeoutMs = timeoutMs;
+		this.defaultHeaders = opts.headers ? { ...opts.headers } : {};
+	}
+	/** getl2batch — full batch commitment for batchNumber; null if not yet sealed. */
+	async getBatch(batchNumber) {
+		const result = await this.call("getl2batch", [this.chainId, u64Wire(batchNumber, "batchNumber")]);
+		if (result === null) return null;
+		if (typeof result !== "object" || result === null) throw new L2RpcProtocolError("getl2batch", "expected object response");
+		this.assertChainId(result, "getl2batch");
+		const batch = parseBatchView(result, "getl2batch");
+		if (batch.batchNumber.toString() !== batchNumber.toString()) throw new L2RpcProtocolError("getl2batch", `response batchNumber ${batch.batchNumber} does not match request ${batchNumber}`);
+		validateCommitment(batch);
+		return batch;
+	}
+	/** getl2batchstatus — pending / finalized / challenged / etc. */
+	async getBatchStatus(batchNumber, options) {
+		return this.readBatchStatus(batchNumber, options?.signal);
+	}
+	async readBatchStatus(batchNumber, signal, expectedHash) {
+		const params = [this.chainId, u64Wire(batchNumber, "batchNumber")];
+		if (expectedHash !== void 0) params.push(true);
+		const result = await this.call("getl2batchstatus", params, signal);
+		if (typeof result !== "object" || result === null) throw new L2RpcProtocolError("getl2batchstatus", "expected object response");
+		this.assertChainId(result, "getl2batchstatus");
+		const r = result;
+		const status = requireEnumValue(r.status, "getl2batchstatus", "status", ALLOWED_BATCH_STATUSES);
+		const statusName = BatchStatus[status];
+		if (r.statusName !== void 0 && r.statusName !== statusName) throw new L2RpcProtocolError("getl2batchstatus", `statusName does not match status ${status} (${statusName})`);
+		const response = {
+			chainId: requireU32Value(r.chainId, "getl2batchstatus", "chainId"),
+			batchNumber: parseU64Wire(r.batchNumber, "getl2batchstatus", "batchNumber"),
+			status,
+			statusName
+		};
+		if (response.batchNumber.toString() !== batchNumber.toString()) throw new L2RpcProtocolError("getl2batchstatus", `response batchNumber ${response.batchNumber} does not match request ${batchNumber}`);
+		if (expectedHash !== void 0) {
+			if (r.commitmentHash === void 0) throw new L2RpcProtocolError("getl2batchstatus", "missing commitmentHash for exact finality. Use a node that supports commitment status checks.");
+			if (!(status === 0 || status === 4 ? r.commitmentHash === null : typeof r.commitmentHash === "string" && r.commitmentHash.toLowerCase() === expectedHash)) throw new L2RpcProtocolError("getl2batchstatus", `commitmentHash mismatch for batch ${batchNumber}. Reload the batch and check its commitment before continuing.`);
+		}
+		return response;
+	}
+	/** getl2stateroot — latest finalized state root. */
+	async getLatestStateRoot() {
+		const result = await this.call("getl2stateroot", [this.chainId]);
+		if (typeof result !== "string") throw new L2RpcProtocolError("getl2stateroot", "expected string");
+		return result;
+	}
+	/**
+	* getl2stateroot at a specific batch height.
+	*
+	* Returns `null` when the batch is unknown to the node. The zero hash is a legal state
+	* root (a genesis batch), so "unknown" must stay distinguishable from "root is zero".
+	*/
+	async getStateRootAt(batchNumber) {
+		const result = await this.call("getl2stateroot", [this.chainId, u64Wire(batchNumber, "batchNumber")]);
+		if (result === null) return null;
+		if (typeof result !== "string") throw new L2RpcProtocolError("getl2stateroot", "expected string");
+		return result;
+	}
+	/** getl2withdrawalproof — Merkle proof bytes for a leaf; null if unknown. */
+	async getWithdrawalProof(leaf) {
+		const result = await this.call("getl2withdrawalproof", [this.chainId, leaf]);
+		if (result === null) return null;
+		if (typeof result !== "string") throw new L2RpcProtocolError("getl2withdrawalproof", "expected hex string");
+		return hexToBytes("getl2withdrawalproof", result);
+	}
+	/** getl2messageproof — Merkle proof bytes for a cross-chain message; null if unknown. */
+	async getMessageProof(messageHash) {
+		const result = await this.call("getl2messageproof", [this.chainId, messageHash]);
+		if (result === null) return null;
+		if (typeof result !== "string") throw new L2RpcProtocolError("getl2messageproof", "expected hex string");
+		return hexToBytes("getl2messageproof", result);
+	}
+	/** getl1depositstatus — has an L1 deposit (sourceChain, nonce) been consumed? null if untracked. */
+	async getDepositStatus(sourceChainId, nonce) {
+		requireU32(sourceChainId, "sourceChainId", true);
+		const result = await this.call("getl1depositstatus", [sourceChainId, u64Wire(nonce, "nonce")]);
+		if (result === null) return null;
+		if (typeof result !== "object") throw new L2RpcProtocolError("getl1depositstatus", "expected object response");
+		const r = result;
+		const respChain = requireU32Value(r.sourceChainId, "getl1depositstatus", "sourceChainId");
+		if (respChain !== sourceChainId) throw new L2RpcMismatchedChainIdError("getl1depositstatus", sourceChainId, respChain);
+		const response = {
+			sourceChainId: respChain,
+			nonce: parseU64Wire(r.nonce, "getl1depositstatus", "nonce"),
+			consumedOnL2: requireBoolean(r.consumedOnL2, "getl1depositstatus", "consumedOnL2"),
+			includedInBatch: r.includedInBatch === null || r.includedInBatch === void 0 ? null : parseU64Wire(r.includedInBatch, "getl1depositstatus", "includedInBatch")
+		};
+		if (response.nonce.toString() !== nonce.toString()) throw new L2RpcProtocolError("getl1depositstatus", `response nonce ${response.nonce} does not match request ${nonce}`);
+		return response;
+	}
+	/** getcanonicalasset — L2-side asset hash → L1 asset hash; null if not bridged. */
+	async getCanonicalAsset(l2Asset) {
+		const result = await this.call("getcanonicalasset", [l2Asset]);
+		if (result === null) return null;
+		if (typeof result !== "string") throw new L2RpcProtocolError("getcanonicalasset", "expected string");
+		return result;
+	}
+	/** getbridgedasset — L1 asset hash → L2 bridged hash; null if not bridged. */
+	async getBridgedAsset(l1Asset) {
+		const result = await this.call("getbridgedasset", [l1Asset, this.chainId]);
+		if (result === null) return null;
+		if (typeof result !== "string") throw new L2RpcProtocolError("getbridgedasset", "expected string");
+		return result;
+	}
+	/** getsecuritylevel — single-dimension §16.2 chain-type label. */
+	async getSecurityLevel() {
+		const result = await this.call("getsecuritylevel", [this.chainId]);
+		if (typeof result !== "object" || result === null) throw new L2RpcProtocolError("getsecuritylevel", "expected object response");
+		this.assertChainId(result, "getsecuritylevel");
+		const r = result;
+		return {
+			chainId: requireU32Value(r.chainId, "getsecuritylevel", "chainId"),
+			level: requireEnumValue(r.level, "getsecuritylevel", "level", ALLOWED_SECURITY_LEVELS)
+		};
+	}
+	/** getsecuritylabel — full doc.md §16.2 5-dimension label. */
+	async getSecurityLabel() {
+		const result = await this.call("getsecuritylabel", [this.chainId]);
+		if (typeof result !== "object" || result === null) throw new L2RpcProtocolError("getsecuritylabel", "expected object response");
+		this.assertChainId(result, "getsecuritylabel");
+		const r = result;
+		const response = {
+			chainId: requireU32Value(r.chainId, "getsecuritylabel", "chainId"),
+			securityLevel: requireEnumValue(r.securityLevel, "getsecuritylabel", "securityLevel", ALLOWED_SECURITY_LEVELS),
+			daMode: requireEnumValue(r.daMode, "getsecuritylabel", "daMode", ALLOWED_DA_MODES),
+			gatewayEnabled: requireBoolean(r.gatewayEnabled, "getsecuritylabel", "gatewayEnabled"),
+			sequencer: requireEnumValue(r.sequencer, "getsecuritylabel", "sequencer", ALLOWED_SEQUENCER_MODELS),
+			exit: requireEnumValue(r.exit, "getsecuritylabel", "exit", ALLOWED_EXIT_MODELS)
+		};
+		if (r.executionProfile !== void 0 && r.executionProfile !== null) response.executionProfile = requireString(r.executionProfile, "getsecuritylabel", "executionProfile");
+		return response;
+	}
+	/** getlatestbatchnumber — latest known batch number, or null if no batch is sealed yet. */
+	async getLatestBatchNumber(options) {
+		const result = await this.call("getlatestbatchnumber", [this.chainId], options?.signal);
+		if (typeof result !== "object" || result === null) throw new L2RpcProtocolError("getlatestbatchnumber", "expected object response");
+		this.assertChainId(result, "getlatestbatchnumber");
+		const r = result;
+		if (r.latestBatchNumber === null) return null;
+		return parseU64Wire(r.latestBatchNumber, "getlatestbatchnumber", "latestBatchNumber");
+	}
+	/**
+	* Polls `getl2batchstatus` until `batchNumber` reaches `BatchStatus.Finalized`,
+	* throwing on timeout, abort signal, or `BatchStatus.Reverted`.
+	*/
+	async waitForBatchFinality(batchNumber, options) {
+		return this.waitForFinality(batchNumber, options);
+	}
+	/** Wait for the exact encoded batch, including its proof (doc.md §14.1). */
+	async waitForCommitmentFinality(expected, options) {
+		const number = expected.batchNumber;
+		const hash = await this.commitmentHash(expected, options?.signal);
+		return this.waitForFinality(number, options, hash);
+	}
+	/** Query status with an atomic identity check for a particular encoded batch. */
+	async getCommitmentStatus(expected, options) {
+		const number = expected.batchNumber;
+		const hash = await this.commitmentHash(expected, options?.signal);
+		return this.readBatchStatus(number, options?.signal, hash);
+	}
+	async commitmentHash(expected, signal) {
+		if (expected.chainId !== this.chainId) throw new L2RpcMismatchedChainIdError("getl2batch", this.chainId, expected.chainId, "batch");
+		if (signal?.aborted) throw new L2RpcTransportError("getl2batchstatus", "aborted by caller");
+		validateCommitment(expected);
+		const subtle = globalThis.crypto?.subtle;
+		if (!subtle) throw new L2RpcProtocolError("getl2batchstatus", "exact finality requires Web Crypto");
+		const first = await subtle.digest("SHA-256", hexToBytes("getl2batch", expected.encoded));
+		const digest = new Uint8Array(await subtle.digest("SHA-256", first));
+		return "0x" + Array.from(digest.reverse(), (b) => b.toString(16).padStart(2, "0")).join("");
+	}
+	async waitForFinality(batchNumber, options, expectedHash) {
+		const timeoutMs = options?.timeoutMs ?? 12e4;
+		const pollIntervalMs = options?.pollIntervalMs ?? 500;
+		if (typeof timeoutMs !== "number" || !Number.isFinite(timeoutMs) || timeoutMs <= 0) throw new Error(`timeoutMs must be a positive finite number; got ${String(options?.timeoutMs)}`);
+		if (typeof pollIntervalMs !== "number" || !Number.isFinite(pollIntervalMs) || pollIntervalMs <= 0) throw new Error(`pollIntervalMs must be a positive finite number; got ${String(options?.pollIntervalMs)}`);
+		const method = "getl2batchstatus";
+		const signal = options?.signal;
+		if (signal?.aborted) throw new L2RpcTransportError(method, "aborted by caller");
+		if (timeoutMs > 2147483647) throw new RangeError("timeoutMs exceeds the supported timer range");
+		const deadline = performance.now() + timeoutMs;
+		const controller = new AbortController();
+		const onAbort = () => controller.abort();
+		signal?.addEventListener("abort", onAbort, { once: true });
+		const timer = setTimeout(onAbort, Math.ceil(timeoutMs));
+		let lastStatus = "no response";
+		try {
+			while (!controller.signal.aborted && performance.now() < deadline) {
+				const status = await this.readBatchStatus(batchNumber, controller.signal, expectedHash);
+				const remaining = deadline - performance.now();
+				if (controller.signal.aborted || remaining <= 0) break;
+				if (status.status === 3) return status;
+				if (status.status === 4) throw new L2RpcProtocolError(method, `batch ${batchNumber} reached status Reverted before finality`);
+				lastStatus = status.statusName;
+				await delayWithSignal(Math.ceil(Math.min(pollIntervalMs, remaining)), controller.signal, method);
+			}
+		} catch (error) {
+			if (!controller.signal.aborted && performance.now() < deadline) throw error;
+			if (!(error instanceof L2RpcTransportError)) throw error;
+		} finally {
+			clearTimeout(timer);
+			signal?.removeEventListener("abort", onAbort);
+		}
+		if (signal?.aborted) throw new L2RpcTransportError(method, "aborted by caller");
+		throw new L2RpcTransportError(method, `batch ${batchNumber} did not reach Finalized within ${timeoutMs}ms (last status ${lastStatus})`);
+	}
+	assertChainId(obj, method) {
+		const responseChainId = requireU32Value(obj.chainId, method, "chainId");
+		if (responseChainId !== this.chainId) throw new L2RpcMismatchedChainIdError(method, this.chainId, responseChainId);
+	}
+	async call(method, params, callerSignal) {
+		if (callerSignal?.aborted) throw new L2RpcTransportError(method, "aborted by caller");
+		const id = ++this.nextId;
+		const body = JSON.stringify({
+			jsonrpc: "2.0",
+			method,
+			params,
+			id
+		});
+		const controller = new AbortController();
+		let timedOut = false;
+		const timeoutHandle = setTimeout(() => {
+			timedOut = true;
+			controller.abort();
+		}, this.timeoutMs);
+		const onCallerAbort = () => controller.abort();
+		callerSignal?.addEventListener("abort", onCallerAbort, { once: true });
+		let parsed;
+		try {
+			const response = await this.fetchImpl(this.endpoint.toString(), {
+				method: "POST",
+				headers: {
+					...this.defaultHeaders,
+					"Content-Type": "application/json",
+					Accept: "application/json"
+				},
+				body,
+				redirect: "error",
+				signal: controller.signal
+			});
+			if (!response.ok) {
+				const snippet = await readErrorSnippet(response, 4096, 200);
+				throw new L2RpcTransportError(method, `http ${response.status}: ${snippet}`);
+			}
+			parsed = await readBoundedJson(response, method, this.timeoutMs);
+		} catch (e) {
+			if (e instanceof L2RpcTransportError || e instanceof L2RpcProtocolError) throw e;
+			const err = e;
+			if (err.name === "AbortError") {
+				if (callerSignal?.aborted && !timedOut) throw new L2RpcTransportError(method, "aborted by caller");
+				throw new L2RpcTransportError(method, `timeout after ${this.timeoutMs}ms`);
+			}
+			throw new L2RpcTransportError(method, `fetch failed: ${err.message}`);
+		} finally {
+			clearTimeout(timeoutHandle);
+			callerSignal?.removeEventListener("abort", onCallerAbort);
+		}
+		if (typeof parsed !== "object" || parsed === null) throw new L2RpcProtocolError(method, "non-object response");
+		const env = parsed;
+		if (env.jsonrpc !== "2.0") throw new L2RpcProtocolError(method, "response jsonrpc must be '2.0'");
+		if (typeof env.id !== "number" || !Number.isSafeInteger(env.id) || env.id !== id) throw new L2RpcProtocolError(method, `response id ${String(env.id)} does not match request id ${id}`);
+		if (env.error !== void 0 && env.error !== null) {
+			if (typeof env.error !== "object") throw new L2RpcServerError(method, -32603, String(env.error));
+			const err = env.error;
+			const code = typeof err.code === "number" && Number.isSafeInteger(err.code) && err.code >= -2147483648 && err.code <= 2147483647 ? err.code : -32603;
+			const msg = typeof err.message === "string" ? err.message : "rpc error";
+			const data = typeof err.data === "string" ? err.data : void 0;
+			throw new L2RpcServerError(method, code, data ? `${msg} - ${data}` : msg, data);
+		}
+		if (!Object.prototype.hasOwnProperty.call(env, "result")) throw new L2RpcProtocolError(method, "response is missing result");
+		return env.result;
+	}
+};
+function parseBatchView(r, method) {
+	return {
+		chainId: requireU32Value(r.chainId, method, "chainId"),
+		batchNumber: parseU64Wire(r.batchNumber, method, "batchNumber"),
+		firstBlock: parseU64Wire(r.firstBlock, method, "firstBlock"),
+		lastBlock: parseU64Wire(r.lastBlock, method, "lastBlock"),
+		preStateRoot: requireString(r.preStateRoot, method, "preStateRoot"),
+		postStateRoot: requireString(r.postStateRoot, method, "postStateRoot"),
+		txRoot: requireString(r.txRoot, method, "txRoot"),
+		receiptRoot: requireString(r.receiptRoot, method, "receiptRoot"),
+		withdrawalRoot: requireString(r.withdrawalRoot, method, "withdrawalRoot"),
+		l2ToL1MessageRoot: requireString(r.l2ToL1MessageRoot, method, "l2ToL1MessageRoot"),
+		l2ToL2MessageRoot: requireString(r.l2ToL2MessageRoot, method, "l2ToL2MessageRoot"),
+		daCommitment: requireString(r.daCommitment, method, "daCommitment"),
+		publicInputHash: requireString(r.publicInputHash, method, "publicInputHash"),
+		proofType: requireEnumValue(r.proofType, method, "proofType", ALLOWED_PROOF_TYPES),
+		proof: requireHexString(r.proof, method, "proof"),
+		encoded: requireHexString(r.encoded, method, "encoded")
+	};
+}
+function validateCommitment(batch) {
+	const fixed = 321;
+	const encoded = batch.encoded.replace(/^0x/i, "");
+	const proof = batch.proof.replace(/^0x/i, "");
+	const fail = (field) => {
+		throw new L2RpcProtocolError("getl2batch", `encoded commitment does not match ${field}`);
+	};
+	if (proof.length > 2097152 || encoded.length !== fixed * 2 + proof.length) fail("proof length");
+	const header = hexToBytes("getl2batch", encoded.slice(0, fixed * 2));
+	const view = new DataView(header.buffer, header.byteOffset, fixed);
+	if (view.getUint32(0, true) !== batch.chainId || view.getBigUint64(4, true) !== batch.batchNumber) fail("chain or batch number");
+	if (batch.lastBlock < batch.firstBlock || view.getBigUint64(12, true) !== batch.firstBlock || view.getBigUint64(20, true) !== batch.lastBlock) fail("block range");
+	let offset = 28;
+	for (const field of [
+		"preStateRoot",
+		"postStateRoot",
+		"txRoot",
+		"receiptRoot",
+		"withdrawalRoot",
+		"l2ToL1MessageRoot",
+		"l2ToL2MessageRoot",
+		"daCommitment",
+		"publicInputHash"
+	]) {
+		const hex = batch[field].replace(/^0x/i, "");
+		if (hex.length !== 64) fail(field);
+		const bytes = hexToBytes("getl2batch", hex);
+		for (let i = 0; i < 32; i++) if (bytes[31 - i] !== header[offset++]) fail(field);
+	}
+	if (header[offset] !== batch.proofType) fail("proof type");
+	if (view.getUint32(offset + 1, true) !== proof.length / 2) fail("proof length");
+	const payload = encoded.slice(fixed * 2);
+	if (payload !== proof && payload.toLowerCase() !== proof.toLowerCase()) fail("proof bytes");
+}
+function parseU64Wire(value, method, field) {
+	if (typeof value === "string" && /^(0|[1-9][0-9]*)$/.test(value)) {
+		const parsed = BigInt(value);
+		if (parsed <= 18446744073709551615n) return parsed;
+	}
+	throw new L2RpcProtocolError(method, `field ${field} must be a canonical decimal u64 string`);
+}
+function requireU32Value(value, method, field) {
+	if (typeof value !== "number" || !Number.isInteger(value) || value < 0 || value > 4294967295) throw new L2RpcProtocolError(method, `field ${field} must be a u32`);
+	return value;
+}
+function requireU8Value(value, method, field) {
+	if (typeof value !== "number" || !Number.isInteger(value) || value < 0 || value > 255) throw new L2RpcProtocolError(method, `field ${field} must be a byte`);
+	return value;
+}
+function requireBoolean(value, method, field) {
+	if (typeof value !== "boolean") throw new L2RpcProtocolError(method, `field ${field} must be a boolean`);
+	return value;
+}
+/**
+* Validate that a byte is a member of the given enum.
+*
+* The `.NET` reference SDK range-checks every enum dimension it decodes; the TypeScript SDK
+* used a bare `as` cast, which is a COMPILE-TIME-only assertion. A server that returned an
+* out-of-range byte would therefore produce a value that the SDK's own type declaration
+* claims is valid but no enum member describes — and the caller's `switch` would silently
+* fall through to `default`.
+*/
+function requireEnumValue(value, method, field, allowed) {
+	const byte = requireU8Value(value, method, field);
+	if (!allowed.includes(byte)) throw new L2RpcProtocolError(method, `field ${field} must be one of [${allowed.join(", ")}], got ${byte}`);
+	return byte;
+}
+var ALLOWED_SECURITY_LEVELS = [
+	0,
+	1,
+	2,
+	3,
+	4
+];
+var ALLOWED_DA_MODES = [
+	0,
+	1,
+	2,
+	3,
+	255
+];
+var ALLOWED_SEQUENCER_MODELS = [
+	0,
+	1,
+	2
+];
+var ALLOWED_EXIT_MODELS = [
+	0,
+	1,
+	2
+];
+var ALLOWED_BATCH_STATUSES = [
+	0,
+	1,
+	2,
+	3,
+	4
+];
+var ALLOWED_PROOF_TYPES = [
+	0,
+	1,
+	2,
+	3
+];
+var MAX_RESPONSE_BYTES = 16777216;
+async function readErrorSnippet(response, maxBytes, maxChars) {
+	if (response.body && typeof response.body.getReader === "function") {
+		const reader = response.body.getReader();
+		const chunks = [];
+		let total = 0;
+		try {
+			while (total < maxBytes) {
+				const { done, value } = await reader.read();
+				if (done) break;
+				if (value && value.byteLength > 0) {
+					const remaining = maxBytes - total;
+					const slice = value.byteLength <= remaining ? value : value.subarray(0, remaining);
+					chunks.push(slice);
+					total += slice.byteLength;
+					if (total >= maxBytes) {
+						await reader.cancel().catch(() => void 0);
+						break;
+					}
+				}
+			}
+		} finally {
+			reader.releaseLock();
+		}
+		const merged = new Uint8Array(total);
+		let offset = 0;
+		for (const chunk of chunks) {
+			merged.set(chunk, offset);
+			offset += chunk.byteLength;
+		}
+		const decoded = new TextDecoder().decode(merged);
+		return decoded.length <= maxChars ? decoded : decoded.slice(0, maxChars);
+	}
+	const text = typeof response.text === "function" ? await response.text() : "";
+	return text.length <= maxChars ? text : text.slice(0, maxChars);
+}
+async function readBoundedJson(response, method, timeoutMs) {
+	const contentLengthRaw = response.headers?.get?.("content-length");
+	if (contentLengthRaw !== null && contentLengthRaw !== void 0) {
+		const declared = Number(contentLengthRaw);
+		if (Number.isFinite(declared) && declared > MAX_RESPONSE_BYTES) throw new L2RpcProtocolError(method, `response exceeds ${MAX_RESPONSE_BYTES} bytes`);
+	}
+	let text;
+	if (response.body && typeof response.body.getReader === "function") {
+		const reader = response.body.getReader();
+		const chunks = [];
+		let total = 0;
+		try {
+			while (true) {
+				const { done, value } = await reader.read();
+				if (done) break;
+				if (value) {
+					total += value.byteLength;
+					if (total > MAX_RESPONSE_BYTES) {
+						await reader.cancel().catch(() => void 0);
+						throw new L2RpcProtocolError(method, `response exceeds ${MAX_RESPONSE_BYTES} bytes`);
+					}
+					chunks.push(value);
+				}
+			}
+		} catch (e) {
+			if (e instanceof L2RpcProtocolError) throw e;
+			const err = e;
+			if (err.name === "AbortError") throw new L2RpcTransportError(method, `timeout after ${timeoutMs}ms`);
+			throw new L2RpcTransportError(method, `read failed: ${err.message}`);
+		}
+		const merged = new Uint8Array(total);
+		let offset = 0;
+		for (const chunk of chunks) {
+			merged.set(chunk, offset);
+			offset += chunk.byteLength;
+		}
+		text = new TextDecoder().decode(merged);
+	} else if (typeof response.text === "function") {
+		try {
+			text = await response.text();
+		} catch (e) {
+			const err = e;
+			if (err.name === "AbortError") throw new L2RpcTransportError(method, `timeout after ${timeoutMs}ms`);
+			throw new L2RpcTransportError(method, `read failed: ${err.message}`);
+		}
+		if (text.length === 0 && typeof response.json === "function") try {
+			return await response.json();
+		} catch (e) {
+			const err = e;
+			if (err.name === "AbortError") throw new L2RpcTransportError(method, `timeout after ${timeoutMs}ms`);
+			throw new L2RpcProtocolError(method, `parse error: ${err.message}`);
+		}
+		if (new TextEncoder().encode(text).byteLength > MAX_RESPONSE_BYTES) throw new L2RpcProtocolError(method, `response exceeds ${MAX_RESPONSE_BYTES} bytes`);
+	} else try {
+		return await response.json();
+	} catch (e) {
+		const err = e;
+		if (err.name === "AbortError") throw new L2RpcTransportError(method, `timeout after ${timeoutMs}ms`);
+		throw new L2RpcProtocolError(method, `parse error: ${err.message}`);
+	}
+	try {
+		return JSON.parse(text);
+	} catch (e) {
+		throw new L2RpcProtocolError(method, `parse error: ${e.message}`);
+	}
+}
+function requireString(value, method, field) {
+	if (typeof value !== "string") throw new L2RpcProtocolError(method, `field ${field} must be a string`);
+	return value;
+}
+function requireHexString(value, method, field) {
+	const text = requireString(value, method, field);
+	const clean = /^0x/i.test(text) ? text.slice(2) : text;
+	if (clean.length % 2 !== 0 || !/^[0-9a-fA-F]*$/.test(clean)) throw new L2RpcProtocolError(method, `field ${field} must be an even-length hex string`);
+	return text;
+}
+function hexToBytes(method, hex) {
+	const clean = /^0x/i.test(hex) ? hex.slice(2) : hex;
+	if (clean.length % 2 !== 0 || !/^[0-9a-fA-F]*$/.test(clean)) throw new L2RpcProtocolError(method, `invalid hex string: ${hex}`);
+	const bytes = new Uint8Array(clean.length / 2);
+	for (let i = 0; i < bytes.length; i++) bytes[i] = parseInt(clean.substring(i * 2, i * 2 + 2), 16);
+	return bytes;
+}
+function requireU32(value, name, allowZero) {
+	if (!Number.isInteger(value) || value < (allowZero ? 0 : 1) || value > 4294967295) throw new L2RpcProtocolError("<arg>", `${name} must be a ${allowZero ? "" : "non-zero "}u32`);
+	return value;
+}
+/**
+* Encode a u64 argument for the wire.
+*
+* The runtime type check is load-bearing, not defensive noise: `bigint` is a TypeScript-only
+* annotation, and plain-JS consumers (the package's `main` entry is `dist/index.js`) can
+* pass a `number`. A `number` above 2^53 has already lost precision by the time it arrives,
+* and `value.toString()` would emit the truncated double — silently asking the server for
+* the wrong batch. The `bigint < 0n` / `bigint > MAX` comparisons do NOT catch this, because
+* JS defines mixed number/BigInt relational comparisons as well-defined rather than throwing.
+*/
+function u64Wire(value, name) {
+	if (typeof value !== "bigint") throw new L2RpcProtocolError("<arg>", `${name} must be a bigint (a JS number above 2^53 loses precision; use BigInt)`);
+	if (value < 0n || value > 18446744073709551615n) throw new L2RpcProtocolError("<arg>", `${name} must be a u64`);
+	return value.toString();
+}
+function delayWithSignal(ms, signal, method) {
+	if (signal?.aborted) return Promise.reject(new L2RpcTransportError(method, "aborted by caller"));
+	return new Promise((resolve, reject) => {
+		const onAbort = () => {
+			clearTimeout(handle);
+			reject(new L2RpcTransportError(method, "aborted by caller"));
+		};
+		const handle = setTimeout(() => {
+			signal?.removeEventListener("abort", onAbort);
+			resolve();
+		}, ms);
+		signal?.addEventListener("abort", onAbort, { once: true });
+	});
+}
+// ../web-explorer/explorer.ts
+var MAX_U64 = (1n << 64n) - 1n;
+function unsigned(text, field, min = 0n, max = MAX_U64) {
+	const value = text.trim();
+	if (value.length <= max.toString().length && /^(0|[1-9][0-9]*)$/.test(value)) {
+		const number = BigInt(value);
+		if (number >= min && number <= max) return number;
+	}
+	throw new Error(`Enter ${field} as a decimal integer from ${min} to ${max} without leading zeros.`);
+}
+function chainId(text, source = false) {
+	return Number(unsigned(text, source ? "a source chain ID" : "an L2 chain ID", source ? 0n : 1n, 4294967295n));
+}
+function hash(text, label, bytes) {
+	const hex = text.toLowerCase().replace(/^0x/, "");
+	if (hex.length !== bytes * 2 || !/^[0-9a-f]+$/.test(hex)) throw new Error(`${label} must contain ${bytes * 2} hexadecimal digits.`);
+	return "0x" + hex;
+}
+function nonzero(text, label, bytes) {
+	const value = hash(text.trim(), label, bytes);
+	if (/^0x0+$/.test(value)) throw new Error(`${label} cannot be zero.`);
+	return value;
+}
+function stateRoot(text) {
+	return hash(text, "State root", 32);
+}
+async function audit(client, from, count, progress) {
+	const start = unsigned(from, "the first batch number");
+	const total = Number(unsigned(count, "a batch count", 2n, 1000n));
+	const end = start + BigInt(total - 1);
+	if (end > MAX_U64) throw new Error("The last batch exceeds the uint64 range.");
+	let previous;
+	for (let i = 0; i < total; i++) {
+		const n = start + BigInt(i);
+		progress(i, total);
+		const batch = await client.getBatch(n);
+		if (batch === null) throw new Error(`Audit incomplete. Batch #${n} is unavailable. Checked ${i} of ${total} batches.`);
+		const pre = stateRoot(batch.preStateRoot);
+		if (previous !== void 0 && pre !== previous) throw new Error(`Continuity broken at batch #${n}.\n#${n - 1n} post-state  ${previous}\n#${n} pre-state  ${pre}`);
+		previous = stateRoot(batch.postStateRoot);
+	}
+	return `Continuity verified across ${total - 1} consecutive ${total === 2 ? "pair" : "pairs"}.\nBatches #${start} to #${end}\nLast post-state root\n${previous}`;
+}
+async function depositStatus(client, source, nonce) {
+	const src = chainId(source, true);
+	const id = unsigned(nonce, "the deposit nonce");
+	await client.getSecurityLevel();
+	const result = await client.getDepositStatus(src, id);
+	const identity = `Deposit #${id}   Chain ${src} → ${client.chainId}`;
+	if (result === null) return `${identity}\nNo record on this L2 yet. Check the L1 receipt before retrying.`;
+	return `${identity}\nConsumed on L2   ${result.consumedOnL2 ? "Yes" : "No"}\nIncluded in batch   ${result.includedInBatch ?? "Pending"}`;
+}
+function displayHash(data) {
+	let text = "0x";
+	for (let i = data.length - 1; i >= 0; i--) text += data[i].toString(16).padStart(2, "0");
+	return text;
+}
+/** Read MerkleProofSerializer framing and verify §11 inclusion with MerkleTree.HashPair. */
+async function verifyProof(proof, leaf, root) {
+	const header = 48;
+	if (proof.length < header) throw new Error("Truncated withdrawal proof.");
+	const view = new DataView(proof.buffer, proof.byteOffset, proof.byteLength);
+	const index = view.getUint32(32, true);
+	const path = view.getBigUint64(36, true);
+	const depth = view.getUint32(44, true);
+	if (depth > 64 || proof.length !== header + 32 * depth) throw new Error("Invalid proof length or depth.");
+	if (index > 2147483647 || path !== BigInt(index) || path >> BigInt(depth)) throw new Error("Proof index and path are inconsistent.");
+	const bytes = new Uint8Array(proof);
+	let current = bytes.subarray(0, 32);
+	if (displayHash(current) !== leaf) throw new Error("The proof belongs to another withdrawal.");
+	if (depth && !globalThis.crypto?.subtle) throw new Error("Proof verification needs Web Crypto. Open the explorer over HTTPS or localhost.");
+	const pair = /* @__PURE__ */ new Uint8Array(64);
+	for (let i = 0; i < depth; i++) {
+		const offset = header + 32 * i;
+		const left = path >> BigInt(i) & 1n;
+		pair.set(current, left ? 32 : 0);
+		pair.set(bytes.subarray(offset, offset + 32), left ? 0 : 32);
+		const digest = await crypto.subtle.digest("SHA-256", pair);
+		current = new Uint8Array(await crypto.subtle.digest("SHA-256", digest));
+	}
+	if (displayHash(current) !== root) throw new Error("Proof does not match the batch withdrawal root.");
+	return {
+		index,
+		depth
+	};
+}
+async function activeStatus(client, batch, signal) {
+	const status = await client.getCommitmentStatus(batch, { signal });
+	if (status.status === BatchStatus.Unknown || status.status === BatchStatus.Reverted) throw new Error(`Batch #${batch.batchNumber} is no longer available (${status.statusName}). Reload the batch before continuing.`);
+	return status;
+}
+async function withdrawal(client, batchText, leafText, rootText) {
+	const number = unsigned(batchText, "the withdrawal batch", 1n);
+	const leaf = nonzero(leafText, "Withdrawal leaf", 32);
+	const expected = rootText.trim() ? nonzero(rootText, "Expected root", 32) : void 0;
+	const batch = await client.getBatch(number);
+	if (!batch) throw new Error(`Batch #${number} is unavailable on chain ${client.chainId}.`);
+	const root = nonzero(batch.withdrawalRoot, "Batch withdrawal root", 32);
+	if (expected && expected !== root) throw new Error("The batch root differs from your expected root.");
+	const proof = await client.getWithdrawalProof(leaf);
+	if (!proof) throw new Error("No proof available for this withdrawal. Check the leaf and batch.");
+	const { index, depth } = await verifyProof(proof, leaf, root);
+	const status = await activeStatus(client, batch);
+	return [
+		`Inclusion verified in batch #${number}. Leaf index ${index}, depth ${depth}.`,
+		`L2 status   ${status.statusName}`,
+		status.status !== BatchStatus.Finalized ? "Finality is unconfirmed. Wait before claiming." : "L2 reports finality. Confirm the L1 commitment and payout status before claiming.",
+		expected ? "Matched the supplied withdrawal root" : "Withdrawal root from L2 only",
+		root
+	].join("\n");
+}
+function depositCommand(chain, bridge, asset, recipient, amount) {
+	const units = unsigned(amount, "the L1 amount", 1n, (1n << 128n) * 10n ** 18n);
+	return `neo-bridge deposit --bridge ${nonzero(bridge, "SharedBridge", 20)} --asset ${nonzero(asset, "L1 asset", 20)} --target-chain ${chain} --recipient ${nonzero(recipient, "L2 recipient", 20)} --amount ${units}`;
+}
+function faucetPlan(chain, bridgeText, assetText, recipientText) {
+	const bridge = nonzero(bridgeText, "SharedBridge", 20);
+	const asset = nonzero(assetText, "L1 GAS", 20);
+	const recipient = nonzero(recipientText, "L2 recipient", 20);
+	const options = `--journal ./faucet-journal --recipient ${recipient}`;
+	return {
+		key: `neo-n4:faucet:${chain}:${asset}:${recipient}`,
+		status: `neo-l2-faucet status ${options} --target-chain ${chain} --asset ${asset}`,
+		drip: `neo-l2-faucet drip ${options} --bridge ${bridge} --asset ${asset} --target-chain ${chain} --amount 100000000`
+	};
+}
+// ../web-explorer/main.ts
+function element(id) {
+	return document.getElementById(id);
+}
+var value = (id) => element(id).value;
+var chain = () => chainId(value("chain-id"));
+var actions = /* @__PURE__ */ new Map();
+function connect(signal) {
+	const endpoint = value("endpoint").trim();
+	if (endpoint.includes("#")) throw new Error("Remove the fragment from the RPC endpoint.");
+	return new L2RpcClient({
+		endpoint,
+		chainId: chain(),
+		fetch: (url, init) => fetch(url, {
+			...init,
+			signal: init?.signal ? AbortSignal.any([signal, init.signal]) : signal
+		})
+	});
+}
+function display(tab, message, state = "") {
+	const output = element(tab + "-output");
+	output.textContent = message;
+	output.dataset.state = state;
+	output.hidden = !message;
+	element(tab + "-cancel").hidden = state !== "busy";
+}
+function offerCopy(tab, commands) {
+	const row = element(tab + "-copy");
+	const feedback = document.createElement("span");
+	feedback.setAttribute("role", "status");
+	for (const [label, command] of Object.entries(commands)) {
+		const button = document.createElement("button");
+		button.type = "button";
+		button.textContent = label;
+		button.onclick = async () => {
+			try {
+				await navigator.clipboard.writeText(command);
+				feedback.textContent = "Copied.";
+			} catch {
+				feedback.textContent = "Clipboard unavailable. Select the command above to copy it.";
+			}
+		};
+		row.append(button);
+	}
+	row.append(feedback);
+	row.hidden = false;
+}
+function reset(tab, message = "") {
+	actions.get(tab)?.abort();
+	actions.delete(tab);
+	display(tab, message);
+	const copies = document.getElementById(tab + "-copy");
+	if (copies) {
+		copies.hidden = true;
+		copies.replaceChildren();
+	}
+	if (tab === "explore") {
+		element("batch-data").hidden = true;
+		element("batch-json").textContent = "";
+	}
+}
+async function run(tab, action) {
+	reset(tab);
+	const controller = new AbortController();
+	const signal = controller.signal;
+	actions.set(tab, controller);
+	display(tab, "Waiting for the node…", "busy");
+	try {
+		const result = await action(signal);
+		if (!signal.aborted) display(tab, result, "done");
+	} catch (error) {
+		if (signal.aborted) return;
+		let message = error instanceof Error ? error.message : String(error);
+		if (error instanceof L2RpcTransportError) message += "\nCheck the endpoint, the node’s CORS settings and the page’s HTTPS requirements.";
+		display(tab, message, "error");
+	} finally {
+		if (!signal.aborted) actions.delete(tab);
+	}
+}
+var tabs = document.querySelectorAll("nav button");
+for (const button of tabs) {
+	const tab = button.dataset.tab;
+	button.onclick = () => {
+		for (const item of tabs) {
+			item.setAttribute("aria-pressed", String(item === button));
+			element("tab-" + item.dataset.tab).hidden = item !== button;
+		}
+	};
+	element(tab + "-cancel").onclick = () => reset(tab, "Request cancelled.");
+	element("tab-" + tab).oninput = () => reset(tab);
+}
+element("config").oninput = () => {
+	for (const button of tabs) reset(button.dataset.tab);
+};
+function submit(id, tab, action) {
+	element(id).onsubmit = (event) => {
+		event.preventDefault();
+		run(tab, action);
+	};
+}
+async function exploreBatch(signal, latest) {
+	const client = connect(signal);
+	let number;
+	if (latest) try {
+		number = await client.getLatestBatchNumber();
+	} catch (error) {
+		if (error instanceof L2RpcServerError && error.code === -32601) throw new Error("This node cannot report the latest batch. Enter a batch number instead.");
+		throw error;
+	}
+	else number = unsigned(value("explore-batch"), "a batch number");
+	if (number === null) return "No sealed batches on this chain yet.";
+	const batch = await client.getBatch(number);
+	if (!batch) return `Batch #${number} is unavailable on chain ${client.chainId}.`;
+	const before = stateRoot(batch.preStateRoot);
+	const after = stateRoot(batch.postStateRoot);
+	const status = await activeStatus(client, batch, signal);
+	signal.throwIfAborted();
+	element("explore-batch").value = number.toString();
+	const details = element("batch-data");
+	details.hidden = false;
+	details.open = false;
+	element("batch-json").textContent = JSON.stringify(batch, (_, v) => typeof v === "bigint" ? String(v) : v, 2);
+	return [
+		`Batch #${number}   ·   ${status.statusName}   ·   ${ProofType[batch.proofType]}`,
+		`Chain ${batch.chainId}   ·   Blocks ${batch.firstBlock}–${batch.lastBlock}`,
+		"",
+		"Pre-state root",
+		before,
+		"Post-state root",
+		after,
+		"Withdrawal root",
+		batch.withdrawalRoot
+	].join("\n");
+}
+submit("batch-form", "explore", (signal) => exploreBatch(signal, false));
+element("latest").onclick = () => run("explore", (signal) => exploreBatch(signal, true));
+element("root").onclick = () => run("explore", async (signal) => "Latest finalized state root\n" + stateRoot(await connect(signal).getLatestStateRoot()));
+element("label").onclick = () => run("explore", async (signal) => {
+	const r = await connect(signal).getSecurityLabel();
+	return [
+		`Chain ${r.chainId}   ·   ${SecurityLevel[r.securityLevel]}`,
+		`Data availability   ${DAMode[r.daMode]}`,
+		`Gateway             ${r.gatewayEnabled ? "Enabled" : "Disabled"}`,
+		`Sequencer           ${SequencerModel[r.sequencer]}`,
+		`Exit model          ${ExitModel[r.exit]}`,
+		...r.executionProfile ? [`Execution profile   ${r.executionProfile}`] : []
+	].join("\n");
+});
+element("bridge-task").onchange = () => {
+	reset("bridge");
+	for (const form of document.querySelectorAll("#tab-bridge form")) form.hidden = form.id !== value("bridge-task");
+};
+submit("track", "bridge", (signal) => depositStatus(connect(signal), value("bridge-deposit-source"), value("bridge-deposit-nonce")));
+submit("withdrawal", "bridge", (signal) => withdrawal(connect(signal), value("withdrawal-batch"), value("withdrawal-leaf"), value("withdrawal-root")));
+submit("deposit", "bridge", () => {
+	const command = depositCommand(chain(), value("bridge-hash"), value("bridge-deposit-asset"), value("bridge-deposit-recipient"), value("bridge-deposit-amount"));
+	offerCopy("bridge", { "Copy deposit command": command });
+	return command;
+});
+function faucet(record) {
+	const plan = faucetPlan(chain(), value("faucet-bridge"), value("faucet-asset"), value("faucet-recipient"));
+	let note = "No reminder on this device.";
+	try {
+		const last = Number(localStorage.getItem(plan.key));
+		const now = Date.now();
+		const remaining = Math.ceil((last + 36e5 - now) / 1e3);
+		if (remaining > 0 && remaining <= 3600) note = `Local reminder   ${remaining} seconds remaining.`;
+		else if (record) {
+			localStorage.setItem(plan.key, String(now));
+			note = "One-hour reminder saved on this device. No request sent.";
+		}
+	} catch {
+		note = "Browser storage unavailable. Check the operator journal.";
+	}
+	offerCopy("faucet", {
+		"Copy status command": plan.status,
+		"Copy drip command": plan.drip
+	});
+	return [
+		note,
+		"",
+		"Check the journal",
+		plan.status,
+		"",
+		"Prepare a drip",
+		plan.drip
+	].join("\n");
+}
+submit("faucet-form", "faucet", () => faucet(false));
+element("reminder").onclick = () => run("faucet", () => faucet(true));
+submit("audit-form", "audit", (signal) => audit(connect(signal), value("audit-from"), value("audit-count"), (done, total) => {
+	signal.throwIfAborted();
+	display("audit", `Checking batch ${done + 1} of ${total}…`, "busy");
+}));
   </script>
 </body>
 </html>

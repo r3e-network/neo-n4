@@ -49,6 +49,37 @@ public class UT_AssetMappingSerializer
             AssetMappingSerializer.Encode(Mapping() with { L2ChainId = 0 }));
     }
 
+    [TestMethod]
+    [DataRow(AssetType.Neo, 0, 8)]
+    [DataRow(AssetType.Gas, 8, 8)]
+    [DataRow(AssetType.PlatformUsdt, 6, 6)]
+    [DataRow(AssetType.PlatformUsdc, 6, 6)]
+    [DataRow(AssetType.PlatformBtc, 8, 8)]
+    public void PlatformPrecision_EnforcedInBothDirections(AssetType type, int l1, int l2)
+    {
+        var mapping = Mapping() with { AssetType = type, L1Decimals = (byte)l1, L2Decimals = (byte)l2 };
+        var bytes = AssetMappingSerializer.Encode(mapping);
+        Assert.AreEqual(mapping, AssetMappingSerializer.Decode(bytes));
+        Assert.ThrowsExactly<ArgumentException>(() => AssetMappingSerializer.Encode(mapping with { L1Decimals = 3 }));
+        Assert.ThrowsExactly<ArgumentException>(() => AssetMappingSerializer.Encode(mapping with { L2Decimals = 3 }));
+        foreach (var offset in new[] { 47, 48 })
+        {
+            var invalid = (byte[])bytes.Clone();
+            invalid[offset] = 3;
+            Assert.ThrowsExactly<ArgumentException>(() => AssetMappingSerializer.Decode(invalid));
+        }
+    }
+
+    [TestMethod]
+    [DataRow(AssetType.Nep17)]
+    [DataRow(AssetType.Stablecoin)]
+    [DataRow(AssetType.Rwa)]
+    public void GenericTypes_AllowAsymmetricPrecision(AssetType type)
+    {
+        var mapping = Mapping() with { AssetType = type, L1Decimals = 18, L2Decimals = 0 };
+        Assert.AreEqual(mapping, AssetMappingSerializer.Decode(AssetMappingSerializer.Encode(mapping)));
+    }
+
     private static AssetMapping Mapping()
     {
         return new AssetMapping

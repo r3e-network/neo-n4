@@ -3,9 +3,9 @@ using Neo.Json;
 namespace Neo.Plugins.L2Rpc.UnitTests;
 
 [TestClass]
-public class UT_L2RpcMethods
+public partial class UT_L2RpcMethods
 {
-    private static L2BatchCommitment SampleBatch(ulong batchNumber) => new()
+    internal static L2BatchCommitment SampleBatch(ulong batchNumber) => new()
     {
         ChainId = 1001,
         BatchNumber = batchNumber,
@@ -23,6 +23,43 @@ public class UT_L2RpcMethods
         ProofType = ProofType.Multisig,
         Proof = new byte[] { 0xAA, 0xBB, 0xCC },
     };
+
+    [TestMethod]
+    public void AddBatch_StaleWriterCannotReplaceFinalizedRecord()
+    {
+        using var backing = new Neo.L2.Persistence.InMemoryKeyValueStore();
+        using var writer = new InMemoryL2RpcStore(1001, SecurityLevel.Optimistic, backing);
+        using var empty = new InMemoryL2RpcStore(1001, SecurityLevel.Optimistic, backing);
+        var batch = SampleBatch(1);
+        writer.AddBatch(batch, BatchStatus.Pending);
+        using var stale = new InMemoryL2RpcStore(1001, SecurityLevel.Optimistic, backing);
+        writer.Finalize(1);
+        Assert.ThrowsExactly<InvalidOperationException>(() => empty.AddBatch(batch, BatchStatus.Pending));
+        Assert.ThrowsExactly<InvalidOperationException>(() => stale.AddBatch(batch, BatchStatus.Pending));
+        Assert.IsNull(empty.GetLatestBatchNumber());
+        using var restored = new InMemoryL2RpcStore(1001, SecurityLevel.Optimistic, backing);
+        Assert.AreEqual(BatchStatus.Finalized, restored.GetBatchStatus(1));
+        Assert.AreEqual(batch, restored.GetBatch(1));
+    }
+
+    [TestMethod]
+    public void Finalize_StaleWriterCannotFinalizeReplacedPendingBatch()
+    {
+        using var backing = new Neo.L2.Persistence.InMemoryKeyValueStore();
+        using var writer = new InMemoryL2RpcStore(1001, SecurityLevel.Optimistic, backing);
+        var batch = SampleBatch(1);
+        writer.AddBatch(batch, BatchStatus.Pending);
+        using var stale = new InMemoryL2RpcStore(1001, SecurityLevel.Optimistic, backing);
+        var replacement = batch with { PostStateRoot = UInt256.Zero };
+        writer.AddBatch(replacement, BatchStatus.Pending);
+        Assert.ThrowsExactly<InvalidOperationException>(() => stale.Finalize(1));
+        Assert.AreEqual(BatchStatus.Pending, stale.GetBatchStatus(1));
+        using var restored = new InMemoryL2RpcStore(1001, SecurityLevel.Optimistic, backing);
+        Assert.AreEqual(BatchStatus.Pending, restored.GetBatchStatus(1));
+        Assert.AreEqual(replacement, restored.GetBatch(1));
+        restored.Finalize(1);
+        Assert.AreEqual(BatchStatus.Finalized, restored.GetBatchStatus(1));
+    }
 
     [TestMethod]
     public void GetL2Batch_ReturnsObject()
@@ -401,7 +438,9 @@ public class UT_L2RpcMethods
     {
         public uint ChainId => 1001;
         public SecurityLevel SecurityLevel => SecurityLevel.Optimistic;
-        public L2BatchCommitment? GetBatch(ulong batchNumber) => null;
+        public L2BatchCommitment? Batch { get; init; }
+        public L2BatchCommitment? GetBatch(ulong batchNumber) =>
+            Batch?.BatchNumber == batchNumber ? Batch : null;
         public BatchStatus GetBatchStatus(ulong batchNumber) => BatchStatus.Unknown;
         public UInt256 GetLatestStateRoot() => UInt256.Zero;
         public UInt256 GetStateRootAtBatch(ulong batchNumber) => UInt256.Zero;
@@ -464,6 +503,79 @@ public class UT_L2RpcMethods
         Assert.IsFalse(obj["gatewayEnabled"]!.AsBoolean());
         Assert.AreEqual("DbftCommittee", obj["sequencerName"]!.AsString());
         Assert.AreEqual("Permissionless", obj["exitName"]!.AsString());
+    }
+
+    [TestMethod]
+    [DataRow(true)]
+    [DataRow(false)]
+    public void Reopen_RejectsMismatchedBatchKeyOrInvalidStatus(bool corruptKey)
+    {
+        using var backing = new Neo.L2.Persistence.InMemoryKeyValueStore();
+        using (var store = new InMemoryL2RpcStore(1001, SecurityLevel.Optimistic, backing))
+            store.AddBatch(SampleBatch(7), BatchStatus.Finalized);
+        var (key, value) = backing.EnumeratePrefix(new byte[] { 0x03 }).Single();
+        if (corruptKey) key[^1] ^= 1;
+        else value[0] = 255;
+        backing.Put(key, value);
+        Assert.ThrowsExactly<InvalidDataException>(() =>
+            new InMemoryL2RpcStore(1001, SecurityLevel.Optimistic, backing));
+    }
+
+    [TestMethod]
+    [DataRow(0, 1, 2)]
+    [DataRow(1, 0, 10)]
+    [DataRow(2, 0, 2)]
+    [DataRow(1, 2, 10)]
+    public void Reopen_RejectsMalformedDepositFlags(int consumed, int included, int length)
+    {
+        using var backing = new Neo.L2.Persistence.InMemoryKeyValueStore();
+        var key = new byte[1 + sizeof(uint) + sizeof(ulong)];
+        key[0] = 0x04;
+        var value = new byte[length];
+        value[0] = (byte)consumed;
+        value[1] = (byte)included;
+        backing.Put(key, value);
+        Assert.ThrowsExactly<InvalidDataException>(() =>
+            new InMemoryL2RpcStore(1001, SecurityLevel.Optimistic, backing));
+    }
+
+    [TestMethod]
+    public void AddBatch_SnapshotsProofAndRejectsUnknownStatus()
+    {
+        using var store = new InMemoryL2RpcStore(1001, SecurityLevel.Optimistic);
+        var proof = new byte[] { 1, 2 };
+        var batch = SampleBatch(7) with { Proof = proof };
+        Assert.ThrowsExactly<ArgumentOutOfRangeException>(() => store.AddBatch(batch, (BatchStatus)255));
+        Assert.IsNull(store.GetLatestBatchNumber());
+        store.AddBatch(batch, BatchStatus.Pending);
+        proof[0] = 9;
+        store.Finalize(7);
+        CollectionAssert.AreEqual(new byte[] { 1, 2 }, store.GetBatch(7)!.Proof.ToArray());
+    }
+
+    [TestMethod]
+    public void GetLatestBatchNumber_PreservesUnsignedRangeAcrossFinalizationAndReopen()
+    {
+        using var backing = new Neo.L2.Persistence.InMemoryKeyValueStore();
+        var high = SampleBatch(1UL << 63);
+        var last = SampleBatch(ulong.MaxValue) with { PostStateRoot = high.TxRoot };
+        using (var store = new InMemoryL2RpcStore(1001, SecurityLevel.Optimistic, backing))
+        {
+            store.AddBatch(high, BatchStatus.Finalized);
+            Assert.AreEqual(high.BatchNumber, store.GetLatestBatchNumber());
+            Assert.AreEqual(high.PostStateRoot, store.GetLatestStateRoot());
+            store.AddBatch(last, BatchStatus.Pending);
+            Assert.AreEqual(high.PostStateRoot, store.GetLatestStateRoot());
+            var result = (JObject)new L2RpcMethods(store).GetLatestBatchNumber(new JArray { 1001 })!;
+            Assert.AreEqual("18446744073709551615", result["latestBatchNumber"]!.AsString());
+            store.Finalize(last.BatchNumber);
+            store.AddBatch(SampleBatch(1), BatchStatus.Finalized);
+            Assert.AreEqual(last.PostStateRoot, store.GetLatestStateRoot());
+        }
+
+        using var reopened = new InMemoryL2RpcStore(1001, SecurityLevel.Optimistic, backing);
+        Assert.AreEqual(last.BatchNumber, reopened.GetLatestBatchNumber());
+        Assert.AreEqual(last.PostStateRoot, reopened.GetLatestStateRoot());
     }
 
     [TestMethod]

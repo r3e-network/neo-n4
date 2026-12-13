@@ -101,6 +101,48 @@ public class UT_ExecutionStateTransaction
     }
 
     [TestMethod]
+    [DataRow(true)]
+    [DataRow(false)]
+    public void Commit_UsesTheValueObservedByTheConditionalWrite(bool insert)
+    {
+        using var store = new FaultInjectingStore();
+        if (!insert) store.Seed([1], [10]);
+        using var transaction = new ExecutionStateTransaction(store);
+        store.AfterRead = () => store.Seed([1], [99]);
+
+        Assert.IsTrue(insert ? transaction.TryPut([1], [11]) : transaction.CompareExchange([1], [10], [11]));
+        Assert.ThrowsExactly<InvalidOperationException>(() => transaction.Commit());
+        Assert.IsFalse(transaction.IsCommitted);
+        CollectionAssert.AreEqual(new byte[] { 99 }, store.Get([1]));
+    }
+
+    [TestMethod]
+    [DataRow(true)]
+    [DataRow(false)]
+    public void Commit_NetNoOpPreservesTheConditionWithoutPublishingAnEffect(bool insert)
+    {
+        using var store = new InMemoryKeyValueStore();
+        using var transaction = new ExecutionStateTransaction(store);
+        if (insert)
+        {
+            Assert.IsTrue(transaction.TryPut([1], []));
+            Assert.IsTrue(transaction.Delete([1]));
+        }
+        else
+        {
+            store.Put([1], []);
+            Assert.IsTrue(transaction.CompareExchange([1], [], []));
+        }
+
+        Assert.AreEqual(0, transaction.GetChanges().Count);
+        transaction.Put([2], [12]);
+        store.Put([1], [99]);
+        Assert.ThrowsExactly<InvalidOperationException>(() => transaction.Commit());
+        Assert.IsNull(store.Get([2]));
+        CollectionAssert.AreEqual(new byte[] { 99 }, store.Get([1]));
+    }
+
+    [TestMethod]
     public void Overlay_AtomicOperationsEnumerationAndCountReflectNetState()
     {
         using var store = new InMemoryKeyValueStore();
@@ -196,6 +238,182 @@ public class UT_ExecutionStateTransaction
         CollectionAssert.AreEqual(new byte[] { 0x20 }, store.Get([0x02]));
     }
 
+    [TestMethod]
+    public void Commit_CompensatesRemainingKeysAfterARestoreFails()
+    {
+        using var store = new FaultInjectingStore(4, 5, 6);
+        using var transaction = new ExecutionStateTransaction(store);
+        for (byte i = 1; i <= 4; i++) transaction.Put([i], [i]);
+
+        var error = Assert.ThrowsExactly<AggregateException>(() => transaction.Commit());
+        Assert.IsFalse(store.Contains([1]));
+        Assert.IsTrue(store.Contains([2]));
+        Assert.IsTrue(store.Contains([3]));
+        Assert.IsFalse(store.Contains([4]));
+        CollectionAssert.AreEqual(new[] { "injected mutation failure 4", "injected mutation failure 5",
+            "injected mutation failure 6" }, error.InnerExceptions.Select(e => e.Message).ToArray());
+    }
+
+    [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public void Overlay_ScansMatchCommittedViewAcrossKeyBoundaries(bool rocks)
+    {
+        var path = Directory.CreateTempSubdirectory("neo-overlay-").FullName;
+        try
+        {
+            using IL2KeyValueStore backing = rocks ? new RocksDbKeyValueStore(path) : new InMemoryKeyValueStore();
+            using var reference = new InMemoryKeyValueStore();
+            using var overlay = new ExecutionStateTransaction(backing);
+            byte[][] keys = [[0], [0, 0], [0, 0xff], [1], [0x7f], [0x80], [0x80, 0], [0x80, 1],
+                [0xfe], [0xff], [0xff, 0xff], [0xff, 0xff, 0]];
+            for (int i = 0; i < keys.Length; i += 2)
+            {
+                backing.Put(keys[i], keys[i]);
+                reference.Put(keys[i], keys[i]);
+            }
+            var random = new Random(8127);
+            for (int round = 0; round < 80; round++)
+            {
+                var key = keys[random.Next(keys.Length)];
+                byte[] value = round % 5 == 0 ? [] : [(byte)round];
+                switch (random.Next(4))
+                {
+                    case 0:
+                        Assert.AreEqual(reference.Delete(key), overlay.Delete(key));
+                        break;
+                    case 1:
+                        Assert.AreEqual(reference.TryPut(key, value), overlay.TryPut(key, value));
+                        break;
+                    case 2:
+                        var expected = reference.Get(key) ?? [];
+                        Assert.AreEqual(reference.CompareExchange(key, expected, value),
+                            overlay.CompareExchange(key, expected, value));
+                        break;
+                    default:
+                        reference.Put(key, value);
+                        overlay.Put(key, value);
+                        break;
+                }
+                Assert.AreEqual(reference.Count, overlay.Count);
+                byte[] start = round % 7 == 0 ? [] : keys[random.Next(keys.Length)];
+                byte[] end = round % 9 == 0 ? [] : keys[random.Next(keys.Length)];
+                AssertRows(reference.EnumeratePrefix(start), overlay.EnumeratePrefix(start));
+                AssertRows(reference.EnumerateRange(start, end), overlay.EnumerateRange(start, end));
+                AssertRows(reference.EnumerateReverse(start), overlay.EnumerateReverse(start));
+            }
+            using var expectedStore = new KeyedStateStore(reference);
+            using var actualStore = new KeyedStateStore(overlay);
+            Assert.AreEqual(expectedStore.ComputeRoot(), actualStore.ComputeRoot());
+            overlay.Commit();
+            AssertRows(reference.EnumeratePrefix([]), backing.EnumeratePrefix([]));
+        }
+        finally { Directory.Delete(path, recursive: true); }
+    }
+
+    private static void AssertRows(IEnumerable<(byte[] Key, byte[] Value)> expected,
+        IEnumerable<(byte[] Key, byte[] Value)> actual)
+    {
+        var rows = actual.ToArray();
+        var reference = expected.ToArray();
+        Assert.AreEqual(reference.Length, rows.Length);
+        for (int i = 0; i < rows.Length; i++)
+        {
+            CollectionAssert.AreEqual(reference[i].Key, rows[i].Key);
+            CollectionAssert.AreEqual(reference[i].Value, rows[i].Value);
+        }
+    }
+
+    [TestMethod]
+    public void Get_ProtectsBackingAndStagedValuesFromCallerMutation()
+    {
+        using var store = new InMemoryKeyValueStore();
+        store.Put([1], [10]);
+        using var transaction = new ExecutionStateTransaction(store);
+        transaction.Get([1])![0] = 0;
+        CollectionAssert.AreEqual(new byte[] { 10 }, store.Get([1]));
+
+        byte[] replacement = [11];
+        Assert.IsTrue(transaction.CompareExchange([1], [10], replacement));
+        replacement[0] = 0;
+        transaction.Get([1])![0] = 0;
+        CollectionAssert.AreEqual(new byte[] { 11 }, transaction.Get([1]));
+
+        transaction.Commit();
+        CollectionAssert.AreEqual(new byte[] { 11 }, store.Get([1]));
+    }
+
+    [TestMethod]
+    public void Commit_UnchangedConditionalWriteOnReadOnlySnapshotChecksWithoutWriting()
+    {
+        var path = Directory.CreateTempSubdirectory("neo-overlay-readonly-").FullName;
+        try
+        {
+            using (var store = new RocksDbKeyValueStore(path))
+                store.Put([1], []);
+            using var snapshot = RocksDbKeyValueStore.OpenReadOnly(path);
+            using var transaction = new ExecutionStateTransaction(snapshot);
+            Assert.IsTrue(transaction.CompareExchange([1], [], []));
+            Assert.IsTrue(transaction.TryPut([2], []));
+            Assert.IsTrue(transaction.Delete([2]));
+            transaction.Commit();
+            Assert.IsTrue(transaction.IsCommitted);
+            Assert.AreEqual(0, transaction.GetChanges().Count);
+            Assert.IsTrue(snapshot.Contains([1]));
+            Assert.IsFalse(snapshot.Contains([2]));
+        }
+        finally { Directory.Delete(path, recursive: true); }
+    }
+
+    [TestMethod]
+    public void EnumeratePrefix_MergesWithoutCloningTheBackingValuesTwice()
+    {
+        using var store = new InMemoryKeyValueStore();
+        const int rowCount = 128;
+        var payload = new byte[8192];
+        for (int i = 0; i < rowCount; i++)
+            store.Put([(byte)i], payload);
+        using var overlay = new ExecutionStateTransaction(store);
+        overlay.Put([0xff], [1]);
+        _ = overlay.EnumeratePrefix([]).Count();
+
+        long before = GC.GetAllocatedBytesForCurrentThread();
+        var rows = overlay.EnumeratePrefix([]);
+        Assert.AreEqual(rowCount + 1, rows.Count());
+        var allocated = GC.GetAllocatedBytesForCurrentThread() - before;
+        // Allow the required caller-owned values plus ample space for keys and
+        // snapshot metadata, but never a second full copy of the 1 MiB payload.
+        Assert.IsTrue(allocated < rowCount * payload.Length * 3 / 2, $"Allocated {allocated} bytes");
+    }
+
+    [TestMethod]
+    public void Scans_AreDefensiveSnapshotsEvenAfterRollback()
+    {
+        using var store = new InMemoryKeyValueStore();
+        store.Put([1], [10]);
+        store.Put([2], [20]);
+        using var transaction = new ExecutionStateTransaction(store);
+        transaction.Put([2], [21]);
+        transaction.Put([3], [31]);
+        var snapshot = transaction.EnumerateRange([], []);
+        var reverse = transaction.EnumerateReverse([2]);
+        foreach (var row in transaction.EnumeratePrefix([]))
+        {
+            row.Key[0] = 0xff;
+            row.Value[0] = 0xff;
+        }
+        CollectionAssert.AreEqual(new byte[] { 10 }, store.Get([1]));
+        CollectionAssert.AreEqual(new byte[] { 21 }, transaction.Get([2]));
+        CollectionAssert.AreEqual(new byte[] { 31 }, transaction.Get([3]));
+        transaction.Put([3], [32]);
+        store.Put([1], [11]);
+        transaction.Rollback();
+        AssertRows([([1], [10]), ([2], [21]), ([3], [31])], snapshot);
+        AssertRows([([2], [21]), ([1], [10])], reverse);
+        Assert.ThrowsExactly<InvalidOperationException>(() => transaction.EnumerateReverse([]));
+        Assert.ThrowsExactly<InvalidOperationException>(() => _ = transaction.Count);
+    }
+
     private sealed class FaultInjectingStore(params int[] failingMutations) : IL2KeyValueStore
     {
         private readonly InMemoryKeyValueStore _inner = new();
@@ -221,7 +439,16 @@ public class UT_ExecutionStateTransaction
             ReadOnlySpan<byte> newValue) =>
             _inner.CompareExchange(key, expectedValue, newValue);
 
-        public byte[]? Get(ReadOnlySpan<byte> key) => _inner.Get(key);
+        public Action? AfterRead { get; set; }
+
+        public byte[]? Get(ReadOnlySpan<byte> key)
+        {
+            var observed = _inner.Get(key);
+            var callback = AfterRead;
+            AfterRead = null;
+            callback?.Invoke();
+            return observed;
+        }
 
         public bool Delete(ReadOnlySpan<byte> key)
         {

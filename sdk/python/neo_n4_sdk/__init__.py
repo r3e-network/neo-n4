@@ -1,7 +1,7 @@
 """Typed Python client for the Neo Elastic Network L2 RPC surface.
 
-The module mirrors the C#, TypeScript, and Rust SDKs: the same 10 JSON-RPC
-methods, the same four-way error taxonomy, and the same chain-id cross-checks.
+The module mirrors the C#, TypeScript, and Rust SDKs, including the latest-batch
+extension, the four-way error taxonomy and the chain-id cross-checks.
 It intentionally uses only Python's standard library so operators can run it in
 deployment scripts without vendoring a dependency stack.
 """
@@ -11,6 +11,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from enum import IntEnum
 from importlib.metadata import PackageNotFoundError, version
+import hashlib
 import itertools
 import json
 import math
@@ -189,12 +190,16 @@ class L2RpcServerError(L2RpcError):
 
 
 class L2RpcMismatchedChainIdError(L2RpcError):
-    """Server returned a chain id different from the client configuration."""
+    """A chain id different from the client configuration.
 
-    def __init__(self, method: str, expected: int, got: int) -> None:
+    The server returned it, or the value named by ``subject`` carries it.
+    """
+
+    def __init__(self, method: str, expected: int, got: int, subject: str | None = None) -> None:
         self.expected = expected
         self.got = got
-        super().__init__(method, f"server returned chainId {got}, expected {expected}")
+        detail = f"chainId {got}, expected {expected}"
+        super().__init__(method, f"server returned {detail}" if subject is None else f"{subject} has {detail}")
 
 
 class L2RpcClient:
@@ -243,73 +248,49 @@ class L2RpcClient:
                 "getl2batch",
                 f"response batchNumber {batch.batch_number} does not match request {batch_number}",
             )
+        _validate_commitment(batch)
         return batch
 
     def get_batch_status(self, batch_number: int) -> BatchStatusResponse:
-        result = self._call("getl2batchstatus", [self.chain_id, _u64_wire(batch_number, "batch_number")])
+        return self._get_batch_status(batch_number, self._timeout)
+
+    def _get_batch_status(
+        self, batch_number: int, timeout: float, expected_hash: str | None = None,
+    ) -> BatchStatusResponse:
+        params: list[Any] = [self.chain_id, _u64_wire(batch_number, "batch_number")]
+        if expected_hash is not None:
+            params.append(True)
+        result = self._call("getl2batchstatus", params, timeout=timeout)
         obj = _require_mapping(result, "getl2batchstatus")
         self._assert_chain_id(obj, "getl2batchstatus")
+        status = _enum_field(BatchStatus, obj, "status", "getl2batchstatus")
+        status_name = status.name.capitalize()
+        if "statusName" in obj and obj["statusName"] != status_name:
+            raise L2RpcProtocolError(
+                "getl2batchstatus", f"statusName does not match status {status.value} ({status_name})"
+            )
         response = BatchStatusResponse(
             chain_id=_int_field(obj, "chainId", "getl2batchstatus"),
             batch_number=_u64_field(obj, "batchNumber", "getl2batchstatus"),
-            status=_enum_field(BatchStatus, obj, "status", "getl2batchstatus"),
-            status_name=str(obj.get("statusName", "")),
+            status=status,
+            status_name=status_name,
         )
         if response.batch_number != batch_number:
             raise L2RpcProtocolError(
                 "getl2batchstatus",
                 f"response batchNumber {response.batch_number} does not match request {batch_number}",
             )
+        if expected_hash is not None:
+            if "commitmentHash" not in obj:
+                raise L2RpcProtocolError("getl2batchstatus", "missing commitmentHash for exact finality")
+            digest = obj["commitmentHash"]
+            if status in (BatchStatus.UNKNOWN, BatchStatus.REVERTED):
+                matches = digest is None
+            else:
+                matches = isinstance(digest, str) and digest.lower() == expected_hash
+            if not matches:
+                raise L2RpcProtocolError("getl2batchstatus", f"commitmentHash mismatch for batch {batch_number}")
         return response
-
-    def get_latest_batch_number(self) -> int | None:
-        result = self._call("getlatestbatchnumber", [self.chain_id])
-        obj = _require_mapping(result, "getlatestbatchnumber")
-        self._assert_chain_id(obj, "getlatestbatchnumber")
-        raw = obj.get("latestBatchNumber")
-        if raw is None:
-            return None
-        return _parse_u64(raw, "getlatestbatchnumber", "latestBatchNumber")
-
-    def wait_for_batch_finality(
-        self,
-        batch_number: int,
-        *,
-        timeout_seconds: float = 120.0,
-        poll_interval_seconds: float = 0.5,
-    ) -> BatchStatusResponse:
-        if (
-            isinstance(timeout_seconds, bool)
-            or not isinstance(timeout_seconds, (int, float))
-            or not math.isfinite(timeout_seconds)
-            or timeout_seconds <= 0
-        ):
-            raise ValueError("timeout_seconds must be a positive finite number")
-        if (
-            isinstance(poll_interval_seconds, bool)
-            or not isinstance(poll_interval_seconds, (int, float))
-            or not math.isfinite(poll_interval_seconds)
-            or poll_interval_seconds <= 0
-        ):
-            raise ValueError("poll_interval_seconds must be a positive finite number")
-
-        deadline = time.monotonic() + float(timeout_seconds)
-        while True:
-            status = self.get_batch_status(batch_number)
-            if status.status == BatchStatus.FINALIZED:
-                return status
-            if status.status == BatchStatus.REVERTED:
-                raise L2RpcProtocolError(
-                    "getl2batchstatus",
-                    f"batch {batch_number} reached status Reverted before finality",
-                )
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                raise TimeoutError(
-                    f"batch {batch_number} did not reach Finalized within {timeout_seconds}s "
-                    f"(last status {status.status_name})"
-                )
-            time.sleep(min(float(poll_interval_seconds), remaining))
 
     def get_latest_state_root(self) -> str:
         result = self._call("getl2stateroot", [self.chain_id])
@@ -362,7 +343,9 @@ class L2RpcClient:
         result = self._call("getlatestbatchnumber", [self.chain_id])
         obj = _require_mapping(result, "getlatestbatchnumber")
         self._assert_chain_id(obj, "getlatestbatchnumber")
-        raw = obj.get("latestBatchNumber")
+        if "latestBatchNumber" not in obj:
+            raise L2RpcProtocolError("getlatestbatchnumber", "missing latestBatchNumber")
+        raw = obj["latestBatchNumber"]
         if raw is None:
             return None
         return _parse_u64(raw, "getlatestbatchnumber", "latestBatchNumber")
@@ -373,6 +356,36 @@ class L2RpcClient:
         *,
         timeout_seconds: float = 120.0,
         poll_interval_seconds: float = 0.5,
+    ) -> BatchStatusResponse:
+        return self._wait_for_finality(batch_number, timeout_seconds, poll_interval_seconds, None)
+
+    def wait_for_commitment_finality(
+        self,
+        expected: L2BatchView,
+        *,
+        timeout_seconds: float = 120.0,
+        poll_interval_seconds: float = 0.5,
+    ) -> BatchStatusResponse:
+        """Wait for the exact encoded batch, including its proof (doc.md §14.1)."""
+        digest = self._commitment_hash(expected)
+        return self._wait_for_finality(expected.batch_number, timeout_seconds, poll_interval_seconds, digest)
+
+    def get_commitment_status(self, expected: L2BatchView) -> BatchStatusResponse:
+        """Check status and commitment identity using one RPC request."""
+        return self._get_batch_status(expected.batch_number, self._timeout, self._commitment_hash(expected))
+
+    def _commitment_hash(self, expected: L2BatchView) -> str:
+        if expected.chain_id != self.chain_id:
+            raise L2RpcMismatchedChainIdError("getl2batch", self.chain_id, expected.chain_id, "batch")
+        _validate_commitment(expected)
+        encoded = re.sub(r"^0[xX]", "", expected.encoded)
+        if len(encoded) % 2 or not re.fullmatch(r"[0-9a-fA-F]+", encoded):
+            raise L2RpcProtocolError("getl2batch", "invalid encoded commitment")
+        first = hashlib.sha256(bytes.fromhex(encoded)).digest()
+        return "0x" + hashlib.sha256(first).digest()[::-1].hex()
+
+    def _wait_for_finality(
+        self, batch_number: int, timeout_seconds: float, poll_interval_seconds: float, expected_hash: str | None,
     ) -> BatchStatusResponse:
         if (
             isinstance(timeout_seconds, bool)
@@ -389,9 +402,25 @@ class L2RpcClient:
         ):
             raise ValueError("poll_interval_seconds must be a positive finite number")
 
-        deadline = time.monotonic() + float(timeout_seconds)
-        while True:
-            status = self.get_batch_status(batch_number)
+        deadline = time.monotonic() + timeout_seconds
+        last_status = "no response"
+
+        def expired() -> TimeoutError:
+            return TimeoutError(
+                f"batch {batch_number} did not reach Finalized within {timeout_seconds}s "
+                f"(last status {last_status})"
+            )
+
+        while (remaining := deadline - time.monotonic()) > 0:
+            try:
+                status = self._get_batch_status(batch_number, min(self._timeout, remaining), expected_hash)
+            except L2RpcTransportError as exc:
+                if time.monotonic() >= deadline:
+                    raise expired() from exc
+                raise
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
             if status.status == BatchStatus.FINALIZED:
                 return status
             if status.status == BatchStatus.REVERTED:
@@ -399,13 +428,9 @@ class L2RpcClient:
                     "getl2batchstatus",
                     f"batch {batch_number} reached status Reverted before finality",
                 )
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                raise TimeoutError(
-                    f"batch {batch_number} did not reach Finalized within {timeout_seconds}s "
-                    f"(last status {status.status_name})"
-                )
-            time.sleep(min(float(poll_interval_seconds), remaining))
+            last_status = status.status_name or str(status.status)
+            time.sleep(min(poll_interval_seconds, remaining))
+        raise expired()
 
     def get_canonical_asset(self, l2_asset: str) -> str | None:
         return self._get_optional_string("getcanonicalasset", [l2_asset])
@@ -468,7 +493,7 @@ class L2RpcClient:
         if got != self.chain_id:
             raise L2RpcMismatchedChainIdError(method, self.chain_id, got)
 
-    def _call(self, method: str, params: list[Any]) -> Any:
+    def _call(self, method: str, params: list[Any], *, timeout: float | None = None) -> Any:
         with self._id_lock:
             request_id = next(self._id_counter)
         request: JsonObject = {
@@ -479,7 +504,11 @@ class L2RpcClient:
         }
 
         try:
-            response = self._transport(request) if self._transport is not None else self._http_call(request, method)
+            response = (
+                self._transport(request)
+                if self._transport is not None
+                else self._http_call(request, method, self._timeout if timeout is None else timeout)
+            )
         except L2RpcError:
             raise
         except (TimeoutError, OSError) as exc:
@@ -514,7 +543,7 @@ class L2RpcClient:
             raise L2RpcProtocolError(method, "response is missing result")
         return envelope["result"]
 
-    def _http_call(self, request: JsonObject, method: str) -> Mapping[str, Any]:
+    def _http_call(self, request: JsonObject, method: str, timeout: float) -> Mapping[str, Any]:
         body = json.dumps(request, separators=(",", ":")).encode("utf-8")
         req_headers = {**self._headers, "Content-Type": "application/json", "Accept": "application/json"}
         http_request = urllib.request.Request(
@@ -524,7 +553,7 @@ class L2RpcClient:
             method="POST",
         )
         try:
-            with _NO_REDIRECT_OPENER.open(http_request, timeout=self._timeout) as response:
+            with _NO_REDIRECT_OPENER.open(http_request, timeout=timeout) as response:
                 status = response.status
                 content_length = response.headers.get("Content-Length") if response.headers else None
                 if content_length is not None:
@@ -555,6 +584,39 @@ class L2RpcClient:
         except (UnicodeDecodeError, json.JSONDecodeError) as exc:
             raise L2RpcProtocolError(method, f"parse error: {exc}") from exc
         return _require_mapping(parsed, method)
+
+
+def _validate_commitment(batch: L2BatchView) -> None:
+    """Read the BatchSerializer header and compare it to the typed RPC result."""
+    def unprefixed(value: str) -> str:
+        return value[2:] if value.startswith(("0x", "0X")) else value
+
+    fixed = 321
+    encoded = unprefixed(batch.encoded)
+    proof = unprefixed(batch.proof)
+    if len(proof) > 2 * 1024 * 1024 or len(encoded) != fixed * 2 + len(proof):
+        raise L2RpcProtocolError("getl2batch", "encoded commitment has inconsistent proof length")
+    header = bytes.fromhex(encoded[:fixed * 2])
+    if (int.from_bytes(header[:4], "little") != batch.chain_id
+            or int.from_bytes(header[4:12], "little") != batch.batch_number):
+        raise L2RpcProtocolError("getl2batch", "encoded commitment does not match chain or batch number")
+    if (batch.last_block < batch.first_block
+            or int.from_bytes(header[12:20], "little") != batch.first_block
+            or int.from_bytes(header[20:28], "little") != batch.last_block):
+        raise L2RpcProtocolError("getl2batch", "encoded commitment does not match block range")
+    offset = 28
+    for name in (
+        "pre_state_root", "post_state_root", "tx_root", "receipt_root", "withdrawal_root",
+        "l2_to_l1_message_root", "l2_to_l2_message_root", "da_commitment", "public_input_hash",
+    ):
+        value = unprefixed(getattr(batch, name))
+        if len(value) != 64 or value.lower() != header[offset:offset + 32][::-1].hex():
+            raise L2RpcProtocolError("getl2batch", f"encoded commitment does not match {name}")
+        offset += 32
+    if header[offset] != batch.proof_type or int.from_bytes(header[offset + 1:], "little") != len(proof) // 2:
+        raise L2RpcProtocolError("getl2batch", "encoded commitment does not match proof type or length")
+    if not encoded.endswith(proof) and encoded[fixed * 2:].lower() != proof.lower():
+        raise L2RpcProtocolError("getl2batch", "encoded commitment does not match proof bytes")
 
 
 def _parse_batch_view(obj: Mapping[str, Any], method: str) -> L2BatchView:

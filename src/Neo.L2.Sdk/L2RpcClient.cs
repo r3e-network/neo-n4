@@ -1,4 +1,5 @@
 using System;
+using System.Buffers;
 using System.Globalization;
 using System.Net.Http;
 using System.Net.Http.Headers;
@@ -13,7 +14,7 @@ namespace Neo.L2.Sdk;
 
 /// <summary>
 /// App-developer-facing typed client for an L2 node's RPC endpoint. Wraps the 10
-/// RPC methods listed in <c>doc.md §14.1</c> + implemented by
+/// RPC methods listed in <c>doc.md §14.1</c> and the latest-batch extension implemented by
 /// <c>Neo.Plugins.L2Rpc.L2RpcMethods</c>. Each method returns a strongly-typed
 /// record (no <see cref="JArray"/> / <see cref="JObject"/> in the public API).
 /// </summary>
@@ -146,9 +147,14 @@ public sealed class L2RpcClient : IDisposable
     /// <summary>
     /// <c>getl2batchstatus</c> — pending / finalized / challenged / etc.
     /// </summary>
-    public async Task<BatchStatusResponse> GetBatchStatusAsync(ulong batchNumber, CancellationToken ct = default)
+    public Task<BatchStatusResponse> GetBatchStatusAsync(ulong batchNumber, CancellationToken ct = default)
+        => ReadBatchStatusAsync(batchNumber, null, ct);
+
+    private async Task<BatchStatusResponse> ReadBatchStatusAsync(
+        ulong batchNumber, string? expectedHash, CancellationToken ct)
     {
         var p = new JArray { ChainId, ULongWire(batchNumber) };
+        if (expectedHash is not null) p.Add(true);
         var result = await CallAsync("getl2batchstatus", p, ct).ConfigureAwait(false);
         if (result is not JObject obj)
             throw new L2RpcProtocolException("getl2batchstatus", "expected object response");
@@ -156,15 +162,29 @@ public sealed class L2RpcClient : IDisposable
         var statusByte = ReadByteField(obj, "status", "getl2batchstatus");
         if (statusByte > (byte)BatchStatus.Reverted)
             throw new L2RpcProtocolException("getl2batchstatus", $"unknown batch status {statusByte}");
+        var status = (BatchStatus)statusByte;
+        var name = status.ToString();
+        if (obj.Properties.TryGetValue("statusName", out var supplied)
+            && (supplied is not JString text || text.AsString() != name))
+            throw new L2RpcProtocolException("getl2batchstatus", $"statusName does not match status {statusByte} ({name})");
         var response = new BatchStatusResponse(
             ChainId: ReadUInt32Field(obj, "chainId", "getl2batchstatus"),
             BatchNumber: ReadUInt64Field(obj, "batchNumber", "getl2batchstatus"),
-            Status: (BatchStatus)statusByte,
-            StatusName: obj["statusName"]?.AsString() ?? ((BatchStatus)statusByte).ToString());
+            Status: status,
+            StatusName: name);
         if (response.BatchNumber != batchNumber)
             throw new L2RpcProtocolException(
                 "getl2batchstatus",
                 $"response batchNumber {response.BatchNumber} does not match request {batchNumber}");
+        if (expectedHash is not null)
+        {
+            if (!obj.Properties.TryGetValue("commitmentHash", out var hash))
+                throw new L2RpcProtocolException("getl2batchstatus", "missing commitmentHash for exact finality");
+            if (status is BatchStatus.Unknown or BatchStatus.Reverted
+                ? hash is not null
+                : hash is not JString digest || !expectedHash.Equals(digest.AsString(), StringComparison.OrdinalIgnoreCase))
+                throw new L2RpcProtocolException("getl2batchstatus", $"commitmentHash mismatch for batch {batchNumber}");
+        }
         return response;
     }
 
@@ -179,6 +199,8 @@ public sealed class L2RpcClient : IDisposable
         if (result is not JObject obj)
             throw new L2RpcProtocolException("getlatestbatchnumber", "expected object response");
         AssertResponseChainId(obj, "getlatestbatchnumber");
+        if (!obj.ContainsProperty("latestBatchNumber"))
+            throw new L2RpcProtocolException("getlatestbatchnumber", "missing latestBatchNumber");
         var latest = obj["latestBatchNumber"];
         if (latest is null) return null;
         return ReadUInt64Field(obj, "latestBatchNumber", "getlatestbatchnumber");
@@ -188,11 +210,45 @@ public sealed class L2RpcClient : IDisposable
     /// Polls <c>getl2batchstatus</c> until <paramref name="batchNumber"/> reaches
     /// <see cref="BatchStatus.Finalized"/>, or throws on timeout / revert / cancellation.
     /// </summary>
-    public async Task<BatchStatusResponse> WaitForBatchFinalityAsync(
+    public Task<BatchStatusResponse> WaitForBatchFinalityAsync(
         ulong batchNumber,
         TimeSpan? timeout = null,
         TimeSpan? pollInterval = null,
         CancellationToken ct = default)
+        => WaitForFinalityAsync(batchNumber, null, timeout, pollInterval, ct);
+
+    /// <summary>Wait for the exact commitment, including its proof, rejecting same-height replacements.</summary>
+    /// <remarks>See doc.md §14.1. Requires atomic commitment hash support on the node.</remarks>
+    public Task<BatchStatusResponse> WaitForCommitmentFinalityAsync(
+        L2BatchView expected,
+        TimeSpan? timeout = null,
+        TimeSpan? pollInterval = null,
+        CancellationToken ct = default)
+    {
+        ct.ThrowIfCancellationRequested();
+        var digest = CommitmentHash(expected);
+        return WaitForFinalityAsync(expected.BatchNumber, digest, timeout, pollInterval, ct);
+    }
+
+    /// <summary>Query status with an atomic identity check for a particular encoded batch.</summary>
+    public Task<BatchStatusResponse> GetCommitmentStatusAsync(L2BatchView expected, CancellationToken ct = default)
+    {
+        ct.ThrowIfCancellationRequested();
+        var digest = CommitmentHash(expected);
+        return ReadBatchStatusAsync(expected.BatchNumber, digest, ct);
+    }
+
+    private string CommitmentHash(L2BatchView expected)
+    {
+        ArgumentNullException.ThrowIfNull(expected);
+        if (expected.ChainId != ChainId)
+            throw new L2RpcMismatchedChainIdException("getl2batch", expected: ChainId, got: expected.ChainId, subject: "batch");
+        var canonical = ValidateEncoding(expected, "getl2batch");
+        return new UInt256(Neo.Cryptography.Crypto.Hash256(canonical)).ToString();
+    }
+
+    private async Task<BatchStatusResponse> WaitForFinalityAsync(ulong batchNumber, string? expectedHash,
+        TimeSpan? timeout, TimeSpan? pollInterval, CancellationToken ct)
     {
         var effectiveTimeout = timeout ?? TimeSpan.FromSeconds(120);
         var effectivePoll = pollInterval ?? TimeSpan.FromMilliseconds(500);
@@ -202,28 +258,42 @@ public sealed class L2RpcClient : IDisposable
             throw new ArgumentOutOfRangeException(nameof(pollInterval), "pollInterval must be positive");
 
         var sw = System.Diagnostics.Stopwatch.StartNew();
-        while (true)
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        deadline.CancelAfter(effectiveTimeout);
+        var lastStatus = "no response";
+        try
         {
-            ct.ThrowIfCancellationRequested();
-            var status = await GetBatchStatusAsync(batchNumber, ct).ConfigureAwait(false);
-            if (status.Status == BatchStatus.Finalized)
-                return status;
-            if (status.Status == BatchStatus.Reverted)
-                throw new L2RpcProtocolException(
-                    "getl2batchstatus",
-                    $"batch {batchNumber} reached status Reverted before finality");
+            while (sw.Elapsed < effectiveTimeout)
+            {
+                deadline.Token.ThrowIfCancellationRequested();
+                var status = await ReadBatchStatusAsync(batchNumber, expectedHash, deadline.Token).ConfigureAwait(false);
+                deadline.Token.ThrowIfCancellationRequested();
+                var remaining = effectiveTimeout - sw.Elapsed;
+                if (remaining <= TimeSpan.Zero) break;
+                if (status.Status == BatchStatus.Finalized)
+                    return status;
+                if (status.Status == BatchStatus.Reverted)
+                    throw new L2RpcProtocolException(
+                        "getl2batchstatus",
+                        $"batch {batchNumber} reached status Reverted before finality");
 
-            var remaining = effectiveTimeout - sw.Elapsed;
-            if (remaining <= TimeSpan.Zero)
-                throw new TimeoutException(
-                    $"Batch {batchNumber} did not reach Finalized within {effectiveTimeout}; last status {status.StatusName}");
-            var delay = remaining < effectivePoll ? remaining : effectivePoll;
-            await Task.Delay(delay, ct).ConfigureAwait(false);
+                lastStatus = status.StatusName;
+                // A fractional final delay can round down and cause an extra request.
+                await Task.Delay(effectivePoll < remaining ? effectivePoll : Timeout.InfiniteTimeSpan, deadline.Token)
+                    .ConfigureAwait(false);
+            }
         }
+        catch (OperationCanceledException) when (deadline.IsCancellationRequested && !ct.IsCancellationRequested)
+        {
+            // The shared deadline covers both the HTTP operation and the delay between polls.
+        }
+        ct.ThrowIfCancellationRequested();
+        throw new TimeoutException(
+            $"Batch {batchNumber} did not reach Finalized within {effectiveTimeout} (last status {lastStatus})");
     }
 
     /// <summary>
-    /// <c>getl2stateroot</c> — latest sealed state root. See
+    /// <c>getl2stateroot</c> — latest finalized state root. See
     /// <see cref="GetStateRootAtAsync(ulong, CancellationToken)"/> for a pinned-batch variant.
     /// </summary>
     public async Task<UInt256> GetLatestStateRootAsync(CancellationToken ct = default)
@@ -421,6 +491,12 @@ public sealed class L2RpcClient : IDisposable
             ProofType: (ProofType)ReadProofType(obj, method),
             Proof: proof,
             EncodedWireFormat: encoded);
+        ValidateEncoding(view, method);
+        return view;
+    }
+
+    private static byte[] ValidateEncoding(L2BatchView view, string method)
+    {
         byte[] canonical;
         try
         {
@@ -447,9 +523,9 @@ public sealed class L2RpcClient : IDisposable
         {
             throw new L2RpcProtocolException(method, $"invalid canonical batch: {ex.Message}");
         }
-        if (!canonical.AsSpan().SequenceEqual(encoded))
+        if (!canonical.AsSpan().SequenceEqual(view.EncodedWireFormat))
             throw new L2RpcProtocolException(method, "encoded batch does not match structured response fields");
-        return view;
+        return canonical;
     }
 
     private void AssertResponseChainId(JObject obj, string method)
@@ -478,21 +554,7 @@ public sealed class L2RpcClient : IDisposable
             request.Headers.TryAddWithoutValidation(header.Key, header.Value);
         request.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
 
-        HttpResponseMessage response;
-        try { response = await _http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false); }
-        catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
-        catch (OperationCanceledException ex) { throw new L2RpcTransportException(method, $"timeout: {ex.Message}"); }
-        catch (HttpRequestException ex) { throw new L2RpcTransportException(method, $"http send failed: {ex.Message}"); }
-
-        using var _scoped = response;
-        if (!response.IsSuccessStatusCode)
-        {
-            var errorBody = await ReadErrorSnippetAsync(response.Content, 4096, ct).ConfigureAwait(false);
-            var snippet = errorBody.Length <= 200 ? errorBody : errorBody[..200];
-            throw new L2RpcTransportException(method, $"http {(int)response.StatusCode} {response.ReasonPhrase}: {snippet}");
-        }
-
-        var body = await ReadBoundedBodyAsync(response.Content, method, ct).ConfigureAwait(false);
+        var body = await SendAndReadAsync(request, method, ct).ConfigureAwait(false);
 
         JToken? parsed;
         try { parsed = JToken.Parse(body); }
@@ -619,45 +681,63 @@ public sealed class L2RpcClient : IDisposable
         throw new L2RpcProtocolException(method, $"field {field} must be a u32 JSON number");
     }
 
-    private static async Task<string> ReadBoundedBodyAsync(
-        HttpContent content,
-        string method,
-        CancellationToken ct)
+    private async Task<string> SendAndReadAsync(HttpRequestMessage request, string method, CancellationToken ct)
     {
-        if (content.Headers.ContentLength is > MaxResponseBytes)
-            throw new L2RpcProtocolException(method, $"response exceeds {MaxResponseBytes} bytes");
-        await using var stream = await content.ReadAsStreamAsync(ct).ConfigureAwait(false);
-        using var ms = new MemoryStream();
-        var buffer = new byte[16 * 1024];
-        while (true)
+        // With ResponseHeadersRead, HttpClient.Timeout ends as soon as the headers arrive.
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        deadline.CancelAfter(_http.Timeout);
+        try
         {
-            var remaining = (MaxResponseBytes - (int)ms.Length) + 1;
-            var toRead = Math.Min(buffer.Length, remaining);
-            var read = await stream.ReadAsync(buffer.AsMemory(0, toRead), ct).ConfigureAwait(false);
-            if (read == 0) break;
-            if (ms.Length + read > MaxResponseBytes)
-                throw new L2RpcProtocolException(method, $"response exceeds {MaxResponseBytes} bytes");
-            ms.Write(buffer, 0, read);
+            using var response = await _http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, deadline.Token)
+                .ConfigureAwait(false);
+            var body = await ReadBodyAsync(response.Content, method, response.IsSuccessStatusCode, deadline.Token)
+                .ConfigureAwait(false);
+            deadline.Token.ThrowIfCancellationRequested();
+            if (response.IsSuccessStatusCode) return body;
+            var snippet = body.Length <= 200 ? body : body[..200];
+            throw new L2RpcTransportException(method, $"http {(int)response.StatusCode} {response.ReasonPhrase}: {snippet}");
         }
-        return Encoding.UTF8.GetString(ms.GetBuffer(), 0, (int)ms.Length);
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+        catch (OperationCanceledException ex) { throw new L2RpcTransportException(method, $"timeout: {ex.Message}"); }
+        catch (Exception ex) when (ex is HttpRequestException or IOException)
+        {
+            ct.ThrowIfCancellationRequested();
+            throw new L2RpcTransportException(method, $"http request failed: {ex.Message}");
+        }
     }
 
-    private static async Task<string> ReadErrorSnippetAsync(
-        HttpContent content,
-        int maxBytes,
-        CancellationToken ct)
+    private static async Task<string> ReadBodyAsync(
+        HttpContent content, string method, bool success, CancellationToken ct)
     {
+        if (success && content.Headers.ContentLength is > MaxResponseBytes)
+            throw new L2RpcProtocolException(method, $"response exceeds {MaxResponseBytes} bytes");
+
         await using var stream = await content.ReadAsStreamAsync(ct).ConfigureAwait(false);
-        using var ms = new MemoryStream(Math.Min(maxBytes, 4096));
-        var buffer = new byte[Math.Min(maxBytes, 4096)];
-        while (ms.Length < maxBytes)
+        int chunkSize = success ? 16 * 1024 : 4096;
+        var buffer = ArrayPool<byte>.Shared.Rent(chunkSize);
+        try
         {
-            var toRead = Math.Min(buffer.Length, maxBytes - (int)ms.Length);
-            var read = await stream.ReadAsync(buffer.AsMemory(0, toRead), ct).ConfigureAwait(false);
-            if (read == 0) break;
-            ms.Write(buffer, 0, read);
+            // Small JSON responses and truncated HTTP diagnostics fit in the first buffer.
+            int read = await stream.ReadAtLeastAsync(buffer.AsMemory(0, chunkSize), chunkSize,
+                throwOnEndOfStream: false, cancellationToken: ct).ConfigureAwait(false);
+            if (!success || read < chunkSize)
+                return Encoding.UTF8.GetString(buffer, 0, read);
+
+            using var body = new MemoryStream();
+            while (read != 0)
+            {
+                if (body.Length + read > MaxResponseBytes)
+                    throw new L2RpcProtocolException(method, $"response exceeds {MaxResponseBytes} bytes");
+                body.Write(buffer, 0, read);
+                int limit = Math.Min(chunkSize, MaxResponseBytes + 1 - (int)body.Length);
+                read = await stream.ReadAsync(buffer.AsMemory(0, limit), ct).ConfigureAwait(false);
+            }
+            return Encoding.UTF8.GetString(body.GetBuffer(), 0, (int)body.Length);
         }
-        return Encoding.UTF8.GetString(ms.GetBuffer(), 0, (int)ms.Length);
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(buffer);
+        }
     }
 
     private static bool ReadBooleanField(JObject obj, string field, string method)

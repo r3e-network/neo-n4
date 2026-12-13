@@ -14,6 +14,7 @@ namespace Neo.Plugins.L2;
 /// </summary>
 public sealed class L2BridgePlugin : Plugin
 {
+    private readonly Lock _configurationGate = new();
     private uint _chainId;
     private readonly AssetRegistry _registry = new();
     private DepositProcessor? _depositProcessor;
@@ -40,7 +41,10 @@ public sealed class L2BridgePlugin : Plugin
     internal L2BridgePlugin(L2BridgeSettings settings) : this()
     {
         ArgumentNullException.ThrowIfNull(settings);
-        ApplyHostSettings(settings);
+        if (settings.ChainId == 0)
+            throw new ArgumentException(
+                "L2BridgePlugin host composition requires a non-zero ChainId in plugin config", nameof(settings));
+        ApplyConfiguration(settings.ChainId);
     }
 
     /// <summary>
@@ -98,9 +102,12 @@ public sealed class L2BridgePlugin : Plugin
     public void WithMetrics(IL2Metrics metrics)
     {
         ArgumentNullException.ThrowIfNull(metrics);
-        _metrics = metrics;
-        _depositProcessor?.WithMetrics(metrics);
-        _withdrawalProcessor?.WithMetrics(metrics);
+        lock (_configurationGate)
+        {
+            _metrics = metrics;
+            _depositProcessor?.WithMetrics(metrics);
+            _withdrawalProcessor?.WithMetrics(metrics);
+        }
     }
 
     /// <summary>
@@ -110,12 +117,15 @@ public sealed class L2BridgePlugin : Plugin
     public void WithDepositSource(ISharedBridgeDepositSource source)
     {
         ArgumentNullException.ThrowIfNull(source);
-        if (_chainId != 0 && source.ChainId != _chainId)
-            throw new InvalidOperationException(
-                $"deposit source chain {source.ChainId} differs from bridge plugin chain {_chainId}");
-        if (_depositSource is not null && !ReferenceEquals(_depositSource, source))
-            throw new InvalidOperationException("a SharedBridge deposit source is already wired");
-        _depositSource = source;
+        lock (_configurationGate)
+        {
+            if (_chainId != 0 && source.ChainId != _chainId)
+                throw new InvalidOperationException(
+                    $"deposit source chain {source.ChainId} differs from bridge plugin chain {_chainId}");
+            if (_depositSource is not null && !ReferenceEquals(_depositSource, source))
+                throw new InvalidOperationException("a SharedBridge deposit source is already wired");
+            _depositSource = source;
+        }
     }
 
     /// <summary>
@@ -130,56 +140,30 @@ public sealed class L2BridgePlugin : Plugin
     }
 
     /// <inheritdoc />
-    protected override void Configure()
-    {
-        var section = GetConfiguration();
-        var rawChainId = section.GetValue<uint?>("ChainId");
-        var chainId = rawChainId is null ? 0u : Neo.L2.ChainIdValidator.ValidateL2(rawChainId.Value);
-        // Lazy init the processors — Configure may be called more than once (config-watcher
-        // re-fire, host re-init). Without this guard, recreating the processors would
-        // discard their consumed-nonce state, allowing already-processed deposits / closed-
-        // batch withdrawals to be replayed on the L2 (the duplicate would only fail
-        // hours later at L1 settlement). Host CreateFromChainDirectory may already have
-        // applied a non-zero chain id; do not clobber it with an empty plugin section.
-        if (_chainId != 0 && chainId == 0)
-            chainId = _chainId;
-        if (_chainId != 0 && chainId != 0 && _chainId != chainId)
-            throw new InvalidOperationException(
-                $"bridge plugin chain {_chainId} cannot change to {chainId} after host wiring");
-        _chainId = chainId;
-        _depositProcessor ??= new DepositProcessor(_chainId, _registry, _metrics);
-        _withdrawalProcessor ??= new WithdrawalProcessor(_chainId, _registry, _metrics);
-    }
+    protected override void Configure() =>
+        ApplyConfiguration(GetConfiguration().GetValue<uint?>("ChainId"));
 
-    /// <summary>
-    /// Apply chain-directory settings after the parameterless ctor's <see cref="Configure"/>.
-    /// Recreates processors when upgrading from unset chain id 0 to a real L2 id.
-    /// </summary>
-    private void ApplyHostSettings(L2BridgeSettings settings)
+    // Neo calls Configure before the host supplies its chain directory. Missing settings
+    // keep the current binding. An explicit L1 sentinel is never a valid L2 configuration.
+    internal void ApplyConfiguration(uint? configuredChainId)
     {
-        var chainId = settings.ChainId;
-        if (chainId == 0)
-            throw new ArgumentException(
-                "L2BridgePlugin host composition requires a non-zero ChainId in plugin config",
-                nameof(settings));
-        if (_chainId != 0 && _chainId != chainId)
-            throw new InvalidOperationException(
-                $"bridge plugin chain {_chainId} cannot change to {chainId} after host wiring");
-        if (_depositSource is not null && _depositSource.ChainId != chainId)
-            throw new InvalidOperationException(
-                $"deposit source chain {_depositSource.ChainId} differs from bridge plugin chain {chainId}");
+        lock (_configurationGate)
+        {
+            var chainId = configuredChainId is uint value ? ChainIdValidator.ValidateL2(value) : _chainId;
+            if (_chainId != 0 && _chainId != chainId)
+                throw new InvalidOperationException(
+                    $"bridge plugin chain {_chainId} cannot change to {chainId} after host wiring");
+            if (chainId != 0 && _depositSource is not null && _depositSource.ChainId != chainId)
+                throw new InvalidOperationException(
+                    $"deposit source chain {_depositSource.ChainId} differs from bridge plugin chain {chainId}");
 
-        // Parameterless ctor already ran Configure with ChainId=0 and created processors for
-        // the unset sentinel. Replace them so LocalChainId matches the materialised L2 id.
-        if (_chainId != chainId || _depositProcessor is null || _withdrawalProcessor is null
-            || _depositProcessor.LocalChainId != chainId)
-        {
-            _chainId = chainId;
-            _depositProcessor = new DepositProcessor(_chainId, _registry, _metrics);
-            _withdrawalProcessor = new WithdrawalProcessor(_chainId, _registry, _metrics);
-        }
-        else
-        {
+            // Reloading the same chain must preserve consumed deposits and staged withdrawals.
+            if (_chainId == chainId && _depositProcessor is not null && _withdrawalProcessor is not null)
+                return;
+            var deposits = new DepositProcessor(chainId, _registry, _metrics);
+            var withdrawals = new WithdrawalProcessor(chainId, _registry, _metrics);
+            _depositProcessor = deposits;
+            _withdrawalProcessor = withdrawals;
             _chainId = chainId;
         }
     }

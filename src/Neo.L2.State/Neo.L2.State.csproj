@@ -8,6 +8,14 @@
   </PropertyGroup>
 
   <ItemGroup>
+    <InternalsVisibleTo Include="Neo.L2.Batch" />
+    <InternalsVisibleTo Include="Neo.L2.Bridge" />
+    <InternalsVisibleTo Include="Neo.L2.Executor" />
+    <InternalsVisibleTo Include="Neo.L2.Messaging" />
+    <InternalsVisibleTo Include="Neo.L2.Persistence" />
+  </ItemGroup>
+
+  <ItemGroup>
     <ProjectReference Include="..\Neo.L2.Abstractions\Neo.L2.Abstractions.csproj" />
   </ItemGroup>
 

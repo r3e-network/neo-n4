@@ -100,8 +100,9 @@ public static class SoftOfflineSettlementBackfill
 
         // GetLatestCheckpointAsync refreshes L1 settlement lifecycle — mock RPC fails closed
         // (funded gate). Durable tip remains available offline.
-        Assert.ThrowsExactly<OverflowException>(() =>
+        var invalidBatch = Assert.ThrowsExactly<System.IO.InvalidDataException>(() =>
             host.GetLatestCheckpointAsync().AsTask().GetAwaiter().GetResult());
+        StringAssert.Contains(invalidBatch.Message, "RollupHub array");
 
         // Batcher still sits at post-seal-1 tip; settlement tip advanced via Persist/Enqueue only.
         Assert.AreEqual(1UL, host.LastAcknowledgedBatchNumber);

@@ -122,7 +122,22 @@ public class UT_AuditCommand
     }
 
     [TestMethod]
-    public async Task DiscoverHead_BinarySearchFindsLargeHeadCorrectly()
+    public async Task Audit_MaximumHead_StopsWithoutWrappingToZero()
+    {
+        var stub = new StubBackedClient(ChainId);
+        var first = BatchFactory.Continuous(ChainId, 1) with { BatchNumber = ulong.MaxValue - 1 };
+        var last = BatchFactory.Continuous(ChainId, 2, first) with { BatchNumber = ulong.MaxValue };
+        stub.Store.AddBatch(first, BatchStatus.Finalized);
+        stub.Store.AddBatch(last, BatchStatus.Finalized);
+
+        var (rc, output) = await CaptureAsync(() => AuditCommand.RunAsync(
+            ["2", "--endpoint", Endpoint, "--chain-id", ChainId.ToString()], stub.Factory));
+        Assert.AreEqual(0, rc);
+        StringAssert.Contains(output, "1 consecutive pairs continuous");
+    }
+
+    [TestMethod]
+    public async Task DiscoverHead_ReadsLatestBatchFromCurrentNodes()
     {
         var stub = new StubBackedClient(ChainId);
         L2BatchCommitment? prev = null;
@@ -134,7 +149,7 @@ public class UT_AuditCommand
         }
 
         using var client = stub.Factory(Endpoint, ChainId, null);
-        var head = await TailCommand_DiscoverHead.DiscoverAsync(client, 5);
+        var head = await TailCommand_DiscoverHead.DiscoverAsync(client);
         Assert.AreEqual(75UL, head);
     }
 
@@ -151,7 +166,7 @@ public class UT_AuditCommand
         }
 
         using var client = stub.Factory(Endpoint, ChainId, null);
-        var head = await TailCommand_DiscoverHead.DiscoverAsync(client, 5);
+        var head = await TailCommand_DiscoverHead.DiscoverAsync(client);
         Assert.AreEqual(19UL, head);
     }
 

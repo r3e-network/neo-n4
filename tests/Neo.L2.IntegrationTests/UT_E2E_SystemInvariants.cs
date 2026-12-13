@@ -55,33 +55,15 @@ public class UT_E2E_SystemInvariants
 
         // --- Batch 1: Inbound Deposits ---
         var dep1Payload = new DepositPayload { L1Asset = l1Gas, L2Recipient = userA, Amount = 1000 }.Encode();
-        var dep1Msg = new CrossChainMessage
-        {
-            SourceChainId = 0,
-            TargetChainId = chainId,
-            Nonce = 1,
-            Sender = MakeAddress(99),
-            Receiver = MakeAddress(98),
-            MessageType = MessageType.Deposit,
-            Payload = dep1Payload,
-            MessageHash = UInt256.Parse("0x" + new string('a', 64)),
-        };
+        var dep1Msg = Neo.L2.Messaging.MessageBuilder.Build(
+            0, chainId, 1, MakeAddress(99), MakeAddress(98), MessageType.Deposit, dep1Payload);
         var mint1 = depositProcessor.Process(dep1Msg);
         l1Escrow += mint1.Amount;
         totalL2Supply += mint1.Amount;
 
         var dep2Payload = new DepositPayload { L1Asset = l1Gas, L2Recipient = userB, Amount = 500 }.Encode();
-        var dep2Msg = new CrossChainMessage
-        {
-            SourceChainId = 0,
-            TargetChainId = chainId,
-            Nonce = 2,
-            Sender = MakeAddress(99),
-            Receiver = MakeAddress(98),
-            MessageType = MessageType.Deposit,
-            Payload = dep2Payload,
-            MessageHash = UInt256.Parse("0x" + new string('b', 64)),
-        };
+        var dep2Msg = Neo.L2.Messaging.MessageBuilder.Build(
+            0, chainId, 2, MakeAddress(99), MakeAddress(98), MessageType.Deposit, dep2Payload);
         var mint2 = depositProcessor.Process(dep2Msg);
         l1Escrow += mint2.Amount;
         totalL2Supply += mint2.Amount;

@@ -8,7 +8,7 @@ namespace Neo.L2.Bridge.Cli;
 /// <c>neo-bridge</c> — production bridge tool for Neo Elastic Network operators.
 /// </summary>
 /// <remarks>
-/// Subcommands:
+/// See doc.md §11, §14.1 and §15.3.
 /// <list type="bullet">
 ///   <item><c>deposit</c> — emit canonical <c>SharedBridge.Deposit</c> invocation script (hex).</item>
 ///   <item><c>withdraw</c> — emit canonical <c>SharedBridge.FinalizeWithdrawalWithProof</c>
@@ -18,9 +18,7 @@ namespace Neo.L2.Bridge.Cli;
 ///         against a batch's withdrawal root.</item>
 /// </list>
 /// <para>
-/// No built-in signer: production deployments use HSMs or cold wallets, the CLI emits
-/// the canonical invocation hex the operator's wallet of choice signs and submits. This
-/// matches the existing <c>neo-stack register-chain</c> pattern.
+/// The operator reviews the invocation in a wallet. This CLI never signs or broadcasts.
 /// </para>
 /// </remarks>
 public static class Program
@@ -29,9 +27,17 @@ public static class Program
     /// on usage error / failure. See class remarks for subcommand listing.</summary>
     public static async Task<int> Main(string[] args)
     {
-        if (args.Length == 0 || args[0] is "--help" or "-h" or "help")
+        if (args.Length == 0 || args is ["--help" or "-h" or "help"])
         {
             PrintUsage();
+            return 0;
+        }
+        if (args is [_, "--help" or "-h"] or ["help", _])
+        {
+            var command = args[0] == "help" ? args[1] : args[0];
+            if (command is not ("deposit" or "withdraw" or "query-deposit" or "audit-withdrawal"))
+                return UsageError($"unknown subcommand '{command}'");
+            PrintUsage(command);
             return 0;
         }
 
@@ -55,6 +61,14 @@ public static class Program
         }
     }
 
+    internal static void PrintScript(ReadOnlySpan<byte> script)
+    {
+        Console.WriteLine($"# script bytes  = {script.Length}");
+        Console.WriteLine();
+        Console.WriteLine("script (hex, copy-paste into wallet):");
+        Console.WriteLine(Convert.ToHexStringLower(script));
+    }
+
     internal static int UsageError(string message)
     {
         Console.Error.WriteLine($"❌ {message}");
@@ -62,43 +76,77 @@ public static class Program
         return 1;
     }
 
-    private static void PrintUsage()
+    private static void PrintUsage(string? command = null)
     {
-        Console.WriteLine("Usage: neo-bridge <subcommand> [options]");
+        Console.WriteLine($"Usage: neo-bridge {command ?? "<subcommand>"} [options]");
+        if (command is null)
+        {
+            Console.WriteLine("  deposit               Build an unsigned SharedBridge deposit script.");
+            Console.WriteLine("  withdraw              Verify a finalized withdrawal and build its L1 claim script.");
+            Console.WriteLine("  query-deposit         Check whether an L2 consumed a deposit.");
+            Console.WriteLine("  audit-withdrawal      Inspect a proof and optionally verify inclusion.");
+            Console.WriteLine("Use neo-bridge <subcommand> --help for a single command.");
+        }
+
+        if (command is null or "deposit")
+        {
+            Console.WriteLine();
+            Console.WriteLine("Deposit options");
+            Console.WriteLine("  --bridge <hash>           L1 SharedBridge contract hash (UInt160).");
+            Console.WriteLine("  --asset <hash>            L1 NEP-17 asset (UInt160).");
+            Console.WriteLine("  --amount <N>              Amount in L1 smallest units.");
+            Console.WriteLine("  --target-chain <id>       Destination L2 chain ID.");
+            Console.WriteLine("  --recipient <hash>        L2 recipient (UInt160).");
+            Console.WriteLine("  --mapping <hex>           Optional 50-byte SharedBridge mapping for offline checks.");
+            Console.WriteLine("                            Use getMapping or the neo-stack deploy-bridge-adapter preview.");
+        }
+
+        if (command is null or "withdraw")
+        {
+            Console.WriteLine();
+            Console.WriteLine("Withdrawal options");
+            Console.WriteLine("  --bridge <hash>           L1 SharedBridge contract hash (UInt160).");
+            Console.WriteLine("  --chain-id <id>           Source L2 chain ID.");
+            Console.WriteLine("  --batch <N>               Finalized batch containing the withdrawal.");
+            Console.WriteLine("  --emitting-contract <h>   L2 contract that emitted the withdrawal (UInt160).");
+            Console.WriteLine("  --l2-sender <hash>        L2 address that initiated the withdrawal (UInt160).");
+            Console.WriteLine("  --l2-asset <hash>         L2 asset being withdrawn (UInt160).");
+            Console.WriteLine("  --withdrawal-nonce <N>    Per-sender L2 withdrawal nonce.");
+            Console.WriteLine("  --asset <hash>            L1 payout asset (UInt160).");
+            Console.WriteLine("  --recipient <hash>        L1 recipient (UInt160).");
+            Console.WriteLine("  --amount <N>              Payout in L1 smallest units from the withdrawal record.");
+            Console.WriteLine("  --proof-endpoint <url>    L2 RPC endpoint for batch status, commitment and proof.");
+            Console.WriteLine("  --leaf <hash>             Optional expected withdrawal leaf hash (UInt256).");
+            Console.WriteLine("  --leaf-index <N>          Optional expected index. Defaults to the verified proof index.");
+            Console.WriteLine("  --withdrawal-root <hash>  Optional expected root from the finalized L1 commitment.");
+            Console.WriteLine("  --l1-rpc <url>            Optional N3 endpoint for unsigned withdrawal simulation.");
+            Console.WriteLine("  --l1-expected-network <N> Required network magic when using --l1-rpc.");
+        }
+
+        if (command is null or "query-deposit")
+        {
+            Console.WriteLine();
+            Console.WriteLine("Deposit status options");
+            Console.WriteLine("  --endpoint <url>          Destination L2 RPC endpoint.");
+            Console.WriteLine("  --chain-id <id>           Destination L2 chain ID.");
+            Console.WriteLine("  --source-chain <id>       Source chain ID (0 for L1).");
+            Console.WriteLine("  --nonce <N>               Deposit nonce returned by SharedBridge.");
+        }
+
+        if (command is null or "audit-withdrawal")
+        {
+            Console.WriteLine();
+            Console.WriteLine("Withdrawal audit options");
+            Console.WriteLine("  --endpoint <url>          Source L2 RPC endpoint.");
+            Console.WriteLine("  --chain-id <id>           Source L2 chain ID.");
+            Console.WriteLine("  --leaf <hash>             Withdrawal leaf hash (UInt256).");
+            Console.WriteLine("  --batch <N>               Optional batch for inclusion and status checks.");
+            Console.WriteLine("  --withdrawal-root <hash>  Optional independent root for inclusion checks.");
+            Console.WriteLine("  Without a batch or root, audit checks only the proof structure.");
+        }
+
         Console.WriteLine();
-        Console.WriteLine("Subcommands:");
-        Console.WriteLine("  deposit               Emit canonical SharedBridge.Deposit invocation hex.");
-        Console.WriteLine("  withdraw              Emit canonical FinalizeWithdrawalWithProof invocation hex");
-        Console.WriteLine("                        (fetches the Merkle proof from --proof-endpoint).");
-        Console.WriteLine("  query-deposit         Query L2 deposit consumption status.");
-        Console.WriteLine("  audit-withdrawal      Off-chain Merkle-verify a withdrawal leaf is in a batch.");
-        Console.WriteLine();
-        Console.WriteLine("Common deposit options:");
-        Console.WriteLine("  --bridge <hash>           SharedBridge contract hash (UInt160).");
-        Console.WriteLine("  --asset <hash>            Asset to deposit (UInt160; NEP-17 token).");
-        Console.WriteLine("  --amount <N>              Quantity to lock in escrow (BigInteger; raw units).");
-        Console.WriteLine("  --target-chain <id>       Destination L2 chainId (uint > 0).");
-        Console.WriteLine("  --recipient <addr>        L2-side recipient address (UInt160).");
-        Console.WriteLine();
-        Console.WriteLine("Common withdraw options (in addition to --bridge):");
-        Console.WriteLine("  --chain-id <id>           Source L2 chainId.");
-        Console.WriteLine("  --batch <N>               Finalized batch number containing the withdrawal.");
-        Console.WriteLine("  --leaf <hex>              Optional expected withdrawal leaf hash (UInt256).");
-        Console.WriteLine("  --leaf-index <N>          Leaf's 0-based index in the batch's withdrawal Merkle tree.");
-        Console.WriteLine("  --emitting-contract <h>   L2 contract that emitted the withdrawal (UInt160).");
-        Console.WriteLine("  --l2-sender <hash>        L2 address that initiated the withdrawal (UInt160).");
-        Console.WriteLine("  --l2-asset <hash>         L2-side asset being withdrawn (UInt160).");
-        Console.WriteLine("  --withdrawal-nonce <N>    Per-(chain,sender) L2 withdrawal nonce.");
-        Console.WriteLine("  --asset <hash>            L1-side asset (UInt160).");
-        Console.WriteLine("  --recipient <addr>        L1-side recipient (UInt160).");
-        Console.WriteLine("  --amount <N>              Amount (BigInteger).");
-        Console.WriteLine("  --proof-endpoint <url>    L2 RPC endpoint to fetch the Merkle proof from.");
-        Console.WriteLine();
-        Console.WriteLine("Query / audit options:");
-        Console.WriteLine("  --endpoint <url>          L2 RPC endpoint.");
-        Console.WriteLine("  --chain-id <N>            L2 chainId served by the endpoint.");
-        Console.WriteLine("  --source-chain <N>        L1 deposit's source chainId (for query-deposit).");
-        Console.WriteLine("  --nonce <N>               Deposit nonce (for query-deposit).");
-        Console.WriteLine("  --leaf <hex>              Withdrawal leaf hash (for audit-withdrawal).");
+        Console.WriteLine("No signing or broadcasting. Exit codes are 0 for success, 1 for invalid arguments,");
+        Console.WriteLine("2 for unavailable or inconsistent evidence and 3 for RPC or simulation failure.");
     }
 }

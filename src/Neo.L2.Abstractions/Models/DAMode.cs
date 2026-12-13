@@ -36,4 +36,28 @@ public static class DAModeExtensions
     /// <summary>Return whether a mode may be advertised through ChainRegistry.</summary>
     public static bool IsPublic(this DAMode mode)
         => mode is DAMode.L1 or DAMode.NeoFS or DAMode.External or DAMode.DAC;
+
+    /// <summary>Whether RollupHub accepts this public DA tier for the advertised security level.</summary>
+    public static bool IsRegistrableFor(this DAMode mode, SecurityLevel security) => security switch
+    {
+        SecurityLevel.Validity => mode == DAMode.L1,
+        SecurityLevel.Validium => mode is DAMode.NeoFS or DAMode.External or DAMode.DAC,
+        SecurityLevel.Sidechain or SecurityLevel.Settled or SecurityLevel.Optimistic => mode.IsPublic(),
+        _ => false,
+    };
+
+    /// <summary>Reject a chain configuration that RollupHub would refuse at registration or update.</summary>
+    public static void RequireRegistrableFor(this DAMode mode, SecurityLevel security)
+    {
+        if (mode.IsRegistrableFor(security)) return;
+        if (mode == DAMode.Local)
+            throw new ArgumentException("daMode=Local is local-only. RollupHub (ChainRegistry) requires L1, NeoFS, External or DAC.");
+        if (!mode.IsPublic())
+            throw new ArgumentException($"daMode={mode} is not a public DA tier. Choose L1, NeoFS, External or DAC.");
+        if (security == SecurityLevel.Validity)
+            throw new ArgumentException($"securityLevel=Validity requires daMode=L1. Received {mode}.");
+        if (security == SecurityLevel.Validium)
+            throw new ArgumentException("securityLevel=Validium requires off-chain daMode (NeoFS, External or DAC). Received L1.");
+        throw new ArgumentException($"Invalid securityLevel={security}.");
+    }
 }

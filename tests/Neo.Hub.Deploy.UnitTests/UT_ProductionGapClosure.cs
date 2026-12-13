@@ -490,6 +490,39 @@ public class UT_ProductionGapClosure
             || relative.Equals("docs/zh/TASKS.md", StringComparison.OrdinalIgnoreCase);
 
     [TestMethod]
+    public void CurrentDocumentation_QueueAndDaCallsMatchContractManifests()
+    {
+        var root = FindRepositoryRoot();
+        var documents = new[] { "doc.md", "docs/zh/doc.md" }
+            .ToDictionary(name => name, name => File.ReadAllText(Path.Combine(root, name)));
+        CheckSignatures("NeoHub.RollupHub",
+        [
+            "recordBatchDA", "getBatchDACommitment", "isBatchDAAvailable", "enqueueForcedTransaction",
+            "getForcedInclusion", "getNextForcedNonce", "getPendingForcedCount", "isConsumed", "consume",
+            "reportCensorship", "isCensorshipReported",
+        ]);
+        CheckSignatures("NeoHub.GovernanceController", ["pauseChain", "slashSequencerViaProposal"]);
+
+        void CheckSignatures(string contract, string[] names)
+        {
+            var manifest = ManifestTestHelper.LoadFreshManifest(contract);
+            if (manifest is null) return;
+            var methods = (Neo.Json.JArray)manifest["abi"]!["methods"]!;
+            foreach (var name in names)
+            {
+                var method = methods.Single(m => m!["name"]!.AsString() == name);
+                var parameters = (Neo.Json.JArray)method!["parameters"]!;
+                var arguments = string.Join(", ", parameters.Select(p => p!["name"]!.AsString()));
+                var signature = $"{name}({arguments})";
+                if (contract == "NeoHub.GovernanceController") signature = $"GovernanceController.{signature}";
+                foreach (var (document, content) in documents)
+                    StringAssert.Contains(content, signature,
+                        $"{document} must match {contract}'s {name} parameters in declaration order");
+            }
+        }
+    }
+
+    [TestMethod]
     public void CurrentDocumentation_ChineseArchitecturePreservesCriticalSettlementAnchors()
     {
         var root = FindRepositoryRoot();

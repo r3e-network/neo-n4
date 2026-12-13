@@ -323,6 +323,40 @@ internal static class OperatorTransactionSignerFactory
 {
     private const string DefaultWifEnvironmentVariable = "NEO_N4_OPERATOR_WIF";
 
+    internal static bool ValidatePreview(string[] args, string prefix, out string error)
+    {
+        if (!TryParseOptions(args, prefix, out var scope, out error)) return false;
+        return !ArgUtil.HasOption(args, Option(prefix, "signer-command"))
+            || TryCreateExternalSigner(args, prefix, scope, null, out _, out error);
+    }
+
+    private static bool TryParseOptions(string[] args, string prefix, out WitnessScope scope, out string error)
+    {
+        if (!TryParseWitnessScope(args, prefix, out scope, out error)) return false;
+        var command = Option(prefix, "signer-command");
+        var hasCommand = ArgUtil.HasOption(args, command);
+        var wif = Option(prefix, "wif-env");
+        if (hasCommand && ArgUtil.HasOption(args, wif))
+        {
+            error = $"{command} cannot be combined with {wif}.";
+            return false;
+        }
+        if (!hasCommand)
+        {
+            foreach (var name in new[] { "signer-account", "signer-verification-script",
+                "signer-placeholder-invocation-script", "signer-timeout-seconds" })
+            {
+                var option = Option(prefix, name);
+                if (ArgUtil.HasOption(args, option))
+                {
+                    error = $"{option} requires {command}.";
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
     public static bool TryCreate(
         string[] args,
         string optionPrefix,
@@ -336,15 +370,9 @@ internal static class OperatorTransactionSignerFactory
 
         var signerCommandOption = Option(optionPrefix, "signer-command");
         var wifOption = Option(optionPrefix, "wif-env");
-        if (ArgUtil.HasFlag(args, signerCommandOption))
-        {
-            if (ArgUtil.HasFlag(args, wifOption))
-            {
-                error = $"{signerCommandOption} cannot be combined with {wifOption}.";
-                return false;
-            }
-            return TryCreateExternalSigner(args, optionPrefix, externalSignerCommandRunner, out signer, out error);
-        }
+        if (!TryParseOptions(args, optionPrefix, out var scope, out error)) return false;
+        if (ArgUtil.HasOption(args, signerCommandOption))
+            return TryCreateExternalSigner(args, optionPrefix, scope, externalSignerCommandRunner, out signer, out error);
 
         var wifEnvironmentVariable = ArgUtil.Get(args, wifOption, DefaultWifEnvironmentVariable);
         var wif = Environment.GetEnvironmentVariable(wifEnvironmentVariable);
@@ -353,9 +381,6 @@ internal static class OperatorTransactionSignerFactory
             error = $"{wifEnvironmentVariable} is required; pass {wifOption} <name> or configure {signerCommandOption}.";
             return false;
         }
-
-        if (!TryParseWitnessScope(args, optionPrefix, out var scope, out error))
-            return false;
 
         try
         {
@@ -386,8 +411,7 @@ internal static class OperatorTransactionSignerFactory
         var raw = ArgUtil.Get(args, scopeOption, "CalledByEntry");
         if (string.IsNullOrWhiteSpace(raw))
             return true;
-        if (Enum.TryParse<WitnessScope>(raw, ignoreCase: true, out var parsed)
-            && Enum.IsDefined(parsed)
+        if (Neo.L2.L2ChainConfigJsonReader.TryParseLabel<WitnessScope>(raw, out var parsed, ignoreCase: true)
             && parsed is WitnessScope.CalledByEntry or WitnessScope.Global)
         {
             scope = parsed;
@@ -402,6 +426,7 @@ internal static class OperatorTransactionSignerFactory
     private static bool TryCreateExternalSigner(
         string[] args,
         string optionPrefix,
+        WitnessScope scope,
         IExternalSignerCommandRunner? externalSignerCommandRunner,
         out INeoTransactionSigner signer,
         out string error)
@@ -456,9 +481,6 @@ internal static class OperatorTransactionSignerFactory
             error = $"{timeoutOption} must be between 1 and 300.";
             return false;
         }
-
-        if (!TryParseWitnessScope(args, optionPrefix, out var scope, out error))
-            return false;
 
         try
         {

@@ -3,17 +3,40 @@
 > 对应英文文档：[sdk/typescript/README.md](../../../../sdk/typescript/README.md)
 > 维护规则：英文文档发生结构、命令、路径、接口、合约数量、测试证据或安全结论变更时，本中文版本必须同步更新。
 
-## 本页用途
+## 安装与测试
 
-这是 SDK 或客户端说明。中文版本用于解释安装、API 面和与 L2 RPC 的关系。
+在 Windows PowerShell 或 WSL2 中进入 `sdk/typescript`，使用与锁文件兼容的 Node.js 和 npm。
 
-## 中文摘要
+```bash
+npm install
+npm run build
+npm test
+```
 
-- 对应文件：sdk/typescript/README.md
-- 中文路径：docs/zh/sdk/typescript/README.md
-- 适用范围：Neo N4 项目的文档、架构、模块、工具、合约、测试或审计证据的一部分。
-- 一致性要求：术语、项目路径、命令、合约名称、模块名称、测试名称和安全结论必须与英文源文件保持一致。
-- 生产完备要求：如果英文源文件声明某模块已完成、已验证、已部署演练或已通过测试，中文版本不能降低或扩大该结论；必须同步记录同样的前提和限制。
+## 等待批次最终确认
+
+批次号使用 `bigint`。最高批次可能尚未最终确认，空链会返回 `null`。以下示例将轮询间隔设为 500 毫秒。调用方的取消信号可在 60 秒后提前终止等待。
+
+```ts
+import { L2RpcClient } from "@neo-n4/sdk";
+
+const client = new L2RpcClient({ endpoint: "http://node.example:30332", chainId: 1099 });
+const latest = await client.getLatestBatchNumber();
+const selected = latest === null ? null : await client.getBatch(latest);
+if (selected !== null) {
+  const final = await client.waitForCommitmentFinality(selected, {
+    timeoutMs: 120_000,
+    pollIntervalMs: 500,
+    signal: AbortSignal.timeout(60_000),
+  });
+  console.log(final.statusName);
+}
+```
+
+此示例需要 Web Crypto 和支持 `commitmentHash` 的节点。单次核对可调用 `getCommitmentStatus(selected)`。
+若接受同一高度的替代批次，可按高度调用 `waitForBatchFinality(latest)`。
+
+取消和超时会抛出 `L2RpcTransportError`。已回滚批次或无效响应会抛出 `L2RpcProtocolError`。服务端错误保留错误码，链 ID 不匹配时应先核对节点地址和配置。
 
 ## 维护检查清单
 

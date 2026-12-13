@@ -141,11 +141,10 @@ public partial class SharedBridgeContract
         if (StartsWith(act, ActionTagRegisterMapping))
         {
             var mappingBytes = act[ActionTagRegisterMapping.Length..];
-            ExecutionEngine.Assert(mappingBytes.Length == MappingSize, "mapping size mismatch");
             AssertActionEquals(act, BuildRegisterMappingAction(mappingBytes));
             AssertProposalNotConsumed(GovernanceConsumedKey(PrefixConsumedRegisterMapping, proposalId));
             Storage.Put(GovernanceConsumedKey(PrefixConsumedRegisterMapping, proposalId), new byte[] { 1 });
-            RegisterMappingInternal(mappingBytes);
+            StoreValidatedMapping(mappingBytes);
             return;
         }
 
@@ -203,12 +202,8 @@ public partial class SharedBridgeContract
     [Safe]
     public static byte[] BuildRegisterMappingAction(byte[] mappingBytes)
     {
-        ExecutionEngine.Assert(mappingBytes != null, "mapping bytes required");
-        var buf = new byte[ActionTagRegisterMapping.Length + mappingBytes!.Length];
-        var pos = 0;
-        for (var i = 0; i < ActionTagRegisterMapping.Length; i++) buf[pos++] = ActionTagRegisterMapping[i];
-        for (var i = 0; i < mappingBytes.Length; i++) buf[pos++] = mappingBytes[i];
-        return buf;
+        AssertValidMapping(mappingBytes);
+        return ActionTagRegisterMapping.Concat(mappingBytes);
     }
 
     [Safe]

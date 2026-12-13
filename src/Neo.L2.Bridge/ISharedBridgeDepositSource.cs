@@ -10,10 +10,10 @@ namespace Neo.L2.Bridge;
 /// Lifecycle (mirrors forced-inclusion reservation / finality ownership):
 /// </para>
 /// <list type="number">
-///   <item><see cref="ScanAsync"/> discovers and materializes deposits (invoked at seal time
-///   by <c>L1MessageDrain.FromDeposits</c>; may also be called proactively).</item>
-///   <item><see cref="Drain"/> reserves deposits for the batcher (must not re-offer them).</item>
-///   <item><see cref="ConfirmConsumed"/> permanently retires a nonce after the sealed batch
+///   <item><see cref="ScanAndDrainAsync"/> discovers and reserves the next batch prefix.</item>
+///   <item><see cref="ScanAsync"/> warms all known deposits for an explicit scan.
+///   <see cref="Drain"/> reserves already materialized deposits.</item>
+///   <item><see cref="ConfirmConsumed"/> retires a nonce after the sealed batch
 ///   that included it has been durably persisted.</item>
 ///   <item><see cref="ReleaseReservations"/> returns reserved nonces to the ready set if
 ///   durable persistence fails before acknowledgement.</item>
@@ -32,6 +32,20 @@ public interface ISharedBridgeDepositSource
     ValueTask<int> ScanAsync(CancellationToken cancellationToken = default);
 
     /// <summary>
+    /// Discover finalized events and reserve at most the requested number of deposits.
+    /// RPC sources can limit record reads to the unreserved prefix needed for this batch.
+    /// </summary>
+    async ValueTask<IReadOnlyList<CrossChainMessage>> ScanAndDrainAsync(
+        int maxMessages, CancellationToken cancellationToken = default)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegative(maxMessages);
+        cancellationToken.ThrowIfCancellationRequested();
+        if (maxMessages == 0) return [];
+        await ScanAsync(cancellationToken).ConfigureAwait(false);
+        return Drain(maxMessages);
+    }
+
+    /// <summary>
     /// Non-mutating view of ready (not reserved, not consumed) deposits.
     /// </summary>
     IReadOnlyList<CrossChainMessage> Peek(int maxMessages);
@@ -44,7 +58,7 @@ public interface ISharedBridgeDepositSource
     IReadOnlyList<CrossChainMessage> Drain(int maxMessages);
 
     /// <summary>
-    /// Permanently retire a deposit nonce after the batch that included it was durably sealed.
+    /// Retire a deposit nonce while the batch that included it remains on the durable branch.
     /// Idempotent for already-consumed nonces.
     /// </summary>
     void ConfirmConsumed(ulong nonce);
@@ -54,4 +68,18 @@ public interface ISharedBridgeDepositSource
     /// Nonces that were never reserved are ignored.
     /// </summary>
     void ReleaseReservations(IEnumerable<ulong> nonces);
+}
+
+/// <summary>Built-in sources can seek past deposits already handled by a local processor.</summary>
+internal interface IIndexedDepositSource : ISharedBridgeDepositSource
+{
+    IReadOnlyList<CrossChainMessage> PeekUnprocessed(DepositProcessor processor, int maxMessages);
+
+    async ValueTask<IReadOnlyList<CrossChainMessage>> ScanAndPeekUnprocessedAsync(
+        DepositProcessor processor, int maxMessages, CancellationToken cancellationToken)
+    {
+        await ScanAsync(cancellationToken).ConfigureAwait(false);
+        cancellationToken.ThrowIfCancellationRequested();
+        return PeekUnprocessed(processor, maxMessages);
+    }
 }

@@ -36,6 +36,26 @@ public class UT_L2ChainConfigJsonReader
     private const string MessageHash = "0x4444444444444444444444444444444444444444";
 
     [TestMethod]
+    public void FromJson_RejectsMismatchedChainId()
+    {
+        var ex = Assert.ThrowsExactly<ArgumentException>(() => L2ChainConfigJsonReader.FromJson(
+            1099, SampleJson, OpHash, VerifierHash, BridgeHash, MessageHash));
+        StringAssert.Contains(ex.Message, "1099");
+        StringAssert.Contains(ex.Message, "4242");
+    }
+
+    [TestMethod]
+    [DataRow("1")]
+    [DataRow("NeoFS,L1")]
+    [DataRow(" NeoFS ")]
+    public void FromJson_RequiresSingleNamedDaMode(string invalid)
+    {
+        var ex = Assert.ThrowsExactly<ArgumentException>(() => L2ChainConfigJsonReader.FromJson(
+            4242, SampleJson.Replace("NeoFS", invalid), OpHash, VerifierHash, BridgeHash, MessageHash));
+        StringAssert.Contains(ex.Message, "daMode");
+    }
+
+    [TestMethod]
     public void FromJson_PopulatesAllFields()
     {
         var config = L2ChainConfigJsonReader.FromJson(4242, SampleJson,

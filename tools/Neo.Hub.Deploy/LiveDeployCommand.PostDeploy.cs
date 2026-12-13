@@ -37,7 +37,7 @@ public static partial class LiveDeployCommand
         if (multisigMinQuorum < 2)
             throw new ArgumentOutOfRangeException(nameof(multisigMinQuorum), "Multisig quorum must be >= 2.");
 
-        // Default lean plan only (doc.md §3.2 / Wave-2 LiveDeploy): Sp1Groth16 → ZkVerifier →
+        // Default lean plan only (doc.md §3.2 / Wave-2 LiveDeploy): Sp1Groth16 → ZkVerifier → MultisigVerifier →
         // GovernanceController → RollupHub → SharedBridge. Missing lean hashes fail closed.
         var rollupHub = RequireLeanHash(h, "RollupHub");
         var sharedBridge = RequireLeanHash(h, "SharedBridge");

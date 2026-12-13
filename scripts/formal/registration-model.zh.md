@@ -15,12 +15,12 @@
 - **active 定义健全**：`IsActive(chainId) = config[OffsetActive]==1 且创世根已存在`，
   结构性排除"无根却 active"。
 
-四个转移（`register`/`update`/`resume`/`pause`）各自验证三条性质（保持不变量、
-active 蕴含已锚根、根不可变），外加初始状态和 active 定义共 13 条 UNSAT 安全查询、
-4 条可达性 SAT（防空前提冒充证据）与 3 条负向对照（去掉守卫即可构造坏状态）。
+模型同时检查 32 位链 ID。注册拒绝 ID 零，注册和双参数更新都要求配置中
+的链 ID 等于目标链 ID。单参数更新直接从配置读取目标链 ID。
 
-义务清单：`verify_registration.py` 21 项，全部通过（13 unsat / 8 sat）。
-结果写入 `registration-result.json`；求解器版本、源码/脚本/规范哈希与信任假设随报告落盘。
+25 项检查包含 17 条 UNSAT 安全查询、4 条 SAT 转移可达性检查和 4 条 SAT 负向对照。
+移除 ID 比较后，可构造配置和目标属于不同链的更新。另三条对照覆盖零创世根、
+部分初始化和改写创世根。`registration-result.json` 记录求解器版本和已核对的源码摘要。
 
 ## 信任假设与边界
 

@@ -33,6 +33,33 @@
         }
       },
       {
+        "name": "batch-nonuniform-root",
+        "method": "getl2batch",
+        "params": [
+          1099,
+          "7"
+        ],
+        "result": {
+          "chainId": 1099,
+          "batchNumber": "7",
+          "firstBlock": "2",
+          "lastBlock": "3",
+          "preStateRoot": "0x1010101010101010101010101010101010101010101010101010101010101010",
+          "postStateRoot": "0xa1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+          "txRoot": "0x0303030303030303030303030303030303030303030303030303030303030303",
+          "receiptRoot": "0x0404040404040404040404040404040404040404040404040404040404040404",
+          "withdrawalRoot": "0xa74c32dd1a532a52e350bad61f43a3f9260bfd6382b832f93e7bf13e22801e49",
+          "l2ToL1MessageRoot": "0x0606060606060606060606060606060606060606060606060606060606060606",
+          "l2ToL2MessageRoot": "0x0707070707070707070707070707070707070707070707070707070707070707",
+          "daCommitment": "0x0909090909090909090909090909090909090909090909090909090909090909",
+          "publicInputHash": "0x04bf71f725ec530bdaeea42d4321ebe600b14f6214036457be7e921a6f2d000d",
+          "proofType": 1,
+          "proofTypeName": "Multisig",
+          "proof": "112233",
+          "encoded": "4B0400000700000000000000020000000000000003000000000000001010101010101010101010101010101010101010101010101010101010101010A1A1A1A1A1A1A1A1A1A1A1A1A1A1A1A1A1A1A1A1A1A1A1A1A1A1A1A1A1A1A1A103030303030303030303030303030303030303030303030303030303030303030404040404040404040404040404040404040404040404040404040404040404491E80223EF17B3EF932B88263FD0B26F9A3431FD6BA50E3522A531ADD324CA70606060606060606060606060606060606060606060606060606060606060606070707070707070707070707070707070707070707070707070707070707070709090909090909090909090909090909090909090909090909090909090909090D002D6F1A927EBE57640314624FB100E6EB21432DA4EEDA0B53EC25F771BF040103000000112233"
+        }
+      },
+      {
         "name": "batch-status",
         "method": "getl2batchstatus",
         "params": [1099, "9007199254740993"],
@@ -41,6 +68,16 @@
           "batchNumber": "9007199254740993",
           "status": 3,
           "statusName": "Finalized"
+        }
+      },
+      {
+        "name": "batch-status-without-name",
+        "method": "getl2batchstatus",
+        "params": [1099, "9007199254740993"],
+        "result": {
+          "chainId": 1099,
+          "batchNumber": "9007199254740993",
+          "status": 3
         }
       },
       {
@@ -116,6 +153,24 @@
           "exit": 1,
           "exitName": "Delayed"
         }
+      },
+      {
+        "name": "latest-batch-empty",
+        "method": "getlatestbatchnumber",
+        "params": [1099],
+        "result": {
+          "chainId": 1099,
+          "latestBatchNumber": null
+        }
+      },
+      {
+        "name": "latest-batch-large-u64",
+        "method": "getlatestbatchnumber",
+        "params": [1099],
+        "result": {
+          "chainId": 1099,
+          "latestBatchNumber": "9007199254740993"
+        }
       }
     ],
     "errors": [
@@ -188,6 +243,102 @@
         "expected": "protocol"
       },
       {
+        "name": "mismatched-batch-root",
+        "method": "getl2batch",
+        "result": {
+          "chainId": 1099,
+          "batchNumber": "7",
+          "firstBlock": "2",
+          "lastBlock": "3",
+          "preStateRoot": "0x1010101010101010101010101010101010101010101010101010101010101010",
+          "postStateRoot": "0xa1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+          "txRoot": "0x0303030303030303030303030303030303030303030303030303030303030303",
+          "receiptRoot": "0x0404040404040404040404040404040404040404040404040404040404040404",
+          "withdrawalRoot": "0xa1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+          "l2ToL1MessageRoot": "0x0606060606060606060606060606060606060606060606060606060606060606",
+          "l2ToL2MessageRoot": "0x0707070707070707070707070707070707070707070707070707070707070707",
+          "daCommitment": "0x0909090909090909090909090909090909090909090909090909090909090909",
+          "publicInputHash": "0x04bf71f725ec530bdaeea42d4321ebe600b14f6214036457be7e921a6f2d000d",
+          "proofType": 1,
+          "proofTypeName": "Multisig",
+          "proof": "112233",
+          "encoded": "4B0400000700000000000000020000000000000003000000000000001010101010101010101010101010101010101010101010101010101010101010A1A1A1A1A1A1A1A1A1A1A1A1A1A1A1A1A1A1A1A1A1A1A1A1A1A1A1A1A1A1A1A103030303030303030303030303030303030303030303030303030303030303030404040404040404040404040404040404040404040404040404040404040404491E80223EF17B3EF932B88263FD0B26F9A3431FD6BA50E3522A531ADD324CA70606060606060606060606060606060606060606060606060606060606060606070707070707070707070707070707070707070707070707070707070707070709090909090909090909090909090909090909090909090909090909090909090D002D6F1A927EBE57640314624FB100E6EB21432DA4EEDA0B53EC25F771BF040103000000112233"
+        },
+        "expected": "protocol"
+      },
+      {
+        "name": "mismatched-batch-proof",
+        "method": "getl2batch",
+        "result": {
+          "chainId": 1099,
+          "batchNumber": "7",
+          "firstBlock": "2",
+          "lastBlock": "3",
+          "preStateRoot": "0x1010101010101010101010101010101010101010101010101010101010101010",
+          "postStateRoot": "0xa1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+          "txRoot": "0x0303030303030303030303030303030303030303030303030303030303030303",
+          "receiptRoot": "0x0404040404040404040404040404040404040404040404040404040404040404",
+          "withdrawalRoot": "0xa74c32dd1a532a52e350bad61f43a3f9260bfd6382b832f93e7bf13e22801e49",
+          "l2ToL1MessageRoot": "0x0606060606060606060606060606060606060606060606060606060606060606",
+          "l2ToL2MessageRoot": "0x0707070707070707070707070707070707070707070707070707070707070707",
+          "daCommitment": "0x0909090909090909090909090909090909090909090909090909090909090909",
+          "publicInputHash": "0x04bf71f725ec530bdaeea42d4321ebe600b14f6214036457be7e921a6f2d000d",
+          "proofType": 1,
+          "proofTypeName": "Multisig",
+          "proof": "112234",
+          "encoded": "4B0400000700000000000000020000000000000003000000000000001010101010101010101010101010101010101010101010101010101010101010A1A1A1A1A1A1A1A1A1A1A1A1A1A1A1A1A1A1A1A1A1A1A1A1A1A1A1A1A1A1A1A103030303030303030303030303030303030303030303030303030303030303030404040404040404040404040404040404040404040404040404040404040404491E80223EF17B3EF932B88263FD0B26F9A3431FD6BA50E3522A531ADD324CA70606060606060606060606060606060606060606060606060606060606060606070707070707070707070707070707070707070707070707070707070707070709090909090909090909090909090909090909090909090909090909090909090D002D6F1A927EBE57640314624FB100E6EB21432DA4EEDA0B53EC25F771BF040103000000112233"
+        },
+        "expected": "protocol"
+      },
+      {
+        "name": "mismatched-batch-height",
+        "method": "getl2batch",
+        "result": {
+          "chainId": 1099,
+          "batchNumber": "7",
+          "firstBlock": "1",
+          "lastBlock": "3",
+          "preStateRoot": "0x1010101010101010101010101010101010101010101010101010101010101010",
+          "postStateRoot": "0xa1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+          "txRoot": "0x0303030303030303030303030303030303030303030303030303030303030303",
+          "receiptRoot": "0x0404040404040404040404040404040404040404040404040404040404040404",
+          "withdrawalRoot": "0xa74c32dd1a532a52e350bad61f43a3f9260bfd6382b832f93e7bf13e22801e49",
+          "l2ToL1MessageRoot": "0x0606060606060606060606060606060606060606060606060606060606060606",
+          "l2ToL2MessageRoot": "0x0707070707070707070707070707070707070707070707070707070707070707",
+          "daCommitment": "0x0909090909090909090909090909090909090909090909090909090909090909",
+          "publicInputHash": "0x04bf71f725ec530bdaeea42d4321ebe600b14f6214036457be7e921a6f2d000d",
+          "proofType": 1,
+          "proofTypeName": "Multisig",
+          "proof": "112233",
+          "encoded": "4B0400000700000000000000020000000000000003000000000000001010101010101010101010101010101010101010101010101010101010101010A1A1A1A1A1A1A1A1A1A1A1A1A1A1A1A1A1A1A1A1A1A1A1A1A1A1A1A1A1A1A1A103030303030303030303030303030303030303030303030303030303030303030404040404040404040404040404040404040404040404040404040404040404491E80223EF17B3EF932B88263FD0B26F9A3431FD6BA50E3522A531ADD324CA70606060606060606060606060606060606060606060606060606060606060606070707070707070707070707070707070707070707070707070707070707070709090909090909090909090909090909090909090909090909090909090909090D002D6F1A927EBE57640314624FB100E6EB21432DA4EEDA0B53EC25F771BF040103000000112233"
+        },
+        "expected": "protocol"
+      },
+      {
+        "name": "truncated-batch-header",
+        "method": "getl2batch",
+        "result": {
+          "chainId": 1099,
+          "batchNumber": "7",
+          "firstBlock": "2",
+          "lastBlock": "3",
+          "preStateRoot": "0x1010101010101010101010101010101010101010101010101010101010101010",
+          "postStateRoot": "0xa1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+          "txRoot": "0x0303030303030303030303030303030303030303030303030303030303030303",
+          "receiptRoot": "0x0404040404040404040404040404040404040404040404040404040404040404",
+          "withdrawalRoot": "0xa74c32dd1a532a52e350bad61f43a3f9260bfd6382b832f93e7bf13e22801e49",
+          "l2ToL1MessageRoot": "0x0606060606060606060606060606060606060606060606060606060606060606",
+          "l2ToL2MessageRoot": "0x0707070707070707070707070707070707070707070707070707070707070707",
+          "daCommitment": "0x0909090909090909090909090909090909090909090909090909090909090909",
+          "publicInputHash": "0x04bf71f725ec530bdaeea42d4321ebe600b14f6214036457be7e921a6f2d000d",
+          "proofType": 1,
+          "proofTypeName": "Multisig",
+          "proof": "112233",
+          "encoded": "4B0400000700000000000000020000000000000003000000000000001010101010101010101010101010101010101010101010101010101010101010A1A1A1A1A1A1A1A1A1A1A1A1A1A1A1A1A1A1A1A1A1A1A1A1A1A1A1A1A1A1A1A103030303030303030303030303030303030303030303030303030303030303030404040404040404040404040404040404040404040404040404040404040404491E80223EF17B3EF932B88263FD0B26F9A3431FD6BA50E3522A531ADD324CA70606060606060606060606060606060606060606060606060606060606060606070707070707070707070707070707070707070707070707070707070707070709090909090909090909090909090909090909090909090909090909090909090D002D6F1A927EBE57640314624FB100E6EB21432DA4EEDA0B53EC25F771BF0401030000"
+        },
+        "expected": "protocol"
+      },
+      {
         "name": "mismatched-batch-number",
         "method": "getl2batchstatus",
         "result": {
@@ -195,6 +346,50 @@
           "batchNumber": "8",
           "status": 3,
           "statusName": "Finalized"
+        },
+        "expected": "protocol"
+      },
+      {
+        "name": "mismatched-status-name",
+        "method": "getl2batchstatus",
+        "result": {
+          "chainId": 1099,
+          "batchNumber": "7",
+          "status": 3,
+          "statusName": "Pending"
+        },
+        "expected": "protocol"
+      },
+      {
+        "name": "null-status-name",
+        "method": "getl2batchstatus",
+        "result": {
+          "chainId": 1099,
+          "batchNumber": "7",
+          "status": 3,
+          "statusName": null
+        },
+        "expected": "protocol"
+      },
+      {
+        "name": "numeric-status-name",
+        "method": "getl2batchstatus",
+        "result": {
+          "chainId": 1099,
+          "batchNumber": "7",
+          "status": 3,
+          "statusName": 3
+        },
+        "expected": "protocol"
+      },
+      {
+        "name": "unknown-batch-status",
+        "method": "getl2batchstatus",
+        "result": {
+          "chainId": 1099,
+          "batchNumber": "7",
+          "status": 5,
+          "statusName": "Unknown"
         },
         "expected": "protocol"
       },
@@ -227,6 +422,151 @@
     "l2ChainId": 1099,
     "networkMagic": 860833102,
     "networkMagicLittleEndianHex": "4e454f33"
+  },
+  "commitmentFinality": {
+    "batchCase": "batch-complete-large-u64",
+    "params": [
+      1099,
+      "9007199254740993",
+      true
+    ],
+    "cases": [
+      {
+        "name": "unknown-then-final",
+        "steps": [
+          {
+            "status": 0,
+            "commitmentHash": null
+          },
+          {
+            "status": 1,
+            "commitmentHash": "0x15a59797f1b0ca65522bf9adf233a86066d35674f64a6b82e9704fe6883200ce"
+          },
+          {
+            "status": 2,
+            "commitmentHash": "0x15a59797f1b0ca65522bf9adf233a86066d35674f64a6b82e9704fe6883200ce"
+          },
+          {
+            "status": 3,
+            "commitmentHash": "0x15a59797f1b0ca65522bf9adf233a86066d35674f64a6b82e9704fe6883200ce"
+          }
+        ],
+        "error": ""
+      },
+      {
+        "name": "already-final",
+        "steps": [
+          {
+            "status": 3,
+            "commitmentHash": "0x15a59797f1b0ca65522bf9adf233a86066d35674f64a6b82e9704fe6883200ce"
+          }
+        ],
+        "error": ""
+      },
+      {
+        "name": "same-height-replacement",
+        "steps": [
+          {
+            "status": 1,
+            "commitmentHash": "0x15a59797f1b0ca65522bf9adf233a86066d35674f64a6b82e9704fe6883200ce"
+          },
+          {
+            "status": 3,
+            "commitmentHash": "0xf6436bde6ab28cca96b7d219a206928f96fb77c83336dbaa600ade4912c16848"
+          }
+        ],
+        "error": "commitmentHash"
+      },
+      {
+        "name": "pending-different-proof",
+        "steps": [
+          {
+            "status": 1,
+            "commitmentHash": "0xf6436bde6ab28cca96b7d219a206928f96fb77c83336dbaa600ade4912c16848"
+          }
+        ],
+        "error": "commitmentHash"
+      },
+      {
+        "name": "old-node",
+        "steps": [
+          {
+            "status": 3
+          }
+        ],
+        "error": "missing commitmentHash"
+      },
+      {
+        "name": "unknown-missing",
+        "steps": [
+          {
+            "status": 0
+          }
+        ],
+        "error": "missing commitmentHash"
+      },
+      {
+        "name": "null-active",
+        "steps": [
+          {
+            "status": 3,
+            "commitmentHash": null
+          }
+        ],
+        "error": "commitmentHash"
+      },
+      {
+        "name": "non-string",
+        "steps": [
+          {
+            "status": 3,
+            "commitmentHash": 1
+          }
+        ],
+        "error": "commitmentHash"
+      },
+      {
+        "name": "unknown-has-hash",
+        "steps": [
+          {
+            "status": 0,
+            "commitmentHash": "0x15a59797f1b0ca65522bf9adf233a86066d35674f64a6b82e9704fe6883200ce"
+          }
+        ],
+        "error": "commitmentHash"
+      },
+      {
+        "name": "reverted",
+        "steps": [
+          {
+            "status": 4,
+            "commitmentHash": null
+          }
+        ],
+        "error": "Reverted"
+      },
+      {
+        "name": "reverted-has-hash",
+        "steps": [
+          {
+            "status": 4,
+            "commitmentHash": "0x15a59797f1b0ca65522bf9adf233a86066d35674f64a6b82e9704fe6883200ce"
+          }
+        ],
+        "error": "commitmentHash"
+      },
+      {
+        "name": "inconsistent-name",
+        "steps": [
+          {
+            "status": 3,
+            "statusName": "Pending",
+            "commitmentHash": "0x15a59797f1b0ca65522bf9adf233a86066d35674f64a6b82e9704fe6883200ce"
+          }
+        ],
+        "error": "statusName"
+      }
+    ]
   },
   "hash": {
     "wireLittleEndianHex": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",

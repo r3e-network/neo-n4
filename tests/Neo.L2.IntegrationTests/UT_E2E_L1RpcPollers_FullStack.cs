@@ -126,7 +126,7 @@ public class UT_E2E_L1RpcPollers_FullStack
         Assert.AreEqual(0, msgRouter.KnownInboundNonceCount);
         Assert.AreEqual(1, msgRouter.ConsumedInboundNonceCount);
 
-        // ── Stage 4: the L2 batcher emits an outbound L2→L1 withdrawal message ──
+        // ── Stage 4: the L2 batcher commits a withdrawal and a separate outbound call ──
 
         var l2EmittingContract = UInt160.Parse("0x" + new string('5', 40));
         var l2Asset = UInt160.Parse("0x" + new string('8', 40));
@@ -135,7 +135,7 @@ public class UT_E2E_L1RpcPollers_FullStack
         var l1Asset = UInt160.Parse("0x" + new string('8', 40));
         const ulong withdrawalNonce = 1;
         const long withdrawalAmount = 1000;
-        var withdrawalLeaf = MessageHasher.HashWithdrawal(new WithdrawalRequest
+        var withdrawal = new WithdrawalRequest
         {
             // Must match the chainId passed to BuildFinalizeWithdrawalWithProof — leaf
             // hash includes chainId as a 4B LE domain-separator.
@@ -147,31 +147,28 @@ public class UT_E2E_L1RpcPollers_FullStack
             L1Asset = l1Asset,
             Amount = withdrawalAmount,
             Nonce = withdrawalNonce,
-        });
-        var withdrawal = new CrossChainMessage
-        {
-            SourceChainId = TestChainId,
-            TargetChainId = 0,  // L1
-            Nonce = 1,
-            Sender = l2Receiver,
-            Receiver = l1Sender,
-            MessageType = MessageType.Withdraw,
-            Payload = new byte[] { 0xCC, 0xDD },
-            MessageHash = withdrawalLeaf,
         };
-        await msgRouter.EnqueueOutboundAsync(new[] { withdrawal });
-        Assert.AreEqual(1, msgRouter.Outbox.L2ToL1Count + msgRouter.Outbox.L2ToL2Count);
+        var withdrawals = new WithdrawalTree();
+        withdrawals.Add(withdrawal, out var withdrawalLeaf);
+        withdrawals.Add(withdrawal with { Nonce = 2 });
+        withdrawals.Add(withdrawal with { Nonce = 3 });
+        var withdrawalRoot = withdrawals.Seal();
+        var proof = withdrawals.GetProof(0);
+        Assert.IsTrue(proof.Verify(withdrawalRoot));
 
-        // ── Stage 5: bridge-CLI emits the canonical FinalizeWithdrawalWithProof script ──
-        //   (this is the wallet-paste-able invocation hex an operator submits to L1)
+        var call = MessageBuilder.Build(TestChainId, 0, 1, l2Receiver, l1Sender,
+            MessageType.Call, new byte[] { 0xCC, 0xDD });
+        await msgRouter.EnqueueOutboundAsync([call]);
+        Assert.AreEqual(1, msgRouter.Outbox.L2ToL1Count);
+        Assert.AreEqual(0, msgRouter.Outbox.L2ToL2Count);
+        Assert.AreEqual(call.MessageHash, msgRouter.Outbox.L2ToL1Root);
+        Assert.IsFalse(proof.Verify(msgRouter.Outbox.L2ToL1Root));
+        Assert.IsFalse(msgRouter.Outbox.L2ToL1Tree.GetProof(0).Verify(withdrawalRoot));
 
-        var siblings = new[] {
-            UInt256.Parse("0x" + new string('6', 64)),
-            UInt256.Parse("0x" + new string('7', 64)),
-        };
+        // Stage 5 uses the withdrawal proof for the L1 payout invocation.
         var script = InvocationBuilder.BuildFinalizeWithdrawalWithProof(
             SharedBridgeHash, TestChainId, batchNumber: 1,
-            withdrawalLeaf, siblings, leafIndex: 0,
+            withdrawalLeaf, proof.Siblings, leafIndex: 0,
             emittingContract: l2EmittingContract,
             l2Sender: l2Receiver,
             l2Asset: l2Asset,
@@ -417,6 +414,13 @@ public class UT_E2E_L1RpcPollers_FullStack
         {
             switch (method)
             {
+                case "getNextForcedNonce":
+                    {
+                        var chain = uint.Parse(args[0]!["value"]!.AsString());
+                        var head = _forced.Where(pair => pair.Key.chain == chain && !pair.Value.consumed)
+                            .Select(pair => pair.Key.nonce).DefaultIfEmpty((ulong)_nextForcedNonce + 1).Min();
+                        return Integer(checked((int)head));
+                    }
                 case "getEntry":
                     {
                         var chain = uint.Parse(args[0]!["value"]!.AsString());

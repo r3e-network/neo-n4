@@ -1,3 +1,5 @@
+using Neo.L2.State;
+
 namespace Neo.L2.Batch;
 
 /// <summary>
@@ -6,7 +8,9 @@ namespace Neo.L2.Batch;
 /// is converted to an immutable <see cref="SealedBatch"/>.
 /// </summary>
 /// <remarks>
-/// See doc.md §7.2 (Batcher inputs/outputs).
+/// See doc.md §7.2 (Batcher inputs/outputs). Adding an item captures its bytes
+/// and addresses. Each collection view covers only the prefix present when
+/// obtained. Read the property again to see later appends.
 /// </remarks>
 public sealed class L2Batch
 {
@@ -17,7 +21,7 @@ public sealed class L2Batch
     public ulong BatchNumber { get; }
 
     /// <summary>State root the executor must start from.</summary>
-    public UInt256 PreStateRoot { get; }
+    public UInt256 PreStateRoot => new(_preStateRoot.GetSpan());
 
     /// <summary>Inclusive index of the first L2 block.</summary>
     public ulong FirstBlock { get; private set; }
@@ -26,13 +30,24 @@ public sealed class L2Batch
     public ulong LastBlock { get; private set; }
 
     /// <summary>Block context committed at sealing time.</summary>
-    public BatchBlockContext? BlockContext { get; internal set; }
+    public BatchBlockContext? BlockContext
+    {
+        get => _blockContext?.Snapshot();
+        internal set
+        {
+            EnsureNotSealed();
+            ArgumentNullException.ThrowIfNull(value);
+            _blockContext = value.Snapshot();
+        }
+    }
 
     /// <summary>Ordered transactions that the executor will replay deterministically.</summary>
-    public IReadOnlyList<ReadOnlyMemory<byte>> Transactions => _transactions;
+    public IReadOnlyList<ReadOnlyMemory<byte>> Transactions =>
+        _transactions.Count == 0 ? [] : new BatchItems<ReadOnlyMemory<byte>>(_transactions, static bytes => bytes.ToArray());
 
     /// <summary>L1 inbox messages that this batch consumes.</summary>
-    public IReadOnlyList<CrossChainMessage> L1MessagesConsumed => _l1Messages;
+    public IReadOnlyList<CrossChainMessage> L1MessagesConsumed =>
+        _l1Messages.Count == 0 ? [] : new BatchItems<CrossChainMessage>(_l1Messages, static message => message.Snapshot());
 
     /// <summary>
     /// Per-block attribution of <see cref="Transactions"/> in execution order. Transactions added
@@ -43,14 +58,19 @@ public sealed class L2Batch
     public IReadOnlyList<L2BatchBlock> BlockTimeline => BuildBlockTimeline();
 
     /// <summary>Withdrawals emitted in this batch (inserted into the withdrawal Merkle tree).</summary>
-    public IReadOnlyList<WithdrawalRequest> Withdrawals => _withdrawals;
+    public IReadOnlyList<WithdrawalRequest> Withdrawals =>
+        _withdrawals.Count == 0 ? [] : new BatchItems<WithdrawalRequest>(_withdrawals, WithdrawalTree.Snapshot);
 
     /// <summary>L2 → L1 messages emitted in this batch.</summary>
-    public IReadOnlyList<CrossChainMessage> L2ToL1Messages => _l2ToL1;
+    public IReadOnlyList<CrossChainMessage> L2ToL1Messages =>
+        _l2ToL1.Count == 0 ? [] : new BatchItems<CrossChainMessage>(_l2ToL1, static message => message.Snapshot());
 
     /// <summary>L2 → L2 messages emitted in this batch.</summary>
-    public IReadOnlyList<CrossChainMessage> L2ToL2Messages => _l2ToL2;
+    public IReadOnlyList<CrossChainMessage> L2ToL2Messages =>
+        _l2ToL2.Count == 0 ? [] : new BatchItems<CrossChainMessage>(_l2ToL2, static message => message.Snapshot());
 
+    private readonly UInt256 _preStateRoot;
+    private BatchBlockContext? _blockContext;
     private readonly List<ReadOnlyMemory<byte>> _transactions = new();
     private readonly List<CrossChainMessage> _l1Messages = new();
     private readonly List<WithdrawalRequest> _withdrawals = new();
@@ -70,7 +90,7 @@ public sealed class L2Batch
         BatchNumber = batchNumber;
         FirstBlock = firstBlock;
         LastBlock = firstBlock;
-        PreStateRoot = preStateRoot;
+        _preStateRoot = new UInt256(preStateRoot.GetSpan());
     }
 
     /// <summary>True once <see cref="Seal"/> has been invoked. After sealing, no more content can be added.</summary>
@@ -137,34 +157,56 @@ public sealed class L2Batch
         return timeline;
     }
 
+    // The sealer captures block bytes before polling external sources. Take
+    // ownership of those copies without cloning every transaction a second time.
+    internal void AppendOwnedTransactions(List<ReadOnlyMemory<byte>> transactions)
+    {
+        EnsureNotSealed();
+        _transactions.AddRange(transactions);
+    }
+
+    // Only the sealer calls this, before publishing any view of a failed
+    // continuation. Preserve all earlier runs, inbox entries and forced inputs.
+    internal void UndoContinuation()
+    {
+        EnsureNotSealed();
+        if (_blockRuns.Count < 2)
+            throw new InvalidOperationException("Expected an appended block on an open batch");
+        var first = _blockRuns[^1].FirstTxPos;
+        _transactions.RemoveRange(first, _transactions.Count - first);
+        _blockRuns.RemoveAt(_blockRuns.Count - 1);
+        LastBlock = _blockRuns[^1].Index;
+        _blockContext = null;
+    }
+
     internal void AddTransaction(ReadOnlyMemory<byte> serializedTx)
     {
         EnsureNotSealed();
-        _transactions.Add(serializedTx);
+        _transactions.Add(serializedTx.ToArray());
     }
 
     internal void AddL1Message(CrossChainMessage message)
     {
         EnsureNotSealed();
-        _l1Messages.Add(message);
+        _l1Messages.Add(message.Snapshot());
     }
 
     internal void AddWithdrawal(WithdrawalRequest withdrawal)
     {
         EnsureNotSealed();
-        _withdrawals.Add(withdrawal);
+        _withdrawals.Add(WithdrawalTree.Snapshot(withdrawal));
     }
 
     internal void AddL2ToL1Message(CrossChainMessage message)
     {
         EnsureNotSealed();
-        _l2ToL1.Add(message);
+        _l2ToL1.Add(message.Snapshot());
     }
 
     internal void AddL2ToL2Message(CrossChainMessage message)
     {
         EnsureNotSealed();
-        _l2ToL2.Add(message);
+        _l2ToL2.Add(message.Snapshot());
     }
 
     internal void Seal() => _sealed = true;

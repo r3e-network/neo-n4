@@ -242,12 +242,10 @@ Which contracts go where, in what order:
   <img src="figures/architecture/deployment-flow.svg" alt="L2 deployment flow — 4 ordered steps: deploy NeoHub one-time per network via neo-hub-deploy, register one L2 chain via neo-stack register-chain, deploy L2 bridge adapter via neo-stack deploy-bridge-adapter, and optionally wire the messaging adapter via MessageRouter.RegisterAdapter" width="900">
 </p>
 
-Every command emits a structured plan rather than submitting directly
-— the framework never holds private keys. Operators paste the
-generated hex/UInt160 args into their wallet of choice (NeoLine,
-Neon, NEP-6, Ledger, KMS-driven custom signer). See
-[`docs/wallet-integration.md`](./wallet-integration.md) for the
-patterns.
+The default `neo-stack` registration and mapping commands print plans.
+Explicit `--broadcast` can use an external adapter or a local devnet key.
+`neo-bridge` emits unsigned scripts for wallet review. See the
+[wallet integration guide](./wallet-integration.md).
 
 ### Contract addresses an L2 needs to know
 

@@ -9,9 +9,11 @@ overdraw locked balance. It composes:
 - Multi-chain aggregation & L2-to-L2 transfers
 
 Key invariant: forall asset: sum(L2[i].supply(asset)) <= SharedBridge.locked(asset)
+All terms are normalized to L1 smallest units. The bridge model separately
+checks the exact decimal conversion for every supported precision difference.
 
 This is a handwritten composition over the bridge and settlement models, NOT verification
-of C#/NeoVM runtime. See end-to-end-conservation-model.md.
+of C#/NeoVM runtime. See bridge-conservation-model.md.
 """
 import argparse
 import hashlib
@@ -31,8 +33,8 @@ BRIDGE_CONTRACT = ROOT / "contracts/NeoHub.SharedBridge/SharedBridgeContract.Esc
 ROLLUP_CONTRACT = ROOT / "contracts/NeoHub.RollupHub/RollupHubContract.cs"
 
 # Reviewed source digests (must match current contracts)
-REVIEWED_BRIDGE_SHA256 = "6504683a788cef70896d365477f9cc53dbbcaf82cc957087bb6dd138550ace58"
-REVIEWED_ROLLUP_SHA256 = "1b2d2f6babebc94d41b5fb2badeb253e1770a248bb1b6aae334f42d7c6d81859"
+REVIEWED_BRIDGE_SHA256 = "fb0f34e8be311a2d2927ae84c5eb01692a27241a8943adf6bba3f235d5012af9"
+REVIEWED_ROLLUP_SHA256 = "e35266a1348450f607ad34c4abf556f06d89e480d284d2131fb4a156804ef2c6"
 
 
 def source_digest(path: Path) -> str:
@@ -225,6 +227,7 @@ def run(bridge_contract: Path = BRIDGE_CONTRACT, rollup_contract: Path = ROLLUP_
             "handwritten composition of bridge and settlement models",
             "refutation proofs (And(premise, Not(inv')) -> unsat) over N=3 L2 chains",
             "models deposit/withdrawal/transfer operations abstractly with withdraw <= locked_balance",
+            "supply and escrow use common L1 units after exact conversion",
             "assumes per-operation atomicity (transaction isolation)",
             "does not model concurrent operations or Byzantine actors",
             "does not verify C#/NeoVM runtime or cryptographic proofs",

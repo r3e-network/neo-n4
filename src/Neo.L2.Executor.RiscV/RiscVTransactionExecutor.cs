@@ -1,6 +1,3 @@
-using Neo.Cryptography;
-using Neo.Extensions;
-using Neo.IO;
 using Neo.L2.Executor.Effects;
 using Neo.L2.Executor.Receipts;
 using Neo.L2.Executor.State;
@@ -28,7 +25,7 @@ namespace Neo.L2.Executor.RiscV;
 /// </para>
 /// See <c>doc.md</c> §7.2, §7.3, §7.5, §8.1, and §8.4.
 /// </remarks>
-public sealed class RiscVTransactionExecutor : ITransactionExecutor
+public sealed class RiscVTransactionExecutor : INeoTransactionExecutor
 {
     /// <summary>Native runner seam used by the production host and deterministic tests.</summary>
     public delegate RiscVExecutionResult ProgramRunner(
@@ -43,16 +40,14 @@ public sealed class RiscVTransactionExecutor : ITransactionExecutor
         Transaction transaction,
         BatchBlockContext batchContext);
 
-    private const int MaxTrackedNonces = 100_000;
     private readonly IL2KeyValueStore _state;
     private readonly ProtocolSettings _settings;
     private readonly INotificationCollector _collector;
     private readonly ProgramRunner _runner;
     private readonly ContractResolver? _contractResolver;
+    private readonly bool _hasExternalCallbacks;
     private readonly long _gasLimit;
-    private readonly HashSet<(UInt160 Sender, uint Nonce)> _consumedNonces = new();
-    private readonly Queue<(UInt160 Sender, uint Nonce)> _nonceOrder = new();
-    private readonly Lock _nonceGate = new();
+    private readonly TransactionNonceWindow _nonces = new();
 
     /// <inheritdoc />
     public TransactionEffectsProfile EffectsProfile => TransactionEffectsProfile.CanonicalNativeV1;
@@ -100,70 +95,61 @@ public sealed class RiscVTransactionExecutor : ITransactionExecutor
         _gasLimit = gasLimit;
         _contractResolver = contractResolver;
         _runner = runner ?? RunOnNativeHost;
+        _hasExternalCallbacks = runner is not null || contractResolver is not null || _collector is not NoEffectsCollector;
     }
 
     /// <inheritdoc />
-    public async ValueTask<TransactionExecutionResult> ExecuteAsync(
+    public ValueTask<TransactionExecutionResult> ExecuteAsync(
         ReadOnlyMemory<byte> serializedTx,
         BatchBlockContext batchContext,
         L2BlockContext blockContext,
         CancellationToken cancellationToken = default)
+        => INeoTransactionExecutor.ExecuteSingleAsync(this, serializedTx, batchContext, blockContext, cancellationToken);
+
+    IL2KeyValueStore INeoTransactionExecutor.State => _state;
+
+    async ValueTask<TransactionExecutionResult> INeoTransactionExecutor.ExecuteDecodedAsync(
+        Transaction transaction,
+        UInt256 expectedHash,
+        BatchBlockContext batchContext,
+        L2BlockContext blockContext,
+        NeoBatchTransaction? batch,
+        CancellationToken cancellationToken)
     {
-        cancellationToken.ThrowIfCancellationRequested();
-        ArgumentNullException.ThrowIfNull(batchContext);
-        ArgumentNullException.ThrowIfNull(blockContext);
-        var rawHash = new UInt256(Crypto.Hash256(serializedTx.Span));
-
-        Transaction transaction;
-        try
-        {
-            transaction = serializedTx.ToArray().AsSerializable<Transaction>();
-        }
-        catch (Exception ex) when (ex is not OutOfMemoryException)
-        {
-            return Failed(rawHash, $"deserialize failed: {ex.Message}");
-        }
-
         // Neo rejects a transaction once the executing height exceeds ValidUntilBlock. The L2
         // block this transaction belongs to is known exactly here, so the check is per-block;
         // the guest enforces the same obligation batch-wide against last_block.
         if (transaction.ValidUntilBlock < blockContext.BlockIndex)
         {
-            return Failed(transaction.Hash,
+            return TransactionExecutionResult.Failed(expectedHash,
                 $"transaction expired: ValidUntilBlock={transaction.ValidUntilBlock} < block {blockContext.BlockIndex}");
         }
 
-        // Object-lifetime duplicate-nonce defense: (sender, nonce) pairs already seen by THIS
-        // executor instance are rejected. It is neither batch-scoped nor durable — a host that
-        // builds an executor per batch loses cross-batch detection, and a process-lifetime
-        // executor retains one entry per distinct pair. The durable replay authorities are the
-        // native contracts' state-backed per-(sourceChain, nonce) keys for inbox messages and
-        // the committed transaction hashes recorded in the durable batch artifacts.
-        var nonceKey = (transaction.Sender, transaction.Nonce);
-        lock (_nonceGate)
+        using var reservation = _nonces.TryReserve(transaction.Sender, transaction.Nonce, batch);
+        if (reservation is null)
+            return TransactionExecutionResult.Failed(expectedHash, "duplicate sender nonce");
+
+        TransactionExecutionResult Fault(string reason, long gasConsumed = 0)
         {
-            if (!_consumedNonces.Add(nonceKey))
-                return Failed(transaction.Hash, "duplicate sender nonce");
-            _nonceOrder.Enqueue(nonceKey);
-            while (_nonceOrder.Count > MaxTrackedNonces)
-                _consumedNonces.Remove(_nonceOrder.Dequeue());
+            cancellationToken.ThrowIfCancellationRequested();
+            INeoTransactionExecutor.ValidateIdentity(transaction, expectedHash, _hasExternalCallbacks);
+            reservation.Consume();
+            return TransactionExecutionResult.Failed(expectedHash, reason, Math.Max(0, gasConsumed));
         }
 
-        using var stateTransaction = new ExecutionStateTransaction(_state);
+        using var stateTransaction = new ExecutionStateTransaction(batch?.State ?? _state);
         ContractState? contract;
         try
         {
             contract = _contractResolver?.Invoke(transaction, batchContext);
         }
-        catch (OperationCanceledException)
+        catch (Exception ex) when (ex is not (OutOfMemoryException or OperationCanceledException))
         {
-            ReleaseNonceReservation(nonceKey);
-            throw;
+            return Fault($"contract resolution failed: {ex.Message}");
         }
-        catch (Exception ex) when (ex is not OutOfMemoryException)
-        {
-            return Failed(transaction.Hash, $"contract resolution failed: {ex.Message}");
-        }
+
+        if (_contractResolver is not null)
+            INeoTransactionExecutor.ValidateIdentity(transaction, expectedHash, rehash: true);
 
         RiscVHostExecutionContext hostContext;
         try
@@ -178,16 +164,9 @@ public sealed class RiscVTransactionExecutor : ITransactionExecutor
                 _gasLimit,
                 cancellationToken);
         }
-        catch (OperationCanceledException)
+        catch (Exception ex) when (ex is not (OutOfMemoryException or OperationCanceledException))
         {
-            stateTransaction.Rollback();
-            ReleaseNonceReservation(nonceKey);
-            throw;
-        }
-        catch (Exception ex) when (ex is not OutOfMemoryException)
-        {
-            stateTransaction.Rollback();
-            return Failed(transaction.Hash, $"host context setup failed: {ex.Message}");
+            return Fault($"host context setup failed: {ex.Message}");
         }
 
         try
@@ -195,22 +174,14 @@ public sealed class RiscVTransactionExecutor : ITransactionExecutor
             RiscVExecutionResult execution;
             try
             {
+                cancellationToken.ThrowIfCancellationRequested();
                 execution = _runner(transaction.Script, hostContext);
+                cancellationToken.ThrowIfCancellationRequested();
             }
-            catch (OperationCanceledException)
+            catch (Exception ex) when (ex is not (OutOfMemoryException or OperationCanceledException
+                or DllNotFoundException or EntryPointNotFoundException or RiscVHostUnavailableException))
             {
-                ReleaseNonceReservation(nonceKey);
-                throw;
-            }
-            catch (Exception ex) when (ex is DllNotFoundException or EntryPointNotFoundException or RiscVHostUnavailableException)
-            {
-                ReleaseNonceReservation(nonceKey);
-                throw;
-            }
-            catch (Exception ex) when (ex is not OutOfMemoryException)
-            {
-                stateTransaction.Rollback();
-                return Failed(transaction.Hash, $"RISC-V execution failed: {ex.Message}", hostContext.HostFeeConsumed);
+                return Fault($"RISC-V execution failed: {ex.Message}", hostContext.HostFeeConsumed);
             }
 
             long gasConsumed;
@@ -220,21 +191,19 @@ public sealed class RiscVTransactionExecutor : ITransactionExecutor
                     throw new InvalidOperationException("runner host fee does not match callback context");
                 gasConsumed = execution.FeeConsumed;
             }
-            catch (Exception ex) when (ex is not OutOfMemoryException)
+            catch (Exception ex) when (ex is not (OutOfMemoryException or OperationCanceledException))
             {
-                stateTransaction.Rollback();
-                return Failed(transaction.Hash, $"invalid native fee: {ex.Message}", hostContext.HostFeeConsumed);
+                return Fault($"invalid native fee: {ex.Message}", hostContext.HostFeeConsumed);
             }
 
             if (!execution.Halted || gasConsumed > _gasLimit)
             {
-                stateTransaction.Rollback();
-                return Failed(
-                    transaction.Hash,
+                return Fault(
                     execution.ErrorMessage ?? (gasConsumed > _gasLimit ? "Insufficient GAS." : "native execution fault"),
                     gasConsumed);
             }
 
+            TransactionExecutionResult result;
             try
             {
                 hostContext.StageSuccessfulExecution();
@@ -244,14 +213,13 @@ public sealed class RiscVTransactionExecutor : ITransactionExecutor
                 var (withdrawals, messages) = await _collector
                     .CollectAsync(transaction, effects.Notifications)
                     .ConfigureAwait(false);
-                stateTransaction.Commit();
 
-                return new TransactionExecutionResult
+                result = new TransactionExecutionResult
                 {
-                    TxHash = transaction.Hash,
+                    TxHash = expectedHash,
                     Receipt = new Receipt
                     {
-                        TxHash = transaction.Hash,
+                        TxHash = expectedHash,
                         Success = true,
                         GasConsumed = gasConsumed,
                         StorageDeltaHash = effects.StorageHash,
@@ -262,29 +230,22 @@ public sealed class RiscVTransactionExecutor : ITransactionExecutor
                     Effects = effects,
                 };
             }
-            catch (OperationCanceledException)
+            catch (Exception ex) when (ex is not (OutOfMemoryException or OperationCanceledException))
             {
-                stateTransaction.Rollback();
-                ReleaseNonceReservation(nonceKey);
-                throw;
+                return Fault($"effect collection failed: {ex.Message}", gasConsumed);
             }
-            catch (Exception ex) when (ex is not OutOfMemoryException)
-            {
-                stateTransaction.Rollback();
-                return Failed(transaction.Hash, $"effect commit failed: {ex.Message}", gasConsumed);
-            }
+
+            // Storage errors invalidate execution of the batch. Never seal a
+            // conflict or a failed rollback as a deterministic VM fault.
+            cancellationToken.ThrowIfCancellationRequested();
+            INeoTransactionExecutor.ValidateIdentity(transaction, expectedHash, _hasExternalCallbacks);
+            stateTransaction.Commit();
+            reservation.Consume();
+            return result;
         }
         finally
         {
             hostContext.Dispose();
-        }
-    }
-
-    private void ReleaseNonceReservation((UInt160 Sender, uint Nonce) nonceKey)
-    {
-        lock (_nonceGate)
-        {
-            _consumedNonces.Remove(nonceKey);
         }
     }
 
@@ -318,28 +279,5 @@ public sealed class RiscVTransactionExecutor : ITransactionExecutor
             state.Dispose();
             throw;
         }
-    }
-
-    private static TransactionExecutionResult Failed(
-        UInt256 txHash,
-        string reason,
-        long gasConsumed = 0)
-    {
-        return new TransactionExecutionResult
-        {
-            TxHash = txHash,
-            Receipt = new Receipt
-            {
-                TxHash = txHash,
-                Success = false,
-                GasConsumed = Math.Max(0, gasConsumed),
-                StorageDeltaHash = UInt256.Zero,
-                EventsHash = UInt256.Zero,
-            },
-            Withdrawals = System.Array.Empty<WithdrawalRequest>(),
-            Messages = System.Array.Empty<CrossChainMessage>(),
-            Effects = CanonicalExecutionEffects.Empty,
-            FailureReason = reason,
-        };
     }
 }

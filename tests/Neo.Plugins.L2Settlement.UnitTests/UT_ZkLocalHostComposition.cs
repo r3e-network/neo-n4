@@ -319,17 +319,9 @@ public sealed class UT_ZkLocalHostComposition
                 L2Recipient = Account(0x55),
                 Amount = new BigInteger(1_000),
             };
-            var depositMsg = new CrossChainMessage
-            {
-                SourceChainId = 0,
-                TargetChainId = 20260716u,
-                Nonce = 1,
-                Sender = Account(0x66),
-                Receiver = Account(0x55),
-                MessageType = MessageType.Deposit,
-                Payload = depositPayload.Encode(),
-                MessageHash = UInt256.Zero,
-            };
+            var depositMsg = Neo.L2.Messaging.MessageBuilder.Build(
+                0, 20260716u, 1, Account(0x66), Account(0x55),
+                MessageType.Deposit, depositPayload.Encode());
             var mint = host.ProcessDeposit(depositMsg);
             Assert.AreEqual(l2Asset, mint.L2Asset);
             Assert.IsTrue(host.HasConsumedDeposit(0, 1));

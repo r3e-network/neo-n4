@@ -90,7 +90,7 @@ DAC 链(就标 DAC,不要营销话术粉饰)。
 
 | #  | 威胁                          | 主缓解措施                                                       | 代码引用                                |
 | -- | ---------------------------- | --------------------------------------------------------------- | --------------------------------------- |
-| 1  | 排序器审查                    | 强制纳入 + 无许可暂停 + 基于最终 dBFT 归责证据的治理罚没 + 逃生通道 | `Neo.L2.ForcedInclusion`、`Neo.L2.Censorship` |
+| 1  | 排序器审查                    | 强制纳入 + 公开上报 + 授权暂停 + 基于最终 dBFT 归责证据的治理罚没 + 逃生通道 | `Neo.L2.ForcedInclusion`、`Neo.L2.Censorship` |
 | 2  | 非法状态根                    | ZK 有效性证明(Phase 4)或乐观挑战(Phase 3)                | `Neo.L2.Proving.RiscVZk`、`Neo.L2.Challenge` |
 | 3  | 桥被攻破                      | 锁-铸 vs 销-解锁 不变量;速率限制;紧急暂停                     | `NeoHub.SharedBridge`、`EmergencyManager` |
 | 4  | 重放攻击(跨链)               | `(chainId, nonce)` 信封 + 按对去重                              | `NeoHub.MessageRouter`、`Neo.L2.Messaging.L1MessageInbox` |

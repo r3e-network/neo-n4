@@ -1,4 +1,5 @@
 using System.Buffers.Binary;
+using System.Linq;
 using System.Net;
 using System.Text;
 using System.Text.Json;
@@ -16,6 +17,75 @@ namespace Neo.L2.Sdk.UnitTests.Conformance;
 public sealed class UT_SdkConformance_Offline
 {
     private const string VectorRelativePath = "sdk/conformance/vectors/v1.json";
+
+    [TestMethod]
+    public async Task CommitmentFinality_SharedExactBatchVectors()
+    {
+        using var vectors = LoadVectors();
+        var root = vectors.RootElement;
+        var spec = root.GetProperty("commitmentFinality");
+        var batch = root.GetProperty("rpc").GetProperty("cases").EnumerateArray()
+            .Single(x => x.GetProperty("name").GetString() == spec.GetProperty("batchCase").GetString())
+            .GetProperty("result");
+        var height = ulong.Parse(batch.GetProperty("batchNumber").GetString()!);
+        foreach (var sample in spec.GetProperty("cases").EnumerateArray())
+        {
+            var steps = sample.GetProperty("steps");
+            var calls = 0;
+            using var handler = new CapturingHandler(request =>
+            {
+                if (request.GetProperty("method").GetString() == "getl2batch")
+                    return Success(request, batch);
+                Assert.AreEqual("getl2batchstatus", request.GetProperty("method").GetString());
+                Assert.IsTrue(JsonElement.DeepEquals(spec.GetProperty("params"), request.GetProperty("params")));
+                var status = steps[calls++].EnumerateObject().ToDictionary(x => x.Name, x => x.Value);
+                status.Add("batchNumber", batch.GetProperty("batchNumber"));
+                status.Add("chainId", batch.GetProperty("chainId"));
+                return Success(request, JsonSerializer.SerializeToElement(status));
+            });
+            using var http = new HttpClient(handler);
+            using var client = new L2RpcClient("http://node.example:30332", batch.GetProperty("chainId").GetUInt32(), http);
+            var expected = (await client.GetBatchAsync(height))!;
+            var result = client.WaitForCommitmentFinalityAsync(expected, TimeSpan.FromSeconds(5), TimeSpan.FromMilliseconds(1));
+            var error = sample.GetProperty("error").GetString()!;
+            if (error.Length == 0)
+                Assert.AreEqual(BatchStatus.Finalized, (await result).Status);
+            else
+                StringAssert.Contains((await Assert.ThrowsExactlyAsync<L2RpcProtocolException>(() => result)).Message, error);
+            Assert.AreEqual(steps.GetArrayLength(), calls);
+        }
+    }
+
+    [TestMethod]
+    public async Task CommitmentFinality_RejectsBatchFromAnotherChainWithoutRequest()
+    {
+        using var vectors = LoadVectors();
+        var batch = vectors.RootElement.GetProperty("rpc").GetProperty("cases").EnumerateArray()
+            .Single(x => x.GetProperty("name").GetString() == "batch-complete-large-u64")
+            .GetProperty("result");
+        var chainId = batch.GetProperty("chainId").GetUInt32();
+        var calls = 0;
+        using var handler = new CapturingHandler(request =>
+        {
+            calls++;
+            return Success(request, batch);
+        });
+        using var http = new HttpClient(handler);
+        using var origin = new L2RpcClient("http://node.example:30332", chainId, http);
+        using var other = new L2RpcClient("http://node.example:30332", chainId + 1, http);
+        var expected = (await origin.GetBatchAsync(9_007_199_254_740_993UL))!;
+        var before = calls;
+
+        var query = await Assert.ThrowsExactlyAsync<L2RpcMismatchedChainIdException>(
+            () => other.GetCommitmentStatusAsync(expected));
+        var wait = await Assert.ThrowsExactlyAsync<L2RpcMismatchedChainIdException>(
+            () => other.WaitForCommitmentFinalityAsync(expected, TimeSpan.FromSeconds(1), TimeSpan.FromMilliseconds(1)));
+        Assert.AreEqual("getl2batch", query.Method);
+        Assert.AreEqual((chainId + 1, chainId), (query.Expected, query.Got));
+        Assert.AreEqual($"getl2batch: batch has chainId {chainId}, expected {chainId + 1}", query.Message);
+        Assert.AreEqual(query.Message, wait.Message);
+        Assert.AreEqual(before, calls);
+    }
 
     [TestMethod]
     public async Task RpcVectors_AllMethodShapesAndU64SerializationConform()
@@ -187,10 +257,16 @@ public sealed class UT_SdkConformance_Offline
                     Assert.AreEqual("AABBCC", Convert.ToHexString(batch.Proof));
                     break;
                 }
+            case "batch-nonuniform-root":
+                Assert.AreEqual("0xa74c32dd1a532a52e350bad61f43a3f9260bfd6382b832f93e7bf13e22801e49",
+                    (await client.GetBatchAsync(7))!.WithdrawalRoot.ToString());
+                break;
             case "batch-status":
-                Assert.AreEqual(
-                    9_007_199_254_740_993UL,
-                    (await client.GetBatchStatusAsync(9_007_199_254_740_993UL)).BatchNumber);
+            case "batch-status-without-name":
+                var status = await client.GetBatchStatusAsync(9_007_199_254_740_993UL);
+                Assert.AreEqual(9_007_199_254_740_993UL, status.BatchNumber);
+                Assert.AreEqual(BatchStatus.Finalized, status.Status);
+                Assert.AreEqual(nameof(BatchStatus.Finalized), status.StatusName);
                 break;
             case "latest-state-root":
                 Assert.AreEqual("0x" + new string('2', 64), (await client.GetLatestStateRootAsync()).ToString());
@@ -228,6 +304,12 @@ public sealed class UT_SdkConformance_Offline
             case "security-label":
                 Assert.AreEqual(SecurityLevel.Validium, (await client.GetSecurityLabelAsync()).SecurityLevel);
                 break;
+            case "latest-batch-empty":
+                Assert.IsNull(await client.GetLatestBatchNumberAsync());
+                break;
+            case "latest-batch-large-u64":
+                Assert.AreEqual(9_007_199_254_740_993UL, await client.GetLatestBatchNumberAsync());
+                break;
             default:
                 Assert.Fail($"unknown conformance case {name}");
                 break;
@@ -242,7 +324,10 @@ public sealed class UT_SdkConformance_Offline
                 UInt256.Parse("0x" + new string('4', 64))),
             "wrong-state-root-type" => async () => await client.GetLatestStateRootAsync(),
             "numeric-u64" => async () => await client.GetDepositStatusAsync(1, 42),
-            "mismatched-batch-number" => async () => await client.GetBatchStatusAsync(7),
+            "mismatched-batch-root" or "mismatched-batch-proof" or "mismatched-batch-height"
+                or "truncated-batch-header" => async () => await client.GetBatchAsync(7),
+            "mismatched-batch-number" or "mismatched-status-name" or "null-status-name"
+                or "numeric-status-name" or "unknown-batch-status" => async () => await client.GetBatchStatusAsync(7),
             "mismatched-deposit-source-chain" => async () => await client.GetDepositStatusAsync(1, 42),
             "mismatched-deposit-nonce" => async () => await client.GetDepositStatusAsync(1, 42),
             _ => throw new AssertFailedException($"unknown response-error conformance case {name}"),

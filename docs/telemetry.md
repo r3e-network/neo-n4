@@ -41,6 +41,12 @@ The trailing `───── live HTTP /metrics ─────` section shows 
 status code, Content-Type, body length, and the first few lines of Prometheus
 exposition. Port 0 lets the OS pick any free port.
 
+For a positive batch count, the devnet checks that the HTTP metrics body matches
+the post-audit snapshot. Readiness requires a successful audit and a finalized
+RPC head with the expected batch number and state root. The runner exits with an
+error if a probe fails. Seal latency includes execution, DA publication, proving,
+verification and local finalization. A zero-count verification skips the server.
+
 ## Endpoints
 
 The HTTP handler answers five paths (everything else is 404):
@@ -141,9 +147,12 @@ the test suite enforces this via reflection.
 - `l2.settlement.submit_failures` — counter — Settlement reconciliation runs that surfaced an exception
 - `l2.settlement.submit_latency_ms` — histogram — Round-trip wall-clock milliseconds for SubmitBatch
 - `l2.settlement.pending` — gauge — Canonical artifacts not fully reconciled on L1
-- `l2.settlement.confirmation_lag_batches` — gauge — Canonical batches not yet observed through the L1 settlement lifecycle; derived from durable manifests so it survives restarts
+- `l2.settlement.confirmation_lag_batches` — gauge — Batches above the reconciled watermark without a durable finalized manifest, including observed pending batches
 - `l2.settlement.retries` — counter — Failed durable reconciliation attempts
 - `l2.settlement.poisoned` — gauge — `1` when the ordered settlement head requires explicit operator recovery
+
+With `NoOpMetrics`, the pipeline skips the manifest scan used only for these gauges.
+`GetRecoveryStatusAsync` still reads the durable backlog on demand.
 
 ### Proving (emitted by Settlement plugin)
 

@@ -5,6 +5,242 @@
   "solver": "4.15.3",
   "obligations": [
     {
+      "name": "exact_mint_equivalence_-18",
+      "expected": "unsat",
+      "actual": "unsat",
+      "passed": true
+    },
+    {
+      "name": "exact_mint_equivalence_-17",
+      "expected": "unsat",
+      "actual": "unsat",
+      "passed": true
+    },
+    {
+      "name": "exact_mint_equivalence_-16",
+      "expected": "unsat",
+      "actual": "unsat",
+      "passed": true
+    },
+    {
+      "name": "exact_mint_equivalence_-15",
+      "expected": "unsat",
+      "actual": "unsat",
+      "passed": true
+    },
+    {
+      "name": "exact_mint_equivalence_-14",
+      "expected": "unsat",
+      "actual": "unsat",
+      "passed": true
+    },
+    {
+      "name": "exact_mint_equivalence_-13",
+      "expected": "unsat",
+      "actual": "unsat",
+      "passed": true
+    },
+    {
+      "name": "exact_mint_equivalence_-12",
+      "expected": "unsat",
+      "actual": "unsat",
+      "passed": true
+    },
+    {
+      "name": "exact_mint_equivalence_-11",
+      "expected": "unsat",
+      "actual": "unsat",
+      "passed": true
+    },
+    {
+      "name": "exact_mint_equivalence_-10",
+      "expected": "unsat",
+      "actual": "unsat",
+      "passed": true
+    },
+    {
+      "name": "exact_mint_equivalence_-9",
+      "expected": "unsat",
+      "actual": "unsat",
+      "passed": true
+    },
+    {
+      "name": "exact_mint_equivalence_-8",
+      "expected": "unsat",
+      "actual": "unsat",
+      "passed": true
+    },
+    {
+      "name": "exact_mint_equivalence_-7",
+      "expected": "unsat",
+      "actual": "unsat",
+      "passed": true
+    },
+    {
+      "name": "exact_mint_equivalence_-6",
+      "expected": "unsat",
+      "actual": "unsat",
+      "passed": true
+    },
+    {
+      "name": "exact_mint_equivalence_-5",
+      "expected": "unsat",
+      "actual": "unsat",
+      "passed": true
+    },
+    {
+      "name": "exact_mint_equivalence_-4",
+      "expected": "unsat",
+      "actual": "unsat",
+      "passed": true
+    },
+    {
+      "name": "exact_mint_equivalence_-3",
+      "expected": "unsat",
+      "actual": "unsat",
+      "passed": true
+    },
+    {
+      "name": "exact_mint_equivalence_-2",
+      "expected": "unsat",
+      "actual": "unsat",
+      "passed": true
+    },
+    {
+      "name": "exact_mint_equivalence_-1",
+      "expected": "unsat",
+      "actual": "unsat",
+      "passed": true
+    },
+    {
+      "name": "exact_mint_equivalence_0",
+      "expected": "unsat",
+      "actual": "unsat",
+      "passed": true
+    },
+    {
+      "name": "exact_mint_equivalence_1",
+      "expected": "unsat",
+      "actual": "unsat",
+      "passed": true
+    },
+    {
+      "name": "exact_mint_equivalence_2",
+      "expected": "unsat",
+      "actual": "unsat",
+      "passed": true
+    },
+    {
+      "name": "exact_mint_equivalence_3",
+      "expected": "unsat",
+      "actual": "unsat",
+      "passed": true
+    },
+    {
+      "name": "exact_mint_equivalence_4",
+      "expected": "unsat",
+      "actual": "unsat",
+      "passed": true
+    },
+    {
+      "name": "exact_mint_equivalence_5",
+      "expected": "unsat",
+      "actual": "unsat",
+      "passed": true
+    },
+    {
+      "name": "exact_mint_equivalence_6",
+      "expected": "unsat",
+      "actual": "unsat",
+      "passed": true
+    },
+    {
+      "name": "exact_mint_equivalence_7",
+      "expected": "unsat",
+      "actual": "unsat",
+      "passed": true
+    },
+    {
+      "name": "exact_mint_equivalence_8",
+      "expected": "unsat",
+      "actual": "unsat",
+      "passed": true
+    },
+    {
+      "name": "exact_mint_equivalence_9",
+      "expected": "unsat",
+      "actual": "unsat",
+      "passed": true
+    },
+    {
+      "name": "exact_mint_equivalence_10",
+      "expected": "unsat",
+      "actual": "unsat",
+      "passed": true
+    },
+    {
+      "name": "exact_mint_equivalence_11",
+      "expected": "unsat",
+      "actual": "unsat",
+      "passed": true
+    },
+    {
+      "name": "exact_mint_equivalence_12",
+      "expected": "unsat",
+      "actual": "unsat",
+      "passed": true
+    },
+    {
+      "name": "exact_mint_equivalence_13",
+      "expected": "unsat",
+      "actual": "unsat",
+      "passed": true
+    },
+    {
+      "name": "exact_mint_equivalence_14",
+      "expected": "unsat",
+      "actual": "unsat",
+      "passed": true
+    },
+    {
+      "name": "exact_mint_equivalence_15",
+      "expected": "unsat",
+      "actual": "unsat",
+      "passed": true
+    },
+    {
+      "name": "exact_mint_equivalence_16",
+      "expected": "unsat",
+      "actual": "unsat",
+      "passed": true
+    },
+    {
+      "name": "exact_mint_equivalence_17",
+      "expected": "unsat",
+      "actual": "unsat",
+      "passed": true
+    },
+    {
+      "name": "exact_mint_equivalence_18",
+      "expected": "unsat",
+      "actual": "unsat",
+      "passed": true
+    },
+    {
+      "name": "negative_control_round_down",
+      "expected": "sat",
+      "actual": "sat",
+      "passed": true,
+      "witness": "[amount = 101]"
+    },
+    {
+      "name": "negative_control_limit_before_scaling",
+      "expected": "sat",
+      "actual": "sat",
+      "passed": true,
+      "witness": "[amount = 3402823669209384634633746074318]"
+    },
+    {
       "name": "initial_invariant",
       "expected": "unsat",
       "actual": "unsat",
@@ -98,15 +334,16 @@
   "status": "passed",
   "trustedAssumptions": [
     "handwritten C#/NeoVM correspondence, not an extracted transition relation",
-    "deposit transfers the asset in and credits; withdraw debits and pays out",
+    "accepted mappings use 0..18 decimals, N4 per-mint limit is 2^128 L2 units",
+    "the guard checks exact conversion, escrow accounting uses L1 units throughout",
     "withdrawal replay protection: a consumed withdrawal leaf is paid at most once",
     "per-(chainId,asset) escrow is the only balance mutated by deposit/withdraw",
     "atomic fault rollback, no reentrancy, no concurrent deposit/withdraw",
     "bridge conservation here covers L1 escrow accounting, not L2 mint/burn or GAS"
   ],
   "source": "D:\\Git\\neo-n4\\contracts\\NeoHub.SharedBridge\\SharedBridgeContract.EscrowAndMessaging.cs",
-  "scriptSha256": "772fbae3d3282bd7adbacb57eb1ea421d772906b28247e455400f5f34f965ba4",
+  "scriptSha256": "0c1980f68812403b61933caaf65b256efb19231187ea4b5695aedae48efd537b",
   "specSha256": "ecc3b9a0842efe179f1b3890e5f9c535d85a26ece1bdf5edf5a0db301234a9b9",
-  "sourceSha256": "6504683a788cef70896d365477f9cc53dbbcaf82cc957087bb6dd138550ace58",
+  "sourceSha256": "fb0f34e8be311a2d2927ae84c5eb01692a27241a8943adf6bba3f235d5012af9",
   "exitCode": 0
 }

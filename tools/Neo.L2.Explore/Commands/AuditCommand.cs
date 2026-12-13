@@ -44,7 +44,7 @@ internal static class AuditCommand
 
         using var client = clientFactory(endpoint, chainId, null);
 
-        var head = await TailCommand_DiscoverHead.DiscoverAsync(client, requested);
+        var head = await TailCommand_DiscoverHead.DiscoverAsync(client);
         if (head is null)
         {
             Console.Error.WriteLine("❌ no sealed batches found on this chain");
@@ -59,7 +59,7 @@ internal static class AuditCommand
 
         L2BatchView? prev = null;
         ulong checkedPairs = 0;
-        for (var i = startBatch; i <= head.Value; i++)
+        for (var i = startBatch; ; i++)
         {
             var batch = await client.GetBatchAsync(i);
             if (batch is null)
@@ -80,6 +80,7 @@ internal static class AuditCommand
                 checkedPairs++;
             }
             prev = batch;
+            if (i == head.Value) break;
         }
         if (checkedPairs == 0)
         {
@@ -97,12 +98,9 @@ internal static class AuditCommand
 /// </summary>
 internal static class TailCommand_DiscoverHead
 {
-    public const ulong MaxDiscoverableHead = 1UL << 40;
-
-    public static async Task<ulong?> DiscoverAsync(L2RpcClient client, ulong cap)
+    public static async Task<ulong?> DiscoverAsync(L2RpcClient client)
     {
         ArgumentNullException.ThrowIfNull(client);
-        _ = cap;
 
         try
         {
@@ -113,25 +111,20 @@ internal static class TailCommand_DiscoverHead
             // Fall back to binary probing for legacy nodes that do not expose getlatestbatchnumber.
         }
 
-        var zero = await client.GetBatchAsync(0);
-        var one = await client.GetBatchAsync(1);
-        if (one is null)
-            return zero is null ? null : 0;
+        if (await client.GetBatchAsync(1) is null)
+            return await client.GetBatchAsync(0) is null ? null : 0UL;
 
+        // Probe powers of two and saturate at the last representable batch.
         ulong best = 1;
         ulong high = 2;
-        while (high <= MaxDiscoverableHead)
+        while (await client.GetBatchAsync(high) is not null)
         {
-            if (await client.GetBatchAsync(high) is null)
-                break;
+            if (high == ulong.MaxValue) return high;
             best = high;
-            if (best == MaxDiscoverableHead)
-                throw new InvalidOperationException(
-                    $"Chain head exceeds maximum discoverable batch {MaxDiscoverableHead}.");
-            high = high <= MaxDiscoverableHead / 2 ? high * 2 : MaxDiscoverableHead;
+            high = high <= ulong.MaxValue / 2 ? high * 2 : ulong.MaxValue;
         }
 
-        // Invariant: batch(best) exists, and batch(high) is missing (or high <= MaxDiscoverableHead).
+        // Batch best exists and batch high is missing.
         ulong left = best + 1;
         ulong right = high;
         while (left < right)

@@ -68,15 +68,13 @@ public class UT_ProofRouting
     }
 
     [TestMethod]
-    public void ProductionVerifierRoutes_IsTheSingleRouteTheDeployerRegisters()
+    public void ProductionVerifierRoutes_MatchDefaultDeployment()
     {
-        // Neo.Hub.Deploy writes the Zk route and then calls lockGovernance(), which is one-way. The
-        // deployer side is pinned by UT_LiveDeployCommand; if it ever registers Multisig or Optimistic,
-        // update this and the warning text in ValidateChainConfigCommand together.
-        CollectionAssert.AreEqual(new[] { ProofType.Zk }, ProofRouting.ProductionVerifierRoutes.ToArray());
+        Assert.IsTrue(ProofRouting.ProductionVerifierRoutes.SetEquals([ProofType.Multisig, ProofType.Zk]));
         Assert.IsTrue(ProofRouting.HasProductionVerifierRoute(ProofType.Zk));
+        Assert.IsTrue(ProofRouting.HasProductionVerifierRoute(ProofType.Multisig));
         Assert.IsFalse(ProofRouting.HasProductionVerifierRoute(ProofType.None));
-        Assert.IsFalse(ProofRouting.HasProductionVerifierRoute(ProofType.Multisig));
         Assert.IsFalse(ProofRouting.HasProductionVerifierRoute(ProofType.Optimistic));
+        Assert.IsFalse(ProofRouting.HasProductionVerifierRoute((ProofType)255));
     }
 }

@@ -19,7 +19,7 @@ namespace Neo.Plugins.L2;
 /// record; this plugin never treats an in-memory <c>Queue&lt;L2BatchCommitment&gt;</c> as
 /// production truth.
 /// </remarks>
-public sealed class L2SettlementPlugin : Plugin, ISealedBatchSink
+public sealed class L2SettlementPlugin : Plugin, ISealedBatchSink, IStreamingBatchRecovery
 {
     private L2SettlementSettings _settings = new();
     private L2BatchPlugin? _batchPlugin;
@@ -308,7 +308,10 @@ public sealed class L2SettlementPlugin : Plugin, ISealedBatchSink
             maxAutomaticRetries ?? 3,
             settlementWindowFinalizer,
             finalizedMessageProofSinks,
-            finalizedBatchSinks: finalizedBatchSink is null ? null : new[] { finalizedBatchSink });
+            finalizedBatchSinks: finalizedBatchSink is null ? null : new[] { finalizedBatchSink })
+        {
+            Batcher = batchPlugin,
+        };
         _pipeline = pipeline;
         try
         {
@@ -323,6 +326,10 @@ public sealed class L2SettlementPlugin : Plugin, ISealedBatchSink
                     deposits: depositSource,
                     messageRouter: messageRouter);
             }
+            else if (l1FinalizedHeight is not null || sequencerCommitteeHash is not null)
+            {
+                batchPlugin.WithBlockContext(l1FinalizedHeight, sequencerCommitteeHash);
+            }
             if (forcedInclusionSource is not null)
                 batchPlugin.WithForcedInclusionSource(forcedInclusionSource);
             batchPlugin.WithSealedBatchSink(this, profile.ChainId);
@@ -334,7 +341,7 @@ public sealed class L2SettlementPlugin : Plugin, ISealedBatchSink
             throw;
         }
         _batchPlugin = batchPlugin;
-        if (_settings.Enabled) ScheduleBackgroundReconcile();
+        if (_settings.Enabled) ScheduleBackgroundReconcile(batchPlugin.LastAcknowledgedBatchNumber);
     }
 
     /// <summary>
@@ -457,7 +464,7 @@ public sealed class L2SettlementPlugin : Plugin, ISealedBatchSink
             // do not re-type getblockcount math for inbox wiring. Committee hash still
             // needs operator-supplied keys (genesis set for RpcSequencerCommitteeProvider).
             var effectiveL1FinalizedHeight = l1FinalizedHeight;
-            if ((effectiveDeposits is not null || effectiveRouter is not null)
+            if ((effectiveDeposits is not null || effectiveRouter is not null || sequencerCommitteeHash is not null)
                 && effectiveL1FinalizedHeight is null)
             {
                 effectiveL1FinalizedHeight = new RpcL1FinalizedHeightSource(
@@ -709,7 +716,7 @@ public sealed class L2SettlementPlugin : Plugin, ISealedBatchSink
             ?? throw new InvalidOperationException("settlement pipeline is not wired");
         var postStateRoot = await pipeline.PersistAsync(batch, cancellationToken)
             .ConfigureAwait(false);
-        ScheduleBackgroundReconcile();
+        ScheduleBackgroundReconcile(batch.BatchNumber);
         return postStateRoot;
     }
 
@@ -789,16 +796,31 @@ public sealed class L2SettlementPlugin : Plugin, ISealedBatchSink
     }
 
     /// <inheritdoc />
+    public ValueTask<(SealedBatchCheckpoint? Checkpoint, IReadOnlyList<CrossChainMessage> Messages)>
+        RestoreBatcherAsync(uint chainId, bool includeL1Messages, CancellationToken cancellationToken = default)
+        => GetRecoveryPipeline(chainId).RestoreBatcherAsync(includeL1Messages, cancellationToken);
+
+    async ValueTask<SealedBatchCheckpoint?> IStreamingBatchRecovery.RestoreBatcherAsync(
+        uint chainId, ValidatedL1Calls.Recovery recovery, CancellationToken cancellationToken)
+    {
+        var result = await GetRecoveryPipeline(chainId)
+            .RestoreBatcherAsync(false, cancellationToken, recovery).ConfigureAwait(false);
+        return result.Checkpoint;
+    }
+
+    /// <inheritdoc />
     public ValueTask<IReadOnlyList<CrossChainMessage>> GetDurableL1MessagesAsync(
         uint chainId,
         CancellationToken cancellationToken = default)
+        => GetRecoveryPipeline(chainId).GetDurableL1MessagesAsync(cancellationToken);
+
+    private CanonicalSettlementPipeline GetRecoveryPipeline(uint chainId)
     {
         var pipeline = _pipeline
             ?? throw new InvalidOperationException("settlement pipeline is not wired");
-        if (_settings.ChainId != 0 && chainId != _settings.ChainId)
-            throw new InvalidOperationException(
-                "L1 message recovery chain differs from settlement settings");
-        return pipeline.GetDurableL1MessagesAsync(cancellationToken);
+        if (chainId != pipeline.ChainId || (_settings.ChainId != 0 && chainId != _settings.ChainId))
+            throw new InvalidOperationException("recovery chain differs from settlement profile");
+        return pipeline;
     }
 
     /// <inheritdoc />
@@ -809,6 +831,10 @@ public sealed class L2SettlementPlugin : Plugin, ISealedBatchSink
             ?? throw new InvalidOperationException("settlement pipeline is not wired");
         return pipeline.GetLatestCheckpointAsync(cancellationToken);
     }
+
+    internal ValueTask<SealedBatchCheckpoint?> GetCheckpointForStatusAsync(CancellationToken cancellationToken)
+        => (_pipeline ?? throw new InvalidOperationException("settlement pipeline is not wired"))
+            .GetCheckpointForStatusAsync(cancellationToken);
 
     /// <summary>
     /// Latest contiguous durable checkpoint from local artifacts only (no L1 refresh).
@@ -831,9 +857,12 @@ public sealed class L2SettlementPlugin : Plugin, ISealedBatchSink
     }
 
     private readonly CancellationTokenSource _shutdownCts = new();
+    private static readonly TimeSpan ReconcileInterval = TimeSpan.FromSeconds(15);
+    internal global::System.TimeProvider ReconciliationClock { get; init; } = global::System.TimeProvider.System;
+    private ITimer? _reconcileTimer;
     private readonly Lock _reconcileScheduleGate = new();
     private Task? _activeReconcileTask;
-    private bool _reconcilePending;
+    private ulong? _pendingThrough;
     private bool _disposed;
 
     /// <inheritdoc />
@@ -850,7 +879,9 @@ public sealed class L2SettlementPlugin : Plugin, ISealedBatchSink
                     return;
                 }
                 _disposed = true;
-                _reconcilePending = false;
+                _reconcileTimer?.Dispose();
+                _reconcileTimer = null;
+                _pendingThrough = null;
                 activeReconcileTask = _activeReconcileTask;
             }
 
@@ -895,16 +926,17 @@ public sealed class L2SettlementPlugin : Plugin, ISealedBatchSink
         base.Dispose(disposing);
     }
 
-    private void ScheduleBackgroundReconcile()
+    private void ScheduleBackgroundReconcile(ulong throughBatch)
     {
         lock (_reconcileScheduleGate)
         {
             if (_disposed || _shutdownCts.IsCancellationRequested) return;
-            if (_activeReconcileTask is not null && !_activeReconcileTask.IsCompleted)
-            {
-                _reconcilePending = true;
-                return;
-            }
+            _reconcileTimer ??= ReconciliationClock.CreateTimer(
+                static state => ((L2SettlementPlugin)state!).ScheduleBackgroundReconcile(0),
+                this, Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan);
+            _reconcileTimer.Change(Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan);
+            _pendingThrough = Math.Max(_pendingThrough ?? 0, throughBatch);
+            if (_activeReconcileTask is not null && !_activeReconcileTask.IsCompleted) return;
             _activeReconcileTask = Task.Run(RunBackgroundReconcileLoopAsync);
         }
     }
@@ -913,16 +945,27 @@ public sealed class L2SettlementPlugin : Plugin, ISealedBatchSink
     {
         while (!_shutdownCts.IsCancellationRequested)
         {
-            var succeeded = await ReconcileSafelyAsync(cancellationToken: _shutdownCts.Token).ConfigureAwait(false);
+            ulong throughBatch;
             lock (_reconcileScheduleGate)
             {
-                if (!succeeded || !_reconcilePending || _disposed || _shutdownCts.IsCancellationRequested)
+                throughBatch = _pendingThrough ?? 0;
+                _pendingThrough = null;
+            }
+
+            var succeeded = await ReconcileSafelyAsync(
+                cancellationToken: _shutdownCts.Token, throughBatch: throughBatch).ConfigureAwait(false);
+            lock (_reconcileScheduleGate)
+            {
+                if (!succeeded || _pendingThrough is null || _disposed || _shutdownCts.IsCancellationRequested)
                 {
-                    _reconcilePending = false;
+                    _pendingThrough = null;
                     _activeReconcileTask = null;
+                    // Count from completion so a slow proof or an unavailable RPC
+                    // cannot queue overlapping polls or accumulate missed ticks.
+                    if (!_disposed && !_shutdownCts.IsCancellationRequested)
+                        _reconcileTimer?.Change(ReconcileInterval, Timeout.InfiniteTimeSpan);
                     return;
                 }
-                _reconcilePending = false;
             }
         }
         lock (_reconcileScheduleGate)
@@ -951,13 +994,14 @@ public sealed class L2SettlementPlugin : Plugin, ISealedBatchSink
 
     private async Task<bool> ReconcileSafelyAsync(
         int maximumBatches = int.MaxValue,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        ulong throughBatch = 0)
     {
         var pipeline = _pipeline;
         if (pipeline is null || !_settings.Enabled) return true;
         try
         {
-            await pipeline.ReconcileAsync(maximumBatches, cancellationToken)
+            await pipeline.ReconcileCoreAsync(maximumBatches, throughBatch, cancellationToken)
                 .ConfigureAwait(false);
             return true;
         }

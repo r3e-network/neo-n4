@@ -200,6 +200,13 @@ public interface IProofWitnessStore : IDisposable
     /// </remarks>
     bool IsDurable => false;
 
+    /// <summary>
+    /// Optional process-local revision for committed artifacts and their ordering indexes.
+    /// A value must never be reused after a change, including rollback or store replacement.
+    /// Return null if changes by other writers cannot be observed.
+    /// </summary>
+    long? CanonicalHistoryRevision => null;
+
     /// <summary>Atomically commit an immutable witness artifact.</summary>
     ValueTask CommitAsync(
         ProofWitnessArtifactV1 artifact,
@@ -255,6 +262,18 @@ public interface IProofWitnessStore : IDisposable
         UInt256 artifactContentHash,
         CancellationToken cancellationToken = default);
 
+    /// <summary>Read the complete L1 commitment hash for this canonical artifact when recorded.</summary>
+    ValueTask<UInt256?> GetFinalizedCommitmentHashAsync(
+        UInt256 artifactContentHash, CancellationToken cancellationToken = default)
+        => ValueTask.FromResult<UInt256?>(null);
+
+    /// <summary>
+    /// Bind the canonical L1 commitment hash to finality. Legacy stores retain lifecycle-only tracking.
+    /// </summary>
+    ValueTask MarkSettlementFinalizedWithCommitmentAsync(
+        UInt256 artifactContentHash, UInt256 commitmentHash, CancellationToken cancellationToken = default)
+        => MarkSettlementFinalizedAsync(artifactContentHash, cancellationToken);
+
     /// <summary>Mark confirmed forced-inclusion consumption for a finalized artifact.</summary>
     ValueTask MarkForcedInclusionFinalizedAsync(
         UInt256 artifactContentHash,
@@ -302,6 +321,21 @@ public interface IProofWitnessStore : IDisposable
     ValueTask<SettlementRollbackCheckpoint?> GetSettlementRollbackAsync(
         uint chainId,
         CancellationToken cancellationToken = default);
+
+    /// <summary>Read the ordered artifact identities of an unfinished rollback, including its first batch.</summary>
+    ValueTask<IReadOnlyList<UInt256>> GetRollbackArtifactHashesAsync(
+        SettlementRollbackCheckpoint checkpoint, CancellationToken cancellationToken = default)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        if (checkpoint.FirstBatchNumber != checkpoint.LastBatchNumber)
+            throw new NotSupportedException("The witness store does not track rollback descendants");
+        return ValueTask.FromResult<IReadOnlyList<UInt256>>([checkpoint.RevertedArtifactContentHash]);
+    }
+
+    /// <summary>Check for an archived predecessor at this height before interpreting a persistent Reverted status.</summary>
+    ValueTask<bool> HasQuarantinedBatchAsync(
+        uint chainId, ulong batchNumber, CancellationToken cancellationToken = default)
+        => ValueTask.FromResult(false);
 
     /// <summary>Read a quarantined artifact by immutable content hash.</summary>
     ValueTask<ProofWitnessArtifactV1?> GetQuarantinedArtifactAsync(

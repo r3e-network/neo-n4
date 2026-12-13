@@ -81,17 +81,28 @@ public sealed class PersistentDAWriter : IDAWriter, IDisposable
         ThrowIfDisposed();
 
         var commitment = new UInt256(Crypto.Hash256(request.Payload.Span));
-        // IL2KeyValueStore.Put copies internally — pass Span directly without intermediate .ToArray().
-        _store.Put(commitment.GetSpan(), request.Payload.Span);
+        if (!_store.TryPut(commitment.GetSpan(), request.Payload.Span))
+        {
+            var existing = _store.Get(commitment.GetSpan());
+            if (existing is null || !existing.AsSpan().SequenceEqual(request.Payload.Span))
+                throw new InvalidDataException($"Local DA data conflicts with commitment {commitment}");
+        }
+        return ValueTask.FromResult(CreateReceipt(commitment));
+    }
 
-        return new ValueTask<DAReceipt>(new DAReceipt
+    /// <summary>Reconstruct local receipt metadata for a persisted commitment. Verify availability separately.</summary>
+    public DAReceipt CreateReceipt(UInt256 commitment)
+    {
+        ArgumentNullException.ThrowIfNull(commitment);
+        ThrowIfDisposed();
+        return new DAReceipt
         {
             Commitment = commitment,
             Pointer = DAReceiptFormats.CommitmentPointer(commitment),
             Evidence = DAReceiptFormats.LocalEvidence.ToArray(),
             Kind = ReceiptKind,
             Layer = Mode,
-        });
+        };
     }
 
     /// <inheritdoc />

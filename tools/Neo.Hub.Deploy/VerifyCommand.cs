@@ -36,6 +36,7 @@ public static class VerifyCommand
         LiveDeployCommand.ILiveRpcClient? rpcClientOverride)
     {
         ArgumentNullException.ThrowIfNull(args);
+        if (!ArgUtil.ValidateOptions(args, ["--plan", "--rpc", "--report"], "--live")) return 1;
         var planPath = ArgUtil.Get(args, "--plan", "deploy-plan.json");
         var rpcUrl = ArgUtil.Get(args, "--rpc", "");
         var live = ArgUtil.HasFlag(args, "--live");

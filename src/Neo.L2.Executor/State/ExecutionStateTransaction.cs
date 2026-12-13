@@ -26,7 +26,18 @@ public sealed class ExecutionStateTransaction : IL2KeyValueStore
     }
 
     /// <summary>Number of keys visible through the overlay.</summary>
-    public long Count => EnumeratePrefix(ReadOnlySpan<byte>.Empty).LongCount();
+    public long Count
+    {
+        get
+        {
+            lock (_gate)
+            {
+                EnsureReadable();
+                if (_changes.Count == 0) return _backing.Count;
+                return Merge(_backing.EnumeratePrefix([]), [], []).LongCount();
+            }
+        }
+    }
 
     /// <summary>True after storage changes have been committed.</summary>
     public bool IsCommitted
@@ -36,6 +47,21 @@ public sealed class ExecutionStateTransaction : IL2KeyValueStore
 
     /// <inheritdoc />
     public void Put(ReadOnlySpan<byte> key, ReadOnlySpan<byte> value)
+        => StageWrite(key, value, WriteCondition.Unconditional);
+
+    /// <inheritdoc />
+    public bool TryPut(ReadOnlySpan<byte> key, ReadOnlySpan<byte> value)
+        => StageWrite(key, value, WriteCondition.Absent);
+
+    /// <inheritdoc />
+    public bool CompareExchange(
+        ReadOnlySpan<byte> key,
+        ReadOnlySpan<byte> expectedValue,
+        ReadOnlySpan<byte> newValue)
+        => StageWrite(key, newValue, WriteCondition.Equal, expectedValue);
+
+    private bool StageWrite(ReadOnlySpan<byte> key, ReadOnlySpan<byte> value,
+        WriteCondition condition, ReadOnlySpan<byte> expected = default)
     {
         if (key.IsEmpty)
             throw new ArgumentOutOfRangeException(nameof(key), "key must be non-empty");
@@ -43,46 +69,16 @@ public sealed class ExecutionStateTransaction : IL2KeyValueStore
         {
             EnsureActive();
             var keyBytes = key.ToArray();
-            if (!_changes.TryGetValue(keyBytes, out var change))
-            {
-                change = new PendingChange(_backing.Get(key), value.ToArray());
-                _changes.Add(keyBytes, change);
-            }
+            // A conditional write must guard the exact bytes it tested. A second
+            // backing read could silently adopt another writer's intervening value.
+            var current = Lookup(keyBytes, out var change);
+            if (condition == WriteCondition.Absent && current is not null) return false;
+            if (condition == WriteCondition.Equal && (current is null || !current.AsSpan().SequenceEqual(expected)))
+                return false;
+            if (change is null)
+                _changes.Add(keyBytes, new PendingChange(current, value.ToArray()));
             else
-            {
                 change.CurrentValue = value.ToArray();
-            }
-        }
-    }
-
-    /// <inheritdoc />
-    public bool TryPut(ReadOnlySpan<byte> key, ReadOnlySpan<byte> value)
-    {
-        if (key.IsEmpty)
-            throw new ArgumentOutOfRangeException(nameof(key), "key must be non-empty");
-        lock (_gate)
-        {
-            EnsureActive();
-            if (GetCore(key) is not null) return false;
-            Put(key, value);
-            return true;
-        }
-    }
-
-    /// <inheritdoc />
-    public bool CompareExchange(
-        ReadOnlySpan<byte> key,
-        ReadOnlySpan<byte> expectedValue,
-        ReadOnlySpan<byte> newValue)
-    {
-        if (key.IsEmpty)
-            throw new ArgumentOutOfRangeException(nameof(key), "key must be non-empty");
-        lock (_gate)
-        {
-            EnsureActive();
-            var current = GetCore(key);
-            if (current is null || !current.AsSpan().SequenceEqual(expectedValue)) return false;
-            Put(key, newValue);
             return true;
         }
     }
@@ -93,7 +89,9 @@ public sealed class ExecutionStateTransaction : IL2KeyValueStore
         lock (_gate)
         {
             EnsureReadable();
-            return GetCore(key)?.ToArray();
+            return _changes.Count != 0 && _changes.TryGetValue(key.ToArray(), out var change)
+                ? change.CurrentValue?.ToArray()
+                : _backing.Get(key);
         }
     }
 
@@ -104,24 +102,13 @@ public sealed class ExecutionStateTransaction : IL2KeyValueStore
         lock (_gate)
         {
             EnsureActive();
-            var current = GetCore(key);
-            if (current is null) return false;
-
             var keyBytes = key.ToArray();
-            if (!_changes.TryGetValue(keyBytes, out var change))
-            {
-                _changes.Add(
-                    keyBytes,
-                    new PendingChange(current, null));
-            }
-            else if (change.OriginalValue is null)
-            {
-                _changes.Remove(keyBytes);
-            }
+            var current = Lookup(keyBytes, out var change);
+            if (current is null) return false;
+            if (change is null)
+                _changes.Add(keyBytes, new PendingChange(current, null));
             else
-            {
                 change.CurrentValue = null;
-            }
             return true;
         }
     }
@@ -132,27 +119,21 @@ public sealed class ExecutionStateTransaction : IL2KeyValueStore
         lock (_gate)
         {
             EnsureReadable();
-            return GetCore(key) is not null;
+            return _changes.Count != 0 && _changes.TryGetValue(key.ToArray(), out var change)
+                ? change.CurrentValue is not null
+                : _backing.Contains(key);
         }
     }
 
     /// <inheritdoc />
     public IEnumerable<(byte[] Key, byte[] Value)> EnumeratePrefix(ReadOnlySpan<byte> prefix)
     {
-        var prefixBytes = prefix.ToArray();
         lock (_gate)
         {
             EnsureReadable();
-            var merged = new SortedDictionary<byte[], byte[]>(LexicographicByteArrayComparer.Instance);
-            foreach (var (key, value) in _backing.EnumeratePrefix(prefixBytes))
-                merged[key] = value;
-            foreach (var (key, change) in _changes)
-            {
-                if (!key.AsSpan().StartsWith(prefixBytes)) continue;
-                if (change.CurrentValue is null) merged.Remove(key);
-                else merged[key] = change.CurrentValue.ToArray();
-            }
-            return merged.Select(static entry => (entry.Key.ToArray(), entry.Value.ToArray())).ToArray();
+            var rows = _backing.EnumeratePrefix(prefix);
+            if (_changes.Count == 0) return rows.ToArray();
+            return Merge(rows, prefix.ToArray(), [], matchPrefix: true).ToArray();
         }
     }
 
@@ -160,25 +141,62 @@ public sealed class ExecutionStateTransaction : IL2KeyValueStore
     public IEnumerable<(byte[] Key, byte[] Value)> EnumerateRange(
         ReadOnlySpan<byte> startInclusive,
         ReadOnlySpan<byte> endExclusive)
+        => RangeSnapshot(startInclusive, endExclusive);
+
+    /// <inheritdoc />
+    public IEnumerable<(byte[] Key, byte[] Value)> EnumerateReverse(ReadOnlySpan<byte> startInclusive)
     {
-        var startBytes = startInclusive.ToArray();
-        var endBytes = endExclusive.ToArray();
+        // Appending a zero byte gives the first key strictly greater than this
+        // exact key. Longer keys with the same prefix must stay outside the scan.
+        var end = startInclusive.IsEmpty ? [] : new byte[checked(startInclusive.Length + 1)];
+        startInclusive.CopyTo(end);
+        var snapshot = RangeSnapshot([], end);
+        Array.Reverse(snapshot);
+        return snapshot;
+    }
+
+    private (byte[] Key, byte[] Value)[] RangeSnapshot(
+        ReadOnlySpan<byte> startInclusive, ReadOnlySpan<byte> endExclusive)
+    {
         lock (_gate)
         {
             EnsureReadable();
-            var merged = new SortedDictionary<byte[], byte[]>(LexicographicByteArrayComparer.Instance);
-            foreach (var (key, value) in _backing.EnumerateRange(startBytes, endBytes))
-                merged[key] = value;
-            foreach (var (key, change) in _changes)
+            var rows = _backing.EnumerateRange(startInclusive, endExclusive);
+            if (_changes.Count == 0) return rows.ToArray();
+            return Merge(rows, startInclusive.ToArray(), endExclusive.ToArray()).ToArray();
+        }
+    }
+
+    // Both inputs are in unsigned byte order. Consume this iterator under _gate
+    // so the returned snapshot stays stable across subsequent writes and rollback.
+    private IEnumerable<(byte[] Key, byte[] Value)> Merge(
+        IEnumerable<(byte[] Key, byte[] Value)> rows, byte[] start, byte[] end, bool matchPrefix = false)
+    {
+        using var backing = rows.GetEnumerator();
+        var hasRow = backing.MoveNext();
+        foreach (var (key, change) in _changes)
+        {
+            if (key.AsSpan().SequenceCompareTo(start) < 0) continue;
+            if (matchPrefix && !key.AsSpan().StartsWith(start)) break;
+            if (end.Length > 0 && key.AsSpan().SequenceCompareTo(end) >= 0) break;
+
+            while (hasRow && backing.Current.Key.AsSpan().SequenceCompareTo(key) < 0)
             {
-                if (startBytes.Length > 0 && key.AsSpan().SequenceCompareTo(startBytes) < 0)
-                    continue;
-                if (endBytes.Length > 0 && key.AsSpan().SequenceCompareTo(endBytes) >= 0)
-                    continue;
-                if (change.CurrentValue is null) merged.Remove(key);
-                else merged[key] = change.CurrentValue.ToArray();
+                yield return backing.Current;
+                hasRow = backing.MoveNext();
             }
-            return merged.Select(static entry => (entry.Key.ToArray(), entry.Value.ToArray())).ToArray();
+            if (hasRow && backing.Current.Key.AsSpan().SequenceEqual(key))
+                hasRow = backing.MoveNext();
+
+            // Backing rows are already defensive copies. Only staged rows still
+            // reference transaction-owned buffers.
+            if (change.CurrentValue is { } value)
+                yield return (key.ToArray(), value.ToArray());
+        }
+        while (hasRow)
+        {
+            yield return backing.Current;
+            hasRow = backing.MoveNext();
         }
     }
 
@@ -189,9 +207,7 @@ public sealed class ExecutionStateTransaction : IL2KeyValueStore
         {
             EnsureReadable();
             return _changes
-                .Where(static entry => !OptionalBytesEqual(
-                    entry.Value.OriginalValue,
-                    CopyOptional(entry.Value.CurrentValue)))
+                .Where(static entry => entry.Value.HasNetChange)
                 .Select(static entry => new CanonicalStorageChange
                 {
                     Key = entry.Key.ToArray(),
@@ -204,70 +220,71 @@ public sealed class ExecutionStateTransaction : IL2KeyValueStore
     }
 
     /// <summary>
-    /// Apply all staged transitions under a per-store commit gate. A failed store operation is
-    /// compensated with the captured before images before the exception is rethrown.
+    /// Recheck the first observed value of every staged key, even if later writes
+    /// cancelled its net effect. Atomic stores check conditions and apply the net
+    /// transitions together. Other stores use serialized validation and compensation.
     /// </summary>
     public void Commit()
     {
         lock (_gate)
         {
             EnsureActive();
-            var changes = GetChanges();
-            if (changes.Count > 0)
+            if (_changes.Count > 0)
             {
                 var commitGate = CommitGates.GetValue(_backing, static _ => new object());
                 lock (commitGate)
                 {
-                    if (_backing is IAtomicL2KeyValueStore atomicBacking)
+                    if (_backing is IAtomicL2KeyValueStore atomic)
                     {
-                        var conditions = new (ReadOnlyMemory<byte> Key, ReadOnlyMemory<byte>? ExpectedValue)[changes.Count];
-                        var mutations = new (ReadOnlyMemory<byte> Key, ReadOnlyMemory<byte>? Value)[changes.Count];
-                        for (var i = 0; i < changes.Count; i++)
-                        {
-                            var change = changes[i];
-                            conditions[i] = (change.Key, change.OldValue);
-                            mutations[i] = (
-                                change.Key,
-                                change.Operation == CanonicalStorageOperation.Delete
-                                    ? null
-                                    : change.NewValue);
-                        }
-                        if (!atomicBacking.CompareExchangeBatch(conditions, mutations))
+                        var conditions = _changes.Select(static entry =>
+                            ((ReadOnlyMemory<byte>)entry.Key, Optional(entry.Value.OriginalValue)));
+                        var mutations = _changes.Where(static entry => entry.Value.HasNetChange)
+                            .Select(static entry => ((ReadOnlyMemory<byte>)entry.Key, Optional(entry.Value.CurrentValue)));
+                        if (!atomic.CompareExchangeBatch(conditions, mutations))
                             throw new InvalidOperationException(
                                 "execution state changed concurrently during atomic commit");
                     }
                     else
                     {
-                        ValidateBeforeImages(changes);
-                        var applied = new List<CanonicalStorageChange>(changes.Count);
-                        try
-                        {
-                            foreach (var change in changes)
-                            {
-                                Apply(change);
-                                applied.Add(change);
-                            }
-                        }
-                        catch (Exception commitError)
-                        {
-                            try
-                            {
-                                for (var index = applied.Count - 1; index >= 0; index--)
-                                    Restore(applied[index]);
-                            }
-                            catch (Exception rollbackError)
-                            {
-                                throw new AggregateException(
-                                    "execution state commit and compensating rollback both failed",
-                                    commitError,
-                                    rollbackError);
-                            }
-                            throw;
-                        }
+                        CommitWithCompensation();
                     }
                 }
             }
             _status = TransactionStatus.Committed;
+        }
+    }
+
+    private void CommitWithCompensation()
+    {
+        foreach (var (key, change) in _changes)
+        {
+            if (!BytesEqual(_backing.Get(key), change.OriginalValue))
+                throw new InvalidOperationException(
+                    $"execution state changed concurrently for key {Convert.ToHexString(key)}");
+        }
+
+        var changes = GetChanges();
+        var applied = 0;
+        try
+        {
+            for (; applied < changes.Count; applied++)
+                Apply(changes[applied]);
+        }
+        catch (Exception commitError)
+        {
+            List<Exception>? errors = null;
+            while (applied > 0)
+            {
+                try { Restore(changes[--applied]); }
+                catch (Exception rollbackError)
+                {
+                    errors ??= [commitError];
+                    errors.Add(rollbackError);
+                }
+            }
+            if (errors is not null)
+                throw new AggregateException("execution state commit and compensating rollback both failed", errors);
+            throw;
         }
     }
 
@@ -285,24 +302,8 @@ public sealed class ExecutionStateTransaction : IL2KeyValueStore
     /// <inheritdoc />
     public void Dispose() => Rollback();
 
-    private byte[]? GetCore(ReadOnlySpan<byte> key)
-    {
-        var keyBytes = key.ToArray();
-        return _changes.TryGetValue(keyBytes, out var change)
-            ? change.CurrentValue
-            : _backing.Get(key);
-    }
-
-    private void ValidateBeforeImages(IReadOnlyList<CanonicalStorageChange> changes)
-    {
-        foreach (var change in changes)
-        {
-            var current = _backing.Get(change.Key.Span);
-            if (!OptionalBytesEqual(current, change.OldValue))
-                throw new InvalidOperationException(
-                    $"execution state changed concurrently for key {Convert.ToHexString(change.Key.Span)}");
-        }
-    }
+    private byte[]? Lookup(byte[] key, out PendingChange? change)
+        => _changes.TryGetValue(key, out change) ? change.CurrentValue : _backing.Get(key);
 
     private void Apply(CanonicalStorageChange change)
     {
@@ -320,9 +321,14 @@ public sealed class ExecutionStateTransaction : IL2KeyValueStore
             _backing.Delete(change.Key.Span);
     }
 
-    private static bool OptionalBytesEqual(byte[]? current, ReadOnlyMemory<byte>? expected)
-        => (current is null) == !expected.HasValue
-            && (current is null || current.AsSpan().SequenceEqual(expected!.Value.Span));
+    private static bool BytesEqual(byte[]? left, byte[]? right)
+        => left is null ? right is null : right is not null && left.AsSpan().SequenceEqual(right);
+
+    private static ReadOnlyMemory<byte>? Optional(byte[]? value)
+    {
+        if (value is null) return null;
+        return new ReadOnlyMemory<byte>(value);
+    }
 
     private static ReadOnlyMemory<byte>? CopyOptional(byte[]? value)
     {
@@ -351,8 +357,16 @@ public sealed class ExecutionStateTransaction : IL2KeyValueStore
 
     private sealed class PendingChange(byte[]? originalValue, byte[]? currentValue)
     {
-        public byte[]? OriginalValue { get; } = originalValue?.ToArray();
-        public byte[]? CurrentValue { get; set; } = currentValue?.ToArray();
+        public byte[]? OriginalValue { get; } = originalValue;
+        public byte[]? CurrentValue { get; set; } = currentValue;
+        public bool HasNetChange => !BytesEqual(OriginalValue, CurrentValue);
+    }
+
+    private enum WriteCondition : byte
+    {
+        Unconditional,
+        Absent,
+        Equal,
     }
 
     private enum TransactionStatus : byte

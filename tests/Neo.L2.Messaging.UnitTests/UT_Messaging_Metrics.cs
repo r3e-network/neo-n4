@@ -3,17 +3,10 @@ namespace Neo.L2.Messaging.UnitTests;
 [TestClass]
 public class UT_Messaging_Metrics
 {
-    private static CrossChainMessage Mk(uint targetChain, ulong nonce) => new()
-    {
-        SourceChainId = 1001,
-        TargetChainId = targetChain,
-        Nonce = nonce,
-        Sender = UInt160.Zero,
-        Receiver = UInt160.Zero,
-        MessageType = MessageType.Call,
-        Payload = new byte[] { (byte)nonce },
-        MessageHash = UInt256.Zero,
-    };
+    private static CrossChainMessage Mk(uint targetChain, ulong nonce) => MessageBuilder.Build(
+        1001, targetChain, nonce,
+        UInt160.Parse("0x" + new string('1', 40)), UInt160.Parse("0x" + new string('2', 40)),
+        MessageType.Call, new byte[] { (byte)nonce });
 
     [TestMethod]
     public void Outbox_Add_IncrementsMessagesEmitted_AcrossDestinations()

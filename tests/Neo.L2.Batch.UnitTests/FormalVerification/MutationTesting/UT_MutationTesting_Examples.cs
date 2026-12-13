@@ -93,7 +93,7 @@ public class UT_MutationTesting_Examples
 
     private static byte[] CorruptProofTypeByte(byte[] encoded, byte proofType)
     {
-        // Layout: 4 + 8 + 8 + 8 scalar fields, then 9×32 root fields → ProofType at 120.
+        // Layout: 4 + 8 + 8 + 8 scalar fields, then 9×32 root fields → ProofType at 316.
         const int proofTypeOffset = 4 + 8 + 8 + 8 + 9 * 32;
         var corrupted = (byte[])encoded.Clone();
         corrupted[proofTypeOffset] = proofType;
@@ -116,11 +116,11 @@ public class UT_MutationTesting_Examples
 
         var produced = StateRootCalculator.HashPublicInputs(inputs);
 
-        // Independent recomputation from the pinned 384-byte V2 wire layout — shares no
-        // code with HashPublicInputs, so a layout/hash mutant diverges from this value.
+        // Production encoding feeds the size pin and the raw-bytes-are-not-the-digest check;
+        // the expected digest uses a hand-assembled preimage, so no encoder is mirrored.
         var encoded = BatchSerializer.EncodePublicInputs(inputs);
         encoded.Length.Should().Be(384, "public-inputs V2 wire domain is pinned at 384 bytes");
-        var expected = new UInt256(Crypto.Hash256(encoded));
+        var expected = new UInt256(Crypto.Hash256(Neo.L2.Batch.UnitTests.UT_BatchSerializer.BuildPinnedV2Preimage(inputs)));
 
         produced.Should().Be(expected,
             "HashPublicInputs must equal double-SHA256 over the canonical 384-byte V2 encoding");

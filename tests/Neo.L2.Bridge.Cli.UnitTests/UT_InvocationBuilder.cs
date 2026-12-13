@@ -142,6 +142,20 @@ public class UT_InvocationBuilder
     }
 
     [TestMethod]
+    [DataRow(0, 1UL)]
+    [DataRow(1, 2UL)]
+    [DataRow(65, 0UL)]
+    [DataRow(64, 2147483648UL)]
+    public void FinalizeWithdrawalWithProof_RejectsInvalidDepthOrIndex(int depth, ulong index)
+    {
+        var siblings = new UInt256[depth];
+        Array.Fill(siblings, UInt256.Zero);
+        Assert.ThrowsExactly<ArgumentException>(() => InvocationBuilder.BuildFinalizeWithdrawalWithProof(
+            BridgeHash, TestChainId, 5, LeafFor(1), siblings, index,
+            EmittingContractHash, L2SenderHash, L2AssetHash, WithdrawalNonce, AssetHash, RecipientHash, 1));
+    }
+
+    [TestMethod]
     public void FinalizeWithdrawalWithProof_RejectsLeafPreimageMismatch()
     {
         var siblings = new[] { UInt256.Parse("0x" + new string('1', 64)) };

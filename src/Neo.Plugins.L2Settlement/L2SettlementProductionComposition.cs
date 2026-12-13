@@ -125,7 +125,11 @@ internal sealed class L2SettlementProductionComposition : IDisposable
                 rpc,
                 configuration.SettlementManagerHash,
                 CreateSettlementSubmitter(
-                    transactionSender, configuration.SettlementManagerHash));
+                    transactionSender, configuration.SettlementManagerHash))
+            {
+                PendingBatchFinalizer = new RpcPendingBatchFinalizer(
+                    transactionSender, configuration.SettlementManagerHash),
+            };
             var forcedInclusionFinalizer = new RpcForcedInclusionFinalizationClient(
                 rpc,
                 transactionSender,

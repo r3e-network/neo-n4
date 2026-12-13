@@ -27,8 +27,8 @@ internal sealed record SequencerLaunchConfiguration(
         error = "";
         try
         {
-            using var chainDocument = JsonDocument.Parse(File.ReadAllText(chainConfigPath));
-            using var nodeDocument = JsonDocument.Parse(File.ReadAllText(nodeConfigPath));
+            using var chainDocument = JsonDocument.Parse(File.ReadAllText(chainConfigPath), Neo.L2.L2ChainConfigJsonReader.DocumentOptions);
+            using var nodeDocument = JsonDocument.Parse(File.ReadAllText(nodeConfigPath), Neo.L2.L2ChainConfigJsonReader.DocumentOptions);
             var chain = chainDocument.RootElement;
             var application = nodeDocument.RootElement.GetProperty("ApplicationConfiguration");
             var protocol = nodeDocument.RootElement.GetProperty("ProtocolConfiguration");

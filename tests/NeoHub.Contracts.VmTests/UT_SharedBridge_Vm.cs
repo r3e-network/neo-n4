@@ -89,7 +89,7 @@ public class UT_SharedBridge_Vm
         l1Asset.GetSpan().CopyTo(m.AsSpan(0, 20));
         BinaryPrimitives.WriteUInt32LittleEndian(m.AsSpan(20, 4), chainId);
         l2Asset.GetSpan().CopyTo(m.AsSpan(24, 20));
-        m[44] = 10; // generic asset type
+        m[44] = 2; // NEP-17
         m[45] = 0;
         m[46] = 0;
         m[47] = 8;
@@ -112,12 +112,14 @@ public class UT_SharedBridge_Vm
         TestEngine engine,
         UInt160 assetHash,
         Func<NeoHubSharedBridge> getBridge,
-        bool invokeCallback = true)
+        bool invokeCallback = true,
+        Action? onTransfer = null)
     {
         engine.FromHash<MockNep17>(assetHash, m =>
             m.Setup(c => c.Transfer(It.IsAny<UInt160?>(), It.IsAny<UInt160?>(), It.IsAny<BigInteger?>(), It.IsAny<object?>()))
                 .Returns((UInt160? from, UInt160? to, BigInteger? amount, object? _) =>
                 {
+                    onTransfer?.Invoke();
                     var boundBridge = getBridge();
                     if (to == boundBridge.Hash && invokeCallback)
                     {
@@ -743,6 +745,122 @@ public class UT_SharedBridge_Vm
         StringAssert.Contains(exception.Message, "message payload exceeds 65474 bytes");
         Assert.AreEqual((BigInteger)1, stack.Bridge.GetL1ToL2Nonce(ChainA),
             "a rejected message must not advance the queue nonce");
+    }
+
+    [TestMethod]
+    [DataRow(8, 6)]
+    [DataRow(18, 0)]
+    [DataRow(8, 8)]
+    [DataRow(0, 8)]
+    [DataRow(0, 18)]
+    public void Deposit_RejectsUnmintableAmountBeforeTransferAndAcceptsExactLimit(int from, int to)
+    {
+        var stack = Deploy();
+        var bridge = stack.Bridge;
+        var asset = UInt160.Parse("0x" + new string('c', 40));
+        var token = UInt160.Parse("0x" + new string('d', 40));
+        var transfers = 0;
+        SetupMockNep17(stack.Engine, asset, () => bridge, onTransfer: () => transfers++);
+        var mapping = BuildMapping(asset, ChainA, token);
+        mapping[47] = (byte)from;
+        mapping[48] = (byte)to;
+        bridge.RegisterMapping(mapping);
+
+        var factor = BigInteger.Pow(10, Math.Abs(to - from));
+        var maxMint = BigInteger.One << 128;
+        var largest = from > to ? maxMint * factor : maxMint / factor;
+        var step = from > to ? factor : BigInteger.One;
+        if (from > to)
+        {
+            Assert.ThrowsExactly<TestException>(() => bridge.Deposit(asset, factor + 1, ChainA, ReceiverHash));
+            Assert.ThrowsExactly<TestException>(() => bridge.Deposit(asset, factor - 1, ChainA, ReceiverHash));
+        }
+        Assert.ThrowsExactly<TestException>(() => bridge.Deposit(asset, largest + step, ChainA, ReceiverHash));
+        Assert.AreEqual(0, transfers);
+        Assert.AreEqual(BigInteger.Zero, bridge.GetDepositNonce(ChainA));
+        Assert.IsNull(bridge.GetDeposit(ChainA, 1));
+        Assert.AreEqual(BigInteger.Zero, bridge.GetLockedBalance(ChainA, asset));
+
+        Assert.AreEqual(BigInteger.One, bridge.Deposit(asset, largest, ChainA, ReceiverHash));
+        Assert.AreEqual(1, transfers);
+        Assert.AreEqual(largest, bridge.GetLockedBalance(ChainA, asset));
+        var record = bridge.GetDeposit(ChainA, 1)!;
+        CollectionAssert.AreEqual(largest.ToByteArray(isUnsigned: true), record[72..]);
+        Assert.AreEqual((BigInteger)2, bridge.Deposit(asset, step, ChainA, ReceiverHash));
+        Assert.AreEqual(largest + step, bridge.GetLockedBalance(ChainA, asset));
+    }
+
+    [TestMethod]
+    [DataRow(0, 8, 8)]
+    [DataRow(1, 0, 8)]
+    [DataRow(2, 0, 18)]
+    [DataRow(3, 18, 0)]
+    [DataRow(4, 1, 12)]
+    [DataRow(5, 6, 6)]
+    [DataRow(6, 6, 6)]
+    [DataRow(7, 8, 8)]
+    public void RegisterMapping_RoundTripsCanonicalTypes(int type, int l1Decimals, int l2Decimals)
+    {
+        var bridge = Deploy().Bridge;
+        const uint chain = uint.MaxValue;
+        var bytes = BuildMapping(AssetHash, chain, L2Asset);
+        bytes[44] = (byte)type;
+        bytes[45] = bytes[46] = 1;
+        bytes[47] = (byte)l1Decimals;
+        bytes[48] = (byte)l2Decimals;
+        bytes[49] = 0;
+        var action = bridge.BuildRegisterMappingAction(bytes)!;
+        CollectionAssert.AreEqual("neo4-bridge:registerMapping"u8.ToArray().Concat(bytes).ToArray(), action);
+        bridge.RegisterMapping(bytes);
+        CollectionAssert.AreEqual(bytes, bridge.GetMapping(AssetHash, chain));
+        Assert.AreEqual(AssetHash, bridge.GetL1Asset(L2Asset, chain));
+        Assert.IsFalse(bridge.IsActive(AssetHash, chain));
+    }
+
+    [TestMethod]
+    [DataRow(8, 8, 8, 45, 0)]
+    [DataRow(255, 8, 8, 45, 0)]
+    [DataRow(2, 8, 8, 45, 2)]
+    [DataRow(2, 8, 8, 46, 255)]
+    [DataRow(2, 8, 8, 49, 2)]
+    [DataRow(2, 19, 8, 45, 0)]
+    [DataRow(2, 8, 255, 45, 0)]
+    [DataRow(0, 7, 8, 45, 0)]
+    [DataRow(1, 0, 7, 45, 0)]
+    [DataRow(5, 7, 6, 45, 0)]
+    [DataRow(5, 6, 7, 45, 0)]
+    [DataRow(6, 8, 6, 45, 0)]
+    [DataRow(6, 6, 8, 45, 0)]
+    [DataRow(7, 6, 8, 45, 0)]
+    [DataRow(7, 8, 6, 45, 0)]
+    public void RegisterMapping_RejectsMalformedFieldsBeforeStorageOrProposal(
+        int type, int l1Decimals, int l2Decimals, int offset, int value)
+    {
+        var bridge = Deploy().Bridge;
+        const uint chain = 123456;
+        var bytes = BuildMapping(AssetHash, chain, L2Asset);
+        bytes[44] = (byte)type;
+        bytes[47] = (byte)l1Decimals;
+        bytes[48] = (byte)l2Decimals;
+        bytes[offset] = (byte)value;
+        Assert.ThrowsExactly<TestException>(() => bridge.RegisterMapping(bytes));
+        Assert.ThrowsExactly<TestException>(() => bridge.BuildRegisterMappingAction(bytes));
+        Assert.IsNull(bridge.GetMapping(AssetHash, chain));
+        Assert.AreEqual(UInt160.Zero, bridge.GetL1Asset(L2Asset, chain));
+    }
+
+    [TestMethod]
+    public void RegisterMapping_InvalidFlagRefreshPreservesStoredBytes()
+    {
+        var bridge = Deploy().Bridge;
+        var original = BuildMapping(AssetHash, ChainA, L2Asset);
+        var invalid = (byte[])original.Clone();
+        invalid[46] = 2;
+        Assert.ThrowsExactly<TestException>(() => bridge.RegisterMapping(invalid));
+        CollectionAssert.AreEqual(original, bridge.GetMapping(AssetHash, ChainA));
+        Assert.AreEqual(AssetHash, bridge.GetL1Asset(L2Asset, ChainA));
+        Assert.ThrowsExactly<TestException>(() => bridge.BuildRegisterMappingAction(original[..^1]));
+        Assert.ThrowsExactly<TestException>(() => bridge.BuildRegisterMappingAction([.. original, 0]));
     }
 
     [TestMethod]

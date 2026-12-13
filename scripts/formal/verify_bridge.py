@@ -1,11 +1,9 @@
 """Inductive safety model of SharedBridge asset-escrow conservation.
 
-Models the per-(chainId, asset) locked-balance accounting in
-NeoHub.SharedBridgeContract: Deposit credits the escrow after transferring the
-asset in (line 294), FinalizeWithdrawal* debits it under the
-`currentBal >= amount` guard after a verified, once-only consumed withdrawal leaf
-(ConsumeAndPayout line 539-550, Credit/DebitLockedBalance 556-575). Proves the
-escrow never goes negative and payouts never exceed deposits (conservation).
+Models the per-(chainId, asset) locked balance in SharedBridge and the exact
+decimal conversion in AssertMintableDeposit. Deposit credits the L1 amount
+after transfer. ConsumeAndPayout debits it under the currentBal >= amount guard
+after a verified, once-only consumed withdrawal leaf.
 Handwritten abstraction, NOT verification of C#/NeoVM. See bridge-conservation-model.md.
 """
 import argparse
@@ -19,7 +17,7 @@ import z3
 
 ROOT = Path(__file__).resolve().parents[2]
 CONTRACT = ROOT / "contracts/NeoHub.SharedBridge/SharedBridgeContract.EscrowAndMessaging.cs"
-REVIEWED_SOURCE_SHA256 = "6504683a788cef70896d365477f9cc53dbbcaf82cc957087bb6dd138550ace58"
+REVIEWED_SOURCE_SHA256 = "fb0f34e8be311a2d2927ae84c5eb01692a27241a8943adf6bba3f235d5012af9"
 
 
 def source_digest(path):
@@ -53,7 +51,8 @@ def invariant(e):
 
 
 def deposit(e, amount):
-    # Deposit(asset, amount, targetChainId, ...): amount>0, asset transferred in, then credit.
+    # Over-approximate all accepted deposits by positive L1 credits. The decimal
+    # guard is checked separately and can only restrict this set.
     guard = z3.And(invariant(e), amount > 0)
     nxt = Escrow(e.locked + amount, e.deposited + amount, e.paid)
     return guard, nxt
@@ -66,10 +65,39 @@ def withdraw(e, amount):
     return guard, nxt
 
 
+MINT_LIMIT = 1 << 128
+
+
+def mintable(amount, delta):
+    """SharedBridge guard, delta = L2 decimals minus L1 decimals."""
+    factor = 10 ** abs(delta)
+    if delta < 0:
+        return z3.And(amount > 0, amount % factor == 0, amount / factor <= MINT_LIMIT)
+    return z3.And(amount > 0, amount <= MINT_LIMIT // factor)
+
+
+def exact_mint(amount, delta):
+    """Canonical N4 conversion in unbounded arithmetic, independent of the L1 guard."""
+    numerator = amount * 10 ** max(delta, 0)
+    denominator = 10 ** max(-delta, 0)
+    minted = numerator / denominator
+    return z3.And(minted > 0, minted <= MINT_LIMIT, minted * denominator == numerator)
+
+
 def obligations():
     e = symbolic()
     amount = z3.Int("amount")
     init = Escrow(z3.IntVal(0), z3.IntVal(0), z3.IntVal(0))
+
+    # All 19 x 19 decimal pairs reduce to 37 differences.
+    for delta in range(-18, 19):
+        yield f"exact_mint_equivalence_{delta}", z3.Xor(
+            mintable(amount, delta), exact_mint(amount, delta)), z3.unsat
+    yield "negative_control_round_down", z3.And(
+        amount > 0, amount / 100 > 0, amount / 100 <= MINT_LIMIT,
+        z3.Not(exact_mint(amount, -2))), z3.sat
+    yield "negative_control_limit_before_scaling", z3.And(
+        amount > 0, amount <= MINT_LIMIT, z3.Not(exact_mint(amount, 8))), z3.sat
 
     yield "initial_invariant", z3.Not(invariant(init)), z3.unsat
     yield "initial_empty", z3.And(invariant(init), init.locked != 0), z3.unsat
@@ -128,7 +156,8 @@ def run(source=CONTRACT):
               "solver": z3.get_version_string(), "obligations": [], "status": "failed",
               "trustedAssumptions": [
                   "handwritten C#/NeoVM correspondence, not an extracted transition relation",
-                  "deposit transfers the asset in and credits; withdraw debits and pays out",
+                  "accepted mappings use 0..18 decimals, N4 per-mint limit is 2^128 L2 units",
+                  "the guard checks exact conversion, escrow accounting uses L1 units throughout",
                   "withdrawal replay protection: a consumed withdrawal leaf is paid at most once",
                   "per-(chainId,asset) escrow is the only balance mutated by deposit/withdraw",
                   "atomic fault rollback, no reentrancy, no concurrent deposit/withdraw",

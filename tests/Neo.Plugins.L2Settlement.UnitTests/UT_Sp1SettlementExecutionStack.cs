@@ -108,7 +108,7 @@ public sealed class UT_Sp1SettlementExecutionStack
         {
             WriteSettlementConfig(chainDir, ProofType.Multisig, chainId: 20260716);
             File.WriteAllText(Path.Combine(chainDir, L2GenesisManifest.RelativePath), $$"""
-                { "initialStateRoot": "{{harness.InitialRoot}}" }
+                { "chainId": 20260716, "initialStateRoot": "{{harness.InitialRoot}}" }
                 """);
             var ex = Assert.ThrowsExactly<InvalidOperationException>(() =>
                 Sp1SettlementExecutionStack.CreateFromChainDirectory(
@@ -203,7 +203,7 @@ public sealed class UT_Sp1SettlementExecutionStack
         {
             WriteSettlementConfig(chainDir, ProofType.Zk, chainId: 20260716);
             File.WriteAllText(Path.Combine(chainDir, L2GenesisManifest.RelativePath), $$"""
-                { "initialStateRoot": "{{harness.InitialRoot}}" }
+                { "chainId": 20260716, "initialStateRoot": "{{harness.InitialRoot}}" }
                 """);
             var statePath = Path.Combine(chainDir, Sp1SettlementExecutionStack.RelativeStateDir);
             Directory.CreateDirectory(statePath);

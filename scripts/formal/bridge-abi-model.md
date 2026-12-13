@@ -11,10 +11,17 @@ verifier.
 
 Every doc-declared method is recorded at its documented location with the documented arity:
 
-- SharedBridge: `registerMapping(1)`, `getL2Asset(2)`, `deposit(4)`,
+- SharedBridge: `registerMapping(1)`, `getL2Asset(2)`, `getL1Asset(2)`, `deposit(4)`,
   `publishMessageRoots(4)`, `sendMessage(3)`, `isL2ToL1MessageConsumed(1)`,
   `finalizeWithdrawal(9)`.
-- L2 native bridge (source-anchored): `GetL1Asset`, `GetL2Asset`.
+- The source check matches `RegisterMapping`, `GetL1Asset`, `GetL2Asset`,
+  `GetL1Decimals` and `GetL2Decimals` inside `L2BridgeContract`. It checks each
+  signature and the required call flags on its `ContractMethod` attribute.
+
+The manifest check resolves each method by name and argument count. Multiple matches
+for the same pair fail. For all ten mapping methods, including both governance action
+builders, it also checks parameter types in order, return types and read-only flags.
+These checks describe the ABI. VM tests exercise the 50-byte mapping and storage rules.
 
 Documented renames/merges/supersets are pinned so the drift history is not lost:
 
@@ -26,9 +33,10 @@ Documented renames/merges/supersets are pinned so the drift history is not lost:
 - `deposit` arity (4) matches doc; the parameter ORDER differs (asset-first vs
   targetChainId-first) and is recorded in doc.md §10.
 
-`verify_bridge_abi.py` has 16 obligations, all pass. `bridge-abi-result.json` records
-spec/script hashes and trusted assumptions. Four self-tests: all-green, missing-method
-fail-closed, rename-drift caught, and missing-manifest fail-closed.
+`verify_bridge_abi.py` evaluates 26 checks. The report in `bridge-abi-result.json`
+includes the script and spec hashes. Eight self-tests cover the current manifest,
+missing inputs, stale names, overloads, withdrawal arities, mapping signatures and
+duplicate method names in other native contracts.
 
 ## Boundary and limits
 

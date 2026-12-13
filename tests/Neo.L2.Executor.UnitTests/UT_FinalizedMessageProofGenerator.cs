@@ -61,6 +61,28 @@ public sealed class UT_FinalizedMessageProofGenerator
     }
 
     [TestMethod]
+    public void GenerateBatchProofs_RootEditsStayLocalToOneProof()
+    {
+        var artifact = BuildArtifact(
+        [
+            [MessageEvent(0, 1, 0x51, "one"u8.ToArray()), WithdrawalEvent()],
+            [MessageEvent(0, 2, 0x52, "two"u8.ToArray())],
+        ]);
+        var bytes = ProofWitnessArtifactSerializer.Encode(artifact);
+        var proofs = FinalizedMessageProofGenerator.GenerateBatchProofs(artifact);
+        var messageReader = new Neo.IO.MemoryReader(new byte[UInt256.Length]);
+        proofs.Messages[0].MessageRoot.Deserialize(ref messageReader);
+        var withdrawalReader = new Neo.IO.MemoryReader(new byte[UInt256.Length]);
+        proofs.Withdrawals.Single().WithdrawalRoot.Deserialize(ref withdrawalReader);
+
+        proofs.Messages[1].Validate(ChainId);
+        CollectionAssert.AreEqual(bytes, ProofWitnessArtifactSerializer.Encode(artifact));
+        var regenerated = FinalizedMessageProofGenerator.GenerateBatchProofs(artifact);
+        regenerated.Messages[0].Validate(ChainId);
+        regenerated.Withdrawals.Single().Validate(ChainId);
+    }
+
+    [TestMethod]
     public void Generate_SingleLeaf_ReturnsEmptySiblingProof()
     {
         var artifact = BuildArtifact([[MessageEvent(0, 7, 0x71, "single"u8.ToArray())]]);

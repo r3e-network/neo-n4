@@ -3,11 +3,11 @@ using Neo.Cryptography.ECC;
 namespace Neo.L2.Censorship;
 
 /// <summary>
-/// One overdue forced-inclusion event detected by <see cref="CensorshipDetector"/>. Carries the
-/// metadata needed for a permissionless <c>NeoHub.ForcedInclusion.ReportCensorship</c> pause and,
-/// only when finalized dBFT evidence identifies the responsible member, a separate
-/// governance-authorized <c>SlashReportedCensorship</c> action.
+/// An overdue entry detected by <see cref="CensorshipDetector"/>. Only the chain ID
+/// and nonce are submitted to RollupHub. Attribution is advisory evidence for
+/// independent governance review.
 /// </summary>
+/// <remarks>See doc.md §15.4 and §17. Recording a report neither pauses the chain nor slashes a bond.</remarks>
 public sealed record CensorshipReport
 {
     /// <summary>L2 chain identifier the report applies to.</summary>

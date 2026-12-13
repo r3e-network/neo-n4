@@ -339,16 +339,10 @@ public partial class RollupHubContract
         if (StartsWith(act, ActionTagUpdateChain))
         {
             var configBytes = act[ActionTagUpdateChain.Length..];
-            ExecutionEngine.Assert(configBytes.Length == ConfigSize, "invalid config size");
-            AssertConfigValid(configBytes);
             AssertActionEquals(act, BuildUpdateChainAction(configBytes));
             AssertProposalNotConsumed(GovernanceConsumedKey(PrefixConsumedUpdateChain, proposalId));
             Storage.Put(GovernanceConsumedKey(PrefixConsumedUpdateChain, proposalId), new byte[] { 1 });
-            var chainId = ReadUInt32(configBytes, 0);
-            var existing = Storage.Get(ConfigKey(chainId));
-            ExecutionEngine.Assert(existing != null, "chain not registered");
-            Storage.Put(ConfigKey(chainId), configBytes);
-            OnChainRegistered(chainId, configBytes);
+            StoreUpdatedChain(ReadUInt32(configBytes, 0), configBytes);
             return;
         }
 
@@ -574,12 +568,10 @@ public partial class RollupHubContract
     [Safe]
     public static byte[] BuildUpdateChainAction(byte[] configBytes)
     {
-        var tag = ActionTagUpdateChain;
-        var buf = new byte[tag.Length + configBytes.Length];
-        var pos = 0;
-        for (var i = 0; i < tag.Length; i++) buf[pos++] = tag[i];
-        for (var i = 0; i < configBytes.Length; i++) buf[pos++] = configBytes[i];
-        return buf;
+        ExecutionEngine.Assert(configBytes != null && configBytes.Length == ConfigSize, "invalid config size");
+        ExecutionEngine.Assert(ReadUInt32(configBytes!, 0) > 0, "chainId 0 reserved for L1");
+        AssertConfigValid(configBytes!);
+        return ActionTagUpdateChain.Concat(configBytes!);
     }
 
     [Safe]

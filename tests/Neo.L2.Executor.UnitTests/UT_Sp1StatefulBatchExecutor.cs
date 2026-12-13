@@ -4,7 +4,9 @@ using Neo.Network.P2P;
 using Neo.SmartContract;
 using System.Security.Cryptography;
 using Neo.L2.Batch;
+using Neo.L2.Executor.Effects;
 using Neo.L2.Executor.ProofWitness;
+using Neo.L2.Executor.Receipts;
 using Neo.L2.Persistence;
 using Neo.L2.State;
 using Neo.Network.P2P.Payloads;
@@ -15,6 +17,54 @@ namespace Neo.L2.Executor.UnitTests;
 [TestClass]
 public sealed class UT_Sp1StatefulBatchExecutor
 {
+    [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public async Task InvocationCleanup_RetriesTransientFileLockOnExecutionAndReplay(bool replay)
+    {
+        using var harness = new ExecutorHarness();
+        using var store = new KeyValueProofWitnessStore(new InMemoryKeyValueStore(), ownsStore: true);
+        FileStream? held = null;
+        var cleanup = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var process = new WritingProcess((request, output) =>
+        {
+            held = File.Open(request.ExecutablePath, FileMode.Open, FileAccess.Read, FileShare.Read);
+            cleanup.SetResult(request.StateWitnessPath);
+            return AddStateEntry(request, output);
+        });
+        using var executor = harness.CreateExecutor(process);
+        var batch = harness.Batch();
+        Task operation;
+        if (replay)
+        {
+            using var original = harness.CreateExecutor(new WritingProcess(AddStateEntry));
+            var artifact = BuildArtifact(batch, await original.ApplyBatchWithWitnessAsync(batch));
+            await store.CommitAsync(artifact);
+            operation = executor.EnsureStateCommittedAsync(store, artifact).AsTask();
+        }
+        else
+        {
+            operation = executor.ApplyBatchWithWitnessAsync(batch).AsTask();
+        }
+
+        // Hold the image while the executor removes its working files. On Windows
+        // the first directory deletion cannot complete until this handle closes.
+        try
+        {
+            var witness = await cleanup.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+            while (!operation.IsCompleted && File.Exists(witness))
+                await Task.Delay(1, timeout.Token);
+        }
+        finally
+        {
+            held?.Dispose();
+        }
+        await operation;
+        Assert.IsEmpty(Directory.EnumerateFileSystemEntries(harness.ScratchDirectory));
+        Assert.AreEqual(1, process.RunCount);
+    }
+
     [TestMethod]
     public async Task ApplyBatchWithWitness_ValidatesNativeTransitionWithoutCommittingState()
     {
@@ -62,12 +112,86 @@ public sealed class UT_Sp1StatefulBatchExecutor
         Assert.AreEqual(
             execution.ExecutionResult.PostStateRoot,
             harness.Source.CaptureCurrent().StateRoot);
-        Assert.AreEqual(1, process.RunCount,
-            "hot path must reuse the witness-phase native output instead of a second re-exec");
+        Assert.AreEqual(2, process.RunCount,
+            "the durable artifact must be replayed before advancing the state");
 
         await executor.EnsureStateCommittedAsync(artifactStore, artifact);
 
-        Assert.AreEqual(1, process.RunCount, "an already committed transition must not replay");
+        Assert.AreEqual(2, process.RunCount, "an already committed transition must not replay");
+        Assert.IsFalse(Directory.EnumerateFileSystemEntries(harness.ScratchDirectory).Any());
+    }
+
+    [TestMethod]
+    public async Task EnsureStateCommitted_RejectsDivergentReplayBeforeReplacingState()
+    {
+        using var harness = new ExecutorHarness();
+        var firstRun = true;
+        var process = new WritingProcess((request, output) =>
+        {
+            if (!firstRun) return output;
+            firstRun = false;
+            return AddStateEntry(request, output);
+        });
+        using var executor = harness.CreateExecutor(process);
+        var batch = harness.Batch();
+        var artifact = BuildArtifact(batch, await executor.ApplyBatchWithWitnessAsync(batch));
+        using var backing = new InMemoryKeyValueStore();
+        using var store = new KeyValueProofWitnessStore(backing);
+        await store.CommitAsync(artifact);
+
+        await Assert.ThrowsExactlyAsync<InvalidDataException>(() =>
+            executor.EnsureStateCommittedAsync(store, artifact).AsTask());
+        Assert.AreEqual(2, process.RunCount);
+        Assert.AreEqual(harness.InitialRoot, harness.Source.CaptureCurrent().StateRoot);
+        Assert.IsFalse(Directory.EnumerateFileSystemEntries(harness.ScratchDirectory).Any());
+    }
+
+    [TestMethod]
+    public async Task EnsureStateCommitted_RechecksExecutableAndPreservesPreStateOnFailure()
+    {
+        using var harness = new ExecutorHarness();
+        var process = new WritingProcess(AddStateEntry);
+        using var executor = harness.CreateExecutor(process);
+        var batch = harness.Batch();
+        var execution = await executor.ApplyBatchWithWitnessAsync(batch);
+        var artifact = BuildArtifact(batch, execution);
+        using var backing = new InMemoryKeyValueStore();
+        using var store = new KeyValueProofWitnessStore(backing);
+        await store.CommitAsync(artifact);
+
+        File.WriteAllBytes(harness.ExecutablePath, [0x01]);
+        await Assert.ThrowsExactlyAsync<InvalidDataException>(() =>
+            executor.EnsureStateCommittedAsync(store, artifact).AsTask());
+        Assert.AreEqual(harness.InitialRoot, harness.Source.CaptureCurrent().StateRoot);
+        Assert.AreEqual(1, process.RunCount);
+        Assert.IsFalse(Directory.EnumerateFileSystemEntries(harness.ScratchDirectory).Any());
+
+        File.WriteAllBytes(harness.ExecutablePath, [0x00]);
+        await executor.EnsureStateCommittedAsync(store, artifact);
+        Assert.AreEqual(2, process.RunCount);
+        Assert.AreEqual(execution.ExecutionResult.PostStateRoot, harness.Source.CaptureCurrent().StateRoot);
+    }
+
+    [TestMethod]
+    [DataRow("trailing")]
+    [DataRow("truncated")]
+    [DataRow("gas")]
+    [DataRow("receipt")]
+    public async Task ApplyBatchWithWitness_RejectsInconsistentEffectsBeforeAuthentication(string kind)
+    {
+        using var harness = new ExecutorHarness();
+        var process = new WritingProcess((_, output) => kind switch
+        {
+            "trailing" => output with { Effects = output.Effects.ToArray().Append((byte)0).ToArray() },
+            "truncated" => output with { Effects = output.Effects[..16] },
+            "gas" => output with { ExecutionResult = output.ExecutionResult with { GasConsumed = 1 } },
+            "receipt" => output with { Effects = WritingProcess.EncodeEffects(WritingProcess.ReceiptFor(UInt256.Zero)) },
+            _ => throw new ArgumentOutOfRangeException(nameof(kind)),
+        });
+        using var executor = harness.CreateExecutor(process);
+        await Assert.ThrowsExactlyAsync<InvalidDataException>(() =>
+            executor.ApplyBatchWithWitnessAsync(harness.Batch()).AsTask());
+        Assert.AreEqual(harness.InitialRoot, harness.Source.CaptureCurrent().StateRoot);
         Assert.IsFalse(Directory.EnumerateFileSystemEntries(harness.ScratchDirectory).Any());
     }
 
@@ -340,12 +464,15 @@ public sealed class UT_Sp1StatefulBatchExecutor
     }
 
     [TestMethod]
-    public async Task RealNativeExecutor_ExecutesBootstrappedNeoGenesisRetTransaction()
+    [DataRow(false)]
+    [DataRow(true)]
+    public async Task RealNativeExecutor_ExecutesBootstrappedNeoGenesisRetTransaction(bool includeFault)
     {
         var executable = Environment.GetEnvironmentVariable("NEO_ZKVM_EXECUTOR");
-        if (string.IsNullOrWhiteSpace(executable) || !File.Exists(executable))
+        if (string.IsNullOrWhiteSpace(executable))
             Assert.Inconclusive(
                 "Set NEO_ZKVM_EXECUTOR to the built neo-zkvm-executor release binary");
+        Assert.IsTrue(File.Exists(executable), "NEO_ZKVM_EXECUTOR must reference a compiled executable");
         using var state = new InMemoryKeyValueStore();
         NeoVMGenesisBootstrap.Run(state);
         var initialRoot = Sp1StateWitnessSource.InitializeGenesisContractBindings(state);
@@ -354,20 +481,22 @@ public sealed class UT_Sp1StatefulBatchExecutor
             Path.GetTempPath(), "neo-n4-real-sp1-executor-" + Guid.NewGuid().ToString("N"));
         try
         {
-            var executor = new Sp1StatefulBatchExecutor(
+            using var executor = new Sp1StatefulBatchExecutor(
                 source,
                 executable!,
                 SHA256.HashData(File.ReadAllBytes(executable!)),
                 scratch,
                 TimeSpan.FromMinutes(2));
+            var network = NeoVMGenesisBootstrap.DefaultBootstrapSettings.Network;
+            var transactions = new List<ReadOnlyMemory<byte>> { SignedTransaction(network, OpCode.RET) };
+            if (includeFault) transactions.Add(SignedTransaction(network, OpCode.ABORT));
             var batch = new SealedBatch(
                 chainId: 1099,
                 batchNumber: 1,
                 firstBlock: 100,
                 lastBlock: 100,
                 preStateRoot: initialRoot,
-                transactions: new[] { (ReadOnlyMemory<byte>)RetTransaction(
-                    NeoVMGenesisBootstrap.DefaultBootstrapSettings.Network) },
+                transactions: transactions,
                 l1Messages: Array.Empty<CrossChainMessage>(),
                 blockContext: new BatchBlockContext
                 {
@@ -382,7 +511,24 @@ public sealed class UT_Sp1StatefulBatchExecutor
 
             Assert.IsTrue(result.WitnessAuthenticated);
             Assert.AreEqual(initialRoot, result.ExecutionResult.PostStateRoot);
-            CollectionAssert.AreEqual("NEO4EFX1"u8.ToArray(), result.Effects.Span[..8].ToArray());
+            var effects = CanonicalBatchEffectsSerializer.Decode(result.Effects.Span);
+            Assert.AreEqual(transactions.Count, effects.Transactions.Count);
+            Assert.IsTrue(effects.Transactions[0].Receipt.Success, "RET must HALT");
+            if (includeFault) Assert.IsFalse(effects.Transactions[1].Receipt.Success, "ABORT must FAULT");
+            foreach (var tx in effects.Transactions)
+            {
+                Assert.AreEqual(0, tx.Events.Count);
+                Assert.AreEqual(0, tx.StorageChanges.Count);
+            }
+            Assert.AreEqual(effects.Transactions.Sum(tx => tx.Receipt.GasConsumed), result.ExecutionResult.GasConsumed);
+            Assert.AreEqual(StateRootCalculator.ComputeReceiptRoot(
+                effects.Transactions.Select(tx => tx.Receipt.Hash()).ToArray()), result.ExecutionResult.ReceiptRoot);
+            Assert.AreEqual(StateRootCalculator.ComputeTxRoot(
+                transactions.Select(TransactionHasher.Hash).ToArray()), result.ExecutionResult.TxRoot);
+            var proofs = FinalizedMessageProofGenerator.GenerateBatchProofs(BuildArtifact(batch, result));
+            Assert.AreEqual(0, proofs.Messages.Count);
+            Assert.AreEqual(0, proofs.Withdrawals.Count);
+            Assert.IsEmpty(Directory.EnumerateFileSystemEntries(scratch));
         }
         finally
         {
@@ -447,7 +593,7 @@ public sealed class UT_Sp1StatefulBatchExecutor
             firstBlock: 100,
             lastBlock: 100,
             preStateRoot: InitialRoot,
-            transactions: new[] { (ReadOnlyMemory<byte>)new byte[] { 0x01 } },
+            transactions: new[] { (ReadOnlyMemory<byte>)SignedTransaction(0x334f_454e, OpCode.RET) },
             l1Messages: Array.Empty<CrossChainMessage>(),
             blockContext: new BatchBlockContext
             {
@@ -519,11 +665,12 @@ public sealed class UT_Sp1StatefulBatchExecutor
             var witness = StateWitnessV1Serializer.Decode(witnessBytes);
             var postStateRoot = KeyedStateMerkleTree.ComputeRoot(witness.Entries.Select(
                 static entry => (entry.Key.ToArray(), entry.Value.ToArray())));
+            var receipt = ReceiptFor(TransactionHasher.Hash(payload.Transactions.Single()));
             var executionResult = new BatchExecutionResult
             {
                 PostStateRoot = postStateRoot,
-                TxRoot = Hash(0x11),
-                ReceiptRoot = Hash(0x22),
+                TxRoot = StateRootCalculator.ComputeTxRoot([receipt.TxHash]),
+                ReceiptRoot = StateRootCalculator.ComputeReceiptRoot([receipt.Hash()]),
                 WithdrawalRoot = UInt256.Zero,
                 L2ToL1MessageRoot = UInt256.Zero,
                 L2ToL2MessageRoot = UInt256.Zero,
@@ -553,20 +700,26 @@ public sealed class UT_Sp1StatefulBatchExecutor
                 RequestStateWitnessHash = new UInt256(Crypto.Hash256(witnessBytes)),
                 ExecutionSemanticId = ExecutionSemanticIds.Sp1StatefulNeoVmV1,
                 ExecutionResult = executionResult,
-                Effects = GoldenEffects(),
+                Effects = EncodeEffects(receipt),
                 PostStateWitness = witnessBytes,
                 PublicInputHash = StateRootCalculator.HashPublicInputs(publicInputs),
             };
         }
 
-        private static byte[] GoldenEffects()
+        public static Receipt ReceiptFor(UInt256 hash) => new()
         {
-            var path = Path.Combine(
-                AppContext.BaseDirectory, "Fixtures", "native_execution_output_v1.hex");
-            var bytes = Convert.FromHexString(string.Concat(
-                File.ReadAllText(path).Where(static value => !char.IsWhiteSpace(value))));
-            return Sp1NativeExecutionOutputSerializer.Decode(bytes).Effects.ToArray();
-        }
+            TxHash = hash,
+            Success = true,
+            GasConsumed = 0,
+            StorageDeltaHash = UInt256.Zero,
+            EventsHash = UInt256.Zero,
+        };
+
+        public static byte[] EncodeEffects(Receipt receipt) =>
+            CanonicalBatchEffectsSerializer.Encode(new CanonicalBatchEffects
+            {
+                Transactions = [new CanonicalTransactionEffects { Receipt = receipt, Events = [], StorageChanges = [] }],
+            });
     }
 
     private static ProofWitnessArtifactV1 BuildArtifact(
@@ -668,7 +821,7 @@ public sealed class UT_Sp1StatefulBatchExecutor
         return new UInt256(bytes);
     }
 
-    private static byte[] RetTransaction(uint network)
+    private static byte[] SignedTransaction(uint network, OpCode operation)
     {
         // The zkVM executor's V1 validity profile is fail-closed on witness shape: a
         // contract-backed witness (empty verification script) aborts the whole batch.
@@ -689,7 +842,7 @@ public sealed class UT_Sp1StatefulBatchExecutor
             SystemFee = 0,
             NetworkFee = 0,
             ValidUntilBlock = 5000,
-            Script = new byte[] { (byte)OpCode.RET },
+            Script = new byte[] { (byte)operation },
             Signers = new[]
             {
                 new Signer { Account = account, Scopes = WitnessScope.None },
@@ -704,8 +857,6 @@ public sealed class UT_Sp1StatefulBatchExecutor
                 },
             },
         };
-        // GetSignData = SHA256(network || tx hash); the executor verifies the signature
-        // as a secp256r1 prehash signature over exactly these bytes.
         // GetSignData = network(LE) || txHash (natural digest order) — the exact 36 bytes
         // the Rust witness verifier hashes: SHA256(network_le || tx_hash). Signing the raw
         // sign data with SHA256 reproduces the executor's prehash message byte for byte.

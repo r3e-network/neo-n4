@@ -18,15 +18,15 @@ On a governed, single-entry registered chain, the state machine satisfies:
 - **Sound active definition**: `IsActive(chainId) = config[OffsetActive]==1 && genesis-root present`,
   structurally excluding "active with no root".
 
-Four transitions (`register`/`update`/`resume`/`pause`) each check three properties
-(preserves invariant, active implies anchored, root immutable), plus the initial state and
-the active definition: 13 UNSAT safety queries, 4 reachability SAT checks (prevent an empty
-premise from being mistaken for evidence) and 3 negative controls (a dropped guard admits a
-bad state).
+The model also checks the 32-bit chain ID. Registration rejects ID zero.
+Registration and the explicit update require the embedded ID to equal the
+target. The legacy update derives its target directly from the configuration.
 
-Obligations: `verify_registration.py` 21 items, all pass (13 unsat / 8 sat).
-Result is written to `registration-result.json`; solver version, source/script/spec hashes
-and trusted assumptions land with the report.
+The 25 obligations cover 17 UNSAT safety queries, four SAT checks that the
+transitions are reachable and four SAT negative controls. Removing the ID
+comparison admits an update for a different chain. The other controls cover
+zero genesis, partial initialization and a mutable root. The report
+`registration-result.json` records the solver version and reviewed hashes.
 
 ## Trusted assumptions and limits
 

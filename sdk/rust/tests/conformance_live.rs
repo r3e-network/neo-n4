@@ -1,6 +1,8 @@
-use neo_n4_sdk::{L2RpcClient, L2RpcError};
+use neo_n4_sdk::{BatchStatus, L2RpcClient, L2RpcError};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use std::path::Path;
+use std::time::Duration;
 
 const REQUIRED_VARIABLES: [&str; 5] = [
     "NEO_SDK_LIVE",
@@ -252,6 +254,65 @@ fn is_hash(value: &str) -> bool {
     value.len() == 66
         && value.starts_with("0x")
         && value[2..].bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+#[tokio::test]
+#[ignore = "requires explicit live switch, N3/N4 endpoints, chain id, and deployment fixture"]
+async fn n4_node_commitment_finality_binds_proof_bytes() {
+    let (_, n4, chain_id, _, fixture) = configuration();
+    let client = L2RpcClient::new(&n4, chain_id).unwrap();
+    let sample = fixture["cases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|case| case["name"] == "batch")
+        .unwrap();
+    let height = read_u64(&sample["params"][1]);
+    let batch = client.get_batch(height).await.unwrap().unwrap();
+    assert_eq!(sample["result"]["encoded"], batch.encoded);
+    let mut encoded = hex::decode(&batch.encoded).unwrap();
+    let mut digest = Sha256::digest(Sha256::digest(&encoded));
+    digest.reverse();
+    let raw = raw_rpc(
+        &n4,
+        "getl2batchstatus",
+        serde_json::json!([chain_id, height.to_string(), true]),
+    )
+    .await;
+    assert_eq!(raw["chainId"], chain_id);
+    assert_eq!(raw["batchNumber"], height.to_string());
+    assert_eq!(raw["commitmentHash"], format!("0x{}", hex::encode(digest)));
+    let status = client.get_commitment_status(&batch).await.unwrap();
+    assert!(matches!(raw["status"].as_u64(), Some(1..=3)));
+    assert!(matches!(status.status, 1..=3));
+    let timeout = Duration::from_secs(5);
+    let interval = Duration::from_millis(50);
+    if status.status() == BatchStatus::Finalized {
+        let result = client
+            .wait_for_commitment_finality(&batch, timeout, interval)
+            .await
+            .unwrap();
+        assert_eq!(result.status(), BatchStatus::Finalized);
+    }
+
+    let mut proof = hex::decode(&batch.proof).unwrap();
+    *proof.last_mut().unwrap() ^= 1;
+    *encoded.last_mut().unwrap() ^= 1;
+    let mut other = batch;
+    other.proof = hex::encode_upper(proof);
+    other.encoded = hex::encode_upper(encoded);
+    for error in [
+        client.get_commitment_status(&other).await.unwrap_err(),
+        client
+            .wait_for_commitment_finality(&other, timeout, interval)
+            .await
+            .unwrap_err(),
+    ] {
+        assert!(
+            matches!(&error, L2RpcError::Protocol { message, .. } if message.contains("commitmentHash mismatch")),
+            "{error}"
+        );
+    }
 }
 
 #[tokio::test]

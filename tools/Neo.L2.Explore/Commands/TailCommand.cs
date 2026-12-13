@@ -10,11 +10,8 @@ namespace Neo.L2.Explore.Commands;
 /// in descending order, printing a one-line summary per batch.
 /// </summary>
 /// <remarks>
-/// "Last N" is approximated by walking down from the highest batch number whose
-/// <see cref="L2RpcClient.GetBatchAsync"/> response is non-null. The first probe
-/// reads the latest state root via <see cref="L2RpcClient.GetLatestStateRootAsync"/>
-/// to confirm there's any state at all, then GetBatchAsync calls each prior batch
-/// number until the requested count is reached or batch 0 is hit.
+/// Reads the highest sealed batch number, falling back to binary probing for legacy nodes.
+/// A missing batch zero is valid on one-based chains.
 /// </remarks>
 internal static class TailCommand
 {
@@ -35,11 +32,7 @@ internal static class TailCommand
 
         using var client = clientFactory(endpoint, chainId, null);
 
-        // Walk down from a probe point: start at a high number and decrement until
-        // we hit a sealed batch (server returns non-null). Without a `getlatestbatch`
-        // RPC, this is the cheapest way to discover the head batch — bounded by the
-        // requested count (so a stale or empty chain doesn't loop forever).
-        var head = await TailCommand_DiscoverHead.DiscoverAsync(client, requested);
+        var head = await TailCommand_DiscoverHead.DiscoverAsync(client);
         if (head is null)
         {
             Console.Error.WriteLine("❌ no sealed batches found on this chain");
@@ -52,7 +45,12 @@ internal static class TailCommand
         while (remaining > 0)
         {
             var batch = await client.GetBatchAsync(cursor);
-            if (batch is null) break;
+            if (batch is null)
+            {
+                if (cursor == 0 && head.Value > 0) break;
+                Console.Error.WriteLine($"❌ gap detected: batch {cursor} missing within tail range");
+                return 4;
+            }
             Console.WriteLine($"  #{batch.BatchNumber,-6} blocks={batch.FirstBlock}..{batch.LastBlock,-6}  postStateRoot={batch.PostStateRoot}");
             if (cursor == 0) break;
             cursor--;

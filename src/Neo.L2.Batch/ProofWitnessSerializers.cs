@@ -1,4 +1,3 @@
-using System.Buffers;
 using System.Buffers.Binary;
 using System.Security.Cryptography;
 using Neo.Cryptography;
@@ -86,7 +85,7 @@ public static class ExecutionPayloadSerializer
         if (writer.WrittenCount != size)
             throw new InvalidOperationException(
                 $"Execution payload length mismatch: wrote {writer.WrittenCount}, expected {size}");
-        return writer.ToArray();
+        return writer.Finish();
     }
 
     /// <summary>Decode canonical DA bytes, rejecting non-canonical or malformed input.</summary>
@@ -403,16 +402,14 @@ public static class ProofWitnessArtifactSerializer
     public static byte[] Encode(ProofWitnessArtifactV1 artifact)
     {
         ArgumentNullException.ThrowIfNull(artifact);
-        var body = EncodeWithoutContentHash(artifact);
-        var expectedHash = ComputeContentHash(body);
+        var writer = WriteBody(artifact, ContentHashSize);
+        var expectedHash = ComputeContentHash(writer.WrittenSpan);
         if (!expectedHash.Equals(artifact.ContentHash))
             throw new InvalidOperationException(
                 "Proof witness ContentHash does not match the canonical artifact bytes");
 
-        var encoded = new byte[checked(body.Length + ContentHashSize)];
-        body.CopyTo(encoded, 0);
-        artifact.ContentHash.GetSpan().CopyTo(encoded.AsSpan(body.Length));
-        return encoded;
+        writer.WriteUInt256(expectedHash);
+        return writer.Finish();
     }
 
     /// <summary>Decode and fully validate a canonical artifact.</summary>
@@ -534,10 +531,10 @@ public static class ProofWitnessArtifactSerializer
     public static UInt256 ComputeContentHash(ProofWitnessArtifactV1 artifact)
     {
         ArgumentNullException.ThrowIfNull(artifact);
-        return ComputeContentHash(EncodeWithoutContentHash(artifact));
+        return ComputeContentHash(WriteBody(artifact, 0).WrittenSpan);
     }
 
-    private static byte[] EncodeWithoutContentHash(ProofWitnessArtifactV1 artifact)
+    private static CanonicalWireWriter WriteBody(ProofWitnessArtifactV1 artifact, int trailerSize)
     {
         var payloadBytes = ExecutionPayloadSerializer.Encode(artifact.ExecutionPayload);
         Validate(artifact, payloadBytes);
@@ -558,14 +555,14 @@ public static class ProofWitnessArtifactSerializer
                 $"Encoded proof witness exceeds {MaxEncodedBytes} bytes",
                 nameof(artifact));
 
-        var writer = new CanonicalWireWriter(size);
+        var writer = new CanonicalWireWriter(checked(size + trailerSize));
         writer.WriteBytes(Magic);
         writer.WriteUInt16(ProofWitnessArtifactV1.Version);
         writer.WriteUInt16(
             artifact.ExecutionWitnessAuthenticated ? AuthenticatedWitnessFlag : (ushort)0);
         writer.WriteByte((byte)artifact.ProofType);
         writer.WriteByte((byte)artifact.ProofSystem);
-        writer.WriteBytes(stackalloc byte[2]);
+        writer.WriteUInt16(0);
         writer.WriteUInt256(artifact.VerificationKeyId);
         writer.WriteUInt256(artifact.ExecutionSemanticId);
         writer.WriteUInt32(artifact.ChainId);
@@ -584,7 +581,7 @@ public static class ProofWitnessArtifactSerializer
         writer.WriteLengthPrefixedBytes(artifact.Effects.Span);
         writer.WriteByte((byte)artifact.DAReceipt.Layer);
         writer.WriteByte((byte)artifact.DAReceipt.Kind);
-        writer.WriteBytes(stackalloc byte[2]);
+        writer.WriteUInt16(0);
         writer.WriteUInt256(artifact.DAReceipt.Commitment);
         writer.WriteLengthPrefixedBytes(artifact.DAReceipt.Pointer.Span);
         writer.WriteLengthPrefixedBytes(artifact.DAReceipt.Evidence.Span);
@@ -593,7 +590,7 @@ public static class ProofWitnessArtifactSerializer
         if (writer.WrittenCount != size)
             throw new InvalidOperationException(
                 $"Proof witness length mismatch: wrote {writer.WrittenCount}, expected {size}");
-        return writer.ToArray();
+        return writer;
     }
 
     private static UInt256 ComputeContentHash(ReadOnlySpan<byte> body)
@@ -756,56 +753,40 @@ public static class ProofWitnessArtifactSerializer
     }
 }
 
-internal sealed class CanonicalWireWriter
+internal sealed class CanonicalWireWriter(int size)
 {
-    private readonly ArrayBufferWriter<byte> _writer;
+    // Every canonical section has a known encoded length. Retain the final
+    // buffer so large witnesses need no grow/copy pass or detached hash body.
+    private readonly byte[] _buffer = GC.AllocateUninitializedArray<byte>(size);
 
-    public CanonicalWireWriter(int initialCapacity)
-        => _writer = new ArrayBufferWriter<byte>(initialCapacity);
+    public int WrittenCount { get; private set; }
+    public ReadOnlySpan<byte> WrittenSpan => _buffer.AsSpan(0, WrittenCount);
 
-    public int WrittenCount => _writer.WrittenCount;
-
-    public void WriteByte(byte value)
+    private Span<byte> Reserve(int length)
     {
-        var span = _writer.GetSpan(1);
-        span[0] = value;
-        _writer.Advance(1);
+        if ((uint)length > (uint)(_buffer.Length - WrittenCount))
+            throw new InvalidOperationException("Canonical wire data exceeds its computed size");
+        var span = _buffer.AsSpan(WrittenCount, length);
+        WrittenCount += length;
+        return span;
     }
 
-    public void WriteUInt16(ushort value)
-    {
-        var span = _writer.GetSpan(2);
-        BinaryPrimitives.WriteUInt16LittleEndian(span, value);
-        _writer.Advance(2);
-    }
+    public void WriteByte(byte value) => Reserve(1)[0] = value;
 
-    public void WriteUInt32(uint value)
-    {
-        var span = _writer.GetSpan(4);
-        BinaryPrimitives.WriteUInt32LittleEndian(span, value);
-        _writer.Advance(4);
-    }
+    public void WriteUInt16(ushort value) =>
+        BinaryPrimitives.WriteUInt16LittleEndian(Reserve(sizeof(ushort)), value);
 
-    public void WriteInt32(int value)
-    {
-        var span = _writer.GetSpan(4);
-        BinaryPrimitives.WriteInt32LittleEndian(span, value);
-        _writer.Advance(4);
-    }
+    public void WriteUInt32(uint value) =>
+        BinaryPrimitives.WriteUInt32LittleEndian(Reserve(sizeof(uint)), value);
 
-    public void WriteUInt64(ulong value)
-    {
-        var span = _writer.GetSpan(8);
-        BinaryPrimitives.WriteUInt64LittleEndian(span, value);
-        _writer.Advance(8);
-    }
+    public void WriteInt32(int value) =>
+        BinaryPrimitives.WriteInt32LittleEndian(Reserve(sizeof(int)), value);
 
-    public void WriteInt64(long value)
-    {
-        var span = _writer.GetSpan(8);
-        BinaryPrimitives.WriteInt64LittleEndian(span, value);
-        _writer.Advance(8);
-    }
+    public void WriteUInt64(ulong value) =>
+        BinaryPrimitives.WriteUInt64LittleEndian(Reserve(sizeof(ulong)), value);
+
+    public void WriteInt64(long value) =>
+        BinaryPrimitives.WriteInt64LittleEndian(Reserve(sizeof(long)), value);
 
     public void WriteUInt160(UInt160 value)
     {
@@ -825,13 +806,15 @@ internal sealed class CanonicalWireWriter
         WriteBytes(value);
     }
 
-    public void WriteBytes(ReadOnlySpan<byte> value)
-    {
-        value.CopyTo(_writer.GetSpan(value.Length));
-        _writer.Advance(value.Length);
-    }
+    public void WriteBytes(ReadOnlySpan<byte> value) => value.CopyTo(Reserve(value.Length));
 
-    public byte[] ToArray() => _writer.WrittenSpan.ToArray();
+    public byte[] Finish()
+    {
+        if (WrittenCount != _buffer.Length)
+            throw new InvalidOperationException(
+                $"Canonical wire length mismatch: wrote {WrittenCount}, expected {_buffer.Length}");
+        return _buffer;
+    }
 }
 
 internal ref struct StrictWireReader

@@ -1,5 +1,7 @@
 using System;
+using System.Collections.Generic;
 using System.Linq;
+using System.Threading;
 using System.Threading.Tasks;
 using Neo.Extensions.IO;
 using Neo.L2;
@@ -61,6 +63,67 @@ public class UT_ApplicationEngineTransactionExecutor
     }
 
     [TestMethod]
+    public async Task BatchIdentity_RejectsCollectorChangingHashAndReleasesNonce()
+    {
+        using var store = new InMemoryKeyValueStore();
+        var settings = NeoVMGenesisBootstrap.DefaultBootstrapSettings;
+        NeoVMGenesisBootstrap.Run(store, settings);
+        var executor = new ApplicationEngineTransactionExecutor(store, settings, new ChangeHashOnce());
+        var oracle = new MerkleStatePostStateRootOracle(store);
+        var batch = new ReferenceBatchExecutor(executor, oracle);
+        var tx = BuildTx([(byte)OpCode.RET]);
+        var root = await oracle.ResolveAsync(UInt256.Zero, UInt256.Zero, Ctx);
+        var request = new BatchExecutionRequest
+        {
+            ChainId = 1001, BatchNumber = 1, PreStateRoot = root, BlockContext = Ctx,
+            Transactions = [tx], L1MessagesConsumed = [],
+            BlockTimeline = [new L2BatchBlock
+            {
+                BlockIndex = BlockCtx.BlockIndex, BlockTimestamp = BlockCtx.BlockTimestamp, TransactionCount = 1,
+            }],
+        };
+        var error = await Assert.ThrowsExactlyAsync<InvalidOperationException>(() => batch.ApplyBatchAsync(request).AsTask());
+        StringAssert.Contains(error.Message, "inconsistent transaction hash");
+        Assert.AreEqual(root, await oracle.ResolveAsync(UInt256.Zero, UInt256.Zero, Ctx));
+        var retry = await executor.ExecuteAsync(tx, Ctx, BlockCtx);
+        Assert.IsTrue(retry.Receipt.Success, retry.FailureReason);
+        Assert.AreEqual(Neo.L2.Batch.TransactionHasher.Hash(tx), retry.TxHash);
+    }
+
+    [TestMethod]
+    public async Task CallbackIdentity_StandaloneCollectorCannotOverwriteHashOrConsumeNonce()
+    {
+        using var store = new InMemoryKeyValueStore();
+        var settings = NeoVMGenesisBootstrap.DefaultBootstrapSettings;
+        NeoVMGenesisBootstrap.Run(store, settings);
+        var executor = new ApplicationEngineTransactionExecutor(store, settings, new ChangeHashOnce());
+        var tx = BuildTx([(byte)OpCode.RET]);
+        var error = await Assert.ThrowsExactlyAsync<InvalidOperationException>(
+            () => executor.ExecuteAsync(tx, Ctx, BlockCtx).AsTask());
+        StringAssert.Contains(error.Message, "inconsistent transaction hash");
+        var retry = await executor.ExecuteAsync(tx, Ctx, BlockCtx);
+        Assert.IsTrue(retry.Receipt.Success, retry.FailureReason);
+        Assert.AreEqual(Neo.L2.Batch.TransactionHasher.Hash(tx), retry.TxHash);
+    }
+
+    private sealed class ChangeHashOnce : INotificationCollector
+    {
+        private bool _changed;
+
+        public Task<(IReadOnlyList<WithdrawalRequest>, IReadOnlyList<CrossChainMessage>)> CollectAsync(
+            Transaction tx, IReadOnlyList<NotifyEventArgs> notifications)
+        {
+            if (!_changed)
+            {
+                _changed = true;
+                var reader = new Neo.IO.MemoryReader(new byte[UInt256.Length]);
+                tx.Hash.Deserialize(ref reader);
+            }
+            return NoEffectsCollector.Instance.CollectAsync(tx, notifications);
+        }
+    }
+
+    [TestMethod]
     public async Task RawScriptExecution_RequiresGenesisBootstrap()
     {
         // Documents the genesis-bootstrap requirement: ApplicationEngine.Run against
@@ -105,8 +168,8 @@ public class UT_ApplicationEngineTransactionExecutor
     public async Task MalformedTransactionBytes_FailsCleanly_WithRawHashAsTxHash()
     {
         // Bytes that don't deserialize as a Transaction. Receipt must be Failed,
-        // TxHash = SHA256x2 of the raw bytes (so the batch's tx-root remains
-        // computable even for malformed inputs).
+        // Standalone diagnostics identify invalid bytes by their raw Hash256.
+        // Batch execution rejects these inputs before producing a receipt.
         var malformed = new byte[] { 0xFF, 0xFE, 0xFD };
 
         using var store = new InMemoryKeyValueStore();
@@ -114,7 +177,52 @@ public class UT_ApplicationEngineTransactionExecutor
 
         var result = await executor.ExecuteAsync(malformed, Ctx, BlockCtx);
         Assert.IsFalse(result.Receipt.Success);
-        Assert.AreNotEqual(UInt256.Zero, result.TxHash, "raw-bytes hash must still be set");
+        Assert.AreEqual(new UInt256(Cryptography.Crypto.Hash256(malformed)), result.TxHash);
+    }
+
+    [TestMethod]
+    public async Task BatchDecode_RejectsMalformedSuffixBeforeApplyingInboxOrReservingFirstNonce()
+    {
+        using var store = new InMemoryKeyValueStore();
+        var settings = NeoVMGenesisBootstrap.DefaultBootstrapSettings;
+        NeoVMGenesisBootstrap.Run(store, settings);
+        var executor = new ApplicationEngineTransactionExecutor(store, settings);
+        var inbox = new CountingInbox();
+        var batch = new ReferenceBatchExecutor(executor, new DerivedPostStateRootOracle(), inbox);
+        var tx = BuildTx([(byte)OpCode.RET]);
+        var request = new BatchExecutionRequest
+        {
+            ChainId = 1001, BatchNumber = 1, PreStateRoot = UInt256.Zero, BlockContext = Ctx,
+            Transactions = [tx, new byte[] { 0xff }],
+            BlockTimeline = [new L2BatchBlock
+            {
+                BlockIndex = BlockCtx.BlockIndex, BlockTimestamp = BlockCtx.BlockTimestamp, TransactionCount = 2,
+            }],
+            L1MessagesConsumed = [new CrossChainMessage
+            {
+                SourceChainId = 0, TargetChainId = 1001, Nonce = 1,
+                Sender = UInt160.Zero, Receiver = UInt160.Zero, MessageType = MessageType.Deposit,
+                Payload = ReadOnlyMemory<byte>.Empty, MessageHash = UInt256.Zero,
+            }],
+        };
+
+        var error = await Assert.ThrowsExactlyAsync<System.IO.InvalidDataException>(
+            () => batch.ApplyBatchAsync(request).AsTask());
+        StringAssert.Contains(error.Message, "Transactions[1]");
+        Assert.AreEqual(0, inbox.Applied);
+        var retry = await executor.ExecuteAsync(tx, Ctx, BlockCtx);
+        Assert.IsTrue(retry.Receipt.Success, retry.FailureReason);
+    }
+
+    private sealed class CountingInbox : IL1MessageProcessor
+    {
+        public int Applied { get; private set; }
+        public ValueTask ApplyBatchAsync(uint chainId, IReadOnlyList<CrossChainMessage> messages,
+            CancellationToken cancellationToken = default)
+        {
+            Applied += messages.Count;
+            return ValueTask.CompletedTask;
+        }
     }
 
     [TestMethod]
@@ -146,11 +254,34 @@ public class UT_ApplicationEngineTransactionExecutor
         Assert.AreEqual(tx.Hash, result.TxHash);
     }
 
-    // Note: a "happy-path runs PUSH1 → HALT, GasConsumed > 0" test would require
-    // genesis bootstrap (NeoSystem.Blockchain.Initialize). That's part of Phase C
-    // (devnet integration), which wires the bootstrapped DataCache to the executor.
-    // The executor itself is correct in isolation — verified by FAULT-path tests
-    // here + the engine-setup-throw documentation.
+    [TestMethod]
+    public async Task Cancellation_DuringCollectionAllowsRetryButConsumesSuccessfulNonce()
+    {
+        using var store = new InMemoryKeyValueStore();
+        using var cancellation = new CancellationTokenSource();
+        var settings = NeoVMGenesisBootstrap.DefaultBootstrapSettings;
+        NeoVMGenesisBootstrap.Run(store, settings);
+        var executor = new ApplicationEngineTransactionExecutor(store, settings, new CancellingCollector(cancellation));
+        var serialized = BuildTx([(byte)OpCode.RET]);
+
+        var error = await Assert.ThrowsExactlyAsync<OperationCanceledException>(
+            () => executor.ExecuteAsync(serialized, Ctx, BlockCtx, cancellation.Token).AsTask());
+        Assert.AreEqual(cancellation.Token, error.CancellationToken);
+        var retry = await executor.ExecuteAsync(serialized, Ctx, BlockCtx);
+        Assert.IsTrue(retry.Receipt.Success, retry.FailureReason);
+        var duplicate = await executor.ExecuteAsync(serialized, Ctx, BlockCtx);
+        StringAssert.StartsWith(duplicate.FailureReason, "duplicate nonce");
+    }
+
+    private sealed class CancellingCollector(CancellationTokenSource cancellation) : INotificationCollector
+    {
+        public Task<(IReadOnlyList<WithdrawalRequest>, IReadOnlyList<CrossChainMessage>)> CollectAsync(
+            Transaction tx, IReadOnlyList<NotifyEventArgs> notifications)
+        {
+            cancellation.Cancel();
+            return NoEffectsCollector.Instance.CollectAsync(tx, notifications);
+        }
+    }
 
     [TestMethod]
     public async Task BootstrappedHalt_UsesCanonicalEffectsAsReceiptSource()

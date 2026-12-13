@@ -157,6 +157,62 @@ public class UT_RiscVHost
     }
 
     [TestMethod]
+    public async Task RealNative_BatchAtomicity_CancelledStorageBatchRetriesWithStandaloneRoots()
+    {
+        RequireNativeHost();
+        var key = new byte[] { 0xaa, 0x07 };
+        var value = new byte[] { 0xbb, 0x05 };
+        var script = new ScriptBuilder()
+            .EmitPush(value)
+            .EmitPush(key)
+            .EmitSysCall(ApplicationEngine.System_Storage_GetContext)
+            .EmitSysCall(ApplicationEngine.System_Storage_Put)
+            .Emit(OpCode.RET)
+            .ToArray();
+        var contract = RiscVTestData.BuildContract(script);
+        var storedKey = new StorageKey { Id = contract.Id, Key = key }.ToArray();
+        using var store = RiscVTestData.CreateStore();
+        using var reference = RiscVTestData.CreateStore();
+        var oracle = new MerkleStatePostStateRootOracle(store);
+        var pre = await oracle.ResolveAsync(UInt256.Zero, UInt256.Zero, RiscVTestData.Context);
+        var request = new BatchExecutionRequest
+        {
+            ChainId = 1001, BatchNumber = 1, PreStateRoot = pre,
+            Transactions = [RiscVTestData.BuildTransaction(script, 1), RiscVTestData.BuildTransaction(script, 2)],
+            L1MessagesConsumed = [], BlockContext = RiscVTestData.Context,
+            BlockTimeline = [new L2BatchBlock
+            {
+                BlockIndex = 777, BlockTimestamp = RiscVTestData.BlockContext.BlockTimestamp, TransactionCount = 2,
+            }],
+        };
+        using var cancellation = new CancellationTokenSource();
+        var executor = new RiscVTransactionExecutor(store, RiscVTestData.Settings, contractResolver: (tx, _) =>
+        {
+            if (tx.Nonce == 2) cancellation.Cancel();
+            return contract;
+        });
+        var batch = new ReferenceBatchExecutor(executor, oracle);
+        await Assert.ThrowsExactlyAsync<OperationCanceledException>(() =>
+            batch.ApplyBatchAsync(request, cancellation.Token).AsTask());
+        Assert.IsFalse(store.Contains(storedKey));
+        Assert.AreEqual(pre, await oracle.ResolveAsync(pre, UInt256.Zero, request.BlockContext));
+
+        var replay = await batch.ApplyBatchAsync(request);
+        var standalone = new RiscVTransactionExecutor(reference, RiscVTestData.Settings,
+            contractResolver: (_, _) => contract);
+        var first = await standalone.ExecuteAsync(request.Transactions[0], request.BlockContext, RiscVTestData.BlockContext);
+        var second = await standalone.ExecuteAsync(request.Transactions[1], request.BlockContext, RiscVTestData.BlockContext);
+        Assert.IsTrue(first.Receipt.Success, first.FailureReason);
+        Assert.IsTrue(second.Receipt.Success, second.FailureReason);
+        CollectionAssert.AreEqual(value, store.Get(storedKey));
+        Assert.AreEqual(Neo.L2.State.MerkleTree.ComputeRoot([first.TxHash, second.TxHash]), replay.TxRoot);
+        Assert.AreEqual(Neo.L2.State.MerkleTree.ComputeRoot([first.Receipt.Hash(), second.Receipt.Hash()]), replay.ReceiptRoot);
+        Assert.AreEqual(first.Receipt.GasConsumed + second.Receipt.GasConsumed, replay.GasConsumed);
+        Assert.AreEqual(await new MerkleStatePostStateRootOracle(reference)
+            .ResolveAsync(pre, replay.ReceiptRoot, request.BlockContext), replay.PostStateRoot);
+    }
+
+    [TestMethod]
     public async Task RealNative_NotifyProducesCanonicalN4StackState()
     {
         RequireNativeHost();

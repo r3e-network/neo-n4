@@ -35,6 +35,10 @@ dotnet run --project tools/Neo.L2.Devnet -- 3 --metrics-port 9090
 末尾的 `───── live HTTP /metrics ─────` 段展示了完整往返:状态码、Content-Type、
 body 长度、Prometheus exposition 的开头几行。Port 0 让 OS 自选空闲端口。
 
+批次数为正时，devnet 会将 HTTP 指标正文与审计后的快照逐字比较。就绪检查要求审计通过，
+且 RPC 末批已确认、批次号和状态根与预期一致。探针失败时，运行器返回非零退出码。
+封装耗时覆盖执行、DA 发布、生成证明、验证和本地确认。批次数为 0 时只核验存储，不启动服务器。
+
 ## 端点
 
 HTTP handler 答应 5 条路径(其它都是 404):
@@ -124,8 +128,16 @@ metrics.Start();
 ### Settlement(`Neo.Plugins.L2Settlement`)
 
 - `l2.settlement.submitted` — counter — 成功提交到 NeoHub 的批次数
-- `l2.settlement.submit_failures` — counter — 提交抛错被重新入队的次数
+- `l2.settlement.submit_failures` — counter — 结算对账过程中抛出异常的次数
 - `l2.settlement.submit_latency_ms` — histogram — SubmitBatch 往返耗时(墙钟毫秒)
+
+- `l2.settlement.pending` — gauge — 尚未完成结算或强制纳入确认的批次数
+- `l2.settlement.confirmation_lag_batches` — gauge — 对账水位之后尚未持久化终局标记的批次数，包括已观察但未终局的批次
+- `l2.settlement.retries` — counter — 持久化对账失败次数
+- `l2.settlement.poisoned` — gauge — 队首需要人工恢复时为 1
+
+使用 `NoOpMetrics` 时，流水线跳过只为指标执行的清单扫描。
+主动调用 `GetRecoveryStatusAsync` 仍会查询持久化的积压记录。
 
 ### Proving(由 Settlement 插件发出)
 

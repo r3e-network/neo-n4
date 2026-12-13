@@ -7,7 +7,7 @@ namespace Neo.Hub.Deploy;
 /// <c>neo-hub-deploy scaffold</c> — write a starter <see cref="DeployPlan"/> JSON
 /// covering the canonical NeoHub production bundle.
 /// The output is operator-editable JSON;
-/// operators replace the placeholder bond owner / asset hashes before piping it
+/// operators replace the owner, council and threshold placeholders before piping it
 /// through <c>plan</c>.
 /// </summary>
 /// <remarks>
@@ -19,6 +19,7 @@ public static class ScaffoldCommand
     public static int Run(string[] args)
     {
         ArgumentNullException.ThrowIfNull(args);
+        if (!ArgUtil.ValidateOptions(args, ["--output"])) return 1;
         var output = ArgUtil.Get(args, "--output", "deploy-plan.json");
         DeployPlan plan;
         try

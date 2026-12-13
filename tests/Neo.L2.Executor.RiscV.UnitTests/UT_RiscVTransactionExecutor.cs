@@ -385,6 +385,470 @@ public class UT_RiscVTransactionExecutor
     }
 
     [TestMethod]
+    public async Task Cancellation_ReportedAsRunnerFaultDoesNotConsumeNonce()
+    {
+        using var store = RiscVTestData.CreateStore();
+        using var cancellation = new CancellationTokenSource();
+        var tx = RiscVTestData.BuildTransaction([(byte)OpCode.RET]);
+        var executor = Executor(store, (_, context) =>
+        {
+            cancellation.Cancel();
+            return RiscVTestData.Fault(context);
+        });
+
+        await Assert.ThrowsExactlyAsync<OperationCanceledException>(() =>
+            executor.ExecuteAsync(tx, RiscVTestData.Context, RiscVTestData.BlockContext, cancellation.Token).AsTask());
+        var retry = await executor.ExecuteAsync(tx, RiscVTestData.Context, RiscVTestData.BlockContext);
+        Assert.IsFalse(retry.Receipt.Success);
+        Assert.AreEqual("fault", retry.FailureReason);
+        var duplicate = await executor.ExecuteAsync(tx, RiscVTestData.Context, RiscVTestData.BlockContext);
+        StringAssert.StartsWith(duplicate.FailureReason, "duplicate sender nonce");
+    }
+
+    [TestMethod]
+    public async Task BatchDecode_RejectsTrailingBytesBeforeRunningAnyTransaction()
+    {
+        using var store = RiscVTestData.CreateStore();
+        int runs = 0;
+        var executor = Executor(store, (_, context) =>
+        {
+            runs++;
+            return RiscVTestData.Halt(context);
+        });
+        var batch = new ReferenceBatchExecutor(executor, new DerivedPostStateRootOracle());
+        var tx = RiscVTestData.BuildTransaction([(byte)OpCode.RET]);
+        byte[] trailing = [.. RiscVTestData.BuildTransaction([(byte)OpCode.RET], nonce: 2), 0];
+        var request = new BatchExecutionRequest
+        {
+            ChainId = 1001, BatchNumber = 1, PreStateRoot = UInt256.Zero,
+            Transactions = [tx, trailing], L1MessagesConsumed = [],
+            BlockContext = RiscVTestData.Context,
+            BlockTimeline = [new L2BatchBlock
+            {
+                BlockIndex = 777, BlockTimestamp = RiscVTestData.BlockContext.BlockTimestamp, TransactionCount = 2,
+            }],
+        };
+
+        var error = await Assert.ThrowsExactlyAsync<System.IO.InvalidDataException>(
+            () => batch.ApplyBatchAsync(request).AsTask());
+        StringAssert.Contains(error.Message, "Transactions[1]");
+        Assert.AreEqual(0, runs);
+        var diagnostic = await executor.ExecuteAsync(trailing, RiscVTestData.Context, RiscVTestData.BlockContext);
+        Assert.IsFalse(diagnostic.Receipt.Success);
+        Assert.AreEqual(0, runs);
+    }
+
+    [TestMethod]
+    [DataRow("resolver")]
+    [DataRow("halt")]
+    [DataRow("fault")]
+    public async Task CallbackIdentity_RejectsChangedSignerBeforeCommitAndAllowsRetry(string stage)
+    {
+        using var store = RiscVTestData.CreateStore();
+        var script = new byte[] { (byte)OpCode.RET };
+        var contract = RiscVTestData.BuildContract(script);
+        var tx = RiscVTestData.BuildTransaction(script);
+        var key = new byte[] { 0x39 };
+        var calls = 0;
+        var change = true;
+        var executor = new RiscVTransactionExecutor(store, RiscVTestData.Settings,
+            contractResolver: (transaction, _) =>
+            {
+                if (change && stage == "resolver") ChangeSigner(transaction);
+                return contract;
+            },
+            runner: (_, context) =>
+            {
+                calls++;
+                var storage = GetStorageContext(context);
+                context.InvokeSyscall(ApplicationEngine.System_Storage_Put,
+                    [new ByteString(new byte[] { 9 }), new ByteString(key), storage]);
+                if (change && stage != "resolver") ChangeSigner(context.Transaction);
+                return change && stage == "fault" ? RiscVTestData.Fault(context) : RiscVTestData.Halt(context);
+            });
+
+        var error = await Assert.ThrowsExactlyAsync<InvalidOperationException>(() =>
+            executor.ExecuteAsync(tx, RiscVTestData.Context, RiscVTestData.BlockContext).AsTask());
+        StringAssert.Contains(error.Message, "inconsistent transaction hash");
+        Assert.AreEqual(stage == "resolver" ? 0 : 1, calls);
+        Assert.IsNull(GetContractValue(store, contract.Id, key));
+        change = false;
+        var retry = await executor.ExecuteAsync(tx, RiscVTestData.Context, RiscVTestData.BlockContext);
+        Assert.IsTrue(retry.Receipt.Success, retry.FailureReason);
+        CollectionAssert.AreEqual(new byte[] { 9 }, GetContractValue(store, contract.Id, key));
+
+        static void ChangeSigner(Neo.Network.P2P.Payloads.Transaction transaction)
+        {
+            // Replacing an element inside Signers does not invalidate the cached ID.
+            _ = transaction.Hash;
+            transaction.Signers[0].Account = UInt160.Parse("0x" + new string('1', 40));
+        }
+    }
+
+    private static BatchExecutionRequest NativeBatch(UInt256 preStateRoot, byte[] script, int count)
+        => new()
+        {
+            ChainId = 1001,
+            BatchNumber = 1,
+            PreStateRoot = preStateRoot,
+            Transactions = Enumerable.Range(1, count).Select(index =>
+                (ReadOnlyMemory<byte>)RiscVTestData.BuildTransaction(script, (uint)index)).ToArray(),
+            L1MessagesConsumed = [],
+            BlockContext = RiscVTestData.Context,
+            BlockTimeline = [new L2BatchBlock
+            {
+                BlockIndex = 777, BlockTimestamp = RiscVTestData.BlockContext.BlockTimestamp, TransactionCount = count,
+            }],
+        };
+
+    [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public async Task BatchAtomicity_LateHostFailureRollsBackWritesAndNoncesThenRetryCommits(bool rocks)
+    {
+        var path = Directory.CreateTempSubdirectory("neo-batch-").FullName;
+        try
+        {
+            using IL2KeyValueStore store = rocks ? new RocksDbKeyValueStore(path) : new InMemoryKeyValueStore();
+            NeoVMGenesisBootstrap.Run(store, RiscVTestData.Settings);
+            var script = new byte[] { (byte)OpCode.RET };
+            var contract = RiscVTestData.BuildContract(script);
+            var key = new byte[] { 0x19 };
+            var oracle = new MerkleStatePostStateRootOracle(store);
+            var pre = await oracle.ResolveAsync(UInt256.Zero, UInt256.Zero, RiscVTestData.Context);
+            var request = NativeBatch(pre, script, 3);
+            bool abort = true;
+            var calls = new List<uint>();
+            var visible = new List<byte>();
+            var exposed = false;
+            var executor = new RiscVTransactionExecutor(store, RiscVTestData.Settings,
+                contractResolver: (_, _) => contract,
+                runner: (_, context) =>
+                {
+                    var nonce = context.Transaction.Nonce;
+                    calls.Add(nonce);
+                    exposed |= GetContractValue(store, contract.Id, key) is not null;
+                    var storage = GetStorageContext(context);
+                    if (nonce > 1)
+                    {
+                        var read = context.InvokeSyscall(ApplicationEngine.System_Storage_Get, [new ByteString(key), storage]);
+                        visible.Add(read[^1].GetSpan()[0]);
+                    }
+                    if (abort && nonce == 3) throw new DllNotFoundException("host interrupted");
+                    context.InvokeSyscall(ApplicationEngine.System_Storage_Put,
+                        [new ByteString(new byte[] { (byte)nonce }), new ByteString(key), storage]);
+                    return nonce == 2 ? RiscVTestData.Fault(context) : RiscVTestData.Halt(context);
+                });
+            var batch = new ReferenceBatchExecutor(executor, oracle);
+            await Assert.ThrowsExactlyAsync<DllNotFoundException>(() => batch.ApplyBatchAsync(request).AsTask());
+            Assert.IsNull(GetContractValue(store, contract.Id, key));
+            Assert.AreEqual(pre, await oracle.ResolveAsync(UInt256.Zero, UInt256.Zero, RiscVTestData.Context));
+
+            abort = false;
+            var result = await batch.ApplyBatchAsync(request);
+            CollectionAssert.AreEqual(new uint[] { 1, 2, 3, 1, 2, 3 }, calls);
+            CollectionAssert.AreEqual(new byte[] { 1, 1, 1, 1 }, visible);
+            Assert.IsFalse(exposed);
+            CollectionAssert.AreEqual(new byte[] { 3 }, GetContractValue(store, contract.Id, key));
+            Assert.AreNotEqual(pre, result.PostStateRoot);
+            Assert.AreEqual(result.PostStateRoot, await oracle.ResolveAsync(pre, result.ReceiptRoot, request.BlockContext));
+            foreach (var tx in request.Transactions)
+            {
+                var repeated = await executor.ExecuteAsync(tx, request.BlockContext, RiscVTestData.BlockContext);
+                StringAssert.StartsWith(repeated.FailureReason, "duplicate sender nonce");
+            }
+        }
+        finally { Directory.Delete(path, recursive: true); }
+    }
+
+    [TestMethod]
+    public async Task BatchAtomicity_RejectsUnrelatedConcurrentWriteAndAllowsCleanRetry()
+    {
+        using var store = RiscVTestData.CreateStore();
+        var script = new byte[] { (byte)OpCode.RET };
+        var contract = RiscVTestData.BuildContract(script);
+        var key = new byte[] { 0x27 };
+        var unrelated = new byte[] { 0xff, 0x61 };
+        var collector = new PausedCollector();
+        using var state = new Neo.L2.Executor.State.KeyedStateStore(store);
+        var request = NativeBatch(state.ComputeRoot(), script, 1);
+        var executor = new RiscVTransactionExecutor(store, RiscVTestData.Settings,
+            collector: collector, contractResolver: (_, _) => contract,
+            runner: (_, context) =>
+            {
+                context.InvokeSyscall(ApplicationEngine.System_Storage_Put,
+                    [new ByteString(new byte[] { 0x37 }), new ByteString(key), GetStorageContext(context)]);
+                return RiscVTestData.Halt(context);
+            });
+        var batch = new ReferenceBatchExecutor(executor, new Neo.L2.Executor.State.KeyedStateRootOracle(state));
+        var pending = batch.ApplyBatchAsync(request).AsTask();
+        Assert.IsTrue(collector.Entered);
+        store.Put(unrelated, [0x10]);
+        collector.Resume();
+        var error = await Assert.ThrowsExactlyAsync<InvalidOperationException>(() => pending);
+        StringAssert.Contains(error.Message, "changed concurrently");
+        CollectionAssert.AreEqual(new byte[] { 0x10 }, store.Get(unrelated));
+        Assert.IsNull(GetContractValue(store, contract.Id, key));
+
+        var retry = await batch.ApplyBatchAsync(request with { PreStateRoot = state.ComputeRoot() });
+        Assert.AreEqual(state.ComputeRoot(), retry.PostStateRoot);
+        CollectionAssert.AreEqual(new byte[] { 0x37 }, GetContractValue(store, contract.Id, key));
+    }
+
+    [TestMethod]
+    public async Task BatchAtomicity_ProvisionalNonceCannotProduceAReceiptInAnotherBatch()
+    {
+        using var store = RiscVTestData.CreateStore();
+        using var cancellation = new CancellationTokenSource();
+        var collector = new PausedCollector();
+        var executor = new RiscVTransactionExecutor(store, RiscVTestData.Settings,
+            collector: collector, runner: (_, context) => RiscVTestData.Halt(context));
+        var oracle = new MerkleStatePostStateRootOracle(store);
+        var pre = await oracle.ResolveAsync(UInt256.Zero, UInt256.Zero, RiscVTestData.Context);
+        var batch = new ReferenceBatchExecutor(executor, oracle);
+        var request = NativeBatch(pre, [(byte)OpCode.RET], 1);
+        var pending = batch.ApplyBatchAsync(request, cancellation.Token).AsTask();
+        Assert.IsTrue(collector.Entered);
+        try
+        {
+            var conflict = await Assert.ThrowsExactlyAsync<InvalidOperationException>(
+                () => batch.ApplyBatchAsync(request).AsTask());
+            StringAssert.Contains(conflict.Message, "in-flight");
+        }
+        finally
+        {
+            cancellation.Cancel();
+            collector.Resume();
+            await Assert.ThrowsExactlyAsync<OperationCanceledException>(() => pending);
+        }
+
+        var retry = await batch.ApplyBatchAsync(request);
+        Assert.IsGreaterThan(0L, retry.GasConsumed);
+    }
+
+    [TestMethod]
+    public async Task BatchAtomicity_DuplicateNonceInsideOneBatchRemainsAReceipt()
+    {
+        using var store = RiscVTestData.CreateStore();
+        var oracle = new MerkleStatePostStateRootOracle(store);
+        var pre = await oracle.ResolveAsync(UInt256.Zero, UInt256.Zero, RiscVTestData.Context);
+        int runs = 0;
+        var executor = Executor(store, (_, context) =>
+        {
+            runs++;
+            return RiscVTestData.Halt(context);
+        });
+        var batch = new ReferenceBatchExecutor(executor, oracle);
+        var request = NativeBatch(pre, [(byte)OpCode.RET], 2);
+        var tx = request.Transactions[0];
+        var result = await batch.ApplyBatchAsync(request with { Transactions = [tx, tx] });
+        Assert.AreEqual(1, runs);
+        Assert.AreEqual(pre, result.PostStateRoot);
+        Assert.AreNotEqual(UInt256.Zero, result.ReceiptRoot);
+    }
+
+    [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public async Task BatchAtomicity_PostRootFailureRollsBackAndRetrySurvivesRocksDbReopen(bool lateWrite)
+    {
+        var path = Directory.CreateTempSubdirectory("neo-batch-root-").FullName;
+        try
+        {
+            var script = new byte[] { (byte)OpCode.RET };
+            var contract = RiscVTestData.BuildContract(script);
+            var key = new byte[] { 0x5a };
+            var lateKey = new byte[] { 0x64 };
+            UInt256 committedRoot;
+            using (var store = new RocksDbKeyValueStore(path))
+            {
+                NeoVMGenesisBootstrap.Run(store, RiscVTestData.Settings);
+                var oracle = new MerkleStatePostStateRootOracle(store);
+                var pre = await oracle.ResolveAsync(UInt256.Zero, UInt256.Zero, RiscVTestData.Context);
+                var request = NativeBatch(pre, script, 1);
+                var executor = new RiscVTransactionExecutor(store, RiscVTestData.Settings,
+                    contractResolver: (_, _) => contract,
+                    runner: (_, context) =>
+                    {
+                        context.InvokeSyscall(ApplicationEngine.System_Storage_Put,
+                            [new ByteString(new byte[] { 0x92 }), new ByteString(key), GetStorageContext(context)]);
+                        return RiscVTestData.Halt(context);
+                    });
+                var failing = new ReferenceBatchExecutor(executor, new PostRootProbe(store, lateWrite, lateKey));
+                var error = await Assert.ThrowsExactlyAsync<InvalidOperationException>(
+                    () => failing.ApplyBatchAsync(request).AsTask());
+                StringAssert.Contains(error.Message, lateWrite ? "frozen" : "post-root probe");
+                Assert.AreEqual(pre, await oracle.ResolveAsync(pre, UInt256.Zero, request.BlockContext));
+                Assert.IsNull(GetContractValue(store, contract.Id, key));
+                Assert.IsFalse(store.Contains(lateKey));
+
+                var retry = new ReferenceBatchExecutor(executor, oracle);
+                var result = await retry.ApplyBatchAsync(request);
+                committedRoot = result.PostStateRoot;
+                Assert.AreNotEqual(pre, committedRoot);
+            }
+            using var reopened = RocksDbKeyValueStore.OpenReadOnly(path);
+            CollectionAssert.AreEqual(new byte[] { 0x92 }, GetContractValue(reopened, contract.Id, key));
+            Assert.IsFalse(reopened.Contains(lateKey));
+            var reopenedRoot = await new MerkleStatePostStateRootOracle(reopened)
+                .ResolveAsync(UInt256.Zero, UInt256.Zero, RiscVTestData.Context);
+            Assert.AreEqual(committedRoot, reopenedRoot);
+        }
+        finally { Directory.Delete(path, recursive: true); }
+    }
+
+    private sealed class PostRootProbe(IL2KeyValueStore state, bool lateWrite, byte[] key)
+        : IPostStateRootOracle, IBatchStateBinding<IPostStateRootOracle>
+    {
+        public IPostStateRootOracle BindToBatch(IL2KeyValueStore source, IL2KeyValueStore staged)
+        {
+            Assert.AreSame(state, source);
+            Assert.AreNotSame(source, staged);
+            return new PostRootProbe(staged, lateWrite, key);
+        }
+
+        public async ValueTask<UInt256> ResolveAsync(UInt256 preStateRoot, UInt256 receiptRoot,
+            BatchBlockContext blockContext, CancellationToken cancellationToken = default)
+        {
+            var root = await new MerkleStatePostStateRootOracle(state)
+                .ResolveAsync(preStateRoot, receiptRoot, blockContext, cancellationToken);
+            if (receiptRoot == UInt256.Zero) return root;
+            if (!lateWrite) throw new InvalidOperationException("post-root probe");
+            state.Put(key, [1]);
+            return root;
+        }
+    }
+
+    [TestMethod]
+    public async Task BatchAtomicity_RejectsAnOracleForAnotherStoreEvenWithTheSameRoot()
+    {
+        using var store = RiscVTestData.CreateStore();
+        using var other = RiscVTestData.CreateStore();
+        var executor = Executor(store, (_, context) => RiscVTestData.Halt(context));
+        var oracle = new MerkleStatePostStateRootOracle(other);
+        var pre = await oracle.ResolveAsync(UInt256.Zero, UInt256.Zero, RiscVTestData.Context);
+        var batch = new ReferenceBatchExecutor(executor, oracle);
+        var error = await Assert.ThrowsExactlyAsync<InvalidOperationException>(() =>
+            batch.ApplyBatchAsync(NativeBatch(pre, [(byte)OpCode.RET], 1)).AsTask());
+        StringAssert.Contains(error.Message, "state store");
+    }
+
+    [TestMethod]
+    public async Task BatchAtomicity_RejectsWrongRootBeforeStartingExecution()
+    {
+        using var store = RiscVTestData.CreateStore();
+        int runs = 0;
+        var executor = Executor(store, (_, context) =>
+        {
+            runs++;
+            return RiscVTestData.Halt(context);
+        });
+        var batch = new ReferenceBatchExecutor(executor, new MerkleStatePostStateRootOracle(store));
+        var request = NativeBatch(UInt256.Zero, [(byte)OpCode.RET], 1);
+        await Assert.ThrowsExactlyAsync<InvalidDataException>(() => batch.ApplyBatchAsync(request).AsTask());
+        Assert.AreEqual(0, runs);
+    }
+
+    [TestMethod]
+    public async Task CommitConflict_AbortsBatchBeforeNextTransactionAndAllowsRetry()
+    {
+        using var store = RiscVTestData.CreateStore();
+        var script = new byte[] { (byte)OpCode.RET };
+        var tx = RiscVTestData.BuildTransaction(script);
+        var contract = RiscVTestData.BuildContract(script);
+        var collector = new PausedCollector();
+        var key = new byte[] { 0x02 };
+        int runs = 0;
+        var executor = new RiscVTransactionExecutor(store, RiscVTestData.Settings,
+            collector: collector,
+            contractResolver: (_, _) => contract,
+            runner: (_, context) =>
+            {
+                runs++;
+                context.InvokeSyscall(ApplicationEngine.System_Storage_Put,
+                    [new ByteString(new byte[] { 0x44 }), new ByteString(key), GetStorageContext(context)]);
+                return RiscVTestData.Halt(context);
+            });
+        var batch = new ReferenceBatchExecutor(executor, new DerivedPostStateRootOracle());
+        var request = new BatchExecutionRequest
+        {
+            ChainId = 1001, BatchNumber = 1, PreStateRoot = UInt256.Zero,
+            Transactions = [tx, RiscVTestData.BuildTransaction(script, nonce: 2)],
+            L1MessagesConsumed = [],
+            BlockContext = RiscVTestData.Context,
+            BlockTimeline = [new L2BatchBlock
+            {
+                BlockIndex = 777, BlockTimestamp = RiscVTestData.BlockContext.BlockTimestamp, TransactionCount = 2,
+            }],
+        };
+
+        var pending = batch.ApplyBatchAsync(request).AsTask();
+        Assert.IsTrue(collector.Entered);
+        PutContractValue(store, contract.Id, key, [0x66]);
+        collector.Resume();
+        var error = await Assert.ThrowsExactlyAsync<InvalidOperationException>(() => pending);
+        StringAssert.Contains(error.Message, "changed concurrently");
+        Assert.AreEqual(1, runs);
+        CollectionAssert.AreEqual(new byte[] { 0x66 }, GetContractValue(store, contract.Id, key));
+        var retry = await executor.ExecuteAsync(tx, RiscVTestData.Context, RiscVTestData.BlockContext);
+        Assert.IsTrue(retry.Receipt.Success, retry.FailureReason);
+        CollectionAssert.AreEqual(new byte[] { 0x44 }, GetContractValue(store, contract.Id, key));
+    }
+
+    [TestMethod]
+    public async Task Cancellation_WhileCollectingRollsBackStorageAndReleasesOnlyTheCancelledAttempt()
+    {
+        using var store = RiscVTestData.CreateStore();
+        using var cancellation = new CancellationTokenSource();
+        var script = new byte[] { (byte)OpCode.RET };
+        var tx = RiscVTestData.BuildTransaction(script);
+        var contract = RiscVTestData.BuildContract(script);
+        var collector = new PausedCollector();
+        var key = new byte[] { 0x01 };
+        var executor = new RiscVTransactionExecutor(store, RiscVTestData.Settings,
+            collector: collector,
+            contractResolver: (_, _) => contract,
+            runner: (_, context) =>
+            {
+                context.InvokeSyscall(ApplicationEngine.System_Storage_Put,
+                    [new ByteString(new byte[] { 0x44 }), new ByteString(key), GetStorageContext(context)]);
+                return RiscVTestData.Halt(context);
+            });
+
+        var pending = executor.ExecuteAsync(tx, RiscVTestData.Context, RiscVTestData.BlockContext, cancellation.Token).AsTask();
+        Assert.IsTrue(collector.Entered);
+        Assert.IsFalse(pending.IsCompleted);
+        var duplicate = await executor.ExecuteAsync(tx, RiscVTestData.Context, RiscVTestData.BlockContext);
+        StringAssert.StartsWith(duplicate.FailureReason, "duplicate sender nonce");
+        cancellation.Cancel();
+        collector.Resume();
+        var error = await Assert.ThrowsExactlyAsync<OperationCanceledException>(() => pending);
+        Assert.AreEqual(cancellation.Token, error.CancellationToken);
+        Assert.IsNull(GetContractValue(store, contract.Id, key));
+
+        var retry = await executor.ExecuteAsync(tx, RiscVTestData.Context, RiscVTestData.BlockContext);
+        Assert.IsTrue(retry.Receipt.Success, retry.FailureReason);
+        CollectionAssert.AreEqual(new byte[] { 0x44 }, GetContractValue(store, contract.Id, key));
+        var repeated = await executor.ExecuteAsync(tx, RiscVTestData.Context, RiscVTestData.BlockContext);
+        StringAssert.StartsWith(repeated.FailureReason, "duplicate sender nonce");
+    }
+
+    private sealed class PausedCollector : INotificationCollector
+    {
+        private readonly TaskCompletionSource _resume = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public bool Entered { get; private set; }
+        public void Resume() => _resume.TrySetResult();
+
+        public async Task<(IReadOnlyList<WithdrawalRequest>, IReadOnlyList<CrossChainMessage>)> CollectAsync(
+            Transaction tx, IReadOnlyList<NotifyEventArgs> notifications)
+        {
+            Entered = true;
+            await _resume.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            return ([], []);
+        }
+    }
+
+    [TestMethod]
     public async Task CollectorFailure_RollsBackStagedStorageAndEffects()
     {
         var script = new byte[] { (byte)OpCode.RET };

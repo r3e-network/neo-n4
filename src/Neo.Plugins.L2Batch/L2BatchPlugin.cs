@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Immutable;
 using System.Linq;
 using System.Threading;
 using Neo.Extensions;
@@ -15,6 +16,14 @@ using Neo.SmartContract.Native;
 
 namespace Neo.Plugins.L2;
 
+/// <summary>Visit durable messages during the settlement checkpoint scan.</summary>
+/// <remarks>See doc.md §10.1. Validation must finish before restoring execution state.</remarks>
+internal interface IStreamingBatchRecovery
+{
+    ValueTask<SealedBatchCheckpoint?> RestoreBatcherAsync(
+        uint chainId, ValidatedL1Calls.Recovery recovery, CancellationToken cancellationToken = default);
+}
+
 /// <summary>
 /// Listens to the local Neo 4 chain's <c>Blockchain.Committed</c> event and accumulates work
 /// into an in-progress <c>L2Batch</c>. When the configured size, count, or age
@@ -25,17 +34,31 @@ namespace Neo.Plugins.L2;
 /// See doc.md §7.2 (Batcher) and §15.1 / §15.2 (transaction + deposit flow). This plugin owns
 /// the batcher's lifecycle but does NOT submit batches to NeoHub — that is
 /// <c>L2SettlementPlugin</c>'s job. SharedBridge deposits and canonical router calls are
-/// reserved into each batch and permanently confirmed only after durable seal persistence
+/// reserved into each batch and confirmed only after durable seal persistence
 /// succeeds. Failed persistence releases reservations; startup reconciles source state from
 /// committed artifacts before accepting new blocks. The actual seal logic lives on
 /// <see cref="BatchSealer"/> so it can be unit-tested without a Neo node.
+/// Provider callbacks may inspect status synchronously. Submit new work after
+/// the active operation returns or from <see cref="OnBatchSealed"/>. Nested
+/// mutations and async callbacks waiting on their own operation throw
+/// <see cref="InvalidOperationException"/>.
 /// </remarks>
-public sealed class L2BatchPlugin : Plugin
+public sealed partial class L2BatchPlugin : Plugin
 {
-    private readonly Lock _gate = new();
+    private readonly CallbackGate _gate = new("L2 batch processing");
+
+    private CallbackGate.Scope EnterMutation()
+    {
+        if (_branchGate.InOperation)
+            throw new InvalidOperationException("Cannot modify the batch plugin from a branch callback.");
+        return _gate.EnterScope();
+    }
+
+    private CallbackGate.Scope ReadStatus() => _gate.EnterLock(avoidWaiting: _branchGate.InOperation);
+
     private L2BatchSettings _settings = new();
     private IL2Metrics _metrics = NoOpMetrics.Instance;
-    private BatchSealer? _sealer;
+    private volatile BatchSealer? _sealer;
     private ISealedBatchSink? _sink;
     private Func<int, IReadOnlyList<CrossChainMessage>>? _l1MessageDrain;
     private Func<uint>? _l1FinalizedHeight;
@@ -43,6 +66,11 @@ public sealed class L2BatchPlugin : Plugin
     private IForcedInclusionSource? _forcedInclusionSource;
     private ISharedBridgeDepositSource? _depositSource;
     private IMessageRouter? _messageRouter;
+    // Fresh reservations belong to the sources across branch replacements.
+    // All access is serialized by the block ingestion gate.
+    private readonly L1ReservationRollback _freshRollback = new();
+    private uint? _inboxChainId;
+    private bool _customDrain;
 
     /// <summary>Emitted after a sealed batch has been durably accepted by the configured sink.</summary>
     public event EventHandler<SealedBatch>? OnBatchSealed;
@@ -57,7 +85,7 @@ public sealed class L2BatchPlugin : Plugin
     public void WithMetrics(IL2Metrics metrics)
     {
         ArgumentNullException.ThrowIfNull(metrics);
-        using (_gate.EnterScope())
+        using (EnterMutation())
         {
             _metrics = metrics;
             _sealer?.WithMetrics(metrics);
@@ -65,8 +93,8 @@ public sealed class L2BatchPlugin : Plugin
     }
 
     /// <summary>
-    /// Wire real L1 inbox and block-context sources. Must be called before the first block is
-    /// observed so an in-progress batch cannot mix input providers.
+    /// Install a custom L1 drain and block-context providers before calling
+    /// <see cref="WithSealedBatchSink"/>. This replaces the automatic drain.
     /// </summary>
     public void WithSealingInputs(
         Func<int, IReadOnlyList<CrossChainMessage>> l1MessageDrain,
@@ -76,8 +104,24 @@ public sealed class L2BatchPlugin : Plugin
         ArgumentNullException.ThrowIfNull(l1MessageDrain);
         ArgumentNullException.ThrowIfNull(l1FinalizedHeight);
         ArgumentNullException.ThrowIfNull(sequencerCommitteeHash);
-        using (_gate.EnterScope())
+        using (EnterMutation())
+        {
             WithSealingInputsLocked(l1MessageDrain, l1FinalizedHeight, sequencerCommitteeHash);
+            _customDrain = true;
+        }
+    }
+
+    // Context providers are also valid on chains without a bridge or message router.
+    // Preserve an independently configured message drain.
+    internal void WithBlockContext(Func<uint>? l1FinalizedHeight, Func<UInt256>? sequencerCommitteeHash)
+    {
+        using (EnterMutation())
+        {
+            if (_sealer is not null)
+                throw new InvalidOperationException("block context must be wired before the first block");
+            _l1FinalizedHeight = l1FinalizedHeight ?? _l1FinalizedHeight;
+            _sequencerCommitteeHash = sequencerCommitteeHash ?? _sequencerCommitteeHash;
+        }
     }
 
     private void WithSealingInputsLocked(
@@ -94,39 +138,49 @@ public sealed class L2BatchPlugin : Plugin
     }
 
     /// <summary>
-    /// Wire the SharedBridge deposit source. When sealing inputs have not yet been set, a
-    /// deposit-only drain is installed automatically (Scan then Drain at seal time). Prefer
-    /// <see cref="WireL1MessageInbox"/> when MessageRouter traffic is also present.
+    /// Bind the SharedBridge deposit source before installing the sink. The automatic
+    /// drain retains a previously bound router. If <see cref="WithSealingInputs"/> supplied
+    /// a custom drain, that drain remains responsible for reserving deposits.
     /// </summary>
     public void WithDepositSource(ISharedBridgeDepositSource source)
     {
         ArgumentNullException.ThrowIfNull(source);
-        using (_gate.EnterScope())
-            WithDepositSourceLocked(source);
+        using (EnterMutation())
+            BindInboxLocked(source.ChainId, source, null, keepCustomDrain: _customDrain);
     }
 
-    private void WithDepositSourceLocked(ISharedBridgeDepositSource source)
+    private void BindInboxLocked(
+        uint chainId, ISharedBridgeDepositSource? deposits, IMessageRouter? router, bool keepCustomDrain)
     {
+        ChainIdValidator.ValidateL2(chainId);
         if (_sealer is not null)
-            throw new InvalidOperationException(
-                "deposit source must be wired before the first block");
-        if (_settings.ChainId != 0 && source.ChainId != _settings.ChainId)
-            throw new InvalidOperationException(
-                "deposit source chain differs from batch settings");
-        if (_depositSource is not null && !ReferenceEquals(_depositSource, source))
+            throw new InvalidOperationException("L1 inbox must be wired before the first block");
+        if (_settings.ChainId != 0 && _settings.ChainId != chainId)
+            throw new InvalidOperationException("L1 inbox chain differs from batch settings");
+        if (_inboxChainId is uint configured && configured != chainId)
+            throw new InvalidOperationException("L1 inbox chain differs from the previously wired chain");
+        if (deposits is not null && _depositSource is not null && !ReferenceEquals(_depositSource, deposits))
             throw new InvalidOperationException("a SharedBridge deposit source is already wired");
-        _depositSource = source;
-        if (_l1MessageDrain is null
-            && _l1FinalizedHeight is not null
-            && _sequencerCommitteeHash is not null)
-        {
-            _l1MessageDrain = L1MessageDrain.FromDeposits(source);
-        }
+        if (router is not null && _messageRouter is not null && !ReferenceEquals(_messageRouter, router))
+            throw new InvalidOperationException("a MessageRouter is already wired");
+
+        if (router is IValidatedCallRouter { BoundChainId: uint bound } && bound != chainId)
+            throw new ArgumentException($"MessageRouter chain {bound} differs from {chainId}", nameof(router));
+
+        // Build the full composition before changing any live binding.
+        deposits ??= _depositSource;
+        router ??= _messageRouter;
+        var drain = keepCustomDrain ? _l1MessageDrain : L1MessageDrain.ForInbox(chainId, deposits, router);
+        _depositSource = deposits;
+        _messageRouter = router;
+        _inboxChainId = chainId;
+        _l1MessageDrain = drain;
+        _customDrain = keepCustomDrain;
     }
 
     /// <summary>
     /// Compose the production L1 inbox: SharedBridge deposits and/or MessageRouter traffic,
-    /// plus block-context providers. Deposit drains call <c>ScanAsync</c> then <c>Drain</c>
+    /// plus block-context providers. Deposit drains call <c>ScanAndDrainAsync</c>
     /// so finalized L1 deposits are discovered at seal time. Both source families confirm
     /// only after durable seal persistence (see <see cref="PersistAndAcknowledgeLocked"/>).
     /// </summary>
@@ -148,34 +202,11 @@ public sealed class L2BatchPlugin : Plugin
             throw new ArgumentException(
                 $"deposit source chain {deposits.ChainId} differs from {chainId}",
                 nameof(deposits));
-        using (_gate.EnterScope())
+        using (EnterMutation())
         {
-            if (_settings.ChainId != 0 && _settings.ChainId != chainId)
-                throw new InvalidOperationException(
-                    "L1 inbox chain differs from batch settings");
-
-            var sources = new List<(Func<int, IReadOnlyList<CrossChainMessage>> Drain, Action<IReadOnlyList<CrossChainMessage>>? Rollback)>();
-            if (deposits is not null)
-            {
-                WithDepositSourceLocked(deposits);
-                sources.Add((
-                    L1MessageDrain.FromDeposits(deposits),
-                    messages => deposits.ReleaseReservations(messages.Where(IsDeposit).Select(m => m.Nonce))));
-            }
-            if (messageRouter is not null)
-            {
-                if (_messageRouter is not null && !ReferenceEquals(_messageRouter, messageRouter))
-                    throw new InvalidOperationException("a MessageRouter is already wired");
-                _messageRouter = messageRouter;
-                sources.Add((
-                    L1MessageDrain.FromRouter(messageRouter, chainId),
-                    messages => messageRouter.ReleaseL1MessageReservations(messages.Where(IsRouterCall).ToArray())));
-            }
-
-            WithSealingInputsLocked(
-                L1MessageDrain.CombineWithRollback(sources.ToArray()),
-                l1FinalizedHeight,
-                sequencerCommitteeHash);
+            BindInboxLocked(chainId, deposits, messageRouter, keepCustomDrain: false);
+            _l1FinalizedHeight = l1FinalizedHeight;
+            _sequencerCommitteeHash = sequencerCommitteeHash;
         }
     }
 
@@ -225,34 +256,34 @@ public sealed class L2BatchPlugin : Plugin
     /// True after <see cref="WithSealedBatchSink"/> has installed the durable settlement sink
     /// (e.g. via <c>L2SettlementPlugin.WireProduction</c>).
     /// </summary>
-    public bool HasSealedBatchSink { get { using (_gate.EnterScope()) return _sink is not null; } }
+    public bool HasSealedBatchSink { get { using (ReadStatus()) return _sink is not null; } }
 
     /// <summary>
     /// Next L2 block index required for a continuous hand-off after
     /// <see cref="WithSealedBatchSink"/>, or null when the sealer is not yet restored.
     /// </summary>
-    public ulong? NextExpectedBlock { get { using (_gate.EnterScope()) return _sealer?.NextExpectedBlock; } }
+    public ulong? NextExpectedBlock { get { using (ReadStatus()) return _sealer?.NextExpectedBlock; } }
 
     /// <summary>
     /// True when a sealed batch is awaiting durable persistence / acknowledgement
     /// (<see cref="BatchSealer.PendingBatch"/>).
     /// </summary>
-    public bool HasPendingSealedBatch { get { using (_gate.EnterScope()) return _sealer?.PendingBatch is not null; } }
+    public bool HasPendingSealedBatch { get { using (ReadStatus()) return _sealer?.PendingBatch is not null; } }
 
     /// <summary>
-    /// Sealed batch awaiting durable persistence, or null when none is pending.
+    /// Sealed batch awaiting persistence or source confirmation, or null when none is pending.
     /// </summary>
-    public SealedBatch? PendingSealedBatch { get { using (_gate.EnterScope()) return _sealer?.PendingBatch; } }
+    public SealedBatch? PendingSealedBatch { get { using (ReadStatus()) return _sealer?.PendingBatch; } }
 
     /// <summary>
     /// Pending sealed batch number, or null when none is pending.
     /// </summary>
-    public ulong? PendingSealedBatchNumber { get { using (_gate.EnterScope()) return _sealer?.PendingBatch?.BatchNumber; } }
+    public ulong? PendingSealedBatchNumber { get { using (ReadStatus()) return _sealer?.PendingBatch?.BatchNumber; } }
 
     /// <summary>
     /// Last L2 block of the pending sealed batch, or null when none is pending.
     /// </summary>
-    public ulong? PendingSealedBatchLastBlock { get { using (_gate.EnterScope()) return _sealer?.PendingBatch?.LastBlock; } }
+    public ulong? PendingSealedBatchLastBlock { get { using (ReadStatus()) return _sealer?.PendingBatch?.LastBlock; } }
 
     /// <summary>
     /// Whether the batch plugin is enabled in settings (disabled plugins no-op block hand-off).
@@ -281,91 +312,91 @@ public sealed class L2BatchPlugin : Plugin
     /// True when a batch is currently being accumulated
     /// (<see cref="BatchSealer.HasOpenBatch"/>).
     /// </summary>
-    public bool HasOpenBatch { get { using (_gate.EnterScope()) return _sealer?.HasOpenBatch ?? false; } }
+    public bool HasOpenBatch { get { using (ReadStatus()) return _sealer?.HasOpenBatch ?? false; } }
 
     /// <summary>
     /// Wall-clock age of the open batch in milliseconds, or null when none is open
     /// (<see cref="BatchSealer.OpenBatchAgeMillis"/>).
     /// </summary>
-    public long? OpenBatchAgeMillis { get { using (_gate.EnterScope()) return _sealer?.OpenBatchAgeMillis; } }
+    public long? OpenBatchAgeMillis { get { using (ReadStatus()) return _sealer?.OpenBatchAgeMillis; } }
 
     /// <summary>
     /// True when the open batch is at or past <see cref="MaxBatchAgeMillis"/>
     /// (<see cref="BatchSealer.IsOpenBatchPastMaxAge"/>).
     /// </summary>
-    public bool IsOpenBatchPastMaxAge { get { using (_gate.EnterScope()) return _sealer?.IsOpenBatchPastMaxAge ?? false; } }
+    public bool IsOpenBatchPastMaxAge { get { using (ReadStatus()) return _sealer?.IsOpenBatchPastMaxAge ?? false; } }
 
     /// <summary>
     /// Transaction count in the open batch, or 0 when none is open
     /// (<see cref="BatchSealer.InProgressTxCount"/>).
     /// </summary>
-    public int InProgressTxCount { get { using (_gate.EnterScope()) return _sealer?.InProgressTxCount ?? 0; } }
+    public int InProgressTxCount { get { using (ReadStatus()) return _sealer?.InProgressTxCount ?? 0; } }
 
     /// <summary>
     /// First L2 block in the open batch, or null when none is open
     /// (<see cref="BatchSealer.OpenBatchFirstBlock"/>).
     /// </summary>
-    public ulong? OpenBatchFirstBlock { get { using (_gate.EnterScope()) return _sealer?.OpenBatchFirstBlock; } }
+    public ulong? OpenBatchFirstBlock { get { using (ReadStatus()) return _sealer?.OpenBatchFirstBlock; } }
 
     /// <summary>
     /// Last L2 block in the open batch, or null when none is open
     /// (<see cref="BatchSealer.OpenBatchLastBlock"/>).
     /// </summary>
-    public ulong? OpenBatchLastBlock { get { using (_gate.EnterScope()) return _sealer?.OpenBatchLastBlock; } }
+    public ulong? OpenBatchLastBlock { get { using (ReadStatus()) return _sealer?.OpenBatchLastBlock; } }
 
     /// <summary>
     /// Block count in the open batch
     /// (<see cref="BatchSealer.OpenBatchBlockCount"/>).
     /// </summary>
-    public int OpenBatchBlockCount { get { using (_gate.EnterScope()) return _sealer?.OpenBatchBlockCount ?? 0; } }
+    public int OpenBatchBlockCount { get { using (ReadStatus()) return _sealer?.OpenBatchBlockCount ?? 0; } }
 
     /// <summary>
     /// L1 messages consumed into the open batch
     /// (<see cref="BatchSealer.OpenBatchL1MessageCount"/>).
     /// </summary>
-    public int OpenBatchL1MessageCount { get { using (_gate.EnterScope()) return _sealer?.OpenBatchL1MessageCount ?? 0; } }
+    public int OpenBatchL1MessageCount { get { using (ReadStatus()) return _sealer?.OpenBatchL1MessageCount ?? 0; } }
 
     /// <summary>
     /// L2→L1 messages staged in the open batch
     /// (<see cref="BatchSealer.OpenBatchL2ToL1MessageCount"/>).
     /// </summary>
-    public int OpenBatchL2ToL1MessageCount { get { using (_gate.EnterScope()) return _sealer?.OpenBatchL2ToL1MessageCount ?? 0; } }
+    public int OpenBatchL2ToL1MessageCount { get { using (ReadStatus()) return _sealer?.OpenBatchL2ToL1MessageCount ?? 0; } }
 
     /// <summary>
     /// L2→L2 messages staged in the open batch
     /// (<see cref="BatchSealer.OpenBatchL2ToL2MessageCount"/>).
     /// </summary>
-    public int OpenBatchL2ToL2MessageCount { get { using (_gate.EnterScope()) return _sealer?.OpenBatchL2ToL2MessageCount ?? 0; } }
+    public int OpenBatchL2ToL2MessageCount { get { using (ReadStatus()) return _sealer?.OpenBatchL2ToL2MessageCount ?? 0; } }
 
     /// <summary>
     /// Forced-inclusion entries staged in the open batch
     /// (<see cref="BatchSealer.OpenBatchForcedInclusionCount"/>).
     /// </summary>
-    public int OpenBatchForcedInclusionCount { get { using (_gate.EnterScope()) return _sealer?.OpenBatchForcedInclusionCount ?? 0; } }
+    public int OpenBatchForcedInclusionCount { get { using (ReadStatus()) return _sealer?.OpenBatchForcedInclusionCount ?? 0; } }
 
     /// <summary>
     /// Withdrawals staged in the open batch
     /// (<see cref="BatchSealer.OpenBatchWithdrawalCount"/>).
     /// </summary>
-    public int OpenBatchWithdrawalCount { get { using (_gate.EnterScope()) return _sealer?.OpenBatchWithdrawalCount ?? 0; } }
+    public int OpenBatchWithdrawalCount { get { using (ReadStatus()) return _sealer?.OpenBatchWithdrawalCount ?? 0; } }
 
     /// <summary>
     /// Last batch number that completed durable persist + acknowledgement
     /// (<see cref="BatchSealer.LastAcknowledgedBatchNumber"/>).
     /// </summary>
-    public ulong LastAcknowledgedBatchNumber { get { using (_gate.EnterScope()) return _sealer?.LastAcknowledgedBatchNumber ?? 0UL; } }
+    public ulong LastAcknowledgedBatchNumber { get { using (ReadStatus()) return _sealer?.LastAcknowledgedBatchNumber ?? 0UL; } }
 
     /// <summary>
     /// Last L2 block covered by the last acknowledged batch
     /// (<see cref="BatchSealer.LastAcknowledgedBlock"/>).
     /// </summary>
-    public ulong LastAcknowledgedBlock { get { using (_gate.EnterScope()) return _sealer?.LastAcknowledgedBlock ?? 0UL; } }
+    public ulong LastAcknowledgedBlock { get { using (ReadStatus()) return _sealer?.LastAcknowledgedBlock ?? 0UL; } }
 
     /// <summary>
     /// Batch number that will be assigned to the next sealed batch
     /// (<see cref="BatchSealer.NextBatchNumber"/>).
     /// </summary>
-    public ulong NextBatchNumber { get { using (_gate.EnterScope()) return _sealer?.NextBatchNumber ?? 1UL; } }
+    public ulong NextBatchNumber { get { using (ReadStatus()) return _sealer?.NextBatchNumber ?? 1UL; } }
 
     /// <summary>
     /// Wire the L1 forced-inclusion read source. The durable settlement sink remains the
@@ -375,7 +406,7 @@ public sealed class L2BatchPlugin : Plugin
     public void WithForcedInclusionSource(IForcedInclusionSource source)
     {
         ArgumentNullException.ThrowIfNull(source);
-        using (_gate.EnterScope())
+        using (EnterMutation())
         {
             if (_sealer is not null)
                 throw new InvalidOperationException(
@@ -395,8 +426,11 @@ public sealed class L2BatchPlugin : Plugin
     {
         ArgumentNullException.ThrowIfNull(sink);
         ChainIdValidator.ValidateL2(chainId);
-        using (_gate.EnterScope())
+        using (EnterMutation())
         {
+            if ((_inboxChainId is uint inboxChain && inboxChain != chainId)
+                || (_sealer is not null && _sealer.ChainId != chainId))
+                throw new InvalidOperationException("sealed-batch sink chain differs from the configured batch chain");
             if (_sink is not null && !ReferenceEquals(_sink, sink))
                 throw new InvalidOperationException("a sealed-batch sink is already wired");
             if (_sink is not null) return;
@@ -414,17 +448,34 @@ public sealed class L2BatchPlugin : Plugin
             // Offline-safe restore: durable local artifacts only. Do not call
             // GetLatestCheckpointAsync here — production settlement refreshes L1 lifecycle
             // (funded RPC) and would fail closed offline after soft settlement backfill.
-            var checkpoint = sink.GetLatestDurableCheckpointAsync()
-                .AsTask().GetAwaiter().GetResult();
+            var recovery = new ValidatedL1Calls.Recovery(chainId, _depositSource, _messageRouter);
+            SealedBatchCheckpoint? checkpoint;
+            if (sink is IStreamingBatchRecovery streaming)
+            {
+                checkpoint = streaming.RestoreBatcherAsync(chainId, recovery)
+                    .AsTask().GetAwaiter().GetResult();
+            }
+            else
+            {
+                var includeMessages = _depositSource is not null || _messageRouter is not null;
+                var restored = sink.RestoreBatcherAsync(chainId, includeMessages).AsTask().GetAwaiter().GetResult();
+                checkpoint = restored.Checkpoint;
+                if (includeMessages) recovery.CaptureList(restored.Messages);
+            }
+            if (checkpoint is null && recovery.HasMessages)
+                throw new InvalidDataException("durable inbox recovery requires an empty history when no checkpoint exists");
             var initialStateRoot = checkpoint is null
                 ? sink.GetInitialStateRootAsync().AsTask().GetAwaiter().GetResult()
                 : checkpoint.PostStateRoot;
             ArgumentNullException.ThrowIfNull(initialStateRoot);
             var sealer = CreateSealer(chainId, initialStateRoot);
             sealer.RestoreCheckpoint(checkpoint);
-            RestoreDurableL1Messages(sink, chainId);
-            _sink = sink;
-            _sealer = sealer;
+            using (_branchGate.EnterScope())
+            {
+                recovery.Confirm();
+                _sink = sink;
+                _sealer = sealer;
+            }
         }
     }
 
@@ -432,7 +483,7 @@ public sealed class L2BatchPlugin : Plugin
     public void RemoveSealedBatchSink(ISealedBatchSink sink)
     {
         ArgumentNullException.ThrowIfNull(sink);
-        using (_gate.EnterScope())
+        using (EnterMutation())
         {
             if (ReferenceEquals(_sink, sink)) _sink = null;
         }
@@ -539,6 +590,11 @@ public sealed class L2BatchPlugin : Plugin
             if (!_settings.Enabled) return;
             commitWork();
         }
+        catch (RevertedBatchException)
+        {
+            // The next commit replays from the surviving prefix using the local ledger.
+            return;
+        }
         catch (Exception ex)
         {
             _metrics.SafeIncrementCounter(MetricNames.BatchOnBlockCommittedError);
@@ -546,6 +602,10 @@ public sealed class L2BatchPlugin : Plugin
             try
             {
                 if (TryRetryPendingSealedBatch()) return;
+            }
+            catch (RevertedBatchException)
+            {
+                return;
             }
             catch (Exception retryEx)
             {
@@ -562,7 +622,7 @@ public sealed class L2BatchPlugin : Plugin
         IL2Metrics? metricsSnapshot = null;
         try
         {
-            using (_gate.EnterScope())
+            using (EnterMutation())
             {
                 if (!_settings.Enabled) return;
                 var sink = _sink
@@ -634,7 +694,7 @@ public sealed class L2BatchPlugin : Plugin
         IL2Metrics? metricsSnapshot = null;
         try
         {
-            using (_gate.EnterScope())
+            using (EnterMutation())
             {
                 if (!_settings.Enabled) return;
                 var sink = _sink
@@ -684,8 +744,29 @@ public sealed class L2BatchPlugin : Plugin
                     $"duplicate or out-of-order L2 block {blockIndex}; pending batch ended at {pending.LastBlock}");
         }
 
-        var artifact = sealer.OnBlockCommit(
-            blockIndex, blockTimestamp, network, rawTransactions);
+        SealedBatch? artifact;
+        using (_branchGate.EnterLock())
+        {
+            EnsureCurrentSealer(sealer);
+            _building = sealer;
+        }
+        try
+        {
+            artifact = sealer.OnBlockCommit(blockIndex, blockTimestamp, network, rawTransactions);
+        }
+        finally
+        {
+            using (EnterBranchWithSources())
+            {
+                _building = null;
+                if (!ReferenceEquals(sealer, _sealer) && sealer.UnacknowledgedMessages is { Count: > 0 } messages)
+                {
+                    _freshRollback.Track(messages, ReleaseAllL1Reservations);
+                    _freshRollback.Release();
+                }
+            }
+        }
+        EnsureCurrentSealer(sealer);
         if (artifact is not null)
         {
             PersistAndAcknowledgeLocked(sealer, sink, artifact);
@@ -694,28 +775,29 @@ public sealed class L2BatchPlugin : Plugin
     }
 
     /// <summary>
-    /// Retry durable persistence of a pending sealed batch without feeding a new L2 block
-    /// (operator recovery after a transient sink/executor failure).
+    /// Resume a pending batch without feeding a new block. Once the sink returns a
+    /// post-state root, subsequent attempts on this branch resume source confirmation.
     /// </summary>
     /// <returns>
     /// <c>true</c> when a pending batch was present and the persist/ack path ran;
     /// <c>false</c> when no pending sealed batch exists (or the sealer/sink is unwired).
     /// </returns>
     /// <remarks>
-    /// See doc.md §7.2. Propagates sink/executor failures so the operator can retry.
+    /// See doc.md §7.2 and §10.1. Propagates sink and confirmation failures for retry.
     /// </remarks>
     public bool TryRetryPendingSealedBatch()
     {
         SealedBatch? pending;
         IL2Metrics metricsSnapshot;
-        using (_gate.EnterScope())
+        using (EnterMutation())
         {
             if (!_settings.Enabled) return false;
-            if (_sealer is null || _sink is null) return false;
-            pending = _sealer.PendingBatch;
+            var sealer = _sealer;
+            if (sealer is null || _sink is null) return false;
+            pending = sealer.PendingBatch;
             if (pending is null) return false;
             metricsSnapshot = _metrics;
-            PersistAndAcknowledgeLocked(_sealer, _sink, pending);
+            PersistAndAcknowledgeLocked(sealer, _sink, pending);
         }
 
         DispatchSealed(this, OnBatchSealed, pending, metricsSnapshot);
@@ -727,90 +809,99 @@ public sealed class L2BatchPlugin : Plugin
         ISealedBatchSink sink,
         SealedBatch batch)
     {
-        var persistReturned = false;
+        using (_branchGate.EnterLock())
+        {
+            EnsureCurrentSealer(sealer);
+            _handoff = (sealer, batch);
+        }
         try
         {
-            var postStateRoot = sink.PersistAsync(batch)
-                .AsTask().GetAwaiter().GetResult();
-            ArgumentNullException.ThrowIfNull(postStateRoot);
-            persistReturned = true;
-
-            // Once PersistAsync returns, the batch is durable. Confirm both source families before
-            // clearing the sealer's pending batch so a source-side failure remains retryable.
-            ConfirmSharedBridgeDeposits(batch.L1Messages);
-            ConfirmMessageRouterMessages(batch.L1Messages);
-            sealer.AcknowledgeExecution(batch.BatchNumber, postStateRoot);
-        }
-        catch
-        {
-            // Before a successful PersistAsync return, release both reservation families. If the
-            // sink actually committed before throwing, its idempotent retry or startup recovery
-            // reconciles the same canonical batch before any later batch can be sealed.
-            if (!persistReturned)
+            var postStateRoot = sealer.PersistedPostStateRoot;
+            if (postStateRoot is null)
             {
-                ReleaseSharedBridgeDepositReservations(batch.L1Messages);
-                ReleaseMessageRouterReservations(batch.L1Messages);
+                try
+                {
+                    // Reconciliation may replace the sealer during persistence.
+                    // Do not hold the branch lock while waiting for the sink.
+                    var persisted = sink.PersistAsync(batch).AsTask().GetAwaiter().GetResult();
+                    ArgumentNullException.ThrowIfNull(persisted);
+                    postStateRoot = new UInt256(persisted.GetSpan());
+                }
+                catch (Exception error)
+                {
+                    using (_branchGate.EnterScope())
+                    {
+                        EnsureCurrentSealer(sealer);
+                        ReleaseAllL1Reservations(batch.L1Messages, error);
+                    }
+                    throw;
+                }
             }
-            throw;
+
+            using (EnterBranchWithSources())
+            {
+                EnsureCurrentSealer(sealer);
+                sealer.PersistedPostStateRoot = postStateRoot;
+                ConfirmL1Messages(batch.L1Messages);
+                EnsureCurrentSealer(sealer);
+                sealer.AcknowledgeExecution(batch.BatchNumber, postStateRoot);
+            }
+        }
+        finally
+        {
+            using (_branchGate.EnterLock()) _handoff = null;
         }
     }
 
-    private void RestoreDurableL1Messages(ISealedBatchSink sink, uint chainId)
+    // The hot path needs a flow token only when it can call out to an inbox.
+    private CallbackGate.Scope EnterBranchWithSources()
+        => _depositSource is null && _messageRouter is null
+            ? _branchGate.EnterLock()
+            : _branchGate.EnterScope();
+
+    private void ConfirmL1Messages(IReadOnlyList<CrossChainMessage> messages)
     {
         if (_depositSource is null && _messageRouter is null) return;
-        var durable = sink.GetDurableL1MessagesAsync(chainId)
-            .AsTask().GetAwaiter().GetResult();
-        ArgumentNullException.ThrowIfNull(durable);
-        var seenSlots = new HashSet<(uint SourceChainId, ulong Nonce, MessageType Type)>();
-        foreach (var message in durable)
-        {
-            ArgumentNullException.ThrowIfNull(message);
-            if (message.SourceChainId != 0 || message.TargetChainId != chainId)
-                throw new InvalidDataException("durable L1 message has an invalid source or target chain");
-            if (message.MessageHash is null
-                || !Neo.L2.State.MessageHasher.HashMessage(message).Equals(message.MessageHash))
-                throw new InvalidDataException("durable L1 message has a non-canonical message hash");
-            if (!seenSlots.Add((message.SourceChainId, message.Nonce, message.MessageType)))
-                throw new InvalidDataException(
-                    $"durable L1 message slot ({message.SourceChainId},{message.Nonce},{message.MessageType}) is duplicated");
-        }
-        ConfirmSharedBridgeDeposits(durable);
-        ConfirmMessageRouterMessages(durable);
-    }
-
-    private void ConfirmSharedBridgeDeposits(IReadOnlyList<CrossChainMessage> messages)
-    {
-        if (_depositSource is null) return;
+        var deposits = new List<ulong>();
+        var calls = new List<CrossChainMessage>();
         foreach (var message in messages)
         {
-            if (IsDeposit(message))
-                _depositSource.ConfirmConsumed(message.Nonce);
+            if (_depositSource is not null && IsDeposit(message)) deposits.Add(message.Nonce);
+            if (_messageRouter is not null && IsRouterCall(message)) calls.Add(message);
         }
-    }
 
-    private void ReleaseSharedBridgeDepositReservations(IReadOnlyList<CrossChainMessage> messages)
-    {
-        if (_depositSource is null) return;
-        var nonces = messages.Where(IsDeposit).Select(message => message.Nonce);
-        _depositSource.ReleaseReservations(nonces);
-    }
-
-    private void ConfirmMessageRouterMessages(IReadOnlyList<CrossChainMessage> messages)
-    {
-        if (_messageRouter is null) return;
-        _messageRouter.ConfirmL1MessagesConsumed(messages.Where(IsRouterCall).ToArray());
-    }
-
-    private void ReleaseMessageRouterReservations(IReadOnlyList<CrossChainMessage> messages)
-    {
-        if (_messageRouter is null) return;
-        _messageRouter.ReleaseL1MessageReservations(messages.Where(IsRouterCall).ToArray());
+        foreach (var nonce in deposits) _depositSource!.ConfirmConsumed(nonce);
+        if (calls.Count != 0) _messageRouter!.ConfirmL1MessagesConsumed(calls);
     }
 
     private void ReleaseAllL1Reservations(IReadOnlyList<CrossChainMessage> messages)
+        => ReleaseAllL1Reservations(messages, null);
+
+    private void ReleaseAllL1Reservations(IReadOnlyList<CrossChainMessage> messages, Exception? original)
     {
-        ReleaseSharedBridgeDepositReservations(messages);
-        ReleaseMessageRouterReservations(messages);
+        if (_depositSource is null && _messageRouter is null) return;
+        List<Exception>? failures = null;
+        try
+        {
+            if (_depositSource is not null)
+            {
+                var nonces = messages.Where(IsDeposit).Select(static m => m.Nonce).ToArray();
+                if (nonces.Length != 0) _depositSource.ReleaseReservations(nonces);
+            }
+        }
+        catch (Exception error) { (failures ??= []).Add(error); }
+        try
+        {
+            if (_messageRouter is not null)
+            {
+                var calls = messages.Where(IsRouterCall).ToArray();
+                if (calls.Length != 0) _messageRouter.ReleaseL1MessageReservations(calls);
+            }
+        }
+        catch (Exception error) { (failures ??= []).Add(error); }
+        if (failures is null) return;
+        if (original is not null) failures.Insert(0, original);
+        throw new AggregateException("Could not release all L1 message reservations", failures);
     }
 
     private static bool IsDeposit(CrossChainMessage message)
@@ -836,16 +927,19 @@ public sealed class L2BatchPlugin : Plugin
             _metrics,
             forcedDrain: _forcedInclusionSource is null
                 ? null
-                : DrainUnreservedForcedTransactions,
+                : maximum => DrainUnreservedForcedTransactions(chainId, maximum),
             l1MessageDrain: _l1MessageDrain,
             l1FinalizedHeight: _l1FinalizedHeight,
             sequencerCommitteeHash: _sequencerCommitteeHash,
             initialStateRoot: initialStateRoot,
-            onFreshBatchRollback: ReleaseAllL1Reservations);
+            onFreshBatchRollback: ReleaseAllL1Reservations)
+        {
+            FreshRollback = _freshRollback,
+        };
     }
 
     private IReadOnlyList<(ulong Nonce, UInt256 TxHash, ReadOnlyMemory<byte> SerializedTx)>
-        DrainUnreservedForcedTransactions(int maximum)
+        DrainUnreservedForcedTransactions(uint chainId, int maximum)
     {
         var source = _forcedInclusionSource
             ?? throw new InvalidOperationException(
@@ -853,34 +947,62 @@ public sealed class L2BatchPlugin : Plugin
         var sink = _sink
             ?? throw new InvalidOperationException(
                 "forced inclusion requires a durable sealed-batch sink");
-        var tracked = sink.GetTrackedForcedInclusionNoncesAsync(source.ChainId)
-            .AsTask().GetAwaiter().GetResult();
-        var trackedSet = tracked.ToHashSet();
-        var entries = source.DrainAsync(int.MaxValue)
+        if (source.ChainId != chainId)
+            throw new InvalidOperationException("forced-inclusion source chain differs from the batch chain");
+        var entries = source.DrainForBatchAsync(maximum)
             .AsTask().GetAwaiter().GetResult()
             ?? throw new InvalidOperationException(
                 "forced-inclusion source returned null");
-        if (entries.Count == 0)
-            return [];
+        var count = entries.Count;
+        if ((uint)count > (uint)maximum)
+            throw new InvalidOperationException($"forced-inclusion source returned {count} entries, maximum is {maximum}");
+        // Built-in queues hand off detached snapshots. Capture third-party buffers
+        // before advancing their enumerator or calling into the witness store.
+        var detached = source is InMemoryForcedInclusionSource or RpcForcedInclusionSource;
+        if (detached && count == 0) return [];
+        var captured = new (ulong Nonce, UInt256 TxHash, ReadOnlyMemory<byte> SerializedTx)[count];
+        var i = 0;
         foreach (var entry in entries)
         {
-            if (entry is null)
-                throw new InvalidOperationException("forced-inclusion source returned a null entry");
+            if (i >= count)
+                throw new InvalidOperationException("forced-inclusion source exceeded its reported count");
+            if (entry?.TxHash is null || entry.SerializedTx.Length is 0 or > TransactionHasher.MaxSerializedTransactionBytes)
+                throw new InvalidOperationException("forced-inclusion source returned an invalid transaction");
+            if (i != 0 && (captured[i - 1].Nonce == ulong.MaxValue || entry.Nonce != captured[i - 1].Nonce + 1))
+                throw new InvalidOperationException($"forced-inclusion queue is not contiguous at nonce {entry.Nonce}");
+            captured[i++] = (entry.Nonce,
+                detached ? entry.TxHash : new UInt256(entry.TxHash.GetSpan()),
+                detached ? entry.SerializedTx : entry.SerializedTx.ToArray());
         }
-        // If the head forced transaction is already in a durable unfinalized batch,
-        // wait without draining later forced txs so normal L2 batching can pipeline safely
-        // and forced nonces stay strictly FIFO.
-        if (trackedSet.Contains(entries[0].Nonce))
-            return [];
-        var nonHeadTracked = entries.Skip(1).FirstOrDefault(entry => trackedSet.Contains(entry.Nonce));
-        if (nonHeadTracked is not null)
+        if (i != count)
+            throw new InvalidOperationException("forced-inclusion source returned fewer entries than reported");
+        // Looking up reservations can require replaying every durable witness.
+        // An empty queue needs no reservation checks.
+        if (count == 0) return [];
+        var tracked = sink.GetTrackedForcedInclusionNoncesAsync(chainId)
+            .AsTask().GetAwaiter().GetResult();
+        // A reservation beyond the requested page still blocks an unreserved
+        // head. The built-in witness store returns a numerically sorted snapshot.
+        var head = captured[0].Nonce;
+        ulong? later = null;
+        if (tracked is ImmutableSortedSet<ulong> ordered && ordered.KeyComparer == Comparer<ulong>.Default)
+        {
+            if (ordered.Contains(head)) return [];
+            if (ordered.Count != 0 && ordered.Max > head) later = ordered.Max;
+        }
+        else
+        {
+            foreach (var nonce in tracked)
+            {
+                if (nonce == head) return [];
+                if (nonce > head && (later is null || nonce < later)) later = nonce;
+            }
+        }
+        if (later is not null)
             throw new InvalidOperationException(
-                $"forced-inclusion nonce {nonHeadTracked.Nonce} is tracked out of FIFO order after unreserved head {entries[0].Nonce}; "
+                $"forced-inclusion nonce {later} is tracked out of FIFO order after unreserved head {head}; "
                 + "aborting batch construction");
-        return entries
-            .Take(maximum)
-            .Select(entry => (entry.Nonce, entry.TxHash, entry.SerializedTx))
-            .ToArray();
+        return captured;
     }
 
     /// <summary>

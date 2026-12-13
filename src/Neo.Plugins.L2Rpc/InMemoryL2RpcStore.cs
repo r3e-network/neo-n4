@@ -1,5 +1,4 @@
 using System.Buffers.Binary;
-using System.Collections.Concurrent;
 using System.Text.Json;
 using Neo.L2;
 using Neo.L2.Batch;
@@ -13,28 +12,46 @@ namespace Neo.Plugins.L2Rpc;
 /// lookups and a pluggable <see cref="IL2KeyValueStore"/> for the durability-critical
 /// withdrawal-proof and message-proof maps. Production wires
 /// <see cref="RocksDbKeyValueStore"/> so finalized inclusion proofs survive node
-/// restarts and remain queryable indefinitely.
+/// restarts and remain queryable until governance reverts their source batches.
 /// </summary>
-public sealed class InMemoryL2RpcStore : IL2RpcStore, IFinalizedMessageProofSink, IFinalizedWithdrawalProofSink, IFinalizedBatchSink, IDisposable
+/// <remarks>See doc.md §10, §11 and §14.1.</remarks>
+public sealed partial class InMemoryL2RpcStore : IL2RpcStore, IAtomicFinalizedOutputSink, ISettlementProjection, IDisposable
 {
-    private readonly ConcurrentDictionary<ulong, L2BatchCommitment> _batches = new();
-    private readonly ConcurrentDictionary<ulong, BatchStatus> _statuses = new();
-    private readonly ConcurrentDictionary<ulong, UInt256> _stateRoots = new();
+    // Pending writes use the exact bytes read or published as the compare-exchange
+    // baseline. The proof is a slice of that same buffer, including after a restart.
+    private sealed record BatchEntry(L2BatchCommitment Batch, BatchStatus Status, byte[] Record)
+    {
+        private UInt256? _digest;
+
+        public UInt256 CopyDigest()
+        {
+            var digest = Volatile.Read(ref _digest);
+            if (digest is null)
+            {
+                // The leading lifecycle byte is local metadata, outside BatchSerializer's encoding.
+                digest = new UInt256(Neo.Cryptography.Crypto.Hash256(Record.AsSpan(1)));
+                Interlocked.CompareExchange(ref _digest, digest, null);
+            }
+            return new UInt256(digest.GetSpan());
+        }
+    }
+    private readonly Dictionary<ulong, BatchEntry> _batches = new();
     // Withdrawal + message proofs — durability-critical. Stored under prefixed keys in
     // the same KV backing so production deployments can persist both with one RocksDB
     // database. Prefix bytes: 0x01 = withdrawal, 0x02 = message.
     private readonly IL2KeyValueStore _proofs;
     private readonly bool _ownsProofs;
-    private readonly ConcurrentDictionary<(uint, ulong), DepositStatus> _deposits = new();
-    private readonly ConcurrentDictionary<UInt160, UInt160> _l1ByL2 = new();
-    private readonly ConcurrentDictionary<UInt160, UInt160> _l2ByL1 = new();
+    private readonly Dictionary<(uint, ulong), DepositStatus> _deposits = new();
+    private readonly Dictionary<UInt160, UInt160> _l1ByL2 = new();
+    private readonly Dictionary<UInt160, UInt160> _l2ByL1 = new();
     private readonly ReaderWriterLockSlim _latestGate = new(LockRecursionPolicy.NoRecursion);
     private readonly ReaderWriterLockSlim _proofGate = new(LockRecursionPolicy.NoRecursion);
     private readonly ReaderWriterLockSlim _assetGate = new(LockRecursionPolicy.NoRecursion);
     private readonly Lock _depositGate = new();
-    private UInt256 _latestStateRoot = UInt256.Zero;
-    private long _latestFinalizedBatch = -1;
-    private long _latestBatchNumber = -1;
+    private UInt256 _latestStateRoot = new();
+    private readonly Dictionary<ulong, byte[]> _reverted = new();
+    private ulong? _latestFinalizedBatch;
+    private ulong? _latestBatchNumber;
     private int _disposedInt;
     private bool _disposed => Volatile.Read(ref _disposedInt) != 0;
 
@@ -43,6 +60,7 @@ public sealed class InMemoryL2RpcStore : IL2RpcStore, IFinalizedMessageProofSink
     private const byte BatchRecordPrefix = 0x03;
     private const byte DepositRecordPrefix = 0x04;
     private const byte AssetMappingPrefix = 0x05;
+    private const byte RevertedBatchPrefix = 0x06;
 
     /// <inheritdoc />
     public uint ChainId { get; }
@@ -171,7 +189,7 @@ public sealed class InMemoryL2RpcStore : IL2RpcStore, IFinalizedMessageProofSink
             || string.IsNullOrWhiteSpace(prop.GetString()))
             throw new InvalidDataException($"chain.config.json missing '{field}'");
         var name = prop.GetString()!;
-        if (!Enum.TryParse<T>(name, ignoreCase: true, out var value))
+        if (!L2ChainConfigJsonReader.TryParseLabel<T>(name, out var value, ignoreCase: true))
             throw new InvalidDataException(
                 $"chain.config.json '{field}'='{name}' is not a valid {typeof(T).Name}");
         return value;
@@ -193,10 +211,10 @@ public sealed class InMemoryL2RpcStore : IL2RpcStore, IFinalizedMessageProofSink
         return key;
     }
 
-    private static byte[] BuildBatchKey(ulong batchNumber)
+    private static byte[] BuildBatchKey(ulong batchNumber, byte prefix = BatchRecordPrefix)
     {
         var key = new byte[1 + sizeof(ulong)];
-        key[0] = BatchRecordPrefix;
+        key[0] = prefix;
         BinaryPrimitives.WriteUInt64BigEndian(key.AsSpan(1), batchNumber);
         return key;
     }
@@ -220,10 +238,10 @@ public sealed class InMemoryL2RpcStore : IL2RpcStore, IFinalizedMessageProofSink
 
     private static byte[] EncodeBatchRecord(L2BatchCommitment commitment, BatchStatus status)
     {
-        var canonical = BatchSerializer.Encode(commitment);
-        var encoded = new byte[1 + canonical.Length];
+        BatchSerializer.Validate(commitment);
+        var encoded = new byte[checked(1 + BatchSerializer.CommitmentFixedSize + commitment.Proof.Length)];
         encoded[0] = (byte)status;
-        canonical.CopyTo(encoded, 1);
+        BatchSerializer.WriteTo(commitment, encoded.AsSpan(1));
         return encoded;
     }
 
@@ -238,6 +256,52 @@ public sealed class InMemoryL2RpcStore : IL2RpcStore, IFinalizedMessageProofSink
         return encoded;
     }
 
+    // The marker binds the chain and the exact removed revision. A stale writer cannot
+    // use a previous rollback to replace a different batch that was later reverted.
+    private byte[] CreateReversionMarker(byte[] record)
+    {
+        var marker = new byte[sizeof(uint) + UInt256.Length];
+        BinaryPrimitives.WriteUInt32LittleEndian(marker, ChainId);
+        Neo.Cryptography.Crypto.Hash256(record).CopyTo(marker.AsSpan(sizeof(uint)));
+        return marker;
+    }
+
+    private void RestoreReversions()
+    {
+        foreach (var (key, value) in _proofs.EnumeratePrefix([RevertedBatchPrefix]))
+        {
+            if (key.Length != 1 + sizeof(ulong) || value.Length != sizeof(uint) + UInt256.Length
+                || BinaryPrimitives.ReadUInt32LittleEndian(value) != ChainId)
+                throw new InvalidDataException("Malformed or foreign L2 RPC batch reversion marker");
+            var number = BinaryPrimitives.ReadUInt64BigEndian(key.AsSpan(1));
+            if (number == 0 || _batches.ContainsKey(number) || !_reverted.TryAdd(number, value))
+                throw new InvalidDataException($"Conflicting L2 RPC batch reversion marker for batch {number}");
+        }
+    }
+
+    private bool TryInsertBatch(ulong number, byte[] key, byte[] encoded)
+    {
+        var markerKey = BuildBatchKey(number, RevertedBatchPrefix);
+        if (_proofs is not IAtomicL2KeyValueStore atomic)
+        {
+            if (_reverted.ContainsKey(number) || _proofs.Get(markerKey) is not null)
+                throw new NotSupportedException("Replacing a reverted batch requires atomic multi-key storage");
+            return _proofs.TryPut(key, encoded);
+        }
+        // Checking both keys also protects writers opened before the first publication.
+        return _reverted.TryGetValue(number, out var marker)
+            ? atomic.CompareExchangeBatch([(key, null), (markerKey, marker)], [(key, encoded), (markerKey, null)])
+            : atomic.CompareExchangeBatch([(key, null), (markerKey, null)], [(key, encoded)]);
+    }
+
+    private void RebuildLatest()
+    {
+        _latestBatchNumber = null;
+        _latestFinalizedBatch = null;
+        _latestStateRoot = new UInt256();
+        foreach (var entry in _batches.Values) UpdateLatest(entry.Batch, entry.Status);
+    }
+
     private void RehydrateFromProofStore()
     {
         foreach (var (key, value) in _proofs.EnumeratePrefix(new[] { BatchRecordPrefix }))
@@ -245,21 +309,16 @@ public sealed class InMemoryL2RpcStore : IL2RpcStore, IFinalizedMessageProofSink
             if (key.Length != 1 + sizeof(ulong) || value.Length < 1 + BatchSerializer.CommitmentFixedSize)
                 throw new InvalidDataException("Malformed persisted L2 RPC batch record");
             var status = (BatchStatus)value[0];
-            var batch = BatchSerializer.Decode(value.AsSpan(1));
+            var batch = BatchSerializer.DecodeView(value.AsMemory(1));
             if (batch.ChainId != ChainId)
                 throw new InvalidDataException(
                     $"Persisted batch {batch.BatchNumber} chainId {batch.ChainId} differs from store chainId {ChainId}");
-            _batches[batch.BatchNumber] = batch;
-            _statuses[batch.BatchNumber] = status;
-            _stateRoots[batch.BatchNumber] = batch.PostStateRoot;
-            if ((long)batch.BatchNumber > _latestBatchNumber)
-                _latestBatchNumber = (long)batch.BatchNumber;
-            if (status == BatchStatus.Finalized && (long)batch.BatchNumber > _latestFinalizedBatch)
-            {
-                _latestFinalizedBatch = (long)batch.BatchNumber;
-                _latestStateRoot = batch.PostStateRoot;
-            }
+            if (BinaryPrimitives.ReadUInt64BigEndian(key.AsSpan(1)) != batch.BatchNumber || !Enum.IsDefined(status))
+                throw new InvalidDataException($"Invalid persisted batch key or status for batch {batch.BatchNumber}");
+            IndexBatch(batch, status, value);
         }
+
+        RestoreReversions();
 
         foreach (var (key, value) in _proofs.EnumeratePrefix(new[] { DepositRecordPrefix }))
         {
@@ -267,6 +326,8 @@ public sealed class InMemoryL2RpcStore : IL2RpcStore, IFinalizedMessageProofSink
                 throw new InvalidDataException("Malformed persisted L2 RPC deposit record");
             var sourceChainId = BinaryPrimitives.ReadUInt32BigEndian(key.AsSpan(1, sizeof(uint)));
             var nonce = BinaryPrimitives.ReadUInt64BigEndian(key.AsSpan(1 + sizeof(uint), sizeof(ulong)));
+            if (value[0] > 1 || value[1] > 1 || (value[1] == 1) != (value.Length == 2 + sizeof(ulong)))
+                throw new InvalidDataException("Malformed persisted L2 RPC deposit flags or included batch");
             var consumed = value[0] != 0;
             ulong? includedInBatch = value[1] != 0
                 ? BinaryPrimitives.ReadUInt64LittleEndian(value.AsSpan(2, sizeof(ulong)))
@@ -280,12 +341,35 @@ public sealed class InMemoryL2RpcStore : IL2RpcStore, IFinalizedMessageProofSink
                 throw new InvalidDataException("Malformed persisted L2 RPC asset mapping record");
             var l1Asset = new UInt160(key.AsSpan(1, UInt160.Length));
             var l2Asset = new UInt160(value);
-            if (_l2ByL1.TryGetValue(l1Asset, out var oldL2) && !oldL2.Equals(l2Asset))
-                _l1ByL2.TryRemove(oldL2, out _);
-            if (_l1ByL2.TryGetValue(l2Asset, out var oldL1) && !oldL1.Equals(l1Asset))
-                _l2ByL1.TryRemove(oldL1, out _);
+            if (l1Asset.Equals(UInt160.Zero) || l2Asset.Equals(UInt160.Zero))
+                throw new InvalidDataException("Persisted L2 RPC asset mapping contains a zero address");
+            if (_l1ByL2.ContainsKey(l2Asset))
+                throw new InvalidDataException($"Multiple L1 assets map to L2 asset {l2Asset}");
             _l2ByL1[l1Asset] = l2Asset;
             _l1ByL2[l2Asset] = l1Asset;
+        }
+    }
+
+    // Used during construction or under the write lock, after persistence succeeds.
+    private void IndexBatch(L2BatchCommitment batch, BatchStatus status, byte[] record)
+    {
+        _batches[batch.BatchNumber] = new BatchEntry(batch, status, record);
+        if (_latestBatchNumber == batch.BatchNumber && status is BatchStatus.Unknown or BatchStatus.Reverted)
+            RebuildLatest();
+        else
+            UpdateLatest(batch, status);
+    }
+
+    private void UpdateLatest(L2BatchCommitment batch, BatchStatus status)
+    {
+        if (status is BatchStatus.Unknown or BatchStatus.Reverted) return;
+        if (_latestBatchNumber is null || batch.BatchNumber > _latestBatchNumber)
+            _latestBatchNumber = batch.BatchNumber;
+        if (status == BatchStatus.Finalized &&
+            (_latestFinalizedBatch is null || batch.BatchNumber > _latestFinalizedBatch))
+        {
+            _latestFinalizedBatch = batch.BatchNumber;
+            _latestStateRoot = batch.PostStateRoot;
         }
     }
 
@@ -306,30 +390,31 @@ public sealed class InMemoryL2RpcStore : IL2RpcStore, IFinalizedMessageProofSink
             throw new ArgumentException(
                 $"batch chainId {commitment.ChainId} does not match this node's chainId {ChainId}",
                 nameof(commitment));
+        if (!Enum.IsDefined(status))
+            throw new ArgumentOutOfRangeException(nameof(status));
         var encoded = EncodeBatchRecord(commitment, status);
+        // Decode the exact bytes used for persistence. UInt256 remains mutable even on records.
+        var snapshot = BatchSerializer.DecodeView(encoded.AsMemory(1));
         _latestGate.EnterWriteLock();
         try
         {
-            if (_statuses.TryGetValue(commitment.BatchNumber, out var existingStatus)
-                && existingStatus == BatchStatus.Finalized)
+            _batches.TryGetValue(commitment.BatchNumber, out var existing);
+            if (existing?.Status == BatchStatus.Finalized)
             {
-                var existingBatch = _batches[commitment.BatchNumber];
-                if (status != BatchStatus.Finalized || !existingBatch.Equals(commitment))
+                if (status != BatchStatus.Finalized || !existing.Record.AsSpan().SequenceEqual(encoded))
                     throw new InvalidOperationException(
                         $"finalized batch {commitment.BatchNumber} is immutable and cannot be modified or downgraded");
                 return;
             }
-            _proofs.Put(BuildBatchKey(commitment.BatchNumber), encoded);
-            _batches[commitment.BatchNumber] = commitment;
-            _statuses[commitment.BatchNumber] = status;
-            _stateRoots[commitment.BatchNumber] = commitment.PostStateRoot;
-            if ((long)commitment.BatchNumber > _latestBatchNumber)
-                _latestBatchNumber = (long)commitment.BatchNumber;
-            if (status == BatchStatus.Finalized && (long)commitment.BatchNumber > _latestFinalizedBatch)
-            {
-                _latestFinalizedBatch = (long)commitment.BatchNumber;
-                _latestStateRoot = commitment.PostStateRoot;
-            }
+            var key = BuildBatchKey(commitment.BatchNumber);
+            // A newly sealed record is a recovery point before the execution store advances.
+            var persisted = existing is not null
+                ? _proofs.CompareExchange(key, existing.Record, encoded)
+                : TryInsertBatch(snapshot.BatchNumber, key, encoded);
+            if (!persisted)
+                throw new InvalidOperationException($"Stored batch {commitment.BatchNumber} changed during publication");
+            _reverted.Remove(snapshot.BatchNumber);
+            IndexBatch(snapshot, status, encoded);
         }
         finally { _latestGate.ExitWriteLock(); }
     }
@@ -346,42 +431,66 @@ public sealed class InMemoryL2RpcStore : IL2RpcStore, IFinalizedMessageProofSink
         _latestGate.EnterWriteLock();
         try
         {
-            if (!_batches.TryGetValue(batchNumber, out var b)) return;
-            _proofs.Put(BuildBatchKey(batchNumber), EncodeBatchRecord(b, BatchStatus.Finalized));
-            _statuses[batchNumber] = BatchStatus.Finalized;
-            if ((long)batchNumber > _latestFinalizedBatch)
-            {
-                _latestFinalizedBatch = (long)batchNumber;
-                _latestStateRoot = b.PostStateRoot;
-            }
+            if (!_batches.TryGetValue(batchNumber, out var entry)
+                || entry.Status is not (BatchStatus.Pending or BatchStatus.Challengeable))
+                return;
+            var finalized = entry.Record.AsSpan().ToArray();
+            finalized[0] = (byte)BatchStatus.Finalized;
+            if (!_proofs.CompareExchange(BuildBatchKey(batchNumber), entry.Record, finalized))
+                throw new InvalidOperationException($"Stored batch {batchNumber} changed during finalization");
+            var batch = entry.Batch with { Proof = finalized.AsMemory(1 + BatchSerializer.CommitmentFixedSize) };
+            IndexBatch(batch, BatchStatus.Finalized, finalized);
         }
         finally { _latestGate.ExitWriteLock(); }
     }
 
     /// <summary>Register an asset mapping (bidirectional).</summary>
     /// <remarks>
-    /// Same orphan-cleanup pattern as <c>AssetRegistry.Register</c> (iter 100): when
-    /// re-pointing an L1 asset to a new L2 token (or vice versa), remove the stale entry
-    /// from the opposite index. Without this, a re-registration leaves a silent
-    /// inconsistency where one direction returns the new mapping and the other still
-    /// returns the orphaned old one.
+    /// When the L2 token changes owners, removing the previous L1 key and setting
+    /// the new mapping requires an <see cref="IAtomicL2KeyValueStore"/>. Publish
+    /// both in-memory directions only after the backing store commits.
     /// </remarks>
     public void RegisterAsset(UInt160 l1Asset, UInt160 l2Asset)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
         ArgumentNullException.ThrowIfNull(l1Asset);
         ArgumentNullException.ThrowIfNull(l2Asset);
+        l1Asset = new UInt160(l1Asset.GetSpan());
+        l2Asset = new UInt160(l2Asset.GetSpan());
+        if (l1Asset.Equals(UInt160.Zero))
+            throw new ArgumentException("L1 asset must be non-zero", nameof(l1Asset));
+        if (l2Asset.Equals(UInt160.Zero))
+            throw new ArgumentException("L2 asset must be non-zero", nameof(l2Asset));
         _assetGate.EnterWriteLock();
         try
         {
-            if (_l2ByL1.TryGetValue(l1Asset, out var oldL2) && !oldL2.Equals(l2Asset))
-                _l1ByL2.TryRemove(oldL2, out _);
-            if (_l1ByL2.TryGetValue(l2Asset, out var oldL1) && !oldL1.Equals(l1Asset))
+            _l2ByL1.TryGetValue(l1Asset, out var oldL2);
+            if (l2Asset.Equals(oldL2)) return;
+            _l1ByL2.TryGetValue(l2Asset, out var oldL1);
+            var key = BuildAssetKey(l1Asset);
+            if (oldL1 is not null)
             {
-                _l2ByL1.TryRemove(oldL1, out _);
-                _proofs.Delete(BuildAssetKey(oldL1));
+                if (_proofs is not IAtomicL2KeyValueStore atomic)
+                    throw new NotSupportedException("Reassigning an L2 asset requires atomic multi-key storage");
+                var oldKey = BuildAssetKey(oldL1);
+                var token = l2Asset.GetSpan().ToArray();
+                ReadOnlyMemory<byte>? previous = oldL2 is null ? (ReadOnlyMemory<byte>?)null : oldL2.GetSpan().ToArray();
+                if (!atomic.CompareExchangeBatch(
+                    [(oldKey, token), (key, previous)],
+                    [(oldKey, null), (key, token)]))
+                    throw new InvalidOperationException("Stored asset mappings changed during reassignment");
             }
-            _proofs.Put(BuildAssetKey(l1Asset), l2Asset.GetSpan());
+            else
+            {
+                var saved = oldL2 is null
+                    ? _proofs.TryPut(key, l2Asset.GetSpan())
+                    : _proofs.CompareExchange(key, oldL2.GetSpan(), l2Asset.GetSpan());
+                if (!saved)
+                    throw new InvalidOperationException("Stored asset mapping changed during registration");
+            }
+
+            if (oldL2 is not null) _l1ByL2.Remove(oldL2);
+            if (oldL1 is not null) _l2ByL1.Remove(oldL1);
             _l2ByL1[l1Asset] = l2Asset;
             _l1ByL2[l2Asset] = l1Asset;
         }
@@ -394,28 +503,41 @@ public sealed class InMemoryL2RpcStore : IL2RpcStore, IFinalizedMessageProofSink
         ObjectDisposedException.ThrowIf(_disposed, this);
         lock (_depositGate)
         {
-            _proofs.Put(BuildDepositKey(status.SourceChainId, status.Nonce), EncodeDepositRecord(status));
+            var found = _deposits.TryGetValue((status.SourceChainId, status.Nonce), out var current);
+            if (found && current == status) return;
+            if (found) ValidateDepositTransition(current, status);
+            var key = BuildDepositKey(status.SourceChainId, status.Nonce);
+            var encoded = EncodeDepositRecord(status);
+            if (!(found ? _proofs.CompareExchange(key, EncodeDepositRecord(current), encoded) : _proofs.TryPut(key, encoded)))
+                throw new InvalidOperationException($"Stored deposit {status.Nonce} changed during publication");
             _deposits[(status.SourceChainId, status.Nonce)] = status;
         }
     }
 
-    /// <summary>Record an inclusion proof for a withdrawal leaf.</summary>
-    /// <remarks>
-    /// Defensive copy: the store retains the bytes for later RPC reads. Without the clone,
-    /// a caller who mutates their copy after passing it in (or who reuses a single
-    /// scratch buffer across many calls) would silently corrupt the stored proof.
-    /// </remarks>
+    /// <summary>Import trusted withdrawal proof bytes, rejecting conflicting replacements.</summary>
+    /// <remarks>Use <see cref="PublishWithdrawalProofAsync"/> for inclusion validation.</remarks>
     public void RecordWithdrawalProof(UInt256 leafHash, byte[] proofBytes)
     {
-        // Same iter-148/183 pattern: surface null UInt256 / UInt160 keys at the API
-        // boundary instead of as a generic Dictionary "key" message.
         ObjectDisposedException.ThrowIf(_disposed, this);
         ArgumentNullException.ThrowIfNull(leafHash);
         ArgumentNullException.ThrowIfNull(proofBytes);
-        // IL2KeyValueStore.Put copies internally — the iter-167 defensive-copy
-        // contract is now enforced uniformly across InMemory + RocksDB backends.
+        StoreProof(WithdrawalProofPrefix, leafHash, proofBytes);
+    }
+
+    private void StoreProof(byte prefix, UInt256 leaf, ReadOnlySpan<byte> bytes, CancellationToken cancellationToken = default)
+    {
+        var key = BuildKey(prefix, leaf);
         _proofGate.EnterWriteLock();
-        try { _proofs.Put(BuildKey(WithdrawalProofPrefix, leafHash), proofBytes); }
+        try
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (!_proofs.TryPut(key, bytes)
+                && (_proofs.Get(key) is not { } existing || !bytes.SequenceEqual(existing)))
+            {
+                var kind = prefix == WithdrawalProofPrefix ? "withdrawal" : "message";
+                throw new InvalidDataException($"Finalized {kind} proof conflicts with the immutable stored proof");
+            }
+        }
         finally { _proofGate.ExitWriteLock(); }
     }
 
@@ -427,23 +549,10 @@ public sealed class InMemoryL2RpcStore : IL2RpcStore, IFinalizedMessageProofSink
         ObjectDisposedException.ThrowIf(_disposed, this);
         cancellationToken.ThrowIfCancellationRequested();
         ArgumentNullException.ThrowIfNull(proof);
-        proof.Validate(ChainId);
-        _proofGate.EnterWriteLock();
-        try
-        {
-            var key = BuildKey(WithdrawalProofPrefix, proof.LeafHash);
-            var existing = _proofs.Get(key);
-            if (existing is null)
-            {
-                _proofs.Put(key, proof.Proof.Span);
-            }
-            else if (!existing.AsSpan().SequenceEqual(proof.Proof.Span))
-            {
-                throw new InvalidDataException(
-                    "Finalized withdrawal proof conflicts with the immutable stored proof");
-            }
-        }
-        finally { _proofGate.ExitWriteLock(); }
+        ArgumentNullException.ThrowIfNull(proof.WithdrawalRoot);
+        var root = new UInt256(proof.WithdrawalRoot.GetSpan());
+        var (leaf, bytes) = proof.ValidateAndEncode(ChainId, root, null);
+        StoreVerifiedProof(WithdrawalProofPrefix, proof.BatchNumber, root, leaf, bytes, cancellationToken);
         return ValueTask.CompletedTask;
     }
 
@@ -455,23 +564,10 @@ public sealed class InMemoryL2RpcStore : IL2RpcStore, IFinalizedMessageProofSink
         ObjectDisposedException.ThrowIf(_disposed, this);
         cancellationToken.ThrowIfCancellationRequested();
         ArgumentNullException.ThrowIfNull(proof);
-        proof.Validate(ChainId);
-        _proofGate.EnterWriteLock();
-        try
-        {
-            var key = BuildKey(MessageProofPrefix, proof.Message.MessageHash);
-            var existing = _proofs.Get(key);
-            if (existing is null)
-            {
-                _proofs.Put(key, proof.Proof.Span);
-            }
-            else if (!existing.AsSpan().SequenceEqual(proof.Proof.Span))
-            {
-                throw new InvalidDataException(
-                    "Finalized message proof conflicts with the immutable stored proof");
-            }
-        }
-        finally { _proofGate.ExitWriteLock(); }
+        ArgumentNullException.ThrowIfNull(proof.MessageRoot);
+        var root = new UInt256(proof.MessageRoot.GetSpan());
+        var (leaf, bytes) = proof.ValidateAndEncode(ChainId, root, null);
+        StoreVerifiedProof(MessageProofPrefix, proof.BatchNumber, root, leaf, bytes, cancellationToken);
         return ValueTask.CompletedTask;
     }
 
@@ -487,33 +583,71 @@ public sealed class InMemoryL2RpcStore : IL2RpcStore, IFinalizedMessageProofSink
         return ValueTask.CompletedTask;
     }
 
-    /// <summary>Record an inclusion proof for a message hash.</summary>
-    /// <remarks>
-    /// See <see cref="RecordWithdrawalProof"/> for the defensive-copy rationale.
-    /// </remarks>
+    /// <summary>Import trusted message proof bytes, rejecting conflicting replacements.</summary>
+    /// <remarks>Use <see cref="PublishAsync"/> for inclusion validation.</remarks>
     public void RecordMessageProof(UInt256 messageHash, byte[] proofBytes)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
         ArgumentNullException.ThrowIfNull(messageHash);
         ArgumentNullException.ThrowIfNull(proofBytes);
-        _proofGate.EnterWriteLock();
-        try { _proofs.Put(BuildKey(MessageProofPrefix, messageHash), proofBytes); }
-        finally { _proofGate.ExitWriteLock(); }
+        StoreProof(MessageProofPrefix, messageHash, proofBytes);
     }
+
+    private bool TryGetBatchEntry(ulong batchNumber,
+        [System.Diagnostics.CodeAnalysis.NotNullWhen(true)] out BatchEntry? entry)
+    {
+        _latestGate.EnterReadLock();
+        try
+        {
+            return _batches.TryGetValue(batchNumber, out entry)
+                && entry.Status is not (BatchStatus.Unknown or BatchStatus.Reverted);
+        }
+        finally { _latestGate.ExitReadLock(); }
+    }
+
+    // Only the RPC formatter may borrow the private record. Render after releasing the
+    // index lock, keeping the header and proof from the same immutable version.
+    internal TResult? RenderBatch<TResult>(ulong batchNumber,
+        Func<L2BatchCommitment, ReadOnlySpan<byte>, TResult?> render) where TResult : class =>
+        TryGetBatchEntry(batchNumber, out var entry) ? render(entry.Batch, entry.Record.AsSpan(1)) : null;
 
     /// <inheritdoc />
     public L2BatchCommitment? GetBatch(ulong batchNumber) =>
-        _batches.TryGetValue(batchNumber, out var b) ? b : null;
+        TryGetBatchEntry(batchNumber, out var entry) ? BatchSerializer.Decode(entry.Record.AsSpan(1)) : null;
 
     /// <inheritdoc />
-    public BatchStatus GetBatchStatus(ulong batchNumber) =>
-        _statuses.TryGetValue(batchNumber, out var s) ? s : BatchStatus.Unknown;
+    public BatchStatus GetBatchStatus(ulong batchNumber)
+    {
+        _latestGate.EnterReadLock();
+        try
+        {
+            if (_batches.TryGetValue(batchNumber, out var entry)) return entry.Status;
+            return _reverted.ContainsKey(batchNumber) ? BatchStatus.Reverted : BatchStatus.Unknown;
+        }
+        finally { _latestGate.ExitReadLock(); }
+    }
+
+    /// <inheritdoc />
+    public (BatchStatus Status, UInt256? CommitmentHash) GetBatchStatusWithCommitmentHash(ulong batchNumber)
+    {
+        BatchEntry? entry;
+        _latestGate.EnterReadLock();
+        try
+        {
+            if (!_batches.TryGetValue(batchNumber, out entry))
+                return (_reverted.ContainsKey(batchNumber) ? BatchStatus.Reverted : BatchStatus.Unknown, null);
+        }
+        finally { _latestGate.ExitReadLock(); }
+
+        // Writers replace the entire entry. Hashing its private bytes does not hold up publication.
+        return (entry.Status, entry.Status is BatchStatus.Unknown or BatchStatus.Reverted ? null : entry.CopyDigest());
+    }
 
     /// <inheritdoc />
     public ulong? GetLatestBatchNumber()
     {
         _latestGate.EnterReadLock();
-        try { return _latestBatchNumber < 0 ? null : (ulong)_latestBatchNumber; }
+        try { return _latestBatchNumber; }
         finally { _latestGate.ExitReadLock(); }
     }
 
@@ -523,24 +657,33 @@ public sealed class InMemoryL2RpcStore : IL2RpcStore, IFinalizedMessageProofSink
         // Held under read lock so concurrent readers do not block each other while
         // preventing observation of a torn UInt256 write.
         _latestGate.EnterReadLock();
-        try { return _latestStateRoot; }
+        try { return new UInt256(_latestStateRoot.GetSpan()); }
         finally { _latestGate.ExitReadLock(); }
     }
 
     /// <inheritdoc />
     public UInt256 GetStateRootAtBatch(ulong batchNumber) =>
-        _stateRoots.TryGetValue(batchNumber, out var r) ? r : UInt256.Zero;
+        TryGetBatchEntry(batchNumber, out var entry) ? new UInt256(entry.Batch.PostStateRoot.GetSpan()) : new UInt256();
 
     /// <inheritdoc />
     public bool TryGetStateRootAtBatch(ulong batchNumber, out UInt256 stateRoot)
     {
-        if (_stateRoots.TryGetValue(batchNumber, out var root))
+        if (TryGetBatchEntry(batchNumber, out var entry))
         {
-            stateRoot = root;
+            stateRoot = new UInt256(entry.Batch.PostStateRoot.GetSpan());
             return true;
         }
-        stateRoot = UInt256.Zero;
+        stateRoot = new UInt256();
         return false;
+    }
+
+    /// <summary>Scan the withdrawal proof keys to check an entire persisted index without loading proof values.</summary>
+    public long CountWithdrawalProofs()
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        _proofGate.EnterReadLock();
+        try { return _proofs.EnumeratePrefixKeys([WithdrawalProofPrefix]).LongCount(); }
+        finally { _proofGate.ExitReadLock(); }
     }
 
     /// <inheritdoc />
@@ -570,16 +713,23 @@ public sealed class InMemoryL2RpcStore : IL2RpcStore, IFinalizedMessageProofSink
         return bytes is null ? null : (ReadOnlyMemory<byte>?)new ReadOnlyMemory<byte>(bytes);
     }
 
+    /// <summary>Number of distinct source chain and nonce pairs in the deposit index.</summary>
+    /// <remarks>See doc.md §11 and §14.1. This count includes deposits awaiting consumption.</remarks>
+    public int DepositCount { get { lock (_depositGate) return _deposits.Count; } }
+
     /// <inheritdoc />
-    public DepositStatus? GetL1DepositStatus(uint sourceChainId, ulong nonce) =>
-        _deposits.TryGetValue((sourceChainId, nonce), out var s) ? s : null;
+    public DepositStatus? GetL1DepositStatus(uint sourceChainId, ulong nonce)
+    {
+        lock (_depositGate)
+            return _deposits.TryGetValue((sourceChainId, nonce), out var s) ? s : null;
+    }
 
     /// <inheritdoc />
     public UInt160? GetCanonicalAsset(UInt160 l2Asset)
     {
         ArgumentNullException.ThrowIfNull(l2Asset);
         _assetGate.EnterReadLock();
-        try { return _l1ByL2.TryGetValue(l2Asset, out var l1) ? l1 : null; }
+        try { return _l1ByL2.TryGetValue(l2Asset, out var l1) ? new UInt160(l1.GetSpan()) : null; }
         finally { _assetGate.ExitReadLock(); }
     }
 
@@ -588,7 +738,7 @@ public sealed class InMemoryL2RpcStore : IL2RpcStore, IFinalizedMessageProofSink
     {
         ArgumentNullException.ThrowIfNull(l1Asset);
         _assetGate.EnterReadLock();
-        try { return _l2ByL1.TryGetValue(l1Asset, out var l2) ? l2 : null; }
+        try { return _l2ByL1.TryGetValue(l1Asset, out var l2) ? new UInt160(l2.GetSpan()) : null; }
         finally { _assetGate.ExitReadLock(); }
     }
 

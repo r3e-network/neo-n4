@@ -41,8 +41,10 @@ internal static class Program
             Subcommands:
               scaffold --output <path>            Write a starter DeployPlan covering the canonical NeoHub bundle.
               plan --plan <path> --output <path>  Topologically sort + resolve a plan; emit a deploy bundle.
-              verify --plan <path> --rpc <url>    Confirm each plan step's nef + manifest exist on disk (exit 2 on any missing).
-              deploy-testnet --rpc <url> --expected-network <magic> --l2-chain-id <id>
+              verify --plan <path> --rpc <url> [--live] [--report <path>]
+                                                  Check local files. Add --live for on-chain checks.
+              deploy-testnet [--dry-run] [--plan <path>] [--output <path>]
+                             --rpc <url> --expected-network <magic> --l2-chain-id <id>
                              --sp1-program-vkey <.proof.vk path or 64-hex-bytes>
                              --fraud-replay-domain <64-hex-bytes>
                              --gateway-program-vkey <.proof.vk path or 64-hex-bytes>

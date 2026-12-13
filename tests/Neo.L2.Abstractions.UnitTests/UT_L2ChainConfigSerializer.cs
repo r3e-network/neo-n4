@@ -2,7 +2,7 @@ namespace Neo.L2.UnitTests;
 
 /// <summary>
 /// Pins the 91-byte wire format of <see cref="L2ChainConfigSerializer"/> against the
-/// on-chain layout defined by <c>NeoHub.ChainRegistry.ChainRegistryContract.ConfigSize</c>.
+/// on-chain layout defined by <c>NeoHub.RollupHub.RollupHubContract.ConfigSize</c>.
 /// Any future offset shift on either side fails one of these tests instead of
 /// silently mis-parsing operator-submitted configs.
 /// </summary>
@@ -156,6 +156,46 @@ public class UT_L2ChainConfigSerializer
     public void Encode_RejectsNullConfig()
     {
         Assert.ThrowsExactly<ArgumentNullException>(() => L2ChainConfigSerializer.Encode(null!));
+    }
+
+    [TestMethod]
+    public void ChainConfig_RejectsReservedL1IdBeforeEncodingOrDecoding()
+    {
+        Assert.ThrowsExactly<System.IO.InvalidDataException>(() =>
+            L2ChainConfigSerializer.Encode(SampleConfig() with { ChainId = 0 }));
+        var bytes = L2ChainConfigSerializer.Encode(SampleConfig());
+        Array.Clear(bytes, 0, sizeof(uint));
+        Assert.ThrowsExactly<System.IO.InvalidDataException>(() => L2ChainConfigSerializer.Decode(bytes));
+    }
+
+    [TestMethod]
+    [DataRow(SecurityLevel.Validity, DAMode.NeoFS)]
+    [DataRow(SecurityLevel.Validity, DAMode.External)]
+    [DataRow(SecurityLevel.Validity, DAMode.DAC)]
+    [DataRow(SecurityLevel.Validium, DAMode.L1)]
+    public void ChainConfig_RejectsIncompatiblePublicDaInBothDirections(SecurityLevel security, DAMode da)
+    {
+        var bytes = L2ChainConfigSerializer.Encode(SampleConfig());
+        bytes[84] = (byte)security;
+        bytes[85] = (byte)da;
+        Assert.ThrowsExactly<ArgumentException>(() => L2ChainConfigSerializer.Decode(bytes));
+        Assert.ThrowsExactly<ArgumentException>(() =>
+            L2ChainConfigSerializer.Encode(SampleConfig() with { SecurityLevel = security, DAMode = da }));
+    }
+
+    [TestMethod]
+    public void ChainConfig_RoundTripsEveryRegistrableSecurityAndDaPair()
+    {
+        var count = 0;
+        foreach (var security in Enum.GetValues<SecurityLevel>())
+        foreach (var da in Enum.GetValues<DAMode>())
+        {
+            if (!da.IsRegistrableFor(security)) continue;
+            var config = SampleConfig() with { SecurityLevel = security, DAMode = da };
+            Assert.AreEqual(config, L2ChainConfigSerializer.Decode(L2ChainConfigSerializer.Encode(config)));
+            count++;
+        }
+        Assert.AreEqual(16, count);
     }
 
     [TestMethod]

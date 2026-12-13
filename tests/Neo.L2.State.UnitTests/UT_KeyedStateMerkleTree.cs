@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Threading;
 using Neo;
 using Neo.L2.State;
 
@@ -78,6 +79,131 @@ public class UT_KeyedStateMerkleTree
     }
 
     [TestMethod]
+    [DataRow(1)]
+    [DataRow(6)]
+    [DataRow(11)]
+    [DataRow(31)]
+    [DataRow(32)]
+    [DataRow(33)]
+    [DataRow(65)]
+    [DataRow(129)]
+    public void StreamingTree_MatchesEveryFullTreeProofByte(int count)
+    {
+        var pairs = Pairs(count);
+        var entries = pairs.Select(p => ((ReadOnlyMemory<byte>)p.Key, (ReadOnlyMemory<byte>)p.Value));
+        var leaves = pairs.Select(p => Neo.L2.Executor.State.KeyedStateStore.HashEntry(p.Key, p.Value)).ToArray();
+        var full = new MerkleTree(leaves);
+        Assert.AreEqual(full.Root, MerkleTree.ComputeRoot(leaves));
+        Assert.AreEqual(full.Root, KeyedStateMerkleTree.ComputeSortedRoot(entries));
+        Assert.AreEqual(full.Root, KeyedStateMerkleTree.ComputeRoot(entries.Reverse()));
+        var reversed = pairs.Reverse().ToArray();
+        for (var i = 0; i < count; i++)
+        {
+            var expected = full.GetProof(i);
+            var bytes = MerkleProofSerializer.Encode(expected);
+            var byIndex = KeyedStateMerkleTree.Prove(reversed, i);
+            var byKey = KeyedStateMerkleTree.ProveSortedByKey(entries, pairs[i].Key);
+            Assert.IsNotNull(byKey);
+            CollectionAssert.AreEqual(bytes, MerkleProofSerializer.Encode(expected with { Siblings = byIndex }));
+            CollectionAssert.AreEqual(bytes, MerkleProofSerializer.Encode(expected with { Siblings = byKey }));
+            Assert.IsTrue(KeyedStateMerkleTree.Verify(full.Root, pairs[i].Key, pairs[i].Value, i, count, byKey));
+        }
+        CollectionAssert.AreEqual(pairs.Reverse().ToArray(), reversed);
+        Assert.IsNull(KeyedStateMerkleTree.ProveSortedByKey(entries, new byte[] { 0xff }));
+    }
+
+    [TestMethod]
+    public void StreamingTree_ConsumesSinglePassInputWithSlicedBuffers()
+    {
+        var enumerations = 0;
+        IEnumerable<(ReadOnlyMemory<byte>, ReadOnlyMemory<byte>)> Entries()
+        {
+            Assert.AreEqual(1, ++enumerations);
+            yield return (new byte[] { 0, 0x7f }.AsMemory(1), ReadOnlyMemory<byte>.Empty);
+            yield return (new byte[] { 0x80, 0 }.AsMemory(0, 1), new byte[609].AsMemory(9));
+            yield return (new byte[] { 0x80, 0 }, new byte[] { 0, 1, 2 }.AsMemory(1, 1));
+        }
+        var expected = KeyedStateMerkleTree.ComputeRoot(new (byte[], byte[])[]
+        {
+            ([0x80, 0], [1]), ([0x7f], []), ([0x80], new byte[600]),
+        });
+        Assert.AreEqual(expected, KeyedStateMerkleTree.ComputeSortedRoot(Entries()));
+        Assert.AreEqual(1, enumerations);
+        Assert.AreEqual(UInt256.Zero, KeyedStateMerkleTree.ComputeSortedRoot([]));
+        Assert.IsNull(KeyedStateMerkleTree.ProveSortedByKey([], new byte[] { 1 }));
+    }
+
+    [TestMethod]
+    [DataRow(0)]
+    [DataRow(1)]
+    public void StreamingTree_RejectsDuplicateOrDescendingKeyEvenAfterTarget(int last)
+    {
+        var entries = new (ReadOnlyMemory<byte>, ReadOnlyMemory<byte>)[]
+        {
+            (new byte[] { 1 }, new byte[] { 10 }),
+            (new byte[] { (byte)last }, new byte[] { 20 }),
+        };
+        Assert.ThrowsExactly<ArgumentException>(() => KeyedStateMerkleTree.ComputeSortedRoot(entries));
+        Assert.ThrowsExactly<ArgumentException>(() =>
+            KeyedStateMerkleTree.ProveSortedByKey(entries, new byte[] { 1 }));
+    }
+
+    [TestMethod]
+    public void ComputeRoot_RejectsSeparatedDuplicatesWithoutReorderingCallerArray()
+    {
+        var pairs = Pairs(3);
+        pairs[2] = (pairs[0].Key.ToArray(), [0xff]);
+        var original = pairs.ToArray();
+        Assert.ThrowsExactly<ArgumentException>(() => KeyedStateMerkleTree.ComputeRoot(pairs));
+        Assert.ThrowsExactly<ArgumentException>(() => KeyedStateMerkleTree.Prove(pairs, 0));
+        CollectionAssert.AreEqual(original, pairs);
+    }
+
+    [TestMethod]
+    public void StreamingTree_CancellationStopsAndDisposesEnumerator()
+    {
+        using var cancellation = new CancellationTokenSource();
+        var disposed = false;
+        IEnumerable<(ReadOnlyMemory<byte>, ReadOnlyMemory<byte>)> Entries()
+        {
+            try
+            {
+                yield return (new byte[] { 1 }, new byte[] { 1 });
+                cancellation.Cancel();
+                yield return (new byte[] { 2 }, new byte[] { 2 });
+                Assert.Fail("Cancelled scan advanced to another entry.");
+            }
+            finally { disposed = true; }
+        }
+        Assert.ThrowsExactly<OperationCanceledException>(() =>
+            KeyedStateMerkleTree.ComputeSortedRoot(Entries(), cancellation.Token));
+        Assert.IsTrue(disposed);
+    }
+
+    [TestMethod]
+    public void StreamingTree_AllocationDoesNotScaleWithIntermediateNodes()
+    {
+        var pairs = Enumerable.Range(0, 4097)
+            .Select(i => (Key: new byte[] { (byte)(i >> 8), (byte)i }, Value: new byte[] { 42 }))
+            .ToArray();
+        var leaves = pairs.Select(p => KeyedStateMerkleTree.HashLeaf(p.Key, p.Value)).ToArray();
+        var root = new MerkleTree(leaves).Root;
+        _ = MerkleTree.ComputeRoot(leaves);
+        _ = KeyedStateMerkleTree.ComputeRoot(pairs);
+        _ = KeyedStateMerkleTree.Prove(pairs, 0);
+        var before = GC.GetAllocatedBytesForCurrentThread();
+        var byHash = MerkleTree.ComputeRoot(leaves);
+        var byKey = KeyedStateMerkleTree.ComputeRoot(pairs);
+        var path = KeyedStateMerkleTree.Prove(pairs, 4096);
+        var allocated = GC.GetAllocatedBytesForCurrentThread() - before;
+        Assert.AreEqual(root, byHash);
+        Assert.AreEqual(root, byKey);
+        Assert.AreEqual(13, path.Count);
+        // One copied reference array alone would exceed 32 KiB on a 64-bit runtime.
+        Assert.IsTrue(allocated < 16 * 1024, $"Unexpected tree allocations: {allocated} bytes");
+    }
+
+    [TestMethod]
     public void Verify_RejectsAlteredValue()
     {
         var pairs = Pairs(4);
@@ -86,6 +212,20 @@ public class UT_KeyedStateMerkleTree
         Assert.IsFalse(
             KeyedStateMerkleTree.Verify(root, pairs[1].Key, new byte[] { 0xFF }, 1, 4, siblings),
             "altered value must fail inclusion verification");
+    }
+
+    [TestMethod]
+    [DataRow(4, 3, 2)]
+    [DataRow(8, 6, 5)]
+    [DataRow(16, 12, 10)]
+    public void Verify_RequiresDuplicatedTrailingSubtreeForDeclaredWidth(int count, int declaredWidth, int index)
+    {
+        var pairs = Pairs(count);
+        var root = KeyedStateMerkleTree.ComputeRoot(pairs);
+        var path = KeyedStateMerkleTree.Prove(pairs, index);
+        var (key, value) = pairs[index];
+        Assert.IsTrue(KeyedStateMerkleTree.Verify(root, key, value, index, count, path));
+        Assert.IsFalse(KeyedStateMerkleTree.Verify(root, key, value, index, declaredWidth, path));
     }
 
     [TestMethod]

@@ -5,6 +5,31 @@
   "solver": "4.15.3",
   "obligations": [
     {
+      "name": "register_rejects_l1",
+      "expected": "unsat",
+      "actual": "unsat",
+      "passed": true
+    },
+    {
+      "name": "register_rejects_mismatched_chain",
+      "expected": "unsat",
+      "actual": "unsat",
+      "passed": true
+    },
+    {
+      "name": "update_rejects_mismatched_chain",
+      "expected": "unsat",
+      "actual": "unsat",
+      "passed": true
+    },
+    {
+      "name": "negative_control_update_without_id_check",
+      "expected": "sat",
+      "actual": "sat",
+      "passed": true,
+      "witness": "[root = 115792089237316195423570985008687907853269984665640564039457584007913129639935,\n embedded = 4294967295,\n target = 524288,\n registered = True,\n genesis_set = True]"
+    },
+    {
       "name": "initial_invariant",
       "expected": "unsat",
       "actual": "unsat",
@@ -21,7 +46,7 @@
       "expected": "sat",
       "actual": "sat",
       "passed": true,
-      "witness": "[genesis_set = False,\n root_in = 7237005577332262213973186563042994240829374041602535252466099000494570601983,\n root = 108555083659983933209597798445644913612440610624038028786991485007418559038016,\n registered = False]"
+      "witness": "[genesis_set = False,\n embedded = 4294967295,\n root_in = 7237005577332262213973186563042994240829374041602535252466099000494570602431,\n root = 108555083659983933209597798445644913612440610644320438390643155431365810323520,\n registered = False,\n target = 4294967295]"
     },
     {
       "name": "register_preserves_invariant",
@@ -46,7 +71,7 @@
       "expected": "sat",
       "actual": "sat",
       "passed": true,
-      "witness": "[root = 115792089237316195423570985008687907853269984665640564039457584007913129639935,\n registered = True,\n genesis_set = True]"
+      "witness": "[root = 115792089237316195423570985008687907853269984665640564039457584007913129639935,\n registered = True,\n genesis_set = True,\n embedded = 0,\n target = 0]"
     },
     {
       "name": "update_preserves_invariant",
@@ -141,6 +166,7 @@
   "status": "passed",
   "trustedAssumptions": [
     "handwritten C#/NeoVM correspondence, not an extracted transition relation",
+    "32-bit target and embedded IDs, legacy updates derive the target from config bytes",
     "one registration entry: RegisterChain(chainId, configBytes, genesisStateRoot)",
     "idempotent re-registration may refresh config; the genesis root is immutable",
     "atomic fault rollback, no reentrancy or hidden storage writers",
@@ -148,8 +174,8 @@
     "no governance rollback or concurrency transitions"
   ],
   "source": "D:\\Git\\neo-n4\\contracts\\NeoHub.RollupHub\\RollupHubContract.cs",
-  "scriptSha256": "0696a1f9bae639f2adbdd5906726c0e57a1e0fea7f259a3ef9466938a3c057b1",
+  "scriptSha256": "20bd110e4c908d4f189167081d3d0fe498d4e28047bdced0b3fef95546d03adf",
   "specSha256": "ecc3b9a0842efe179f1b3890e5f9c535d85a26ece1bdf5edf5a0db301234a9b9",
-  "sourceSha256": "1b2d2f6babebc94d41b5fb2badeb253e1770a248bb1b6aae334f42d7c6d81859",
+  "sourceSha256": "e35266a1348450f607ad34c4abf556f06d89e480d284d2131fb4a156804ef2c6",
   "exitCode": 0
 }

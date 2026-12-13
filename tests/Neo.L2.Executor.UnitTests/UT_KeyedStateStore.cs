@@ -1,4 +1,9 @@
+using System;
+using System.Collections.Generic;
+using System.Threading;
+using Neo.L2.Persistence;
 using Neo.L2.Executor.State;
+using Neo.L2.State;
 
 namespace Neo.L2.Executor.UnitTests;
 
@@ -139,6 +144,85 @@ public class UT_KeyedStateStore
         var roundtrip = s.Get(new byte[] { 0x05 }).ToArray();
         Assert.AreEqual(0x42, roundtrip[0], "stored value must survive caller mutations");
         Assert.IsTrue(s.Contains(new byte[] { 0x05 }), "stored key must survive caller mutations");
+    }
+
+    [TestMethod]
+    [DataRow(true)]
+    [DataRow(false)]
+    public void ComputeRoot_PreservesEntriesBeyondWitnessLimits(bool largeKey)
+    {
+        using var store = new KeyedStateStore();
+        var key = largeKey ? new byte[KeyedStateMerkleTree.MaxKeySize + 1] : new byte[1];
+        var value = largeKey ? new byte[1] : new byte[KeyedStateMerkleTree.MaxValueSize + 1];
+        store.Put(key, value);
+        store.Put([1], [2]);
+        var expected = new MerkleTree(
+            [KeyedStateStore.HashEntry(key, value), KeyedStateStore.HashEntry([1], [2])]);
+        Assert.AreEqual(expected.Root, store.ComputeRoot());
+        Assert.ThrowsExactly<ArgumentException>(() => KeyedStateMerkleTree.HashLeaf(key, value));
+    }
+
+    [TestMethod]
+    public void ComputeRoot_SortsSinglePassCustomStoreAndKeepsWitnessLimitsSeparate()
+    {
+        var big = new byte[KeyedStateMerkleTree.MaxKeySize + 1];
+        big[0] = 0x80;
+        var scans = 0;
+        IEnumerable<(byte[] Key, byte[] Value)> Rows()
+        {
+            Assert.AreEqual(1, ++scans);
+            yield return ([0xff], []);
+            yield return (big, [0x42]);
+            yield return ([0x00], [0x00]);
+        }
+
+        using var backing = new ScanStore(Rows());
+        using var store = new KeyedStateStore(backing);
+        var expected = new MerkleTree([
+            KeyedStateStore.HashEntry([0x00], [0x00]), KeyedStateStore.HashEntry(big, [0x42]),
+            KeyedStateStore.HashEntry([0xff], [])]);
+        Assert.AreEqual(expected.Root, store.ComputeRoot());
+        Assert.AreEqual(1, scans);
+    }
+
+    [TestMethod]
+    public async Task Oracle_CancellationDuringScanStopsBeforeNextRow()
+    {
+        using var cancellation = new CancellationTokenSource();
+        IEnumerable<(byte[] Key, byte[] Value)> Rows()
+        {
+            yield return ([1], [2]);
+            cancellation.Cancel();
+            yield return ([2], [3]);
+            Assert.Fail("Enumeration continued after cancellation");
+        }
+
+        using var backing = new ScanStore(Rows());
+        using var store = new KeyedStateStore(backing);
+        var oracle = new KeyedStateRootOracle(store);
+        var context = new BatchBlockContext
+        {
+            L1FinalizedHeight = 1, FirstBlockTimestamp = 1, LastBlockTimestamp = 1,
+            SequencerCommitteeHash = UInt256.Zero, Network = 0,
+        };
+        await Assert.ThrowsExactlyAsync<OperationCanceledException>(async () =>
+            await oracle.ResolveAsync(UInt256.Zero, UInt256.Zero, context, cancellation.Token));
+    }
+
+    private sealed class ScanStore(IEnumerable<(byte[] Key, byte[] Value)> rows) : IL2KeyValueStore
+    {
+        public IEnumerable<(byte[] Key, byte[] Value)> EnumeratePrefix(ReadOnlySpan<byte> prefix) => rows;
+        public IEnumerable<(byte[] Key, byte[] Value)> EnumerateRange(ReadOnlySpan<byte> startInclusive,
+            ReadOnlySpan<byte> endExclusive) => throw new NotSupportedException();
+        public long Count => throw new NotSupportedException();
+        public void Put(ReadOnlySpan<byte> key, ReadOnlySpan<byte> value) => throw new NotSupportedException();
+        public bool TryPut(ReadOnlySpan<byte> key, ReadOnlySpan<byte> value) => throw new NotSupportedException();
+        public bool CompareExchange(ReadOnlySpan<byte> key, ReadOnlySpan<byte> expectedValue,
+            ReadOnlySpan<byte> newValue) => throw new NotSupportedException();
+        public byte[]? Get(ReadOnlySpan<byte> key) => throw new NotSupportedException();
+        public bool Delete(ReadOnlySpan<byte> key) => throw new NotSupportedException();
+        public bool Contains(ReadOnlySpan<byte> key) => throw new NotSupportedException();
+        public void Dispose() { }
     }
 
     [TestMethod]

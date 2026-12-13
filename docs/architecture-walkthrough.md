@@ -34,52 +34,149 @@ finalized `L2SystemConfigContract` state.
 ### 3. Block commit hook
 
 `Neo.Plugins.L2Batch.L2BatchPlugin` subscribes to `Neo.Ledger.Blockchain.Committed`. Each
-committed block is appended to a `Neo.L2.Batch.BatchBuilder`; the plugin seals when any
-threshold trips: `MaxBlocksPerBatch`, `MaxTransactionsPerBatch`, `MaxBatchAgeMillis`.
+committed block is appended to a `Neo.L2.Batch.BatchBuilder`. The plugin seals when
+it reaches `MaxBlocksPerBatch`, `MaxTransactionsPerBatch` or `MaxBatchAgeMillis`.
+
+`BatchSealer` captures each transaction before reading the next or polling L1.
+If appending to an open batch fails during the threshold check or sealing, retry
+the same block. Earlier blocks and L1 reservations remain in place.
+
+Wire deposits and router calls before installing the sink. Separate calls to
+`WireL1MessageInbox` retain previously bound sources. Each source's selection
+is captured before polling the next one. If a new batch fails before sealing,
+retry the same block. Failed releases are reported with the original error.
+The drain retries outstanding cleanup before reserving new messages. This
+retry state lives in memory and survives a branch switch in the same plugin.
+
+For a pending sealed batch, use `TryRetryPendingSealedBatch()`. If persistence
+threw, the plugin attempts both releases and retries the same artifact. If the
+sink returned successfully, the plugin keeps the post-state root on that branch
+and retries idempotent source confirmation. A branch replacement discards that
+root. On restart, the plugin validates the recovered history before confirming
+either source. Deposits and calls may share a nonce. Recovery still scans all
+committed artifacts.
+
+During startup, the settlement plugin passes messages from each artifact
+directly to the batch plugin. It checks duplicate slots before restoring
+execution state, even without a router. Built-in routers retain a nonce and
+a canonical digest per recovered call. Custom routers receive independent
+full snapshots. Only a complete scan can confirm messages. If event marker
+cleanup fails, retry recovery from the same committed history. Earlier
+deletes can persist, and repeating them on missing keys creates no RocksDB
+write. The scan still takes time proportional to history, and the number of
+retained call identities grows with the number of calls.
+
+Provider callbacks may read status synchronously. A callback must return
+before submitting a block, retrying a pending batch or changing the plugin's
+configuration. A nested write or an async status query that would wait on the
+calling operation throws `InvalidOperationException`. This check follows the
+.NET execution context through async continuations. Independent callers queue
+normally. Use `OnBatchSealed` to submit work after acknowledgement. Direct
+`BatchSealer` callers must serialize access themselves.
+
+Recovery requires an empty inbox history when there is no checkpoint. The
+last block must fit a Neo block index. A feed starting at block zero can
+produce at most `LastBlock + 1` batches. Before releasing the active batch's
+reservations, rollback checks the chain, retained state root and checkpoint.
+
+Builder collection views capture the current prefix. Read the property again
+to include later appends. Reading an item returns independent bytes and Neo
+hashes. `SealedBatch` uses the captured transaction order to build forced
+inclusion paths once. Imported paths must match the canonical tree.
 
 ### 4. Batch executor + state evolution
 
 `Neo.L2.Executor.ReferenceBatchExecutor.ApplyBatchAsync`:
-- Applies L1 inbox messages first (deposits, etc.) via `IL1MessageProcessor`.
-- Iterates ordered transactions through `ITransactionExecutor`.
-- Commits each transaction through `ExecutionStateTransaction`: storage remains in a
-  read-through overlay until `HALT`, canonical effect collection succeeds, and the
-  backing store accepts the complete transition.
+- Validates the timeline and decodes Neo transactions before any writes.
+- With a built-in Neo executor and state-backed oracle, checks the full pre-state
+  root and binds the inbox and oracle to a private snapshot. Applies L1 messages
+  there first. Each successful transaction commits only to this staged view.
+  Later transactions can read its updates.
 - Builds `CanonicalExecutionEffects` V1 once per successful transaction. Both the
   ApplicationEngine compatibility executor and the PolkaVM/RISC-V executor use this
   same object for receipt hashes and downstream notification effects.
-- Computes `txRoot`, `receiptRoot`, `withdrawalRoot`, `l2ToL1MessageRoot`,
-  `l2ToL2MessageRoot` via `Neo.L2.State.MerkleTree.ComputeRoot`.
-- Resolves `postStateRoot` via `IPostStateRootOracle`. The shipping
-  `KeyedStateRootOracle` returns a real Merkle root over the sorted
-  `(asset, holder) → balance` entries the batch produced.
+- Folds transaction and receipt hashes into two incremental Merkle roots.
+  Withdrawal and outbound message trees are created on first use. Absent
+  effects have separate zero roots.
+- Freezes the staged view before resolving `postStateRoot` via `IPostStateRootOracle`.
+  The managed batch publishes only if the complete pre-state still matches.
+  A conflict discards the staged state and releases nonce reservations. Custom
+  executors own their state and commit boundaries.
 
 The proving boundary is documented in [`src/Neo.L2.Executor/SPEC.md`](../src/Neo.L2.Executor/SPEC.md).
 Anything outside that contract (P2P, RPC, mempool, plugins, logging, wallet, on-disk DB)
 is NOT proven.
 
-### 5. Sealing into `L2BatchCommitment`
+### 5. From a sealed batch to a durable witness
 
-`Neo.L2.Batch.BatchBuilder.Seal` packs the `BatchExecutionResult` plus the proof bytes
-into an `L2BatchCommitment` record. `Neo.L2.Batch.BatchSerializer.Encode` produces the
-canonical 321-byte fixed prefix + variable proof bytes that `NeoHub.SettlementManager`
-will decode (the byte format is documented in `BatchSerializer`'s XML doc).
+`L2BatchPlugin` hands a `SealedBatch` to `L2SettlementPlugin.PersistAsync`.
+`CanonicalSettlementPipeline` checks the predecessor and genesis anchor, executes the batch,
+publishes the canonical payload to DA, validates the receipt, then commits and reads back the
+immutable witness. The SP1 state handoff uses the verified witness. The caller receives the
+post-state root only after that handoff succeeds.
 
-### 6. Proving (multisig today, ZK in Phase 4)
+Before execution, the pipeline encodes the payload and checks each L1
+message against the committed prefix for this chain. A nonce used by a
+deposit can also identify a call. Reusing the same type and nonce in a new
+batch fails even if the payload differs. An exact retry of the original
+batch can finish an interrupted state commit. Independent DA recovery
+checks the same slots after reading the payload and before executing it.
 
-`Neo.Plugins.L2Settlement.L2SettlementPlugin.OnBatchSealed` picks up the sealed batch and
-hands it to the configured `IL2Prover`:
+For forced transactions, the index keeps the last committed queue nonce.
+Each new nonempty range must start above it. Batches without forced entries
+leave that value unchanged. `ForcedQueueBinding` checks continuity within
+each batch. L1 verifies the exact head and transaction hashes under §15.4.
+After rollback the index uses only the retained prefix, so a replacement
+batch can include the reverted entries.
 
-- **Stage 0 (default):** `Neo.L2.Proving.Attestation.AttestationProver` collects validator
-  signatures over `BatchSerializer.EncodePublicInputs(...)`. Production-usable today.
-- **Stage 1 (challenge window):** `OptimisticProofPayload` carries the sequencer
-  account, sequencer signature, and bond reference. The verifier checks the
-  signature and key/account binding; `NeoHub.SettlementManager` marks the batch
-  `Challengeable` and opens `NeoHub.OptimisticChallenge`.
+Startup builds an in-memory index during the existing history scan. The
+built-in memory and RocksDB stores compare the history revision under
+the same writer lock as the artifact and ordering index writes. After
+successful readback the pipeline extends its index. A rollback or external
+write invalidates the cached revision. Retry against the surviving prefix
+if the history changes during publication. DA may already have received
+a payload at that point. Stores without revision tracking require a fresh
+scan on each submission and must serialize external writers themselves.
+
+Checkpoint recovery reads the tip, deposits and inbound messages from
+one traversal. It checks for pending rollbacks at the end of the scan and
+checks the history revision again after reading the L1 root online. If the
+revision changed, it discards the scan, including any calls awaiting
+confirmation. Eight unstable scans end the request. A pending rollback
+blocks publication even if the store cannot report a revision.
+When L1 has reverted a batch, memory and RocksDB check the scanned
+revision under the writer lock before archiving the reverted suffix.
+A writer that appends a new batch invalidates the old rollback request.
+
+After a crash, a pending rollback requires a full check of the retained
+history and its archived successors from the same genesis root. This also
+applies when no batcher or RPC store is wired. A missing witness, duplicate
+message, invalid forced range or incompatible batch source stops recovery
+before state restoration. After each rollback callback the pipeline checks
+that the marker and revision still match. Memory and RocksDB use the
+common `PW` prefix for this check and the final atomic removal of the marker
+and descendant list. Other writes under that prefix can require a retry.
+
+Once state repair starts, a detected change stops recovery. Retry the
+request after the writer has finished. Previously completed callbacks
+can run again and must be idempotent. A store without revision tracking
+requires external writer coordination throughout recovery. The RPC
+deposit index can skip replay only at the same verified revision.
+
+### 6. Proof profiles
+
+The configured `IL2Prover` consumes the committed witness. The result manifest binds the
+proof bytes to the artifact hash, public inputs, proof system and verification key.
+
+- **Stage 0 (multisig)** uses validator signatures over the canonical public inputs.
+- **Stage 1 (optimistic)** is available for local experiments. The compatibility table in
+  `doc.md` §3.2 permits optimistic proofs for some security levels, but this revision of
+  `RollupHub.SubmitBatchCore` explicitly rejects them because the challenge window is unwired.
+  Compatibility alone does not establish deployability. See the [implementation review](audit/architecture-iteration-2026-09-07-wave2.md).
 - **Stage 2 (ZK):** `Sp1SettlementExecutionStack` binds one exact
   `Sp1StatefulNeoVmV1` semantic from execution through proof. The sequencer invokes the
   SHA-256-pinned host-native `neo-zkvm-executor`, validates canonical `NEO4EXR1`, and
-  atomically commits its complete post-state. `bridge/neo-zkvm-host` then runs
+  commits the complete post-state atomically after durable witness verification. `bridge/neo-zkvm-host` then runs
   `prove-batch daemon --watch <queue-dir>` and re-executes the same
   `neo-execution-core` + vendored `neo-vm-rs` runtime inside the SP1 RISC-V guest.
   `external/neo-riscv-vm` and `Neo.L2.Executor.RiscV` remain the distinct PolkaVM
@@ -92,63 +189,68 @@ The prover output goes into `L2BatchCommitment.Proof` with the matching `ProofTy
 
 ### 7. Submission to L1
 
-`Neo.L2.Settlement.Rpc.RpcSettlementClient.SubmitBatchAsync` encodes the commitment and
-delegates to the operator-supplied `SignAndSendAsync` to build + sign + post a
-`NeoHub.SettlementManager.SubmitBatch(commitmentBytes, l1MessageHash, blockContextHash)`
-transaction. The `l1MessageHash` / `blockContextHash` arguments are required: they
-feed the on-chain `publicInputHash` binding that the registered verifier checks.
+`CanonicalSettlementBroadcast.cs` selects atomic submission and finalization for ZK and
+multisig. `RpcSettlementClient` calls the configured signing delegate for
+`RollupHub.submitAndFinalizeBatchV2` or the separate submission path `submitBatchV2`.
+Both take the canonical commitment bytes, L1 message hash, block context hash and forced
+inclusion count. `BatchSerializer.Encode` writes a 321-byte fixed portion including the
+proof length, followed by the proof bytes.
 
-### 8. L1 verification + finalization
+Background reconciliation remembers the highest requested batch when wakeups overlap.
+If another durable batch is waiting, it probes a fresh submission once. Only a verified
+finalized predecessor permits the next submission. An unresolved head stops the scan.
+Operators can call `ReconcileAsync` to check again after L1 advances.
 
-`NeoHub.SettlementManager.SubmitBatch`:
-- Decodes the commitment (matches `BatchSerializer` byte layout).
-- Confirms the chain is registered + active via `ChainRegistry.IsActive`.
-- Enforces sequential batch numbers.
-- Dispatches verification to `VerifierRegistry.VerifyCommitment`, which inspects the
-  `proofType` byte and routes to the right verifier (multisig / optimistic / zk).
-- Captures `withdrawalRoot` so `SharedBridge.FinalizeWithdrawal` can later prove
-  individual user withdrawals.
-- Marks multisig/ZK batches `Pending`; marks optimistic batches `Challengeable`
-  and opens the configured `OptimisticChallenge` window.
+### 8. L1 verification and finalization
 
-`NeoHub.SettlementManager.FinalizeBatch` later moves the batch to `Finalized`, sets the
-canonical state root, and bumps `latestFinalizedBatch[chainId]`. Challengeable
-optimistic batches can reach this path only through `OptimisticChallenge` after
-the window expires.
+`RollupHub` checks registration, activation, pause state, batch order, block continuity,
+pre-state root, proof compatibility, DA commitment and public input hash. It calls
+`verifyProof` on the configured verifier. Atomic finalization records the new canonical
+state root and finalized batch number. The separate submission path can leave a batch
+pending. A transaction hash alone does not establish finality.
 
-Production wiring then binds `SettlementManager` to `GovernanceController` and calls the
-irreversible `LockGovernance`. This freezes owner-controlled dependency replacement and direct
-owner rollback. An emergency governance rollback is relayed through
-`RevertBatchViaProposal(chainId, batchNumber, proposalId)`, which re-derives a domain-separated
-little-endian action bound to the executing SettlementManager hash, requires exact
-proposal-payload equality, council threshold approval,
-the deployment-fixed timelock, and one-time local consumption. The narrowly scoped
-`OptimisticChallenge` witness still reverts only `Challengeable` batches immediately. A governance
-rollback may rewind the latest finalized head and its canonical root, but never a Gateway-published
-batch.
+If RollupHub already holds a verified ZK or multisig batch in `Pending`,
+`WireProduction` uses `RpcPendingBatchFinalizer` during reconciliation. It
+checks the local artifact against the recorded commitment, then sends the
+stored proof even when the local prover produced different bytes. The
+transaction checks pending status before calling `submitAndFinalizeBatchV2`.
+RollupHub requires the entire stored commitment to match byte for byte.
+Reconciliation reads a fresh snapshot before advancing, including when
+another finalizer acts first.
 
-During that window, legacy fraud payloads v1/v2/v3 remain advisory-only and fail
-closed even with governance witness; state changes require an exact registered executable v4 profile.
-Permissionless v4 is profile-scoped to one chain, verifier, executor semantic id,
-and replay domain. The restricted verifier reads SettlementManager's stored
-321-byte `Challengeable` header, executes one supported existing-key Counter
-Increment transition, and only reverts/slashes when the derived root differs from
-the committed post-state root. Multi-transaction and general NeoVM semantics fail
-closed.
+After `LockGovernance`, owner authorization alone cannot revert batches. Governance
+actions use the configured controller and `ExecuteGovernanceProposal` checks the approved
+action and proposal ID. Rollback cannot cross the published Gateway watermark.
 
-### 9. Withdrawal claim (much later)
+### 9. Withdrawal claim
 
-A user calls `NeoHub.SharedBridge.FinalizeWithdrawal(chainId, withdrawalLeafHash,
-emittingContract, l2Sender, l2Asset, withdrawalNonce, asset, recipient, amount)`.
-SharedBridge recomputes the full withdrawal-leaf preimage from these fields and
-verifies the L1↔L2 asset mapping, then calls back into
-`SettlementManager.VerifyWithdrawalLeaf` to check the leaf is in the most recently
-finalized batch's `withdrawalRoot`, then releases the canonical asset.
+Each batch has a single source L2. Before inserting a leaf, `WithdrawalTree`
+checks the source, the emitting contract, both accounts, both assets and a
+positive L1 payout of at most 64 unsigned bytes. The same checks apply to
+typed finalized withdrawal proofs. A sender can use each nonce once per batch,
+even when the amount or recipient changes. Different senders can share the
+same nonce. Sealing freezes the tree and its proof indices.
+
+When Neo loads `L2BridgePlugin` before the chain settings are available,
+the placeholder processors cannot process deposits or stage withdrawals.
+The first configured L2 replaces both processors. Reloading the same chain
+preserves their state. An explicit chain 0, a different L2 or a conflicting
+deposit source is rejected.
+
+`WithdrawalProcessor` also checks the registered asset pair and remembers
+sealed sender/nonce pairs for the lifetime of the processor. Custom executors
+remain responsible for authorizing the withdrawal, burning the mapped L2
+balance and persisting replay protection across batches and restarts.
+
+`SharedBridge` recomputes the withdrawal leaf and checks the asset mapping. For a batch
+containing multiple leaves, use `FinalizeWithdrawalWithProof`. The bridge calls
+`RollupHub.VerifyWithdrawalLeafWithProof` with the batch number, leaf hash, siblings and
+leaf index. The direct leaf checks require the leaf hash to equal the finalized root.
 
 ## Walk #2: anti-censorship via forced inclusion
 
 <p align="center">
-  <img src="figures/forced-inclusion.svg" alt="Forced-inclusion accountability sequence: user enqueues a forced transaction on L1, L2 polls and drains, an overdue entry triggers an unattributed report and pause, and governance may slash only after reviewing finalized dBFT evidence" width="900">
+  <img src="figures/forced-inclusion.svg" alt="Users enqueue on L1. Anyone can report a missed deadline. Pausing and slashing require separate authorization." width="900">
 </p>
 
 `doc.md` §15.4 + §17 spell out the censorship-resistance design. Here's how it works:
@@ -156,7 +258,7 @@ finalized batch's `withdrawalRoot`, then releases the canonical asset.
 ### 1. User posts forced tx on L1
 
 <p align="center">
-  <img src="figures/architecture/forced-inclusion-step1.svg" alt="Forced inclusion step 1: L1 user calls NeoHub.ForcedInclusion.EnqueueForcedTransaction(chainId, encodedTx, txHash). The contract returns a nonce, emits a ForcedTxEnqueued event, and records the request and deadline. The L2 batcher must include it before the deadline; otherwise anyone may report without attribution and pause the chain, while governance separately reviews evidence before slashing" width="900">
+  <img src="figures/architecture/forced-inclusion-step1.svg" alt="RollupHub records the forced transaction for inclusion by the batcher in queue order." width="900">
 </p>
 
 Production spam control accepts only the canonical Neo N3 native GAS contract. The contract writes
@@ -164,27 +266,58 @@ the nonce and entry before transfer so a callback cannot reuse the nonce; a fail
 and atomically rolls both writes back. The witnessed `Runtime.Transaction.Sender` is both the
 committed submitter and GAS payer; the entry invocation script hash is never mistaken for an EOA.
 
-### 2. L2 batcher polls + drains
+### 2. The batcher reads the queue
 
-`Neo.L2.ForcedInclusion.IForcedInclusionSource.DrainAsync` (production-backed by L1 RPC,
-test-backed by `InMemoryForcedInclusionSource`) returns nonce-ordered entries the batcher
-must include in its next batch. After inclusion, `MarkConsumedAsync` removes them.
+RollupHub assigns a nonce and a deadline, then emits `ForcedTransactionEnqueued`.
+The L2 batcher calls `IForcedInclusionSource.DrainForBatchAsync` for up to 256
+pending entries in nonce order. For a nonempty prefix the RPC source checks
+`RollupHub.getNextForcedNonce(chainId)` even on a cache hit. If L1 advanced,
+the source refreshes once. A missing earlier nonce, a persistent mismatch or a
+gap in the returned sequence stops batch construction. Operators should check
+the configured RollupHub address and the scanner's deployment height and cursor.
 
-### 3. If sequencer censors past the deadline
+If a durable batch already reserves the head, ordinary batches may proceed
+while later forced transactions wait. A reservation beyond an unreserved
+head blocks batching even if that reservation lies outside the requested
+prefix. An empty queue skips the witness history lookup.
+For a nonempty queue the built-in witness store searches an immutable set
+of [reserved nonces](persistence.md) and updates it when a new batch commits.
 
-`Neo.L2.Censorship.CensorshipDetector` polls the source; when `HasOverdueEntryAsync` returns
-true, it emits `CensorshipReport[]`. Committee membership alone cannot identify the dBFT
-proposer for a missed deadline. An optional `ICensorshipAttributionProvider` may attach an
-identity only from finalized consensus evidence; otherwise the report carries the explicit
-unknown sentinel rather than blaming the first committee member.
+Sealing reserves the entry. The RPC source removes it only after L1 confirms
+consumption. If governance reverts a batch, the batcher restores the affected
+nonces and transaction hashes before clearing its [recovery checkpoint](persistence.md#5-forced-inclusion-consumed-nonce-set-neol2forcedinclusioninmemoryforcedinclusionsource).
 
-### 4. Operator submits the report
+The settlement pipeline passes the commitment reconstructed from the witness to
+`RpcForcedInclusionFinalizationClient`. With a shared RollupHub address, one
+read-only `invokescript` returns batch status, commitment, head and one
+`isConsumed` flag per nonce. The client checks the commitment fields except
+proof bytes, verifies every Merkle path and requires the flags to agree with
+the head. An already consumed batch needs no write. If submissions were
+necessary, a second snapshot must confirm the same batch and full consumption
+before the local queue and manifest can be acknowledged.
 
-The operator calls `NeoHub.ForcedInclusion.ReportCensorship(chainId, nonce, UInt160.Zero)`.
-The permissionless entry point rejects every caller-supplied sequencer address, records the
-overdue event at most once, and pauses the chain, but cannot slash. After independently
-reviewing finalized dBFT evidence, governance separately calls `SlashReportedCensorship` with
-the evidenced address; only that owner-gated path invokes `SequencerBond.Slash`.
+Split deployments use individual reads and require `getNextForcedNonce`.
+A legacy settlement manager exposing only `getFinalizedTxRoot` can bind the
+transaction root but cannot attest to the other commitment fields in that read.
+
+### 3. Recording a missed deadline
+
+Each `CensorshipDetector` pass requests the first 1,000 pending entries once.
+Use `HasOverdueEntryAsync` for an explicit check of the entire known queue.
+
+Anyone can call RollupHub's `reportCensorship(chainId, nonce)` for an unconsumed
+entry. Before the deadline the method returns false. At or after the deadline,
+the first successful call records the event. A duplicate report faults.
+The entry remains pending and the chain stays active. The call takes no
+sequencer address. Local `CensorshipReport` attribution is advisory.
+
+### 4. Reviewing the incident
+
+An authorized operator can request a separate emergency pause through
+`GovernanceController.pauseChain(chainId)`. Governance must independently
+review finalized dBFT evidence before attributing responsibility. Committee
+membership alone does not identify the proposer. After governance lock,
+a bond penalty requires `GovernanceController.slashSequencerViaProposal`.
 
 ## Walk #3: multi-L2 proof aggregation (Phase 5)
 
@@ -270,8 +403,8 @@ Solution: an explicit `IL2KeyValueStore` abstraction (`src/Neo.L2.Persistence/`)
 implementations:
 
 - `InMemoryKeyValueStore` — a `SortedDictionary<byte[], byte[]>` with
-  `ByteArrayComparer.Lexicographic`. Devnet / test default.
-- `RocksDbKeyValueStore` — backed by the `RocksDB` NuGet package (v10.10.1.649,
+  `LexicographicByteArrayComparer.Instance`. Devnet / test default.
+- `RocksDbKeyValueStore` — backed by the `RocksDB` NuGet package (v11.8.1.4423,
   namespace `RocksDbSharp`) with snappy compression. Production default.
 
 `IDurableL2KeyValueStore` is the explicit restart-durability capability implemented by
@@ -287,7 +420,7 @@ default ctor that wires `InMemoryKeyValueStore`:
 | `KeyedStateStore` | (asset, holder) → balance entries |
 | `InMemoryL2RpcStore` | withdrawal + message proofs (other in-mem dicts rebuildable from L1) |
 | `InMemoryMessageRouter` | finalized message proofs |
-| `InMemoryForcedInclusionSource` | consumed nonce set |
+| `InMemoryForcedInclusionSource` | consumed nonces, queue archive and restored entries |
 | `InMemorySequencerCommitteeProvider` | committee membership + exit windows (write-through dict) |
 | `PersistentDAWriter` | content-addressed batch payloads |
 
@@ -298,7 +431,7 @@ in two commands:
 ```bash
 dotnet run --project tools/Neo.L2.Devnet -- 5 --data-dir /tmp/devnet1
 dotnet run --project tools/Neo.L2.Devnet -- 0 --data-dir /tmp/devnet1
-# → committee + state + DA payloads all rehydrate
+# The second command opens the stores read-only and checks the persisted batch history.
 ```
 
 Tests pin both per-component reopen behavior and the combined-story integration test
@@ -318,12 +451,21 @@ Recovery strictly validates receipt metadata, content commitment, canonical `Exe
 round-trip encoding, chain identity and predecessor continuity before committing anything. It replays
 the configured executor, atomically persists and byte-verifies the complete immutable proof artifact,
 then calls `EnsureExecutionStateCommittedAsync` to repair the artifact/state handoff. Existing
-artifacts are compared, never overwritten. For every batch known to L1, the RPC client's
-`GetBatchCommitmentAsync` decodes RollupHub's stored canonical commitment; recovery, reconciliation
-and checkpointing compare all committed fields except proof bytes (while still binding proof type)
-before advancing local lifecycle markers. Unknown recovered batches become ordinary reconciliation
-candidates. This is a single-batch artifact/state recovery primitive, not a funded-DA or complete
+artifacts are compared, never overwritten. Recovery, reconciliation and checkpointing use
+`ISettlementBatchSnapshotClient.GetBatchSnapshotAsync` when available. The RPC client reads
+status and commitment together in one read-only RollupHub invocation per batch. Unknown
+and reverted heights must have an empty commitment. For a present batch the pipeline
+checks the chain, height and every commitment field except proof bytes, including the proof
+type, before advancing local lifecycle markers. Unknown recovered batches become ordinary
+reconciliation candidates. This is a single-batch artifact/state recovery primitive, not a funded-DA or complete
 historical disaster-recovery claim.
+
+A DA retry can find an artifact without a proof manifest after an interrupted state
+commit. It checks the recorded L1 commitment again before replaying state. For an
+observed batch it keeps any existing bound proof, otherwise it uses the recorded
+proof or invokes the prover if L1 omitted proof bytes. The pipeline reads back the
+manifest before supplying finalized outputs. If supply fails, retry with the same
+receipt. The retry uses the stored artifact and never submits another L1 transaction.
 
 ## Walk #7: generic L2→L1 message finalization
 
@@ -337,6 +479,36 @@ proof cannot overwrite the stored value. Publication precedes prover-artifact ac
 replayed by ordinary reconciliation, restart, checkpoint lifecycle refresh, and new/existing-artifact
 DA recovery. Pending batches supply nothing. This is local relayer material only—not signing, funding,
 or destination-chain delivery—and it changes no DA, public-input, proof, guest, ELF, or VK format.
+
+For typed message and withdrawal proofs, publication and rollback use the
+leaf and encoded bytes returned by `ValidateAndEncode`. They never reread
+the caller's proof buffer after verification. The raw `RecordFinalized`,
+`RecordFinalizedProof`, `RecordMessageProof` and `RecordWithdrawalProof`
+methods accept trusted imports only. They lack the source record and root
+needed for inclusion checks. Within each store and proof kind, identical
+imports are safe to retry. Conflicting bytes raise `InvalidDataException`.
+A matching governance rollback removes the old proof before a replacement
+can be published.
+
+The local message codec accepts defined message types and at most 1 MiB of
+payload when hashing, encoding or decoding. `MessageBuilder` copies both
+addresses and the payload before hashing. Message trees retain their own
+snapshots, and each proof receives its own hashes. Editing a returned proof
+cannot change the batch artifact or another proof for that batch.
+
+Both routers stage a selection locally through `L2Outbox.AddRange`. Chain 0
+selects the L1 tree. Other destinations, including chain 1, select the peer
+L2 tree. The configured source L2 or the first successful write fixes the
+source for that outbox. Messages must cross chains, have nonzero addresses
+and nonce, and match their canonical hash. Reusing a hash or a sender,
+destination and nonce combination in the same outbox rejects the selection.
+Native execution also checks nonces across destinations for each sender.
+
+Validation failure or cancellation observed before commit leaves both trees
+and the emitted count unchanged. Use `GetSnapshot()` for counts and roots
+from the same instant. The two tree properties support lookups and proofs
+only. Staging does not finalize a batch or deliver a message. A committed
+event can have a proof even though the L1 receiver entry point accepts only calls.
 
 `SharedBridge.FinalizeL2ToL1Message(chainId, batchNumber, encodedMessage, siblings, leafIndex)` parses
 the same 61-byte-header canonical message produced by `MessageHasher`, requires a non-zero matching
@@ -408,7 +580,7 @@ specifically by `DAAvailabilityCheck` against a writer that never saw the payloa
 - **§15.1 Tx flow** — Hot path. This doc, Walk #1.
 - **§15.2 Deposit** — L1→L2. `Neo.L2.Bridge.DepositProcessor` + Neo Core native `L2BridgeContract.ApplyDeposit`.
 - **§15.3 Withdrawal** — L2→L1. `Neo.L2.Bridge.WithdrawalProcessor` + `NeoHub.SharedBridge.FinalizeWithdrawal`.
-- **§15.4 Forced inclusion** — Anti-censorship. `contracts/NeoHub.ForcedInclusion/` + `Neo.L2.ForcedInclusion` + `Neo.L2.Censorship`.
+- **§15.4 Forced inclusion** — Anti-censorship. `contracts/NeoHub.RollupHub/RollupHubContract.ForcedInclusion.cs` + `Neo.L2.ForcedInclusion` + `Neo.L2.Censorship`.
 - **§15.5 Emergency exit** — Escape hatch. `contracts/NeoHub.EmergencyManager/`.
 - **§16 Governance** — 3-layer governance. `contracts/NeoHub.GovernanceController/` (Council, timelock, admission policy).
 - **§17 Threat model** — Mitigations. Distributed across the codebase; bond + slashing live in `SequencerBond`.

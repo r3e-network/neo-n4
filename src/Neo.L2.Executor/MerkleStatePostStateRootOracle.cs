@@ -12,26 +12,16 @@ namespace Neo.L2.Executor;
 /// Production <see cref="IPostStateRootOracle"/>: computes the post-batch state
 /// root as the canonical <see cref="KeyedStateMerkleTree"/> over every key-value
 /// pair in the L2's <see cref="IL2KeyValueStore"/> at batch-end time. The tree
-/// composition matches the on-chain <c>SettlementManager.VerifyStateLeafWithProof</c>
-/// reconstructor byte-for-byte (Neo classic Hash256 with odd-leaf duplication).
+/// composition uses Neo classic Hash256 with odd-node duplication.
 /// For tests that don't need a state store, see <see cref="DerivedPostStateRootOracle"/>.
 /// </summary>
 /// <remarks>
-/// <para>
-/// Same primitive as ZKsync / Polygon zkEVM / Optimism use for state roots — a
-/// binary Merkle tree over sorted (key, value) pairs, hashed pairwise up to a
-/// single root. Determinism: same KV state → byte-identical root, regardless of
-/// insertion order. Inclusion proofs available via <see cref="Prove"/> for
-/// users querying L2 state.
-/// </para>
-/// <para>
-/// O(N) per batch where N = total keys in the store. Production deployments
-/// with large state should swap in an incremental MPT-style provider (which
-/// only re-hashes paths to changed keys); this implementation prioritizes
-/// simplicity + cryptographic correctness over big-N performance.
-/// </para>
+/// See doc.md §7.3 and §8. Consume a single ordered store snapshot per root, retaining
+/// only the previous key and one pending hash per level. The work is linear in the
+/// number of entries and their encoded size. <see cref="Prove"/> builds a single
+/// inclusion path using the same byte ordering and odd-node duplication.
 /// </remarks>
-public sealed class MerkleStatePostStateRootOracle : IPostStateRootOracle
+public sealed class MerkleStatePostStateRootOracle : IPostStateRootOracle, IBatchStateBinding<IPostStateRootOracle>
 {
     private readonly IL2KeyValueStore _state;
 
@@ -40,6 +30,14 @@ public sealed class MerkleStatePostStateRootOracle : IPostStateRootOracle
     {
         ArgumentNullException.ThrowIfNull(state);
         _state = state;
+    }
+
+    IPostStateRootOracle IBatchStateBinding<IPostStateRootOracle>.BindToBatch(
+        IL2KeyValueStore source, IL2KeyValueStore staged)
+    {
+        if (!ReferenceEquals(_state, source))
+            throw new InvalidOperationException("MerkleStatePostStateRootOracle must use the transaction executor's state store");
+        return new MerkleStatePostStateRootOracle(staged);
     }
 
     /// <inheritdoc />
@@ -55,9 +53,9 @@ public sealed class MerkleStatePostStateRootOracle : IPostStateRootOracle
         // of the live KV state only. (The other inputs go into the public-input
         // bundle separately.) A drift here would silently disconnect the receipt
         // commitment from the state commitment, masking a real bug.
-        var pairs = _state.EnumeratePrefix(ReadOnlySpan<byte>.Empty)
-            .Select(kv => (kv.Key, kv.Value));
-        var root = KeyedStateMerkleTree.ComputeRoot(pairs);
+        var root = _state is InMemoryKeyValueStore memory
+            ? memory.ComputeMerkleRoot(cancellationToken)
+            : KeyedStateMerkleTree.ComputeSortedRoot(Entries(), cancellationToken);
         return new ValueTask<UInt256>(root);
     }
 
@@ -68,21 +66,15 @@ public sealed class MerkleStatePostStateRootOracle : IPostStateRootOracle
     public IReadOnlyList<UInt256>? Prove(byte[] key)
     {
         ArgumentNullException.ThrowIfNull(key);
-        var sorted = _state.EnumeratePrefix(ReadOnlySpan<byte>.Empty)
-            .OrderBy(kv => kv.Key, LexicographicByteArrayComparer.Instance)
-            .ToArray();
-        var index = -1;
-        for (var i = 0; i < sorted.Length; i++)
-        {
-            if (sorted[i].Key.AsSpan().SequenceEqual(key))
-            {
-                index = i;
-                break;
-            }
-        }
-        if (index < 0) return null;
-        return KeyedStateMerkleTree.Prove(sorted.Select(kv => (kv.Key, kv.Value)), index);
+        if (!_state.Contains(key)) return null;
+        return _state is InMemoryKeyValueStore memory
+            ? memory.ProveByKey(key)
+            : KeyedStateMerkleTree.ProveSortedByKey(Entries(), key);
     }
+
+    private IEnumerable<(ReadOnlyMemory<byte> Key, ReadOnlyMemory<byte> Value)> Entries()
+        => _state.EnumeratePrefix(ReadOnlySpan<byte>.Empty)
+            .Select(static pair => ((ReadOnlyMemory<byte>)pair.Key, (ReadOnlyMemory<byte>)pair.Value));
 
     /// <summary>Total leaves in the current state Merkle tree.</summary>
     public int LeafCount => checked((int)_state.Count);

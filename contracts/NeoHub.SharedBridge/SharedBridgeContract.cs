@@ -55,6 +55,9 @@ public partial class SharedBridgeContract : SmartContract
 
     private const byte AssetTypeGas = 0;
     private const byte AssetTypeNeo = 1;
+    private const byte AssetTypePlatformUsdt = 5;
+    private const byte AssetTypePlatformUsdc = 6;
+    private const byte AssetTypePlatformBtc = 7;
     private const int MessageHeaderSize = 61;
     private const int MaxL1ToL2MessagePayloadSize = ushort.MaxValue - MessageHeaderSize;
     private const int MaxL2ToL1MessagePayloadSize = 1024 * 1024;

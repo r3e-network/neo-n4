@@ -1,5 +1,3 @@
-using Neo.L2.State;
-
 namespace Neo.L2.Batch;
 
 /// <summary>
@@ -156,44 +154,9 @@ public sealed class BatchBuilder
     /// </remarks>
     public SealedBatch SealArtifact()
     {
-        var context = _batch.BlockContext
-            ?? throw new InvalidOperationException("BlockContext must be set before sealing");
-        var forcedProofs = Array.Empty<ForcedInclusionConsumptionProof>();
-        if (_forcedInclusions.Count > 0)
-        {
-            var transactionHashes = _batch.Transactions
-                .Select(TransactionHasher.Hash)
-                .ToArray();
-            var transactionTree = new Neo.L2.State.MerkleTree(transactionHashes);
-            forcedProofs = new ForcedInclusionConsumptionProof[_forcedInclusions.Count];
-            for (var index = 0; index < forcedProofs.Length; index++)
-            {
-                var entry = _forcedInclusions[index];
-                var proof = transactionTree.GetProof(index);
-                forcedProofs[index] = new ForcedInclusionConsumptionProof
-                {
-                    Nonce = entry.Nonce,
-                    LeafIndex = checked((uint)index),
-                    TxHash = entry.TxHash,
-                    Siblings = proof.Siblings,
-                };
-            }
-        }
+        var artifact = new SealedBatch(_batch, _forcedInclusions);
         _batch.Seal();
-        return new SealedBatch(
-            _batch.ChainId,
-            _batch.BatchNumber,
-            _batch.FirstBlock,
-            _batch.LastBlock,
-            _batch.PreStateRoot,
-            _batch.Transactions,
-            _batch.L1MessagesConsumed,
-            context,
-            forcedProofs,
-            _batch.BlockTimeline,
-            _batch.Withdrawals,
-            _batch.L2ToL1Messages,
-            _batch.L2ToL2Messages);
+        return artifact;
     }
 
     /// <summary>
@@ -208,31 +171,34 @@ public sealed class BatchBuilder
         ReadOnlyMemory<byte> proof)
     {
         ArgumentNullException.ThrowIfNull(executionResult);
-        // Defense-in-depth: daCommitment and publicInputHash are UInt256 (reference type),
-        // and `_batch.Seal()` below mutates state irreversibly. If a null hash slips through
-        // here, the iter-156/157 BatchSerializer.Encode null-guards would catch it later
-        // — but only AFTER the batch is sealed. Surface it here so a re-attempt can succeed.
         ArgumentNullException.ThrowIfNull(daCommitment);
         ArgumentNullException.ThrowIfNull(publicInputHash);
-        _batch.Seal();
-        return new L2BatchCommitment
+        ArgumentNullException.ThrowIfNull(executionResult.PostStateRoot);
+        ArgumentNullException.ThrowIfNull(executionResult.TxRoot);
+        ArgumentNullException.ThrowIfNull(executionResult.ReceiptRoot);
+        ArgumentNullException.ThrowIfNull(executionResult.WithdrawalRoot);
+        ArgumentNullException.ThrowIfNull(executionResult.L2ToL1MessageRoot);
+        ArgumentNullException.ThrowIfNull(executionResult.L2ToL2MessageRoot);
+        var commitment = new L2BatchCommitment
         {
             ChainId = _batch.ChainId,
             BatchNumber = _batch.BatchNumber,
             FirstBlock = _batch.FirstBlock,
             LastBlock = _batch.LastBlock,
             PreStateRoot = _batch.PreStateRoot,
-            PostStateRoot = executionResult.PostStateRoot,
-            TxRoot = executionResult.TxRoot,
-            ReceiptRoot = executionResult.ReceiptRoot,
-            WithdrawalRoot = executionResult.WithdrawalRoot,
-            L2ToL1MessageRoot = executionResult.L2ToL1MessageRoot,
-            L2ToL2MessageRoot = executionResult.L2ToL2MessageRoot,
-            DACommitment = daCommitment,
-            PublicInputHash = publicInputHash,
+            PostStateRoot = new UInt256(executionResult.PostStateRoot.GetSpan()),
+            TxRoot = new UInt256(executionResult.TxRoot.GetSpan()),
+            ReceiptRoot = new UInt256(executionResult.ReceiptRoot.GetSpan()),
+            WithdrawalRoot = new UInt256(executionResult.WithdrawalRoot.GetSpan()),
+            L2ToL1MessageRoot = new UInt256(executionResult.L2ToL1MessageRoot.GetSpan()),
+            L2ToL2MessageRoot = new UInt256(executionResult.L2ToL2MessageRoot.GetSpan()),
+            DACommitment = new UInt256(daCommitment.GetSpan()),
+            PublicInputHash = new UInt256(publicInputHash.GetSpan()),
             ProofType = proofType,
-            Proof = proof,
+            Proof = proof.ToArray(),
         };
+        _batch.Seal();
+        return commitment;
     }
 
     /// <summary>Convenience: seal and return commitment in one call.</summary>

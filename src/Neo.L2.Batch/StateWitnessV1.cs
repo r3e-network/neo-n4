@@ -162,7 +162,8 @@ public static class StateWitnessV1Serializer
         writer.WriteUInt32(witness.ProtocolConfig.ExecFeeFactor);
         writer.WriteUInt32(witness.ProtocolConfig.StoragePrice);
         writer.WriteByte(witness.ProtocolConfig.AddressVersion);
-        writer.WriteBytes(stackalloc byte[3]);
+        writer.WriteByte(0);
+        writer.WriteUInt16(0);
         writer.WriteInt64(witness.ProtocolConfig.PerTransactionGasLimit);
         writer.WriteUInt32(checked((uint)witness.Entries.Count));
         foreach (var entry in witness.Entries)
@@ -178,7 +179,7 @@ public static class StateWitnessV1Serializer
             writer.WriteLengthPrefixedBytes(contract.Script.Span);
             writer.WriteLengthPrefixedBytes(contract.Manifest.Span);
         }
-        var encoded = writer.ToArray();
+        var encoded = writer.Finish();
         if (encoded.Length > MaxEncodedBytes)
             throw new ArgumentException(
                 $"State witness exceeds {MaxEncodedBytes} bytes", nameof(witness));
@@ -277,12 +278,12 @@ public static class StateWitnessV1Serializer
         writer.WriteUInt160(contract.Hash);
         writer.WriteLengthPrefixedBytes(contract.Script.Span);
         writer.WriteLengthPrefixedBytes(contract.Manifest.Span);
-        return new UInt256(Crypto.Hash256(writer.ToArray()));
+        return new UInt256(Crypto.Hash256(writer.Finish()));
     }
 
     private static long ReadReservedAndGas(ref StrictWireReader reader)
     {
-        if (!reader.ReadBytes(3, "reserved bytes").SequenceEqual(stackalloc byte[3]))
+        if (reader.ReadBytes(3, "reserved bytes").ContainsAnyExcept((byte)0))
             throw new InvalidDataException("State witness reserved bytes must be zero");
         return reader.ReadInt64("per-transaction gas limit");
     }

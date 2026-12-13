@@ -313,17 +313,9 @@ public sealed class UT_OptimisticLocalHostComposition
                 L2Recipient = Account(0x55),
                 Amount = new BigInteger(1_000),
             };
-            var depositMsg = new CrossChainMessage
-            {
-                SourceChainId = 0,
-                TargetChainId = 20260716u,
-                Nonce = 1,
-                Sender = Account(0x66),
-                Receiver = Account(0x55),
-                MessageType = MessageType.Deposit,
-                Payload = depositPayload.Encode(),
-                MessageHash = UInt256.Zero,
-            };
+            var depositMsg = Neo.L2.Messaging.MessageBuilder.Build(
+                0, 20260716u, 1, Account(0x66), Account(0x55),
+                MessageType.Deposit, depositPayload.Encode());
             var mint = host.ProcessDeposit(depositMsg);
             Assert.AreEqual(l2Asset, mint.L2Asset);
             Assert.IsTrue(host.HasConsumedDeposit(0, 1));
@@ -997,17 +989,9 @@ public sealed class UT_OptimisticLocalHostComposition
                 L2Recipient = Account(0x55),
                 Amount = new BigInteger(1_000),
             };
-            var softDepositMsg = new CrossChainMessage
-            {
-                SourceChainId = 0,
-                TargetChainId = 20260716u,
-                Nonce = 1,
-                Sender = Account(0x66),
-                Receiver = Account(0x55),
-                MessageType = MessageType.Deposit,
-                Payload = softDepositPayload.Encode(),
-                MessageHash = UInt256.Zero,
-            };
+            var softDepositMsg = Neo.L2.Messaging.MessageBuilder.Build(
+                0, 20260716u, 1, Account(0x66), Account(0x55),
+                MessageType.Deposit, softDepositPayload.Encode());
             var softMint = host.ProcessDeposit(softDepositMsg);
             Assert.AreEqual(softL2Asset, softMint.L2Asset);
             Assert.IsTrue(host.HasConsumedDeposit(0, 1));
@@ -1309,8 +1293,9 @@ public sealed class UT_OptimisticLocalHostComposition
 
             // Reconcile against mock L1 fails closed; further SubmitNext escalates durable recovery
             // to Poisoned (preferred label over Retrying). Pending settle remains until funded L1.
-            Assert.ThrowsExactly<OverflowException>(
+            var invalidBatch = Assert.ThrowsExactly<System.IO.InvalidDataException>(
                 () => host.ReconcileAsync().GetAwaiter().GetResult());
+            StringAssert.Contains(invalidBatch.Message, "RollupHub array");
             host.SubmitNextAsync().GetAwaiter().GetResult();
             Assert.IsTrue(host.GetPendingCountAsync().AsTask().GetAwaiter().GetResult() >= 1);
             var afterSubmit = host.GetOperatorStatusAsync().AsTask().GetAwaiter().GetResult();

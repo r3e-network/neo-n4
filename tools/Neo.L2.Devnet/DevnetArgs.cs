@@ -7,8 +7,51 @@ namespace Neo.L2.Devnet;
 /// can exercise each flag's parsing + validation behavior directly without
 /// subprocess-invoking the binary.
 /// </summary>
+/// <remarks>See doc.md §14.2 and §20.</remarks>
 public static class DevnetArgs
 {
+    /// <summary>Validate the complete command before opening any persistent store.</summary>
+    internal static int ParseBatchCount(string[] args)
+    {
+        int? count = null;
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        for (int i = 0; i < args.Length; i++)
+        {
+            var arg = args[i];
+            if (!arg.StartsWith("--", StringComparison.Ordinal))
+            {
+                if (count.HasValue || !int.TryParse(arg, out int number) || number < 0)
+                    throw new ArgumentException($"Expected one non-negative batch count, got '{arg}'");
+                count = number;
+                continue;
+            }
+
+            var separator = arg.IndexOf('=');
+            var name = separator < 0 ? arg : arg[..separator];
+            if (name is not ("--config" or "--data-dir" or "--metrics-port" or "--executor"))
+                throw new ArgumentException($"Unknown option '{name}'. Run neo-l2-devnet --help for usage.");
+            if (!seen.Add(name))
+                throw new ArgumentException($"Duplicate option '{name}'");
+            var value = separator >= 0 ? arg[(separator + 1)..] : ++i < args.Length ? args[i] : null;
+            if (string.IsNullOrWhiteSpace(value) || value.StartsWith("--", StringComparison.Ordinal))
+                throw new ArgumentException($"{name} requires a value");
+            if (name == "--metrics-port" && !int.TryParse(value, out _))
+                throw new ArgumentException("--metrics-port must be an integer from 0 to 65535");
+            if (name == "--executor" && NormalizeExecutor(value) is null)
+                throw new ArgumentException($"Unknown --executor '{value}'. Valid values: {ExecutorNames}.");
+        }
+        return count ?? 3;
+    }
+
+    private const string ExecutorNames = "reference, counter, riscv, neovm2-riscv, neovm, riscv2";
+
+    private static string? NormalizeExecutor(string value) => value switch
+    {
+        "reference" or "counter" or "neovm" => value,
+        "riscv" or "neovm2-riscv" or "riscv2" => "riscv",
+        _ => null,
+    };
+
     /// <summary>
     /// Parse <c>--metrics-port &lt;port&gt;</c>. Returns null when the flag is absent
     /// or the value is non-numeric. Throws <see cref="System.IO.InvalidDataException"/>
@@ -50,11 +93,10 @@ public static class DevnetArgs
         ArgumentNullException.ThrowIfNull(args);
         if (!TryGetFlagValue(args, "--executor", out var value))
             return "reference";
-        if (value == "reference" || value == "counter" || value == "neovm") return value;
-        if (value == "riscv" || value == "neovm2-riscv" || value == "riscv2") return "riscv";
+        if (NormalizeExecutor(value) is { } normalized) return normalized;
         Console.Error.WriteLine(
             $"--executor '{value}' not recognized; falling back to 'reference'. " +
-            "Valid values: reference, counter, riscv, neovm2-riscv, neovm.");
+            $"Valid values: {ExecutorNames}.");
         return "reference";
     }
 

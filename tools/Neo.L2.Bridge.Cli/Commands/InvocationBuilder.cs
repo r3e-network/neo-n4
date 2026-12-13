@@ -11,10 +11,8 @@ using Neo.VM;
 namespace Neo.L2.Bridge.Cli.Commands;
 
 /// <summary>
-/// Builds canonical Neo VM invocation scripts for the bridge calls. The output is the
-/// exact byte sequence Neo's RPC <c>invokefunction</c> / wallet <c>SignAndBroadcast</c>
-/// expect — paste-pasting the hex into any Neo wallet that speaks dotnet-Neo's script
-/// model produces a valid bridge invocation transaction.
+/// Builds unsigned NeoVM scripts for SharedBridge. A wallet can use these bytes as
+/// the transaction script. The invokescript RPC takes their Base64 representation.
 /// </summary>
 internal static class InvocationBuilder
 {
@@ -35,6 +33,8 @@ internal static class InvocationBuilder
         if (asset.Equals(UInt160.Zero)) throw new ArgumentException("asset must be non-zero", nameof(asset));
         if (l2Recipient.Equals(UInt160.Zero)) throw new ArgumentException("l2Recipient must be non-zero", nameof(l2Recipient));
         if (amount <= 0) throw new ArgumentException("amount must be positive", nameof(amount));
+        if (amount > AssetAmount.MaxL1Deposit)
+            throw new ArgumentOutOfRangeException(nameof(amount), $"No supported asset mapping can mint a deposit above {AssetAmount.MaxL1Deposit} L1 units.");
         if (targetChainId == 0) throw new ArgumentException("targetChainId must be non-zero (0 is reserved for L1)", nameof(targetChainId));
 
         using var sb = new ScriptBuilder();
@@ -42,6 +42,28 @@ internal static class InvocationBuilder
             CallFlags.All,
             new object[] { asset, amount, targetChainId, l2Recipient });
         return sb.ToArray();
+    }
+
+    internal static UInt256 ValidateWithdrawal(UInt160 bridge, ulong batchNumber, WithdrawalRequest request)
+    {
+        ArgumentNullException.ThrowIfNull(bridge);
+        ArgumentNullException.ThrowIfNull(request.EmittingContract);
+        ArgumentNullException.ThrowIfNull(request.L2Sender);
+        ArgumentNullException.ThrowIfNull(request.L2Asset);
+        ArgumentNullException.ThrowIfNull(request.L1Asset);
+        ArgumentNullException.ThrowIfNull(request.L1Recipient);
+        if (bridge.Equals(UInt160.Zero)) throw new ArgumentException("bridge must be non-zero", nameof(bridge));
+        if (request.EmittingContract.Equals(UInt160.Zero)) throw new ArgumentException("emittingContract must be non-zero", nameof(request.EmittingContract));
+        if (request.L2Sender.Equals(UInt160.Zero)) throw new ArgumentException("l2Sender must be non-zero", nameof(request.L2Sender));
+        if (request.L2Asset.Equals(UInt160.Zero)) throw new ArgumentException("l2Asset must be non-zero", nameof(request.L2Asset));
+        if (request.L1Asset.Equals(UInt160.Zero)) throw new ArgumentException("asset must be non-zero", nameof(request.L1Asset));
+        if (request.L1Recipient.Equals(UInt160.Zero)) throw new ArgumentException("recipient must be non-zero", nameof(request.L1Recipient));
+        if (request.ChainId == 0) throw new ArgumentException("chainId 0 is reserved for L1", nameof(request.ChainId));
+        if (batchNumber == 0) throw new ArgumentException("batchNumber must be >= 1", nameof(batchNumber));
+        if (request.Amount <= 0) throw new ArgumentException("amount must be positive", nameof(request.Amount));
+        if (request.Amount.GetBitLength() > 255)
+            throw new ArgumentException("amount exceeds the positive NeoVM integer range", nameof(request.Amount));
+        return MessageHasher.HashWithdrawal(request);
     }
 
     /// <summary>
@@ -63,24 +85,11 @@ internal static class InvocationBuilder
         UInt160 recipient,
         BigInteger amount)
     {
-        ArgumentNullException.ThrowIfNull(bridge);
         ArgumentNullException.ThrowIfNull(withdrawalLeafHash);
         ArgumentNullException.ThrowIfNull(siblings);
-        ArgumentNullException.ThrowIfNull(emittingContract);
-        ArgumentNullException.ThrowIfNull(l2Sender);
-        ArgumentNullException.ThrowIfNull(l2Asset);
-        ArgumentNullException.ThrowIfNull(asset);
-        ArgumentNullException.ThrowIfNull(recipient);
-        if (bridge.Equals(UInt160.Zero)) throw new ArgumentException("bridge must be non-zero", nameof(bridge));
-        if (emittingContract.Equals(UInt160.Zero)) throw new ArgumentException("emittingContract must be non-zero", nameof(emittingContract));
-        if (l2Sender.Equals(UInt160.Zero)) throw new ArgumentException("l2Sender must be non-zero", nameof(l2Sender));
-        if (l2Asset.Equals(UInt160.Zero)) throw new ArgumentException("l2Asset must be non-zero", nameof(l2Asset));
-        if (asset.Equals(UInt160.Zero)) throw new ArgumentException("asset must be non-zero", nameof(asset));
-        if (recipient.Equals(UInt160.Zero)) throw new ArgumentException("recipient must be non-zero", nameof(recipient));
-        if (chainId == 0) throw new ArgumentException("chainId 0 is reserved for L1", nameof(chainId));
-        if (batchNumber == 0) throw new ArgumentException("batchNumber must be >= 1", nameof(batchNumber));
-        if (amount <= 0) throw new ArgumentException("amount must be positive", nameof(amount));
-        var expectedLeaf = MessageHasher.HashWithdrawal(new WithdrawalRequest
+        if (leafIndex > int.MaxValue || !MerkleProof.IsValidPath((int)leafIndex, leafIndex, siblings.Count))
+            throw new ArgumentException("leafIndex must fit the canonical proof depth.", nameof(leafIndex));
+        var request = new WithdrawalRequest
         {
             ChainId = chainId,
             EmittingContract = emittingContract,
@@ -90,7 +99,8 @@ internal static class InvocationBuilder
             L1Asset = asset,
             Amount = amount,
             Nonce = withdrawalNonce,
-        });
+        };
+        var expectedLeaf = ValidateWithdrawal(bridge, batchNumber, request);
         if (!expectedLeaf.Equals(withdrawalLeafHash))
             throw new ArgumentException("withdrawal leaf hash does not match the supplied withdrawal preimage", nameof(withdrawalLeafHash));
 

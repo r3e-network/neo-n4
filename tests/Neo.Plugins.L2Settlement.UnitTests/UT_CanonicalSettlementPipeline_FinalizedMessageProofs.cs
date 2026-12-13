@@ -6,6 +6,7 @@ using Neo.L2.Messaging;
 using Neo.L2.Persistence;
 using Neo.L2.SoftSeal.TestSupport;
 using Neo.L2.State;
+using Neo.Plugins.L2Rpc;
 using Neo.SmartContract.Native;
 using Neo.VM.Types;
 using Array = Neo.VM.Types.Array;
@@ -14,6 +15,103 @@ namespace Neo.Plugins.L2Settlement.UnitTests;
 
 public sealed partial class UT_CanonicalSettlementPipeline
 {
+    [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public async Task RouterBatch_LastConflictLeavesNoEarlierProofAndRetryRestoresAll(bool remote)
+    {
+        using var backend = new InMemoryKeyValueStore();
+        using var store = new KeyValueProofWitnessStore(backend);
+        using var database = new InMemoryKeyValueStore();
+        using var rpc = new InMemoryL2RpcStore(ChainId, SecurityLevel.Validity);
+        using var reader = new Neo.L2.Settlement.Rpc.JsonRpcClient("http://l1.example:30332");
+        using var local = new InMemoryMessageRouter(null, null, database);
+        using var network = new RpcMessageRouter(reader, new UInt160(Enumerable.Repeat((byte)0x55, 20).ToArray()),
+            ChainId, [], database, ownsFinalized: false);
+        IFinalizedMessageProofSink router = remote ? network : local;
+        var executor = new TestExecutor(SafeSemantic) { ExecutionFactory = batch => CreateMessageExecution(batch, 2) };
+        var client = new RecordingSettlementClient { AutoFinalizeOnSubmit = false };
+        var prover = new RecordingZkProver(SafeSemantic);
+        using var pipeline = CreateZkPipeline(store, executor, new ProductionDaWriter(), prover, client,
+            finalizedMessageProofSinks: [router, rpc]);
+        await pipeline.PersistAsync(BuildBatch());
+        await pipeline.ReconcileAsync();
+        var artifact = await store.GetAsync(ChainId, 1);
+        Assert.IsNotNull(artifact);
+        var proofs = FinalizedMessageProofGenerator.Generate(artifact);
+        Assert.HasCount(2, proofs);
+        var first = proofs[0].Message.MessageHash;
+        var last = proofs[1].Message.MessageHash;
+        Assert.IsNull(await local.GetMessageProofAsync(first));
+        database.Put(last.GetSpan(), [0xFF]);
+        client.SetStatus(ChainId, 1, BatchStatus.Finalized);
+        await Assert.ThrowsExactlyAsync<InvalidDataException>(async () => await pipeline.ReconcileAsync());
+        Assert.AreEqual(0, prover.AcknowledgementCount);
+        Assert.IsNull(rpc.GetBatch(1));
+        Assert.IsNull(database.Get(first.GetSpan()), "Earlier router proof leaked despite failure of the last proof");
+        CollectionAssert.AreEqual(new byte[] { 0xFF }, database.Get(last.GetSpan()));
+        database.Delete(last.GetSpan());
+        await pipeline.ReconcileAsync();
+        Assert.AreEqual(1, prover.AcknowledgementCount);
+        Assert.AreEqual(BatchStatus.Finalized, rpc.GetBatchStatus(1));
+        foreach (var proof in proofs)
+        {
+            var hash = proof.Message.MessageHash;
+            CollectionAssert.AreEqual(proof.Proof.ToArray(), database.Get(hash.GetSpan()));
+            CollectionAssert.AreEqual(proof.Proof.ToArray(), rpc.GetMessageProof(hash)!.Value.ToArray());
+        }
+    }
+
+    [TestMethod]
+    [DataRow(false, false)]
+    [DataRow(true, false)]
+    [DataRow(false, true)]
+    [DataRow(true, true)]
+    public async Task AtomicOutputs_ConflictingBatchLeavesNoProofAndRetryRepairsBoth(bool withdrawal, bool stale)
+    {
+        using var backend = new InMemoryKeyValueStore();
+        using var store = new KeyValueProofWitnessStore(backend);
+        using var rpcBackend = new InMemoryKeyValueStore();
+        using var rpc = new InMemoryL2RpcStore(ChainId, SecurityLevel.Validity, rpcBackend);
+        var client = new RecordingSettlementClient { AutoFinalizeOnSubmit = false };
+        var prover = new RecordingZkProver(SafeSemantic);
+        var executor = withdrawal ? new TestExecutor(SafeSemantic) { ExecutionFactory = CreateWithdrawalExecution }
+            : MessageExecutor();
+        using var pipeline = CreateZkPipeline(store, executor, new ProductionDaWriter(), prover, client,
+            finalizedMessageProofSinks: [rpc]);
+        await pipeline.PersistAsync(BuildBatch());
+        await pipeline.ReconcileAsync();
+        var original = await client.GetBatchCommitmentAsync(ChainId, 1);
+        var artifact = await store.GetAsync(ChainId, 1);
+        Assert.IsNotNull(artifact);
+        var outputs = FinalizedMessageProofGenerator.GenerateBatchProofs(artifact);
+        ReadOnlyMemory<byte>? ReadProof(InMemoryL2RpcStore source) => withdrawal
+            ? source.GetWithdrawalProof(outputs.Withdrawals.Single().LeafHash)
+            : source.GetMessageProof(outputs.Messages.Single().Message.MessageHash);
+        using var other = new InMemoryL2RpcStore(ChainId, SecurityLevel.Validity, rpcBackend);
+        var writer = stale ? other : rpc;
+        var conflict = original with { Proof = new byte[] { 0x42, 0xAA } };
+        writer.AddBatch(conflict, BatchStatus.Finalized);
+        client.SetStatus(ChainId, 1, BatchStatus.Finalized);
+        await Assert.ThrowsExactlyAsync<InvalidOperationException>(async () => await pipeline.ReconcileAsync());
+        Assert.AreEqual(0, prover.AcknowledgementCount);
+        Assert.IsFalse((await store.GetProofAsync(artifact.ContentHash))!.SettlementFinalized,
+            "A known or stale RPC conflict must stop reconciliation before marking finality");
+        using (var reopened = new InMemoryL2RpcStore(ChainId, SecurityLevel.Validity, rpcBackend))
+        {
+            Assert.AreEqual(conflict, reopened.GetBatch(1));
+            Assert.IsNull(ReadProof(reopened), "RPC exposed a proof even though its batch was rejected");
+        }
+        ((ISettlementProjection)writer).RevertBatches(ChainId, 1, 1, [], []);
+        using var recovered = new InMemoryL2RpcStore(ChainId, SecurityLevel.Validity, rpcBackend);
+        using var retry = CreateZkPipeline(store, executor, new ProductionDaWriter(), prover, client,
+            finalizedMessageProofSinks: [recovered]);
+        await retry.ReconcileAsync();
+        Assert.AreEqual(original, recovered.GetBatch(1));
+        Assert.IsNotNull(ReadProof(recovered));
+        Assert.AreEqual(1, prover.AcknowledgementCount);
+    }
+
     [TestMethod]
     public async Task FinalizedMessageProofs_PublishAfterFinalityAndRetryBeforeAcknowledgement()
     {
@@ -156,8 +254,11 @@ public sealed partial class UT_CanonicalSettlementPipeline
     };
 
     private static ProofWitnessExecutionResult CreateMessageExecution(SealedBatch batch)
+        => CreateMessageExecution(batch, 1);
+
+    private static ProofWitnessExecutionResult CreateMessageExecution(SealedBatch batch, int count)
     {
-        var executionEvent = new CanonicalExecutionEvent
+        var events = Enumerable.Range(0, count).Select(i => new CanonicalExecutionEvent
         {
             ScriptHash = NativeContract.L2Message.Hash,
             EventName = "MessageEmitted",
@@ -165,13 +266,13 @@ public sealed partial class UT_CanonicalSettlementPipeline
             [
                 new Integer(batch.ChainId),
                 new Integer(0),
-                new Integer(batch.BatchNumber),
+                new Integer(batch.BatchNumber + (ulong)i),
                 new ByteString(Enumerable.Repeat((byte)0x44, 20).ToArray()),
                 new ByteString(Enumerable.Repeat((byte)0x55, 20).ToArray()),
                 new Integer((byte)MessageType.Call),
                 new ByteString(new byte[] { 0x42 }),
             ])),
-        };
+        }).ToArray();
         var transaction = new CanonicalTransactionEffects
         {
             Receipt = new Receipt
@@ -180,10 +281,10 @@ public sealed partial class UT_CanonicalSettlementPipeline
                 Success = true,
                 GasConsumed = 17,
                 StorageDeltaHash = CanonicalEffectsHasher.HashStorage([]),
-                EventsHash = CanonicalEffectsHasher.HashEvents([executionEvent]),
+                EventsHash = CanonicalEffectsHasher.HashEvents(events),
             },
             StorageChanges = [],
-            Events = [executionEvent],
+            Events = events,
         };
         var effects = new CanonicalBatchEffects { Transactions = [transaction] };
         var derived = Neo.L2.Executor.CanonicalNativeEffectsAdapter.Derive(batch.ChainId, transaction.Events);

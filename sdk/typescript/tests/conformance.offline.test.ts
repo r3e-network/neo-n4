@@ -51,10 +51,15 @@ async function invokeCase(client: L2RpcClient, testCase: RpcCase): Promise<void>
       expect(batch?.proof).toBe("AABBCC");
       break;
     }
-    case "batch-status": {
+    case "batch-nonuniform-root":
+      expect((await client.getBatch(7n))?.withdrawalRoot).toBe("0xa74c32dd1a532a52e350bad61f43a3f9260bfd6382b832f93e7bf13e22801e49");
+      break;
+    case "batch-status":
+    case "batch-status-without-name": {
       const status = await client.getBatchStatus(9_007_199_254_740_993n);
       expect(status.batchNumber).toBe(9_007_199_254_740_993n);
       expect(status.status).toBe(BatchStatus.Finalized);
+      expect(status.statusName).toBe("Finalized");
       break;
     }
     case "latest-state-root":
@@ -91,6 +96,12 @@ async function invokeCase(client: L2RpcClient, testCase: RpcCase): Promise<void>
     case "security-label":
       expect((await client.getSecurityLabel()).securityLevel).toBe(SecurityLevel.Validium);
       break;
+    case "latest-batch-empty":
+      expect(await client.getLatestBatchNumber()).toBeNull();
+      break;
+    case "latest-batch-large-u64":
+      expect(await client.getLatestBatchNumber()).toBe(9_007_199_254_740_993n);
+      break;
     default:
       throw new Error(`unknown conformance case ${testCase.name}`);
   }
@@ -108,7 +119,16 @@ async function invokeResponseErrorCase(client: L2RpcClient, name: string): Promi
     case "mismatched-deposit-source-chain":
     case "mismatched-deposit-nonce":
       return client.getDepositStatus(1, 42n);
+    case "mismatched-batch-root":
+    case "mismatched-batch-proof":
+    case "mismatched-batch-height":
+    case "truncated-batch-header":
+      return client.getBatch(7n);
     case "mismatched-batch-number":
+    case "mismatched-status-name":
+    case "null-status-name":
+    case "numeric-status-name":
+    case "unknown-batch-status":
       return client.getBatchStatus(7n);
     default:
       throw new Error(`unknown response-error conformance case ${name}`);
@@ -116,6 +136,94 @@ async function invokeResponseErrorCase(client: L2RpcClient, name: string): Promi
 }
 
 describe("shared SDK conformance vectors", () => {
+  it.each(vectors.commitmentFinality.cases)("checks exact finality for $name", async testCase => {
+    const spec = vectors.commitmentFinality;
+    const batch = vectors.rpc.cases.find((v: RpcCase) => v.name === spec.batchCase).result;
+    let calls = 0;
+    const client = new L2RpcClient({
+      endpoint: "http://node.example:30332",
+      chainId: batch.chainId,
+      fetch: async (_input, init) => {
+        const request = JSON.parse(init!.body as string);
+        if (request.method === "getl2batch")
+          return response({ jsonrpc: "2.0", id: request.id, result: batch });
+        expect(request.method).toBe("getl2batchstatus");
+        expect(request.params).toEqual(spec.params);
+        const result = { chainId: batch.chainId, batchNumber: batch.batchNumber, ...testCase.steps[calls++] };
+        return response({ jsonrpc: "2.0", id: request.id, result });
+      },
+    });
+    const expected = (await client.getBatch(BigInt(batch.batchNumber)))!;
+    const pending = client.waitForCommitmentFinality(expected, { timeoutMs: 5000, pollIntervalMs: 1 });
+    if (testCase.error) await expect(pending).rejects.toThrow(testCase.error);
+    else expect((await pending).status).toBe(BatchStatus.Finalized);
+    expect(calls).toBe(testCase.steps.length);
+  });
+
+  it("rejects a batch from another chain before sending a request", async () => {
+    const batch = vectors.rpc.cases.find((v: RpcCase) => v.name === "batch-complete-large-u64").result as {
+      chainId: number;
+      batchNumber: string;
+    };
+    let calls = 0;
+    const transport = async (_input: RequestInfo | URL, init?: RequestInit) => {
+      calls++;
+      const request = JSON.parse(init!.body as string);
+      return response({ jsonrpc: "2.0", id: request.id, result: batch });
+    };
+    const endpoint = "http://node.example:30332";
+    const origin = new L2RpcClient({ endpoint, chainId: batch.chainId, fetch: transport });
+    const other = new L2RpcClient({ endpoint, chainId: batch.chainId + 1, fetch: transport });
+    const expected = (await origin.getBatch(BigInt(batch.batchNumber)))!;
+    const before = calls;
+
+    for (const call of [
+      () => other.getCommitmentStatus(expected),
+      () => other.waitForCommitmentFinality(expected, { timeoutMs: 1000, pollIntervalMs: 1 }),
+    ]) {
+      const error: unknown = await call().then(
+        () => {
+          throw new Error("expected a chain mismatch");
+        },
+        (reason: unknown) => reason,
+      );
+      expect(error).toBeInstanceOf(L2RpcMismatchedChainIdError);
+      expect(error).toMatchObject({ method: "getl2batch", expected: batch.chainId + 1, got: batch.chainId });
+      expect((error as Error).message).toBe(
+        `getl2batch: batch has chainId ${batch.chainId}, expected ${batch.chainId + 1}`,
+      );
+    }
+    expect(calls).toBe(before);
+  });
+
+  it("keeps a late commitment mismatch instead of reporting a timeout", async () => {
+    const spec = vectors.commitmentFinality;
+    const batch = vectors.rpc.cases.find((v: RpcCase) => v.name === spec.batchCase).result as {
+      chainId: number;
+      batchNumber: string;
+    };
+    const replaced = spec.cases.find((c: { name: string }) => c.name === "pending-different-proof").steps[0];
+    const client = new L2RpcClient({
+      endpoint: "http://node.example:30332",
+      chainId: batch.chainId,
+      fetch: async (_input: RequestInfo | URL, init?: RequestInit) => {
+        const request = JSON.parse(init!.body as string);
+        if (request.method === "getl2batch")
+          return response({ jsonrpc: "2.0", id: request.id, result: batch });
+        await new Promise(resolve => setTimeout(resolve, 40));
+        return response({
+          jsonrpc: "2.0",
+          id: request.id,
+          result: { chainId: batch.chainId, batchNumber: batch.batchNumber, ...replaced },
+        });
+      },
+    });
+    const expected = (await client.getBatch(BigInt(batch.batchNumber)))!;
+    await expect(
+      client.waitForCommitmentFinality(expected, { timeoutMs: 20, pollIntervalMs: 1 }),
+    ).rejects.toThrow("commitmentHash mismatch");
+  });
+
   it("uses canonical method shapes and lossless u64 serialization", async () => {
     for (const testCase of vectors.rpc.cases as RpcCase[]) {
       const client = new L2RpcClient({

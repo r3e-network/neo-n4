@@ -100,6 +100,8 @@ public partial class RollupHubContract : SmartContract
     public const int OffsetDAMode = 85;
     public const int OffsetGatewayEnabled = 86;
     public const int OffsetPermissionlessExit = 87;
+    public const int OffsetSequencerModel = 88;
+    public const int OffsetExitModel = 89;
     public const int OffsetActive = 90;
 
     // Proof Types
@@ -240,18 +242,29 @@ public partial class RollupHubContract : SmartContract
         OnChainRegistered(chainId, cfg);
     }
 
+    // Existing callers supply only the configuration, whose first four bytes identify the chain.
     public static void UpdateChain(byte[] configBytes)
+    {
+        ExecutionEngine.Assert(configBytes != null && configBytes.Length == ConfigSize, "invalid config size");
+        UpdateChain(ReadUInt32(configBytes!, 0), configBytes!);
+    }
+
+    public static void UpdateChain(uint chainId, byte[] configBytes)
     {
         ExecutionEngine.Assert(Runtime.CheckWitness(GetOwner()), "not authorized");
         ExecutionEngine.Assert(!IsGovernanceLocked(), "governance locked");
         ExecutionEngine.Assert(configBytes != null && configBytes.Length == ConfigSize, "invalid config size");
-        var cfg = configBytes!;
-        AssertConfigValid(cfg);
-        var chainId = ReadUInt32(cfg, 0);
-        var existing = Storage.Get(ConfigKey(chainId));
-        ExecutionEngine.Assert(existing != null, "chain not registered");
-        Storage.Put(ConfigKey(chainId), cfg);
-        OnChainRegistered(chainId, cfg);
+        ExecutionEngine.Assert(ReadUInt32(configBytes!, 0) == chainId, "config chainId mismatch");
+        AssertConfigValid(configBytes!);
+        StoreUpdatedChain(chainId, configBytes!);
+    }
+
+    private static void StoreUpdatedChain(uint chainId, byte[] configBytes)
+    {
+        var key = ConfigKey(chainId);
+        ExecutionEngine.Assert(Storage.Get(key) != null, "chain not registered");
+        Storage.Put(key, configBytes);
+        OnChainRegistered(chainId, configBytes);
     }
 
     public static void PauseChain(uint chainId)
@@ -404,6 +417,8 @@ public partial class RollupHubContract : SmartContract
         AssertSecurityConfigurationCompatible(cfg[OffsetSecurityLevel], cfg[OffsetDAMode]);
         ExecutionEngine.Assert(cfg[OffsetGatewayEnabled] <= 1, "gatewayEnabled must be 0 or 1");
         ExecutionEngine.Assert(cfg[OffsetPermissionlessExit] <= 1, "permissionlessExit must be 0 or 1");
+        ExecutionEngine.Assert(cfg[OffsetSequencerModel] <= 2, "sequencerModel must be 0..2");
+        ExecutionEngine.Assert(cfg[OffsetExitModel] <= 2, "exitModel must be 0..2");
         ExecutionEngine.Assert(cfg[OffsetActive] <= 1, "active must be 0 or 1");
     }
 

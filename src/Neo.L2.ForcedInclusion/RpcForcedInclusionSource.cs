@@ -1,7 +1,7 @@
 using System;
 using System.Buffers.Binary;
-using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
@@ -15,33 +15,51 @@ namespace Neo.L2.ForcedInclusion;
 /// <summary>
 /// Production <see cref="IForcedInclusionSource"/> backed by a real Neo L1 RPC
 /// endpoint. Discovers finalized enqueue events through an optional durable scanner,
-/// polls <c>NeoHub.ForcedInclusion</c>'s <c>[Safe]</c> read methods for each tracked
+/// polls <c>NeoHub.RollupHub</c>'s <c>[Safe]</c> read methods for each requested
 /// nonce, and returns unconsumed entries in queue-nonce order to the L2 batcher.
 /// </summary>
 /// <remarks>
+/// See doc.md §8.3 and §15.4.
 /// <para>
 /// Production wiring supplies <see cref="RpcForcedInclusionEventScanner"/> so finalized
-/// <c>ForcedTxEnqueued</c> notifications and their cursor survive restarts. The
+/// <c>ForcedTransactionEnqueued</c> notifications and their cursor survive restarts. The
 /// <c>knownNonces</c> seed and <see cref="RegisterNonce"/> remain available
 /// for migrations and controlled recovery.
 /// </para>
-/// <para><see cref="ConfirmConsumedAsync"/> verifies the L1 consumed bit and never treats local
-/// memory as authoritative. The canonical settlement finalizer submits the write first.</para>
+/// <para>Before forgetting a tracked nonce, consumption reads verify the L1 consumed bit
+/// and require the queue head to have advanced beyond that nonce.</para>
 /// </remarks>
-public sealed class RpcForcedInclusionSource : IForcedInclusionSource, IDisposable
+public sealed class RpcForcedInclusionSource : IRevertibleForcedInclusionSource, IDisposable
 {
     private readonly JsonRpcClient _rpc;
     private readonly UInt160 _registryHash;
     private readonly TimeSpan _cacheTtl;
     private readonly bool _ownsRpc;
     private readonly RpcForcedInclusionEventScanner? _eventScanner;
-    private readonly ConcurrentDictionary<ulong, byte> _knownNonces = new();
+    private readonly SortedDictionary<ulong, UInt256?> _knownNonces = [];
     private readonly Lock _cacheGate = new();
-    private readonly SemaphoreSlim _fetchConcurrency = new(8, 8); // Cap concurrent L1 RPC calls
+    private long _rollbackGeneration;
     private readonly SemaphoreSlim _refreshGate = new(1, 1);
-    private List<ForcedInclusionEntry>? _cachedDrain;
-    private DateTime _cacheUntilUtc = DateTime.MinValue;
+    private ForcedInclusionEntry[]? _cachedDrain;
+    private bool _cacheComplete;
+    private long _cacheStarted;
     private long _cacheGeneration;
+    // Cache arrays are replaced, never edited. Materialize only the requested
+    // prefix after releasing the cache lock, and only for external readers.
+    private readonly record struct QueueSnapshot(ForcedInclusionEntry[] Entries, int Count, long Generation)
+    {
+        internal ForcedInclusionEntry[] CopyEntries(CancellationToken cancellationToken)
+        {
+            if (Count == 0) return [];
+            var copy = new ForcedInclusionEntry[Count];
+            for (var i = 0; i < Count; i++)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                copy[i] = Entries[i].Snapshot();
+            }
+            return copy;
+        }
+    }
     private int _disposedFlag;
 
     /// <inheritdoc />
@@ -51,7 +69,7 @@ public sealed class RpcForcedInclusionSource : IForcedInclusionSource, IDisposab
     /// Construct.
     /// </summary>
     /// <param name="rpc">L1 JSON-RPC client.</param>
-    /// <param name="registryHash">Deployed <c>NeoHub.ForcedInclusion</c> hash.</param>
+    /// <param name="registryHash">Deployed <c>NeoHub.RollupHub</c> hash.</param>
     /// <param name="chainId">L2 chain id this source serves.</param>
     /// <param name="knownNonces">Optional migration/recovery seed; production discovery comes from <paramref name="eventScanner"/>.</param>
     /// <param name="cacheTtl">Drain-cache TTL (default 5s — short enough for live state, long enough that a batcher per-block call doesn't fan out per-known-nonce every time).</param>
@@ -72,8 +90,12 @@ public sealed class RpcForcedInclusionSource : IForcedInclusionSource, IDisposab
         if (registryHash.Equals(UInt160.Zero))
             throw new ArgumentException("registryHash must not be zero", nameof(registryHash));
         ChainIdValidator.ValidateL2(chainId);
+        if (cacheTtl < TimeSpan.Zero)
+            throw new ArgumentOutOfRangeException(nameof(cacheTtl), "Cache lifetime must be non-negative");
+        if (eventScanner is not null && !eventScanner.Matches(registryHash, chainId))
+            throw new ArgumentException("Forced-inclusion scanner chain or contract differs from the queue", nameof(eventScanner));
         _rpc = rpc;
-        _registryHash = registryHash;
+        _registryHash = new UInt160(registryHash.GetSpan());
         ChainId = chainId;
         _cacheTtl = cacheTtl ?? TimeSpan.FromSeconds(5);
         _ownsRpc = ownsRpc;
@@ -81,8 +103,8 @@ public sealed class RpcForcedInclusionSource : IForcedInclusionSource, IDisposab
         foreach (var nonce in knownNonces) RegisterNonce(nonce);
         if (_eventScanner is not null)
         {
-            foreach (var nonce in _eventScanner.LoadTrackedNonces())
-                RegisterDiscoveredNonce(nonce);
+            foreach (var (nonce, expected) in _eventScanner.LoadTrackedEntries())
+                _knownNonces[nonce] = expected;
         }
     }
 
@@ -155,20 +177,46 @@ public sealed class RpcForcedInclusionSource : IForcedInclusionSource, IDisposab
         get
         {
             ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposedFlag) != 0, this);
-            return _knownNonces.Count;
+            lock (_cacheGate) return _knownNonces.Count;
         }
     }
 
     /// <summary>
     /// Add a newly-discovered forced-tx nonce. Operators wire this to an L1
-    /// <c>OnForcedTxEnqueued</c> event subscription so the next
+    /// <c>ForcedTransactionEnqueued</c> event subscription so the next
     /// <see cref="DrainAsync"/> picks it up.
     /// </summary>
     public bool RegisterNonce(ulong nonce)
     {
         ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposedFlag) != 0, this);
-        _eventScanner?.TrackNonce(nonce);
-        return RegisterDiscoveredNonce(nonce);
+        lock (_cacheGate)
+        {
+            _eventScanner?.TrackNonce(nonce);
+            return RegisterDiscoveredNonce(nonce);
+        }
+    }
+
+    /// <inheritdoc />
+    public void RestoreRevertedTransactions(uint chainId, IReadOnlyList<(ulong Nonce, UInt256 TxHash)> transactions)
+    {
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposedFlag) != 0, this);
+        ArgumentNullException.ThrowIfNull(transactions);
+        if (chainId != ChainId) throw new ArgumentException("Forced-inclusion chain mismatch", nameof(chainId));
+        var captured = ForcedQueueChanges.Capture(transactions, static item => item);
+        if (captured.Count == 0) return;
+        lock (_cacheGate)
+        {
+            ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposedFlag) != 0, this);
+            foreach (var (nonce, hash) in captured)
+            {
+                if (_knownNonces.TryGetValue(nonce, out var existing) && existing is not null && existing != hash)
+                    throw new InvalidDataException($"Conflicting forced-inclusion identity for nonce {nonce}");
+            }
+            _eventScanner?.RestoreNonces(captured);
+            _rollbackGeneration++;
+            InvalidateCache();
+            foreach (var (nonce, hash) in captured) _knownNonces[nonce] = hash;
+        }
     }
 
     /// <summary>Force a fresh L1 fanout on the next <see cref="DrainAsync"/>.</summary>
@@ -178,71 +226,240 @@ public sealed class RpcForcedInclusionSource : IForcedInclusionSource, IDisposab
         {
             _cacheGeneration++;
             _cachedDrain = null;
-            _cacheUntilUtc = DateTime.MinValue;
         }
     }
 
     /// <inheritdoc />
     public async ValueTask<IReadOnlyList<ForcedInclusionEntry>> DrainAsync(int max, CancellationToken cancellationToken = default)
+        => (await DrainSnapshotAsync(max, cancellationToken).ConfigureAwait(false)).CopyEntries(cancellationToken);
+
+    private enum ReadPurpose { Discovery, Batch, Overdue }
+    private readonly record struct PrefixRead(
+        QueueSnapshot Snapshot, List<ulong>? Consumed, bool Complete, ulong? Missing = null);
+
+    /// <inheritdoc />
+    public async ValueTask<IReadOnlyList<ForcedInclusionEntry>> DrainForBatchAsync(
+        int max, CancellationToken cancellationToken = default)
+        => (await DrainSnapshotAsync(max, cancellationToken, ReadPurpose.Batch).ConfigureAwait(false))
+            .CopyEntries(cancellationToken);
+
+    private async ValueTask<QueueSnapshot> DrainSnapshotAsync(
+        int max, CancellationToken cancellationToken, ReadPurpose purpose = ReadPurpose.Discovery)
     {
+        var forBatch = purpose == ReadPurpose.Batch;
         ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposedFlag) != 0, this);
         if (max < 0) throw new ArgumentOutOfRangeException(nameof(max), "max must be non-negative");
         cancellationToken.ThrowIfCancellationRequested();
-        if (max == 0) return Array.Empty<ForcedInclusionEntry>();
+        if (max == 0) return new([], 0, 0);
 
         if (_eventScanner is not null)
             await _eventScanner.ScanAsync(
                     nonce => RegisterDiscoveredNonce(nonce), cancellationToken)
                 .ConfigureAwait(false);
 
-        List<ForcedInclusionEntry>? drained;
-        lock (_cacheGate)
+        if (!forBatch)
         {
-            drained = _cachedDrain is not null && DateTime.UtcNow < _cacheUntilUtc
-                ? new List<ForcedInclusionEntry>(_cachedDrain)
-                : null;
+            lock (_cacheGate)
+                if (TryReadCache(max, out var cached)) return cached;
         }
-        if (drained is null)
+
+        await _refreshGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
         {
-            await _refreshGate.WaitAsync(cancellationToken).ConfigureAwait(false);
-            try
+            var retriedAdvance = false;
+            for (var attempt = 0; attempt < 8; attempt++)
             {
-                long generation;
-                lock (_cacheGate)
+                cancellationToken.ThrowIfCancellationRequested();
+                var candidate = await ReadCandidateAsync(max, cancellationToken).ConfigureAwait(false);
+                if (candidate is not { } read) continue;
+                var snapshot = read.Snapshot;
+                if (read.Missing is ulong missing)
                 {
-                    if (_cachedDrain is not null && DateTime.UtcNow < _cacheUntilUtc)
-                    {
-                        drained = new List<ForcedInclusionEntry>(_cachedDrain);
-                        generation = -1;
-                    }
-                    else
-                    {
-                        generation = _cacheGeneration;
-                    }
-                }
-                if (drained is null)
-                {
-                    drained = await FetchPendingAsync(cancellationToken).ConfigureAwait(false);
-                    drained.Sort((a, b) => a.Nonce.CompareTo(b.Nonce));
                     lock (_cacheGate)
                     {
-                        if (_cacheGeneration == generation)
-                        {
-                            _cachedDrain = new List<ForcedInclusionEntry>(drained);
-                            _cacheUntilUtc = DateTime.UtcNow + _cacheTtl;
-                        }
+                        cancellationToken.ThrowIfCancellationRequested();
+                        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposedFlag) != 0, this);
+                        if (snapshot.Generation != _cacheGeneration) continue;
+                        InvalidateCache();
+                        // Sparse migration seeds may point to absent entries.
+                        // Never let their partial result satisfy a later batch or
+                        // status query, or commit consumption from a disputed page.
+                        if (purpose == ReadPurpose.Discovery && read.Consumed is { Count: 0 }) return snapshot;
+                        throw new InvalidDataException($"Tracked forced-inclusion nonce {missing} is missing from L1");
                     }
                 }
+                // A fresh read may report every registered nonce consumed. Check
+                // that the head actually passed them before dropping any record.
+                ulong? head = null;
+                if ((forBatch && snapshot.Count != 0) || read.Consumed is { Count: > 0 })
+                    head = await RpcContractReader.ReadForcedHeadAsync(
+                        _rpc, _registryHash, ChainId, cancellationToken).ConfigureAwait(false);
+
+                lock (_cacheGate)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposedFlag) != 0, this);
+                    if (snapshot.Generation != _cacheGeneration) continue;
+                    if (head is ulong current && !ValidatePrefix(read, current, forBatch, retriedAdvance))
+                    {
+                        retriedAdvance = true;
+                        continue;
+                    }
+                    if (read.Consumed is null) return snapshot;
+                    return PublishPrefix(read, read.Consumed);
+                }
             }
-            finally
+            throw new InvalidOperationException("Forced-inclusion queue changed repeatedly during read");
+        }
+        finally
+        {
+            try { _refreshGate.Release(); }
+            catch (ObjectDisposedException) { }
+        }
+    }
+
+    private async ValueTask<PrefixRead?> ReadCandidateAsync(int max, CancellationToken cancellationToken)
+    {
+        long generation;
+        int remaining;
+        IEnumerator<ulong> cursor;
+        lock (_cacheGate)
+        {
+            if (TryReadCache(max, out var cached)) return new PrefixRead(cached, null, false);
+            remaining = _knownNonces.Count;
+            generation = _cacheGeneration;
+            if (remaining == 0) return new PrefixRead(new([], 0, generation), null, true);
+            cursor = _knownNonces.Keys.GetEnumerator();
+        }
+        using (cursor)
+            return await ReadPrefixAsync(cursor, remaining, max, generation, cancellationToken).ConfigureAwait(false);
+    }
+
+    // Called under _cacheGate. Retry a stale prefix once when another batch
+    // finalizes within its TTL. A gap or inconsistent consumption fails closed.
+    private bool ValidatePrefix(PrefixRead read, ulong head, bool forBatch, bool retriedAdvance)
+    {
+        var snapshot = read.Snapshot;
+        if (read.Consumed is { Count: > 0 } consumed && consumed[^1] >= head)
+        {
+            InvalidateCache();
+            throw new InvalidDataException(
+                $"Forced-inclusion nonce {consumed[^1]} is marked consumed at or beyond L1 head {head}");
+        }
+        if (snapshot.Count == 0) return true;
+        var first = snapshot.Entries[0].Nonce;
+        // Discovery can start after the head when the operator supplied a sparse
+        // seed. A pending entry below the head contradicts the consumption read.
+        if (!forBatch && first >= head) return true;
+        if (first != head)
+        {
+            InvalidateCache();
+            if (first < head && !retriedAdvance) return false;
+            throw new InvalidDataException(
+                $"Forced-inclusion queue for chain {ChainId} starts at {first}, but L1 expects {head}");
+        }
+        for (var i = 1; i < snapshot.Count; i++)
+        {
+            var previous = snapshot.Entries[i - 1].Nonce;
+            if (previous != ulong.MaxValue && snapshot.Entries[i].Nonce == previous + 1) continue;
+            InvalidateCache();
+            throw new InvalidDataException($"Forced-inclusion queue for chain {ChainId} has a gap after {previous}");
+        }
+        return true;
+    }
+
+    private QueueSnapshot PublishPrefix(PrefixRead read, List<ulong> consumed)
+    {
+        if (consumed.Count != 0)
+        {
+            InvalidateCache();
+            _eventScanner?.ForgetNonces(consumed, _knownNonces);
+            foreach (var nonce in consumed) _knownNonces.Remove(nonce);
+        }
+        _cachedDrain = read.Snapshot.Entries;
+        _cacheComplete = read.Complete;
+        _cacheStarted = Stopwatch.GetTimestamp();
+        return read.Snapshot with { Generation = _cacheGeneration };
+    }
+
+    private bool TryReadCache(int maximum, out QueueSnapshot snapshot)
+    {
+        if (_cachedDrain is not null && (_cacheComplete || _cachedDrain.Length >= maximum)
+            && Stopwatch.GetElapsedTime(_cacheStarted) < _cacheTtl)
+        {
+            snapshot = new(_cachedDrain, Math.Min(maximum, _cachedDrain.Length), _cacheGeneration);
+            return true;
+        }
+        snapshot = default;
+        return false;
+    }
+
+    // Every mutation of the nonce map outside this refresh invalidates the
+    // generation under _cacheGate. Only advance the ordered cursor while holding
+    // that lock. No lock is held across an RPC request.
+    private async ValueTask<PrefixRead?> ReadPrefixAsync(
+        IEnumerator<ulong> cursor, int remaining, int maximum, long generation, CancellationToken cancellationToken)
+    {
+        var pending = new List<ForcedInclusionEntry>();
+        var consumed = new List<ulong>();
+        ulong? missing = null;
+        var options = new ParallelOptions { MaxDegreeOfParallelism = 8, CancellationToken = cancellationToken };
+        while (remaining > 0 && pending.Count < maximum)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var size = Math.Min(Math.Min(remaining, maximum - pending.Count), ForcedQueueBinding.MaxEntriesPerBatch);
+            var page = new ulong[size];
+            lock (_cacheGate)
             {
-                try { _refreshGate.Release(); }
-                catch (ObjectDisposedException) { }
+                if (generation != _cacheGeneration) return null;
+                for (var i = 0; i < size; i++)
+                {
+                    if (!cursor.MoveNext()) throw new InvalidOperationException("Forced queue changed during a drain");
+                    page[i] = cursor.Current;
+                }
+            }
+            remaining -= size;
+            var results = new (bool Consumed, ForcedInclusionEntry? Entry)[size];
+            await Parallel.ForEachAsync(Enumerable.Range(0, size), options, async (index, token) =>
+            {
+                results[index] = await FetchEntryAsync(page[index], token).ConfigureAwait(false);
+            }).ConfigureAwait(false);
+
+            lock (_cacheGate)
+            {
+                if (generation != _cacheGeneration) return null;
+                for (var i = 0; i < size; i++)
+                {
+                    var nonce = page[i];
+                    var result = results[i];
+                    if (result.Consumed)
+                    {
+                        consumed.Add(nonce);
+                        continue;
+                    }
+                    var expected = _knownNonces[nonce];
+                    if (expected is not null && expected != result.Entry?.TxHash)
+                        throw new InvalidDataException($"Recovered forced transaction missing or changed at nonce {nonce}");
+                    if (result.Entry is not null) pending.Add(result.Entry);
+                    else missing ??= nonce;
+                }
             }
         }
 
-        // Queue identity is proven by contiguous nonce and txHash, never by deadline reordering.
-        return drained.Take(max).ToArray();
+        return new PrefixRead(new(pending.ToArray(), pending.Count, generation), consumed, remaining == 0, missing);
+    }
+
+    /// <inheritdoc />
+    public ValueTask AcknowledgeFinalizedAsync(
+        IReadOnlyList<ForcedInclusionConsumptionProof> proofs, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(proofs);
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposedFlag) != 0, this);
+        cancellationToken.ThrowIfCancellationRequested();
+        // The finalizer has already performed the read-back. A new drain must
+        // observe L1 again before dropping records from the durable scanner.
+        InvalidateCache();
+        return ValueTask.CompletedTask;
     }
 
     /// <inheritdoc />
@@ -252,6 +469,8 @@ public sealed class RpcForcedInclusionSource : IForcedInclusionSource, IDisposab
     {
         ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposedFlag) != 0, this);
         cancellationToken.ThrowIfCancellationRequested();
+        long generation;
+        lock (_cacheGate) generation = _rollbackGeneration;
         var consumed = await RpcContractReader.InvokeReadAsync(
             _rpc,
             _registryHash,
@@ -261,26 +480,52 @@ public sealed class RpcForcedInclusionSource : IForcedInclusionSource, IDisposab
         if (!RpcContractReader.ParseBoolean(consumed))
             throw new InvalidOperationException(
                 $"forced-inclusion nonce {nonce} is not confirmed consumed on L1");
-        _eventScanner?.ForgetNonce(nonce);
-        _knownNonces.TryRemove(nonce, out _);
-        InvalidateCache();
+        lock (_cacheGate) CheckConfirmation(generation, cancellationToken);
+        var head = await RpcContractReader.ReadForcedHeadAsync(
+            _rpc, _registryHash, ChainId, cancellationToken).ConfigureAwait(false);
+        lock (_cacheGate)
+        {
+            CheckConfirmation(generation, cancellationToken);
+            if (nonce >= head)
+                throw new InvalidDataException(
+                    $"Forced-inclusion nonce {nonce} is marked consumed at or beyond L1 head {head}");
+            _eventScanner?.ForgetNonces([nonce], _knownNonces);
+            _knownNonces.Remove(nonce);
+            InvalidateCache();
+        }
+    }
+
+    private void CheckConfirmation(long generation, CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposedFlag) != 0, this);
+        if (generation != _rollbackGeneration)
+            throw new InvalidOperationException("Settlement rolled back during forced-inclusion confirmation");
     }
 
     /// <inheritdoc />
     public async ValueTask<bool> HasOverdueEntryAsync(uint nowUnixSeconds, CancellationToken cancellationToken = default)
     {
-        var pending = await DrainAsync(int.MaxValue, cancellationToken).ConfigureAwait(false);
+        var pending = await DrainSnapshotAsync(int.MaxValue, cancellationToken, ReadPurpose.Overdue).ConfigureAwait(false);
         // Overdue iff nowUnixSeconds >= DeadlineUnixSeconds (i.e. deadline <= now), matching
         // InMemoryForcedInclusionSource.HasOverdueEntryAsync, CensorshipDetector's continue-only-
         // when-now-<-deadline loop, and the on-chain ReportCensorship boundary. Using strict <
         // here would let the RPC path skip the detect pass at the exact deadline second that the
         // in-memory and on-chain paths already act on.
-        return pending.Any(e => e.DeadlineUnixSeconds <= nowUnixSeconds);
+        return HasOverdueEntry(pending.Entries, nowUnixSeconds);
+    }
+
+    private static bool HasOverdueEntry(ForcedInclusionEntry[] entries, uint nowUnixSeconds)
+    {
+        foreach (var entry in entries)
+            if (entry.DeadlineUnixSeconds <= nowUnixSeconds) return true;
+        return false;
     }
 
     /// <summary>
     /// Soft overdue check against the last successful drain cache only — no L1 scan or RPC.
-    /// Returns false when the cache is empty or expired. For offline LocalHost operator status;
+    /// A negative result covers only the cached prefix and can also mean the cache is empty
+    /// or expired. For offline LocalHost operator status,
     /// use <see cref="HasOverdueEntryAsync"/> when a live L1 poll is intended.
     /// </summary>
     public bool HasOverdueCachedEntry(uint nowUnixSeconds)
@@ -291,40 +536,13 @@ public sealed class RpcForcedInclusionSource : IForcedInclusionSource, IDisposab
                 return false;
             // Zero TTL means Drain always re-fetches, but keep the last snapshot for soft
             // status until InvalidateCache. Positive TTL respects the drain cache window.
-            if (_cacheTtl > TimeSpan.Zero && DateTime.UtcNow >= _cacheUntilUtc)
+            if (_cacheTtl > TimeSpan.Zero && Stopwatch.GetElapsedTime(_cacheStarted) >= _cacheTtl)
                 return false;
-            return _cachedDrain.Any(e => e.DeadlineUnixSeconds <= nowUnixSeconds);
+            return HasOverdueEntry(_cachedDrain, nowUnixSeconds);
         }
     }
 
-    private async Task<List<ForcedInclusionEntry>> FetchPendingAsync(CancellationToken ct)
-    {
-        var snapshot = _knownNonces.Keys.ToArray();
-        // Cap concurrent RPC calls to prevent L1 rate-limit exhaustion.
-        // Each nonce requires 2 RPC calls (getEntry + isConsumed); the semaphore
-        // ensures at most 8 nonces are fetched concurrently, regardless of queue size.
-        var fetchTasks = snapshot
-            .Select(n => FetchEntryThrottledAsync(n, ct))
-            .ToArray();
-        var entries = await Task.WhenAll(fetchTasks).ConfigureAwait(false);
-        return entries.Where(e => e is not null).Cast<ForcedInclusionEntry>().ToList();
-    }
-
-    private async Task<ForcedInclusionEntry?> FetchEntryThrottledAsync(ulong nonce, CancellationToken ct)
-    {
-        await _fetchConcurrency.WaitAsync(ct).ConfigureAwait(false);
-        try
-        {
-            return await FetchEntryAsync(nonce, ct).ConfigureAwait(false);
-        }
-        finally
-        {
-            try { _fetchConcurrency.Release(); }
-            catch (ObjectDisposedException) { }
-        }
-    }
-
-    private async Task<ForcedInclusionEntry?> FetchEntryAsync(ulong nonce, CancellationToken ct)
+    private async Task<(bool Consumed, ForcedInclusionEntry? Entry)> FetchEntryAsync(ulong nonce, CancellationToken ct)
     {
         var consumedTask = RpcContractReader.InvokeReadAsync(
             _rpc, _registryHash, "isConsumed", new object[] { ChainId, nonce }, ct).AsTask();
@@ -355,19 +573,13 @@ public sealed class RpcForcedInclusionSource : IForcedInclusionSource, IDisposab
         }
         await consumedTask.ConfigureAwait(false);
 
-        if (RpcContractReader.ParseBoolean(consumedTask.Result))
-        {
-            _eventScanner?.ForgetNonce(nonce);
-            _knownNonces.TryRemove(nonce, out _);
-            return null;
-        }
+        if (RpcContractReader.ParseBoolean(consumedTask.Result)) return (true, null);
         var entryBytes = RpcContractReader.ParseByteArray(entryResult);
-        if (entryBytes.Length == 0) return null; // L1 returns empty bytes when nonce not stored
-        return DecodeEntry(nonce, entryBytes);
+        return (false, entryBytes.Length == 0 ? null : DecodeEntry(nonce, entryBytes));
     }
 
     /// <summary>
-    /// Decode the canonical contract encoding (matches <c>ForcedInclusionContract.EncodeEntry</c>):
+    /// Decode the canonical contract encoding (matches <c>RollupHub.EncodeForcedEntry</c>):
     /// <c>[20B sender][32B txHash][4B txLen LE][txBytes][4B deadline LE]</c>.
     /// </summary>
     public static ForcedInclusionEntry DecodeEntry(ulong nonce, ReadOnlySpan<byte> bytes)
@@ -422,15 +634,17 @@ public sealed class RpcForcedInclusionSource : IForcedInclusionSource, IDisposab
     {
         if (Interlocked.Exchange(ref _disposedFlag, 1) != 0) return;
         _eventScanner?.Dispose();
-        _fetchConcurrency.Dispose();
         _refreshGate.Dispose();
         if (_ownsRpc) _rpc.Dispose();
     }
 
     private bool RegisterDiscoveredNonce(ulong nonce)
     {
-        var added = _knownNonces.TryAdd(nonce, 1);
-        if (added) InvalidateCache();
-        return added;
+        lock (_cacheGate)
+        {
+            if (!_knownNonces.TryAdd(nonce, null)) return false;
+            InvalidateCache();
+            return true;
+        }
     }
 }

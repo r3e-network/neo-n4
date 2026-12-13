@@ -19,6 +19,7 @@
 
   <ItemGroup>
     <InternalsVisibleTo Include="Neo.L2.Executor.UnitTests" />
+    <InternalsVisibleTo Include="Neo.L2.Executor.RiscV" />
   </ItemGroup>
 
 </Project>

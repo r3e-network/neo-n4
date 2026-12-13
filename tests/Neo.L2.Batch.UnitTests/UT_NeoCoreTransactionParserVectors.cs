@@ -60,11 +60,30 @@ public sealed class UT_NeoCoreTransactionParserVectors
         Assert.AreEqual(9, count);
     }
 
-    private static void Parse(byte[] bytes)
+    [TestMethod]
+    public void TransactionHasher_FollowsN4ColumnOfSharedRustVectors()
+    {
+        var path = Path.Combine(AppContext.BaseDirectory, "TestingVectors", "neo_transaction_parser_vectors.hex");
+        var count = 0;
+        foreach (var line in File.ReadLines(path).Where(line => line.Length > 0 && !line.StartsWith('#')))
+        {
+            var columns = line.Split('|');
+            var bytes = Convert.FromHexString(columns[3]);
+            if (columns[2] == "true")
+                Assert.AreEqual(Parse(bytes).Hash, TransactionHasher.Hash(bytes), columns[0]);
+            else
+                Assert.ThrowsExactly<ArgumentException>(() => TransactionHasher.Hash(bytes), columns[0]);
+            count++;
+        }
+        Assert.AreEqual(9, count);
+    }
+
+    private static Transaction Parse(byte[] bytes)
     {
         var transaction = new Transaction { Signers = [], Attributes = [], Witnesses = [] };
         var reader = new MemoryReader(bytes);
         ((ISerializable)transaction).Deserialize(ref reader);
         Assert.AreEqual(bytes.Length, reader.Position);
+        return transaction;
     }
 }

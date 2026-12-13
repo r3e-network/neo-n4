@@ -96,10 +96,10 @@ to brittle prose counts.
 
 - **Chain creation CLI (templates, scaffolding)** ✅ — `tools/Neo.Stack.Cli/` (`create-chain`)
 - **Node-directory init** ✅ — `tools/Neo.Stack.Cli/` (`init-l2`)
-- **Chain registration (configBytes hex emit)** ✅ — `tools/Neo.Stack.Cli/` (`register-chain`)
-- **Bridge adapter deploy plan** ✅ — `tools/Neo.Stack.Cli/` (`deploy-bridge-adapter`)
+- **Chain registration, read-only preview and on-chain verification** ✅ — `tools/Neo.Stack.Cli/` (`register-chain`)
+- **Bridge mapping preview, two-chain preflight and readback** ✅ — `tools/Neo.Stack.Cli/` (`deploy-bridge-adapter`)
 - **Sequencer / batcher / prover preflight** ✅ — `tools/Neo.Stack.Cli/` (`start-{sequencer,batcher,prover}`)
-- **Batch submission preflight** ✅ — `tools/Neo.Stack.Cli/` (`submit-batch`)
+- **Batch inspection, signed submission and confirmation** ✅ — `tools/Neo.Stack.Cli/` (`submit-batch`)
 - **Config sanity-checker** ✅ — `tools/Neo.Stack.Cli/` (`validate`)
 - **Declarative L1 deploy planner** ✅ — `tools/Neo.Hub.Deploy/` (`scaffold` / `plan` / `verify`)
 - **Post-deploy wiring hints** ✅ — `tools/Neo.Hub.Deploy/` (`PostDeployActions`)

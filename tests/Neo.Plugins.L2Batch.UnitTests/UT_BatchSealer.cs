@@ -9,6 +9,178 @@ namespace Neo.Plugins.L2Batch.UnitTests;
 public class UT_BatchSealer
 {
     [TestMethod]
+    [DataRow(true)]
+    [DataRow(false)]
+    public void Callback_CannotAdvanceSealerDuringEnumeration(bool restore)
+    {
+        var sealer = new BatchSealer(ForcedSettings(1), new InMemoryMetrics(), () => 0);
+        Exception? nested = null;
+        IEnumerable<byte[]> ReadTransactions()
+        {
+            try
+            {
+                if (restore) sealer.RestoreCheckpoint(new SealedBatchCheckpoint(10, 10, new UInt256()));
+                else sealer.OnBlockCommit(1, 10, 1, NoTxs());
+            }
+            catch (Exception ex) { nested = ex; }
+            yield return [7];
+        }
+        var batch = sealer.OnBlockCommit(1, 10, 1, ReadTransactions());
+        Assert.IsInstanceOfType<InvalidOperationException>(nested);
+        Assert.IsNotNull(batch);
+        Assert.AreEqual(1UL, batch.BatchNumber);
+        Assert.AreEqual(1, batch.Transactions.Count);
+        sealer.AcknowledgeExecution(1, new UInt256());
+        Assert.AreEqual(2UL, sealer.NextExpectedBlock);
+    }
+
+    [TestMethod]
+    public void CheckpointGuard_ZeroIsNotAnIdempotentAcknowledgement()
+    {
+        var sealer = new BatchSealer(ForcedSettings(1), new InMemoryMetrics(), () => 0);
+        Assert.ThrowsExactly<ArgumentOutOfRangeException>(() => sealer.AcknowledgeExecution(0, new UInt256()));
+        var batch = sealer.OnBlockCommit(0, 10, 1, NoTxs());
+        Assert.ThrowsExactly<ArgumentOutOfRangeException>(() => sealer.AcknowledgeExecution(0, new UInt256()));
+        Assert.AreSame(batch, sealer.PendingBatch);
+        sealer.AcknowledgeExecution(1, new UInt256());
+        sealer.AcknowledgeExecution(1, new UInt256());
+        Assert.AreEqual(2UL, sealer.NextBatchNumber);
+    }
+
+    [TestMethod]
+    public void CheckpointGuard_PreservesZeroBasedAndMaximumBlockCheckpoints()
+    {
+        var first = new BatchSealer(ForcedSettings(1), new InMemoryMetrics(), () => 0);
+        first.RestoreCheckpoint(new SealedBatchCheckpoint(1, 0, new UInt256()));
+        Assert.AreEqual(1UL, first.NextExpectedBlock);
+        var last = new BatchSealer(ForcedSettings(1), new InMemoryMetrics(), () => 0);
+        last.RestoreCheckpoint(new SealedBatchCheckpoint(1UL + uint.MaxValue, uint.MaxValue, new UInt256()));
+        Assert.AreEqual(1UL + uint.MaxValue, last.NextExpectedBlock);
+    }
+
+    private static CrossChainMessage Reserved(ulong nonce) => new()
+    {
+        SourceChainId = 0, TargetChainId = 1001, Nonce = nonce,
+        MessageType = MessageType.Call, Sender = new(), Receiver = new(),
+        MessageHash = new(), Payload = new byte[] { 7 },
+    };
+
+    [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public void FreshBatch_InvalidDrainReleasesEntireSelection(bool oversized)
+    {
+        CrossChainMessage[] items = oversized
+            ? Enumerable.Range(1, BatchSealer.MaxL1MessagesPerBatch + 1).Select(i => Reserved((ulong)i)).ToArray()
+            : [Reserved(1), null!, Reserved(3)];
+        var released = new List<ulong>();
+        var sealer = new BatchSealer(ForcedSettings(1), new InMemoryMetrics(), () => 0,
+            l1MessageDrain: _ => items,
+            onFreshBatchRollback: selected => released.AddRange(selected.Select(m => m.Nonce)));
+        Assert.ThrowsExactly<InvalidOperationException>(() => sealer.OnBlockCommit(1, 10, 1, NoTxs()));
+        CollectionAssert.AreEqual(items.Where(m => m is not null).Select(m => m.Nonce).ToArray(), released);
+        Assert.IsFalse(sealer.HasOpenBatch);
+        Assert.IsNull(sealer.PendingBatch);
+    }
+
+    [TestMethod]
+    public void FreshBatch_FailedRollbackBlocksFurtherDrainsUntilReleased()
+    {
+        var polls = 0;
+        var releases = new List<byte>();
+        var fail = true;
+        var sealer = new BatchSealer(ForcedSettings(1), new InMemoryMetrics(), () => 0,
+            l1MessageDrain: _ => { polls++; return [Reserved(1)]; },
+            l1FinalizedHeight: () => fail ? throw new InvalidOperationException("height") : 10u,
+            onFreshBatchRollback: selected =>
+            {
+                releases.Add(selected[0].Payload.Span[0]);
+                System.Runtime.InteropServices.MemoryMarshal.AsMemory(selected[0].Payload).Span.Clear();
+                if (fail) throw new System.IO.IOException("release");
+            });
+        var error = Assert.ThrowsExactly<AggregateException>(() => sealer.OnBlockCommit(1, 10, 1, NoTxs()));
+        CollectionAssert.AreEqual(new[] { "height", "release" }, error.InnerExceptions.Select(e => e.Message).ToArray());
+        Assert.ThrowsExactly<AggregateException>(() => sealer.OnBlockCommit(1, 10, 1, NoTxs()));
+        Assert.AreEqual(1, polls);
+        fail = false;
+        var retry = sealer.OnBlockCommit(1, 10, 1, NoTxs());
+        Assert.IsNotNull(retry);
+        Assert.AreEqual(2, polls);
+        CollectionAssert.AreEqual(new byte[] { 7, 7, 7 }, releases);
+    }
+
+    [TestMethod]
+    [DataRow("clock")]
+    [DataRow("height")]
+    [DataRow("committee")]
+    public void OpenBatch_InterruptedAppendCanRetryWithoutRedraining(string stage)
+    {
+        bool interrupt = false;
+        int drains = 0;
+        var sealer = new BatchSealer(ForcedSettings(stage == "clock" ? 3 : 2), new InMemoryMetrics(),
+            nowUtcMillis: () => interrupt && stage == "clock" ? throw new InvalidOperationException("clock") : 1,
+            l1MessageDrain: _ => { drains++; return []; },
+            l1FinalizedHeight: () => interrupt && stage == "height" ? throw new InvalidOperationException("height") : 99u,
+            sequencerCommitteeHash: () => interrupt && stage == "committee"
+                ? throw new InvalidOperationException("committee") : UInt256.Zero);
+
+        Assert.IsNull(sealer.OnBlockCommit(8, 80, 11, [new byte[] { 8 }]));
+        interrupt = true;
+        var error = Assert.ThrowsExactly<InvalidOperationException>(() =>
+            sealer.OnBlockCommit(9, 90, 11, [new byte[] { 0xff }]));
+        Assert.AreEqual(stage, error.Message);
+        Assert.IsTrue(sealer.HasOpenBatch);
+        Assert.IsNull(sealer.PendingBatch);
+        Assert.AreEqual(9UL, sealer.NextExpectedBlock);
+        Assert.AreEqual(1, sealer.InProgressTxCount);
+        interrupt = false;
+        var batch = sealer.OnBlockCommit(9, 90, 11, [new byte[] { 9 }]);
+        if (stage == "clock") batch = sealer.OnBlockCommit(10, 100, 11, NoTxs());
+        Assert.IsNotNull(batch);
+        Assert.AreEqual(1, drains);
+        Assert.AreEqual(2, batch.Transactions.Count);
+        Assert.AreEqual(99u, batch.BlockContext.L1FinalizedHeight);
+        CollectionAssert.AreEqual(new byte[] { 8 }, batch.Transactions[0].ToArray());
+        CollectionAssert.AreEqual(new byte[] { 9 }, batch.Transactions[1].ToArray());
+        sealer.AcknowledgeExecution(1, new UInt256());
+        Assert.AreEqual(batch.LastBlock + 1, sealer.NextExpectedBlock);
+    }
+
+    [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public void BlockInput_CapturesEachTransactionBeforeNextReadOrDrain(bool reused)
+    {
+        var buffer = new byte[] { 1 };
+        IEnumerable<byte[]> Transactions()
+        {
+            yield return buffer;
+            buffer[0] = 2;
+            yield return buffer;
+        }
+        var sealer = new BatchSealer(ForcedSettings(1), new InMemoryMetrics(), () => 1,
+            l1MessageDrain: _ => { if (!reused) buffer[0] = 9; return []; });
+        var batch = sealer.OnBlockCommit(1, 100, 11, reused ? Transactions() : [buffer]);
+        Assert.IsNotNull(batch);
+        CollectionAssert.AreEqual(new byte[] { 1 }, batch.Transactions[0].ToArray());
+        if (reused) CollectionAssert.AreEqual(new byte[] { 2 }, batch.Transactions[1].ToArray());
+    }
+
+    [TestMethod]
+    [DataRow(0UL)]
+    [DataRow(ulong.MaxValue)]
+    public void Checkpoint_InvalidAttemptDoesNotConsumeRestore(ulong number)
+    {
+        var sealer = new BatchSealer(ForcedSettings(1), new InMemoryMetrics(), () => 1);
+        Assert.ThrowsExactly<ArgumentException>(() =>
+            sealer.RestoreCheckpoint(new SealedBatchCheckpoint(number, 10, new UInt256())));
+        Assert.IsNull(sealer.NextExpectedBlock);
+        sealer.RestoreCheckpoint(new SealedBatchCheckpoint(2, 10, new UInt256()));
+        Assert.AreEqual(11UL, sealer.NextExpectedBlock);
+        Assert.AreEqual(3UL, sealer.NextBatchNumber);
+    }
+
+    [TestMethod]
     public void Sealer_AccumulatesBlocks_UntilBlockCountTrigger()
     {
         var settings = new L2BatchSettings

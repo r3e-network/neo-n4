@@ -1,14 +1,16 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
 import unittest
 import urllib.request
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
-from neo_n4_sdk import L2RpcClient, L2RpcServerError
+from neo_n4_sdk import BatchStatus, L2RpcClient, L2RpcProtocolError, L2RpcServerError, ProofType
 
 
 REQUIRED_VARIABLES = (
@@ -102,6 +104,7 @@ def assert_typed_case(test: unittest.TestCase, client: L2RpcClient, test_case: d
             "daCommitment": batch.da_commitment,
             "publicInputHash": batch.public_input_hash,
             "proofType": int(batch.proof_type),
+            "proofTypeName": ProofType(batch.proof_type).name.capitalize(),
             "proof": batch.proof,
             "encoded": batch.encoded,
         })
@@ -165,6 +168,37 @@ class LiveSdkConformanceTests(unittest.TestCase):
     def test_n4_node_base_rpc_methods_match_deployment_fixture(self) -> None:
         _, n4, _, _, n4_fixture = configuration()
         assert_base_node(self, n4, n4_fixture)
+
+    def test_n4_node_commitment_finality_binds_proof_bytes(self) -> None:
+        _, n4, chain_id, _, fixture = configuration()
+        client = L2RpcClient(n4, chain_id)
+        sample = next(case for case in fixture["cases"] if case["name"] == "batch")
+        height = read_u64(sample["params"][1])
+        batch = client.get_batch(height)
+        self.assertIsNotNone(batch)
+        self.assertEqual(sample["result"]["encoded"], batch.encoded)
+        encoded = bytearray.fromhex(batch.encoded)
+        digest = hashlib.sha256(hashlib.sha256(encoded).digest()).digest()[::-1]
+        raw = raw_rpc(n4, "getl2batchstatus", [chain_id, str(height), True])
+        self.assertEqual(chain_id, raw["chainId"])
+        self.assertEqual(str(height), raw["batchNumber"])
+        self.assertEqual("0x" + digest.hex(), raw["commitmentHash"])
+        status = client.get_commitment_status(batch)
+        active = (BatchStatus.PENDING, BatchStatus.CHALLENGEABLE, BatchStatus.FINALIZED)
+        self.assertIn(raw["status"], active)
+        self.assertIn(status.status, active)
+        if status.status == BatchStatus.FINALIZED:
+            final = client.wait_for_commitment_finality(batch, timeout_seconds=5, poll_interval_seconds=0.05)
+            self.assertEqual(BatchStatus.FINALIZED, final.status)
+
+        proof = bytearray.fromhex(batch.proof)
+        proof[-1] ^= 1
+        encoded[-1] ^= 1
+        other = replace(batch, proof=proof.hex().upper(), encoded=encoded.hex().upper())
+        with self.assertRaisesRegex(L2RpcProtocolError, "commitmentHash mismatch"):
+            client.get_commitment_status(other)
+        with self.assertRaisesRegex(L2RpcProtocolError, "commitmentHash mismatch"):
+            client.wait_for_commitment_finality(other, timeout_seconds=5, poll_interval_seconds=0.05)
 
     def test_n4_node_all_typed_l2_queries_and_wrong_chain_failure_match_deployment_fixture(self) -> None:
         _, n4, chain_id, _, n4_fixture = configuration()

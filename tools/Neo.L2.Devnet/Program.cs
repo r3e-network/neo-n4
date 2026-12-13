@@ -36,9 +36,8 @@ namespace Neo.L2.Devnet;
 /// <see cref="KeyedStateStore"/> backs the post-state-root oracle, so each batch's
 /// <c>preStateRoot</c> equals the previous batch's <c>postStateRoot</c>.
 /// </summary>
-internal static class Program
+internal static partial class Program
 {
-    private const uint LocalChainId = 1001;
     private static readonly UInt160 NeoL1 = UInt160.Parse("0x" + new string('9', 40));
     private static readonly UInt160 NeoL2 = PlatformAssets.L2NeoAsset;
     private static readonly UInt160 GasL1 = UInt160.Parse("0x" + new string('1', 40));
@@ -67,7 +66,7 @@ internal static class Program
 
     public static async Task<int> Main(string[] args)
     {
-        if (args.Length > 0 && (args[0] == "--help" || args[0] == "-h"))
+        if (args.Any(arg => arg is "--help" or "-h"))
         {
             PrintUsage();
             return 0;
@@ -85,15 +84,7 @@ internal static class Program
 
     private static async Task<int> RunAsync(string[] args)
     {
-        var batches = 3;
-        if (args.Length > 0 && !args[0].StartsWith("-", StringComparison.Ordinal))
-        {
-            if (!int.TryParse(args[0], out batches) || batches < 0)
-            {
-                Console.Error.WriteLine($"batches count must be a non-negative integer, got '{args[0]}'");
-                return 1;
-            }
-        }
+        var batches = DevnetArgs.ParseBatchCount(args);
         var metricsPort = DevnetArgs.ParseMetricsPort(args);
         var dataDir = DevnetArgs.ParseDataDir(args);
         var configPath = DevnetArgs.ParseConfigPath(args);
@@ -104,7 +95,7 @@ internal static class Program
         // the repository's canonical N4 DA policy when no --config is supplied. The
         // declared proofType (or the floor route the label accepts) selects the prover
         // below, so the commitment always matches the advertised label.
-        var labelOverrides = DevnetLabelOverrides.ReadFromConfig(configPath);
+        var labelOverrides = DevnetLabelOverrides.ReadFromConfig(configPath, requireReadable: true);
         var chainId = labelOverrides.ChainId;
         var proofKind = labelOverrides.ProofKind;
         if (!ProofRouting.AcceptsProofType(labelOverrides.SecurityLevel, proofKind))
@@ -115,14 +106,24 @@ internal static class Program
             return 2;
         }
 
-        Console.WriteLine("┌─────────────────────────────────────────────┐");
-        Console.WriteLine("│  Neo Elastic Network — devnet runner v0.2    │");
-        Console.WriteLine($"│  chainId = {chainId}, batches = {batches,2}                      │");
-        Console.WriteLine("└─────────────────────────────────────────────┘");
-        Console.WriteLine();
+        if (batches == 0 && dataDir is null)
+            throw new ArgumentException("A zero batch count requires --data-dir with a saved devnet to verify.");
+        if (batches > 0 && executorMode == "riscv" && !RiscVHost.IsAvailable)
+        {
+            Console.Error.WriteLine("[wire] NeoVM2/RISC-V executor requested but neo_riscv_host is unavailable.");
+            Console.Error.WriteLine("       Build external/neo-riscv-vm and place neo_riscv_host.dll (Windows) or libneo_riscv_host.so (Linux/WSL)");
+            Console.Error.WriteLine("       on PATH/LD_LIBRARY_PATH, or use --executor reference for a smoke test.");
+            Console.Error.WriteLine("       On Windows, also put dependent runtime DLLs such as libunwind.dll on PATH.");
+            if (!string.IsNullOrWhiteSpace(RiscVHost.LastAvailabilityError))
+                Console.Error.WriteLine($"       Native load error: {RiscVHost.LastAvailabilityError}");
+            return 1;
+        }
+
+        Console.WriteLine($"Neo Elastic Network — devnet runner (chainId={chainId}, batches={batches})");
         if (dataDir is not null)
         {
-            Directory.CreateDirectory(dataDir);
+            ValidateStoreDirectories(dataDir, batches);
+            if (batches > 0) Directory.CreateDirectory(dataDir);
             Console.WriteLine($"[persist] RocksDB-backed stores at {dataDir} (data survives restart)");
         }
         else
@@ -176,19 +177,56 @@ internal static class Program
 
         var verifierRegistry = new VerifierRegistry();
         verifierRegistry.Register(verifier);
+        verifierRegistry.SealAfterInit();
+
+        var verifyOnly = batches == 0;
+        using var stateBacking = MaybeRocks(dataDir, "state", verifyOnly) ?? new InMemoryKeyValueStore();
+        using var stateStore = new KeyedStateStore(stateBacking);
+        var initialEntryCount = stateStore.Count;
+        Console.WriteLine($"[wire] keyed state store + oracle ({initialEntryCount} initial entries)");
+
+        using var rpcProofStore = MaybeRocks(dataDir, "rpc-proofs", verifyOnly) ?? new InMemoryKeyValueStore();
+        var savedProfile = ReadProfile(rpcProofStore, labelOverrides, executorMode, verifyOnly);
+        if (savedProfile is not null) executorMode = savedProfile.Executor;
+        using var rpcStore = new InMemoryL2RpcStore(chainId, labelOverrides.SecurityLevel, rpcProofStore)
+        {
+            DAMode = labelOverrides.DAMode,
+            GatewayEnabled = labelOverrides.GatewayEnabled,
+            Sequencer = labelOverrides.Sequencer,
+            Exit = labelOverrides.Exit,
+            ExecutionProfile = executorMode,
+        };
 
         // Sequencer committee — 3 sequencers, all bonded. Optionally RocksDB-backed
         // when --data-dir was supplied so state survives a restart.
-        var committeeStore = MaybeRocks(dataDir, "sequencer");
+        using var committeeStore = MaybeRocks(dataDir, "sequencer", verifyOnly);
         // `using` for proper disposal on shutdown — RocksDB's WAL guarantees durability,
         // but a clean dispose flushes the memtable + closes file handles deterministically
         // so a restart re-opens against a tidy DB rather than the WAL replay path.
         using var committeeProvider = committeeStore is null
             ? new InMemorySequencerCommitteeProvider(chainId, maxCommitteeSize: 7)
-            : new InMemorySequencerCommitteeProvider(chainId, committeeStore, ownsStore: true, maxCommitteeSize: 7);
-        // Skip re-registration if the store already had members from a prior run.
+            : new InMemorySequencerCommitteeProvider(chainId, committeeStore, ownsStore: false, maxCommitteeSize: 7);
+        var savedNumber = rpcStore.GetLatestBatchNumber();
+        var hasHead = savedNumber.HasValue;
+        if (!hasHead && verifyOnly)
+            throw new InvalidDataException("No saved devnet batch to verify. Check --data-dir or run with a positive count.");
+        if (!hasHead && (initialEntryCount != 0 || rpcStore.DepositCount != 0 || rpcStore.CountWithdrawalProofs() != 0))
+            throw new InvalidDataException("Devnet state, deposits or withdrawal proofs exist without a batch record. Restore matching state and rpc-proofs directories.");
+
+        if (dataDir is not null && savedProfile is null && savedNumber is { } number)
+        {
+            var head = rpcStore.GetBatch(number)!;
+            executorMode = ResolveLegacyExecutor(head, dataDir, executorMode, verifyOnly);
+            Console.WriteLine($"[persist] legacy directory without a saved profile. Inferred executor {executorMode}.");
+        }
+        using var neovmStore = executorMode == "neovm"
+            ? OpenNativeState(dataDir, hasHead || savedProfile is not null, verifyOnly)
+            : null;
+
         if ((await committeeProvider.GetActiveCommitteeAsync()).Count == 0)
         {
+            if (hasHead)
+                throw new InvalidDataException("Missing devnet committee. Restore the matching sequencer directory.");
             for (var i = 0; i < 3; i++)
             {
                 var (pub, _) = GenKey((byte)(100 + i));
@@ -200,35 +238,14 @@ internal static class Program
         var initialCommittee = await committeeProvider.GetActiveCommitteeAsync();
         Console.WriteLine($"[wire] sequencer committee: {initialCommittee.Count} active members");
 
-        // Real state store + oracle. Seed Alice with 0 balance.
-        var stateBacking = MaybeRocks(dataDir, "state");
-        using var stateStore = stateBacking is null
-            ? new KeyedStateStore()
-            : new KeyedStateStore(stateBacking, ownsBacking: true);
-        var stateRootOracle = new KeyedStateRootOracle(stateStore);
-        Console.WriteLine($"[wire] keyed state store + oracle ({stateStore.Count} initial entries)");
-
-        var rpcProofStore = MaybeRocks(dataDir, "rpc-proofs");
-        using var rpcStore = rpcProofStore is null
-            ? new InMemoryL2RpcStore(chainId, labelOverrides.SecurityLevel)
-            {
-                DAMode = labelOverrides.DAMode,
-                GatewayEnabled = labelOverrides.GatewayEnabled,
-                Sequencer = labelOverrides.Sequencer,
-                Exit = labelOverrides.Exit,
-            }
-            : new InMemoryL2RpcStore(chainId, labelOverrides.SecurityLevel, rpcProofStore, ownsProofs: true)
-            {
-                DAMode = labelOverrides.DAMode,
-                GatewayEnabled = labelOverrides.GatewayEnabled,
-                Sequencer = labelOverrides.Sequencer,
-                Exit = labelOverrides.Exit,
-            };
-        rpcStore.RegisterAsset(GasL1, GasL2);
-        rpcStore.RegisterAsset(NeoL1, NeoL2);
-        rpcStore.RegisterAsset(UsdtL1, UsdtL2);
-        rpcStore.RegisterAsset(UsdcL1, UsdcL2);
-        rpcStore.RegisterAsset(BtcL1, BtcL2);
+        // Validate persisted mappings before any recovery can finalize a pending batch.
+        foreach (var (l1, l2) in new[] { (GasL1, GasL2), (NeoL1, NeoL2), (UsdtL1, UsdtL2), (UsdcL1, UsdcL2), (BtcL1, BtcL2) })
+        {
+            if (!hasHead)
+                rpcStore.RegisterAsset(l1, l2);
+            else if (!l2.Equals(rpcStore.GetBridgedAsset(l1)))
+                throw new InvalidDataException($"Missing or inconsistent devnet asset mapping for {l1}.");
+        }
         var rpc = new L2RpcMethods(rpcStore);
 
         // DA writer. With --data-dir, payloads are content-addressed in RocksDB so a
@@ -245,50 +262,49 @@ internal static class Program
                 : DAMode.NeoFS;
         IDAWriter daWriter = dataDir is null
             ? L2DAPlugin.BuildDefaultWriter(writerMode, dataDir: null)
-            : L2DAPlugin.BuildDefaultWriter(DAMode.Local, Path.Combine(dataDir, "da"));
+            : verifyOnly
+                ? new PersistentDAWriter(RocksDbKeyValueStore.OpenReadOnly(Path.Combine(dataDir, "da")), ownsStore: true)
+                : L2DAPlugin.BuildDefaultWriter(DAMode.Local, Path.Combine(dataDir, "da"));
         using var daWriterDispose = daWriter as IDisposable;
+        var storage = dataDir is null ? "memory" : "RocksDB";
+        var runtimeDa = $"devnet DA: mode={daWriter.Mode} receiptKind={daWriter.ReceiptKind} storage={storage}";
         Console.WriteLine($"[wire] DA writer = {daWriter.GetType().Name} (mode={daWriter.Mode})");
+
+        var committeeHash = SequencerCommitteeHasher.Compute(initialCommittee);
+        var previous = await RestoreHeadAsync(rpcStore, stateStore, daWriter, verifierRegistry, committeeHash, batches, executorMode);
+        var priorNumber = previous?.BatchNumber ?? 0UL;
+        var priorBlock = previous?.LastBlock ?? 0UL;
+        if (priorNumber > uint.MaxValue - 1000UL - (ulong)batches ||
+            priorBlock > uint.MaxValue - (ulong)batches)
+            throw new InvalidOperationException("Requested batches exceed the devnet block height range");
+
+        if (batches == 0)
+        {
+            Console.WriteLine($"  {runtimeDa}");
+            Console.WriteLine("Devnet history and head verified.");
+            return 0;
+        }
 
         // Pick the per-tx executor based on --executor flag. Default `reference` keeps
         // the deterministic smoke-test path (no-op tx executor + 8-byte dummy tx).
         // `riscv` is the Neo N4 / NeoVM2 path through the PolkaVM-backed RISC-V host.
         // `counter` remains the sample custom-executor demo.
-        ITransactionExecutor txExec;
-        // neovm-mode also needs a dedicated NeoVM state store (separate from the L2's
-        // domain stateStore — native-contract storage layout differs from KeyedStateStore's).
-        // The store is disposed at end-of-run via DeferredDispose's `using` contract.
-        IL2KeyValueStore? neovmStore = null;
-        using var neovmDispose = new DeferredDispose(() => neovmStore?.Dispose());
+        ITransactionExecutor? txExec;
         switch (executorMode)
         {
             case "counter":
-                txExec = new CounterChainExecutor(
-                    chainId: chainId,
-                    state: new KeyedStateStoreAdapter(stateStore),
-                    emittingContract: GasL2);  // sentinel for the demo
+                // Each batch gets its own transaction overlay for the counter and bridge writes.
+                txExec = null;
                 Console.WriteLine($"[wire] tx executor = CounterChainExecutor (chainId={chainId}, --executor counter)");
                 break;
             case "neovm":
                 // Legacy NeoVM compatibility: useful for N3-era script checks, but not
                 // the canonical Neo N4 L2 execution target.
-                var neovmBacking = MaybeRocks(dataDir, "neovm-state");
-                neovmStore = neovmBacking ?? new InMemoryKeyValueStore();
-                NeoVMGenesisBootstrap.Run(neovmStore, NeoVMGenesisBootstrap.DefaultBootstrapSettings);
                 txExec = new ApplicationEngineTransactionExecutor(
-                    neovmStore, settings: NeoVMGenesisBootstrap.DefaultBootstrapSettings);
-                Console.WriteLine($"[wire] tx executor = ApplicationEngineTransactionExecutor (legacy NeoVM compatibility, --executor neovm; bootstrapped {neovmStore.Count} native-contract keys)");
+                    neovmStore!, settings: NeoVMGenesisBootstrap.DefaultBootstrapSettings);
+                Console.WriteLine($"[wire] tx executor = ApplicationEngineTransactionExecutor (legacy NeoVM compatibility, --executor neovm; {neovmStore!.Count} native-contract keys)");
                 break;
             case "riscv":
-                if (!RiscVHost.IsAvailable)
-                {
-                    Console.Error.WriteLine("[wire] NeoVM2/RISC-V executor requested but neo_riscv_host is unavailable.");
-                    Console.Error.WriteLine("       Build external/neo-riscv-vm and place neo_riscv_host.dll (Windows) or libneo_riscv_host.so (Linux/WSL)");
-                    Console.Error.WriteLine("       on PATH/LD_LIBRARY_PATH, or use --executor reference for a smoke test.");
-                    Console.Error.WriteLine("       On Windows, also put dependent runtime DLLs such as libunwind.dll on PATH.");
-                    if (!string.IsNullOrWhiteSpace(RiscVHost.LastAvailabilityError))
-                        Console.Error.WriteLine($"       Native load error: {RiscVHost.LastAvailabilityError}");
-                    return 1;
-                }
                 txExec = new RiscVTransactionExecutor();
                 Console.WriteLine("[wire] tx executor = RiscVTransactionExecutor (NeoVM2/RISC-V via PolkaVM, --executor riscv)");
                 break;
@@ -297,33 +313,32 @@ internal static class Program
                 Console.WriteLine("[wire] tx executor = ReferenceTransactionExecutor (no-op smoke-test default — pass --executor riscv for NeoVM2/RISC-V, --executor counter for the sample custom-executor demo, or --executor neovm for legacy NeoVM compatibility)");
                 break;
         }
-        var executor = new ReferenceBatchExecutor(txExec, stateRootOracle);
-
+        if (dataDir is not null && savedProfile is null)
+            SaveProfile(rpcProofStore, new DevnetProfile(executorMode, labelOverrides));
         var metrics = new InMemoryMetrics();
         Console.WriteLine($"[wire] in-memory metrics ({MetricNames.BatchesSealed.Substring(0, 3)} canonical naming)");
         Console.WriteLine();
 
         // ---- Walk through N batches ----
-        var preStateRoot = stateStore.ComputeRoot(); // start from empty store root = Zero
+        var preStateRoot = previous?.PostStateRoot ?? UInt256.Zero;
         var allCommitments = new List<L2BatchCommitment>();
         var publicInputsByBatch = new Dictionary<ulong, PublicInputs>();
         var daReceiptsByBatch = new Dictionary<ulong, DAReceipt>();
-        for (var batchNum = 1; batchNum <= batches; batchNum++)
+        for (int offset = 0; offset < batches; offset++)
         {
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            ulong batchNum = priorNumber + (ulong)offset + 1;
+            ulong blockIndex = priorBlock + (ulong)offset + 1;
+            using var transaction = new ExecutionStateTransaction(stateBacking);
+            using var stagedState = new KeyedStateStore(transaction);
+            var batchExecutor = txExec ?? new CounterChainExecutor(
+                chainId, new KeyedStateStoreAdapter(stagedState), GasL2);
             Console.WriteLine($"────── batch #{batchNum} ──────");
 
             // 1. Deposit via the same SharedBridge record → CrossChainMessage path production
             //    uses (RpcSharedBridgeDepositSource). Locally we inject the record into an
             //    in-memory source, drain it, process, then confirm consumption.
-            var depositAmount = new BigInteger(1_000_000 * batchNum);
-            var depositRecord = new SharedBridgeDepositRecord
-            {
-                Asset = GasL1,
-                Recipient = Alice,
-                Sender = Alice,
-                Nonce = (ulong)batchNum,
-                Amount = depositAmount,
-            };
+            var depositRecord = CreateDeposit(batchNum);
             var localDepositSource = new InMemorySharedBridgeDepositSource(chainId, L2BridgeNative);
             localDepositSource.Enqueue(depositRecord);
             // Production: L2BatchPlugin.WireL1MessageInbox drains + confirms after durable seal.
@@ -331,139 +346,58 @@ internal static class Program
             var drained = localDepositSource.Drain(1);
             if (drained.Count != 1)
                 throw new InvalidOperationException("local deposit drain did not yield the enqueued deposit");
-            var depositMsg = drained[0];
-            var mint = depositProcessor.Process(depositMsg);
-            // Apply to the store (this is what a real L2BridgeContract.mint would do).
-            ApplyMint(stateStore, mint.L2Asset, mint.Recipient, mint.Amount);
-            localDepositSource.ConfirmConsumed(depositRecord.Nonce);
-            Console.WriteLine($"  [deposit] minted {mint.Amount} → Alice (nonce={mint.SourceNonce}) via SharedBridgeDepositRecord");
 
             // 2. Stage a withdrawal — Alice → Bob on L1.
-            var withdrawalAmount = new BigInteger(10_000 * batchNum);
-            var withdrawal = new WithdrawalRequest
-            {
-                ChainId = chainId,
-                EmittingContract = UInt160.Zero,
-                L2Sender = Alice,
-                L1Recipient = Bob,
-                L2Asset = GasL2,
-                L1Asset = GasL1,
-                Amount = withdrawalAmount,
-                Nonce = (ulong)batchNum,
-            };
-            withdrawalProcessor.Stage(withdrawal);
-            ApplyBurn(stateStore, withdrawal.L2Asset, withdrawal.L2Sender, withdrawal.Amount);
-            Console.WriteLine($"  [withdraw] staged {withdrawal.Amount} from Alice → Bob (nonce={withdrawal.Nonce})");
+            var withdrawal = CreateWithdrawal(chainId, batchNum);
+            var executor = new ReferenceBatchExecutor(new DemoTransactionExecutor(batchExecutor),
+                new KeyedStateRootOracle(stagedState),
+                new DemoBridge(stagedState, depositProcessor, withdrawalProcessor, withdrawal));
 
-            // 3. Build batch + run executor. Tx bytes vary by --executor mode:
-            //    - reference: 8-byte dummy (legacy ReferenceTransactionExecutor just hashes them)
-            //    - counter:   3 Counter opcodes that exercise IncrementCounter (state mutation),
-            //                 EmitWithdrawal (withdrawal channel), EmitMessage (cross-chain channel)
-            ReadOnlyMemory<byte>[] txList;
-            byte[] daPayload;
-            if (executorMode == "counter")
-            {
-                txList = new ReadOnlyMemory<byte>[]
-                {
-                    CounterTxBuilder.IncrementCounter(Alice, (ulong)(100 * batchNum)),
-                    CounterTxBuilder.IncrementCounter(Bob, (ulong)(50 * batchNum)),
-                    CounterTxBuilder.EmitMessage(destChainId: 1002, body: new byte[] { (byte)batchNum }),
-                };
-                // Concatenate tx bytes for the DA payload so an off-chain consumer can
-                // re-derive the batch contents from DA without needing the L2 itself.
-                var totalLen = 0;
-                foreach (var t in txList) totalLen += t.Length;
-                daPayload = new byte[totalLen];
-                var dst = 0;
-                foreach (var t in txList)
-                {
-                    t.Span.CopyTo(daPayload.AsSpan(dst));
-                    dst += t.Length;
-                }
-            }
-            else if (executorMode == "riscv")
-            {
-                var serializedTransaction = BuildDevnetTransaction(
-                    new byte[] { 0x40 },
-                    (uint)batchNum);
-                txList = new ReadOnlyMemory<byte>[] { serializedTransaction };
-                daPayload = serializedTransaction;
-            }
-            else
-            {
-                var legacyTx = BitConverter.GetBytes((long)batchNum * 17);
-                txList = new ReadOnlyMemory<byte>[] { legacyTx };
-                daPayload = legacyTx;
-            }
-            var ctx = new BatchBlockContext
-            {
-                L1FinalizedHeight = (uint)(1000 + batchNum),
-                FirstBlockTimestamp = (ulong)(1_700_000_000_000 + batchNum * 10_000),
-                LastBlockTimestamp = (ulong)(1_700_000_000_000 + batchNum * 10_000 + 5_000),
-                SequencerCommitteeHash = Neo.L2.Sequencer.SequencerCommitteeHasher.Compute(initialCommittee),
-                Network = 0x4F454E,
-            };
-            var execReq = new BatchExecutionRequest
-            {
-                ChainId = chainId,
-                BatchNumber = (ulong)batchNum,
-                PreStateRoot = preStateRoot,
-                Transactions = txList,
-                L1MessagesConsumed = Array.Empty<CrossChainMessage>(),
-                BlockContext = ctx,
-                BlockTimeline = new[]
-                {
-                    new L2BatchBlock
-                    {
-                        BlockIndex = (ulong)batchNum,
-                        BlockTimestamp = ctx.FirstBlockTimestamp,
-                        TransactionCount = txList.Length,
-                    },
-                },
-            };
+            // 3. The counter demo increments two accounts and emits a cross-chain message.
+            // The VM paths use a serialized RET transaction, the reference path a dummy payload.
+            var (txList, daPayload) = BuildDemoTransactions(executorMode, chainId, batchNum, (uint)blockIndex);
+            var ctx = CreateContext(batchNum, committeeHash);
+            var execReq = CreateDemoRequest(chainId, batchNum, blockIndex, preStateRoot, ctx, txList, drained);
+            BlockTimelineValidator.Validate(execReq.BlockTimeline, txList.Length, blockIndex, blockIndex, ctx);
             var execResult = await executor.ApplyBatchAsync(execReq);
             if (executorMode == "counter")
             {
                 Console.WriteLine($"  [exec] {txList.Length} Counter txs → gas={execResult.GasConsumed}, txRoot={Truncate(execResult.TxRoot.ToString())}, l2L2Root={Truncate(execResult.L2ToL2MessageRoot.ToString())}");
             }
 
-            // Replace executor's WithdrawalRoot with the processor's view (matches what NeoHub commits to).
-            var (wRoot, _) = withdrawalProcessor.SealBatch();
-            execResult = execResult with { WithdrawalRoot = wRoot };
+            var payout = SealDemoWithdrawal(withdrawalProcessor, batchNum, execResult.WithdrawalRoot);
+            if (rpcStore.GetWithdrawalProof(payout.LeafHash).HasValue)
+                throw new InvalidDataException($"Devnet batch {batchNum} already has a withdrawal proof before finalization.");
 
-            // 4. DA: publish the batch payload — the devnet sends the canonical-encoded
-            // commitment as the payload (a real L2 deployment sends the ordered tx blob;
-            // the commitment-as-payload is sufficient for the devnet's content-addressing
-            // pin). With --data-dir the payload lands in RocksDB; without, it sits in an
-            // in-memory store. Either way the resulting DACommitment goes into PublicInputs
-            // so the proof binds to *this* DA layer.
+            // 4. Publish the ordered transaction bytes before recording a pending batch.
             var daReceipt = await daWriter.PublishAsync(new DAPublishRequest
             {
                 ChainId = chainId,
-                BatchNumber = (ulong)batchNum,
+                BatchNumber = batchNum,
                 Payload = daPayload,
             });
             Console.WriteLine($"  [DA]   layer={daReceipt.Layer} commitment={Truncate(daReceipt.Commitment)}");
 
             // 5. Sign + verify.
-            var publicInputs = new PublicInputs
+            var candidate = new L2BatchCommitment
             {
                 ChainId = chainId,
-                ForcedQueueBinding = ForcedQueueBinding.Compute(chainId, 0, []),
-                BatchNumber = (ulong)batchNum,
-                FirstBlock = (ulong)(100 * batchNum),
-                LastBlock = (ulong)(100 * batchNum + 50),
+                BatchNumber = batchNum,
+                FirstBlock = blockIndex,
+                LastBlock = blockIndex,
                 PreStateRoot = preStateRoot,
                 PostStateRoot = execResult.PostStateRoot,
                 TxRoot = execResult.TxRoot,
                 ReceiptRoot = execResult.ReceiptRoot,
-                WithdrawalRoot = execResult.WithdrawalRoot,
+                WithdrawalRoot = payout.WithdrawalRoot,
                 L2ToL1MessageRoot = execResult.L2ToL1MessageRoot,
                 L2ToL2MessageRoot = execResult.L2ToL2MessageRoot,
-                L1MessageHash = StateRootCalculator.HashL1Messages(execReq.L1MessagesConsumed),
                 DACommitment = daReceipt.Commitment,
-                BlockContextHash = StateRootCalculator.HashBlockContext(ctx),
+                PublicInputHash = UInt256.Zero,
+                ProofType = proofKind,
+                Proof = ReadOnlyMemory<byte>.Empty,
             };
+            var publicInputs = CreatePublicInputs(candidate, ctx, execReq.L1MessagesConsumed);
             var proofResult = await prover.ProveAsync(new ProofRequest
             {
                 PublicInputs = publicInputs,
@@ -471,34 +405,39 @@ internal static class Program
                 Kind = proofKind,
             });
 
-            var commitment = new L2BatchCommitment
+            var commitment = candidate with
             {
-                ChainId = chainId,
-                BatchNumber = (ulong)batchNum,
-                FirstBlock = (ulong)(100 * batchNum),
-                LastBlock = (ulong)(100 * batchNum + 50),
-                PreStateRoot = preStateRoot,
-                PostStateRoot = execResult.PostStateRoot,
-                TxRoot = execResult.TxRoot,
-                ReceiptRoot = execResult.ReceiptRoot,
-                WithdrawalRoot = execResult.WithdrawalRoot,
-                L2ToL1MessageRoot = execResult.L2ToL1MessageRoot,
-                L2ToL2MessageRoot = execResult.L2ToL2MessageRoot,
-                DACommitment = daReceipt.Commitment,
                 PublicInputHash = proofResult.PublicInputHash,
-                ProofType = proofKind,
                 Proof = proofResult.Proof,
             };
 
-            var sw = System.Diagnostics.Stopwatch.StartNew();
             var verify = await verifierRegistry.VerifyAsync(commitment, publicInputs);
-            sw.Stop();
             Console.WriteLine($"  [seal] preRoot={Truncate(preStateRoot)} postRoot={Truncate(commitment.PostStateRoot)} verify={verify.Valid}");
             if (!verify.Valid)
             {
                 Console.Error.WriteLine($"  ❌ verification failed: {verify.FailureReason}");
                 return 1;
             }
+
+            // 6. The pending commitment identifies both sides of the atomic state change.
+            // A restart can retry the transition or complete finalization without minting twice.
+            if (rpcStore.GetBatch(batchNum) is { } pending)
+            {
+                if (!pending.Equals(commitment with { Proof = pending.Proof }))
+                    throw new InvalidDataException($"Re-execution differs from pending batch {batchNum}. Check --executor and --config.");
+                commitment = pending;
+            }
+            else
+            {
+                rpcStore.AddBatch(commitment, BatchStatus.Pending);
+            }
+            transaction.Commit();
+            FinalizeDeposit(rpcStore, batchNum);
+            await PublishWithdrawalAsync(rpcStore, payout);
+            Console.WriteLine($"  [withdraw] finalized batch={batchNum} leaf={payout.LeafHash}");
+            localDepositSource.ConfirmConsumed(depositRecord.Nonce);
+
+            sw.Stop();
 
             // Emit metrics for this batch.
             metrics.IncrementCounter(MetricNames.BatchesSealed);
@@ -508,33 +447,16 @@ internal static class Program
             metrics.IncrementCounter(MetricNames.DepositsProcessed);
             metrics.IncrementCounter(MetricNames.WithdrawalsStaged);
 
-            // 6. Finalize in RPC store.
-            rpcStore.AddBatch(commitment, BatchStatus.Pending);
-            rpcStore.Finalize((ulong)batchNum);
-            rpcStore.RecordDeposit(new DepositStatus(0, (ulong)batchNum, ConsumedOnL2: true, IncludedInBatch: (ulong)batchNum));
-
             allCommitments.Add(commitment);
-            publicInputsByBatch[(ulong)batchNum] = publicInputs;
-            daReceiptsByBatch[(ulong)batchNum] = daReceipt;
+            publicInputsByBatch[batchNum] = publicInputs;
+            daReceiptsByBatch[batchNum] = daReceipt;
 
             // Continuity: next batch's pre = this batch's post.
             preStateRoot = commitment.PostStateRoot;
         }
 
         // ---- Audit pass over the produced sequence ----
-        // Skip audit when no batches were produced this run — the operator likely passed
-        // 0 to verify rehydration only. The auditor's "no batches supplied" check is
-        // intentional for serving real audit requests; firing it on an empty re-run
-        // would mask the persistence verification path with a confusing audit failure.
         Console.WriteLine();
-        if (allCommitments.Count == 0)
-        {
-            Console.WriteLine("───── audit pass ─────");
-            Console.WriteLine("  (skipped — 0 batches this run; rehydration verification only)");
-            Console.WriteLine();
-            Console.WriteLine("✅ devnet run complete.");
-            return 0;
-        }
         Console.WriteLine("───── audit pass ─────");
         var auditor = new ChainAuditor(metrics)
             .Register(new ContinuityCheck())
@@ -584,52 +506,60 @@ internal static class Program
 
         Console.WriteLine();
         Console.WriteLine("───── post-run RPC snapshot ─────");
+        var lastLeaf = allCommitments[^1].WithdrawalRoot;
+        var withdrawalHex = rpc.GetL2WithdrawalProof(new Json.JArray { chainId, lastLeaf.ToString() })?.AsString()
+            ?? throw new InvalidDataException("Missing finalized devnet withdrawal proof.");
+        if (!MerkleProofSerializer.Decode(Convert.FromHexString(withdrawalHex)).Verify(lastLeaf))
+            throw new InvalidDataException("The last devnet withdrawal proof did not verify.");
+        Console.WriteLine($"  getl2withdrawalproof: batch={allCommitments[^1].BatchNumber} leaf={lastLeaf} verified");
         var latest = rpc.GetL2StateRoot(new Json.JArray { chainId });
         Console.WriteLine($"  getl2stateroot:   {latest!.AsString()}");
         Console.WriteLine($"  state entries:    {stateStore.Count}");
         Console.WriteLine($"  committee active: {(await committeeProvider.GetActiveCommitteeAsync()).Count}");
 
-        // doc.md §16.2 5-dimension security label — InMemoryL2RpcStore returns the
-        // strongest-default values for dimensions the devnet doesn't explicitly set.
-        // Showcasing this here makes the new getsecuritylabel RPC visible to operators
-        // following the devnet output as an introduction to the system.
+        // The configured security label can name a DA network that the
+        // in-process runner only simulates or replaces with a local store.
         var label = (Json.JObject)rpc.GetSecurityLabel(new Json.JArray { chainId })!;
-        Console.WriteLine($"  getsecuritylabel: securityLevel={label["securityLevelName"]!.AsString()} " +
+        Console.WriteLine($"  [configured preview] getsecuritylabel: securityLevel={label["securityLevelName"]!.AsString()} " +
             $"daMode={label["daModeName"]!.AsString()} sequencer={label["sequencerName"]!.AsString()} " +
             $"exit={label["exitName"]!.AsString()} gateway={label["gatewayEnabled"]!.AsBoolean()}");
 
-        // Show Alice's net position: deposits - withdrawals over N batches.
-        var aliceBalance = ReadBalance(stateStore, GasL2, Alice);
-        var expected = BigInteger.Zero;
-        for (var i = 1; i <= batches; i++) expected += new BigInteger(1_000_000 * i) - new BigInteger(10_000 * i);
-        Console.WriteLine($"  alice balance:    {aliceBalance} (expected {expected})");
-        if (aliceBalance != expected)
-        {
-            Console.Error.WriteLine("❌ Alice's balance disagrees with expected; state-store wiring broken.");
-            return 1;
-        }
+        Console.WriteLine($"  {runtimeDa}");
+        VerifyBalance(stateStore, priorNumber + (ulong)batches);
 
         // ---- Live HTTP /metrics demonstration ----
         if (metricsPort.HasValue)
         {
             Console.WriteLine();
             Console.WriteLine("───── live HTTP /metrics ─────");
-            var handler = new MetricsRequestHandler(metrics);
+            var head = allCommitments[^1];
+            var handler = new MetricsRequestHandler(metrics, readinessCheck: () =>
+                report.Passed && rpcStore.GetLatestBatchNumber() == head.BatchNumber &&
+                rpcStore.GetBatchStatus(head.BatchNumber) == BatchStatus.Finalized &&
+                rpcStore.GetLatestStateRoot().Equals(head.PostStateRoot));
             using var server = new MetricsHttpServer(System.Net.IPAddress.Loopback, metricsPort.Value, handler);
             server.Start();
             using var http = new System.Net.Http.HttpClient(new System.Net.Http.HttpClientHandler { UseProxy = false }) { Timeout = TimeSpan.FromSeconds(5) };
             var url = $"http://127.0.0.1:{server.Endpoint.Port}/metrics";
             Console.WriteLine($"  scraping: {url}");
-            var resp = await http.GetAsync(url);
+            using var resp = await http.GetAsync(url);
             Console.WriteLine($"  status:   {(int)resp.StatusCode} {resp.ReasonPhrase}");
             Console.WriteLine($"  type:     {resp.Content.Headers.ContentType}");
+            resp.EnsureSuccessStatusCode();
             var body = await resp.Content.ReadAsStringAsync();
+            if (!string.Equals(body, promText, StringComparison.Ordinal))
+                throw new InvalidDataException("HTTP /metrics response differs from the audited devnet metrics snapshot.");
             var lines = body.Split('\n');
-            Console.WriteLine($"  body:     {lines.Length} lines, {body.Length} bytes (first 3 below)");
+            Console.WriteLine($"  body:     {lines.Length} lines, {System.Text.Encoding.UTF8.GetByteCount(body)} bytes (first 3 below)");
             for (var i = 0; i < Math.Min(3, lines.Length); i++)
                 Console.WriteLine($"    | {lines[i]}");
-            Console.WriteLine($"  health:   {(int)(await http.GetAsync($"http://127.0.0.1:{server.Endpoint.Port}/healthz")).StatusCode}");
-            Console.WriteLine($"  ready:    {(int)(await http.GetAsync($"http://127.0.0.1:{server.Endpoint.Port}/readyz")).StatusCode}");
+            using var health = await http.GetAsync($"http://127.0.0.1:{server.Endpoint.Port}/healthz");
+            using var ready = await http.GetAsync($"http://127.0.0.1:{server.Endpoint.Port}/readyz");
+            Console.WriteLine($"  health:   {(int)health.StatusCode}");
+            Console.WriteLine($"  ready:    {(int)ready.StatusCode}");
+            if (!health.IsSuccessStatusCode || !ready.IsSuccessStatusCode)
+                throw new InvalidOperationException($"Devnet probe failed for batch {head.BatchNumber}: " +
+                    $"/healthz={(int)health.StatusCode}, /readyz={(int)ready.StatusCode}.");
         }
 
         Console.WriteLine();
@@ -637,22 +567,50 @@ internal static class Program
         return 0;
     }
 
-    private sealed class DeferredDispose(Action onDispose) : IDisposable
+    // Apply the exact inbox committed by the proof. Both bridge operations share
+    // the outer transaction with the sample executor and roll back on failure.
+    private sealed class DemoBridge(
+        KeyedStateStore state, DepositProcessor deposits, WithdrawalProcessor withdrawals,
+        WithdrawalRequest withdrawal) : IL1MessageProcessor
     {
-        public void Dispose() => onDispose();
+        public ValueTask ApplyBatchAsync(uint chainId, IReadOnlyList<CrossChainMessage> messages,
+            CancellationToken cancellationToken = default)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (chainId != withdrawal.ChainId || messages.Count != 1)
+                throw new InvalidDataException("Expected one devnet deposit on the configured chain.");
+            var mint = deposits.Process(messages[0]);
+            ApplyMint(state, mint.L2Asset, mint.Recipient, mint.Amount);
+            Console.WriteLine($"  [deposit] minted {mint.Amount} → Alice (nonce={mint.SourceNonce}) via SharedBridgeDepositRecord");
+            withdrawals.Stage(withdrawal);
+            ApplyBurn(state, withdrawal.L2Asset, withdrawal.L2Sender, withdrawal.Amount);
+            Console.WriteLine($"  [withdraw] staged {withdrawal.Amount} from Alice → Bob (nonce={withdrawal.Nonce})");
+            return ValueTask.CompletedTask;
+        }
     }
 
-    // Argument-parsing helpers moved to DevnetArgs.cs for direct unit testability
-    // (tests can call DevnetArgs.ParseMetricsPort etc. without subprocess-invoking
-    // the binary). Program.Main consumes DevnetArgs directly.
+    // Failed receipts are valid in general, but every built-in smoke transaction must succeed.
+    private sealed class DemoTransactionExecutor(ITransactionExecutor inner) : ITransactionExecutor
+    {
+        public TransactionEffectsProfile EffectsProfile => inner.EffectsProfile;
 
-    // LabelOverrides + ReadLabelOverrides + ParseEnumOrDefault moved to
-    // DevnetLabelOverrides.cs for direct unit testability.
+        public async ValueTask<TransactionExecutionResult> ExecuteAsync(
+            ReadOnlyMemory<byte> serializedTx, BatchBlockContext batchContext, L2BlockContext blockContext,
+            CancellationToken cancellationToken = default)
+        {
+            var result = await inner.ExecuteAsync(serializedTx, batchContext, blockContext, cancellationToken);
+            if (!result.Receipt.Success)
+                throw new InvalidDataException($"Demo transaction failed in block {blockContext.BlockIndex}: " +
+                    (result.FailureReason ?? result.TxHash.ToString()));
+            return result;
+        }
+    }
 
-    private static IL2KeyValueStore? MaybeRocks(string? baseDir, string subDir)
+    private static IL2KeyValueStore? MaybeRocks(string? baseDir, string subDir, bool readOnly)
     {
         if (baseDir is null) return null;
         var path = Path.Combine(baseDir, subDir);
+        if (readOnly) return RocksDbKeyValueStore.OpenReadOnly(path);
         Directory.CreateDirectory(path);
         return new RocksDbKeyValueStore(path);
     }
@@ -666,16 +624,21 @@ internal static class Program
         Console.WriteLine("  neo-l2-devnet --help");
         Console.WriteLine();
         Console.WriteLine("Arguments:");
-        Console.WriteLine("  <batches>            Number of batches to seal (default: 3, 0 = rehydrate-only).");
+        Console.WriteLine("  <batches>            Additional batches to seal (default: 3, 0 = read-only history check with --data-dir).");
         Console.WriteLine();
         Console.WriteLine("Options:");
         Console.WriteLine("  --metrics-port <p>   Stand up a Prometheus /metrics + /healthz + /readyz HTTP server.");
         Console.WriteLine("  --data-dir <path>    Wire RocksDB-backed stores under <path>/{state,rpc-proofs,sequencer,da}.");
+        Console.WriteLine("                       NeoVM also requires neovm-state. Stop writers before offline verification.");
+        Console.WriteLine("                       Append with the original executor and effective config. A zero count");
+        Console.WriteLine("                       checks saved execution roots, proofs, deposits and local DA without writes.");
+        Console.WriteLine("                       Append to restore missing finalized withdrawal proofs after verification.");
         Console.WriteLine("                       Without this, every store is in-memory and data is lost on restart.");
         Console.WriteLine("  --config <path>      Read §16.2 security-label dimensions (securityLevel / daMode /");
         Console.WriteLine("                       sequencerModel / exitModel / gatewayEnabled) from a chain.config.json");
         Console.WriteLine("                       (typically produced by `neo-stack create-chain --template <X>`) so the");
-        Console.WriteLine("                       devnet's getsecuritylabel RPC reflects your operator config.");
+        Console.WriteLine("                       getsecuritylabel previews the configured chain. Devnet DA stays");
+        Console.WriteLine("                       in memory or local RocksDB (--data-dir). No external DA is contacted.");
         Console.WriteLine("  --executor <kind>    Pick the per-tx executor. Default 'reference' is the no-op");
         Console.WriteLine("                       ReferenceTransactionExecutor. 'counter' wires the");
         Console.WriteLine("                       Sample.CounterChainExecutor end-to-end (state mutation via");
@@ -684,14 +647,15 @@ internal static class Program
         Console.WriteLine("                       'neovm2-riscv' wires the canonical Neo N4 L2 execution");
         Console.WriteLine("                       target through RiscVTransactionExecutor and neo_riscv_host.");
         Console.WriteLine("                       'neovm' wires the legacy compatibility path via");
-        Console.WriteLine("                       ApplicationEngineTransactionExecutor against a fresh KV store");
-        Console.WriteLine("                       bootstrapped via NeoVMGenesisBootstrap.");
+        Console.WriteLine("                       ApplicationEngineTransactionExecutor against native state");
+        Console.WriteLine("                       initialized on first use via NeoVMGenesisBootstrap.");
         Console.WriteLine();
         Console.WriteLine("Examples:");
         Console.WriteLine("  neo-l2-devnet 5                         # 5 batches, in-memory, default Optimistic label");
         Console.WriteLine("  neo-l2-devnet 5 --metrics-port 9090     # 5 batches + live HTTP scrape");
         Console.WriteLine("  neo-l2-devnet 5 --data-dir /tmp/dn1     # 5 batches, persisted to disk");
-        Console.WriteLine("  neo-l2-devnet 0 --data-dir /tmp/dn1     # rehydrate state from disk only");
+        Console.WriteLine("  neo-l2-devnet 0 --data-dir /tmp/dn1     # verify saved state without sealing");
+        Console.WriteLine("  neo-l2-devnet 2 --data-dir /tmp/dn1     # append batches 6 and 7");
         Console.WriteLine("  neo-l2-devnet 5 --config ./my-l2/chain.config.json");
         Console.WriteLine("                                          # preview an operator-template config end-to-end");
         Console.WriteLine("  neo-l2-devnet 5 --executor counter      # run with the Sample.CounterChainExecutor demo");
@@ -714,7 +678,50 @@ internal static class Program
         return s.Length <= 18 ? s : s[..10] + "…" + s[^6..];
     }
 
-    private static byte[] BuildDevnetTransaction(byte[] script, uint nonce)
+    private static (ReadOnlyMemory<byte>[] Transactions, byte[] Payload) BuildDemoTransactions(
+        string executorMode, uint chainId, ulong batchNum, uint blockIndex)
+    {
+        ReadOnlyMemory<byte>[] txList;
+        byte[] daPayload;
+        if (executorMode == "counter")
+        {
+            txList = new ReadOnlyMemory<byte>[]
+            {
+                CounterTxBuilder.IncrementCounter(Alice, 100 * batchNum),
+                CounterTxBuilder.IncrementCounter(Bob, 50 * batchNum),
+                CounterTxBuilder.EmitMessage(destChainId: chainId == 1002 ? 1001u : 1002u, body: new byte[] { (byte)batchNum }),
+            };
+            // Concatenate tx bytes for the DA payload so an off-chain consumer can
+            // re-derive the batch contents from DA without needing the L2 itself.
+            var totalLen = 0;
+            foreach (var t in txList) totalLen += t.Length;
+            daPayload = new byte[totalLen];
+            var dst = 0;
+            foreach (var t in txList)
+            {
+                t.Span.CopyTo(daPayload.AsSpan(dst));
+                dst += t.Length;
+            }
+        }
+        else if (executorMode is "riscv" or "neovm")
+        {
+            var serializedTransaction = BuildDevnetTransaction(
+                new byte[] { 0x40 },
+                (uint)batchNum, blockIndex);
+            txList = new ReadOnlyMemory<byte>[] { serializedTransaction };
+            daPayload = serializedTransaction;
+        }
+        else
+        {
+            var legacyTx = new byte[sizeof(ulong)];
+            System.Buffers.Binary.BinaryPrimitives.WriteUInt64LittleEndian(legacyTx, batchNum * 17);
+            txList = new ReadOnlyMemory<byte>[] { legacyTx };
+            daPayload = legacyTx;
+        }
+        return (txList, daPayload);
+    }
+
+    private static byte[] BuildDevnetTransaction(byte[] script, uint nonce, uint blockIndex)
     {
         return new Transaction
         {
@@ -722,7 +729,7 @@ internal static class Program
             Nonce = nonce,
             SystemFee = 0,
             NetworkFee = 0,
-            ValidUntilBlock = 100_000,
+            ValidUntilBlock = Math.Max(100_000u, blockIndex),
             Script = script,
             Signers = new[]
             {

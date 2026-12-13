@@ -1,5 +1,6 @@
 using Neo.L2.Executor.State;
 using Neo.L2.Persistence;
+using Neo.L2.State;
 
 namespace Neo.L2.Executor.UnitTests;
 
@@ -14,6 +15,44 @@ public class UT_KeyedStateStore_Persistence
     public void Constructor_RejectsNullBacking()
     {
         Assert.ThrowsExactly<ArgumentNullException>(() => new KeyedStateStore(null!));
+    }
+
+    [TestMethod]
+    public async Task RocksDb_OversizedStorageRootMatchesMemoryAndWitnessStillRejectsIt()
+    {
+        var dir = Directory.CreateTempSubdirectory("neo-l2-keyed-root-");
+        try
+        {
+            using var rocks = new RocksDbKeyValueStore(dir.FullName);
+            using var memory = new InMemoryKeyValueStore();
+            using var diskStore = new KeyedStateStore(rocks);
+            using var memoryStore = new KeyedStateStore(memory);
+            var big = new byte[KeyedStateMerkleTree.MaxValueSize + 1];
+            big[^1] = 0x11;
+            foreach (var store in new[] { diskStore, memoryStore })
+            {
+                store.Put([0xff], []);
+                store.Put([0x00, 0xff], big);
+                store.Put([0x00], [0xaa]);
+            }
+            Assert.AreEqual(memoryStore.ComputeRoot(), diskStore.ComputeRoot());
+            var context = new BatchBlockContext
+            {
+                L1FinalizedHeight = 1, FirstBlockTimestamp = 1, LastBlockTimestamp = 1,
+                SequencerCommitteeHash = UInt256.Zero, Network = 0,
+            };
+            foreach (var backend in new IL2KeyValueStore[] { memory, rocks })
+            {
+                var oracle = new MerkleStatePostStateRootOracle(backend);
+                await Assert.ThrowsExactlyAsync<ArgumentException>(async () =>
+                    await oracle.ResolveAsync(UInt256.Zero, UInt256.Zero, context));
+                Assert.ThrowsExactly<ArgumentException>(() => oracle.Prove([0xff]));
+            }
+        }
+        finally
+        {
+            dir.Delete(recursive: true);
+        }
     }
 
     [TestMethod]

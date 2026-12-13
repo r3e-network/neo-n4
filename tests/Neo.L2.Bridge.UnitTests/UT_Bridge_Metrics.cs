@@ -164,23 +164,14 @@ public class UT_Bridge_Metrics
             L2Recipient = Recipient,
             Amount = new BigInteger(1_000_000),
         };
-        return new CrossChainMessage
-        {
-            SourceChainId = 0,
-            TargetChainId = LocalChain,
-            Nonce = nonce,
-            Sender = Sender,
-            Receiver = Recipient,
-            MessageType = MessageType.Deposit,
-            Payload = payload.Encode(),
-            MessageHash = UInt256.Zero,
-        };
+        return Neo.L2.Messaging.MessageBuilder.Build(
+            0, LocalChain, nonce, Sender, Recipient, MessageType.Deposit, payload.Encode());
     }
 
     private static WithdrawalRequest BuildWithdrawalRequest(ulong nonce, long amount = 100) => new()
     {
         ChainId = LocalChain,
-        EmittingContract = UInt160.Zero,
+        EmittingContract = Neo.SmartContract.Native.NativeContract.L2Bridge.Hash,
         L2Sender = Sender,
         L1Recipient = Recipient,
         L2Asset = GasL2,

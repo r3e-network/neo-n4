@@ -19,7 +19,7 @@ public sealed partial class CanonicalSettlementPipeline
         UInt256? replacedTransactionHash,
         CancellationToken cancellationToken)
     {
-        var commitment = BuildCommitment(artifact, manifest);
+        var commitment = BuildCommitment(artifact, manifest.Proof.ToArray());
         var submitStarted = System.Diagnostics.Stopwatch.StartNew();
         var useAtomicFinalize = artifact.ProofType is ProofType.Zk or ProofType.Multisig;
         var transactionHash = useAtomicFinalize
@@ -54,26 +54,5 @@ public sealed partial class CanonicalSettlementPipeline
             MetricNames.SubmitLatencyMs,
             submitStarted.Elapsed.TotalMilliseconds);
     }
-
-    private static L2BatchCommitment BuildCommitment(
-        ProofWitnessArtifactV1 artifact,
-        ProofResultManifest manifest) => new()
-        {
-            ChainId = artifact.ChainId,
-            BatchNumber = artifact.BatchNumber,
-            FirstBlock = artifact.FirstBlock,
-            LastBlock = artifact.LastBlock,
-            PreStateRoot = artifact.ExecutionPayload.PreStateRoot,
-            PostStateRoot = artifact.ExecutionResult.PostStateRoot,
-            TxRoot = artifact.ExecutionResult.TxRoot,
-            ReceiptRoot = artifact.ExecutionResult.ReceiptRoot,
-            WithdrawalRoot = artifact.ExecutionResult.WithdrawalRoot,
-            L2ToL1MessageRoot = artifact.ExecutionResult.L2ToL1MessageRoot,
-            L2ToL2MessageRoot = artifact.ExecutionResult.L2ToL2MessageRoot,
-            DACommitment = artifact.DAReceipt.Commitment,
-            PublicInputHash = manifest.PublicInputHash,
-            ProofType = manifest.ProofType,
-            Proof = manifest.Proof.ToArray(),
-        };
 
 }

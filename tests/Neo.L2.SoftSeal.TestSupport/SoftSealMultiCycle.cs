@@ -213,22 +213,14 @@ public static class SoftSealMultiCycle
 
         var softL1Asset = UInt160.Parse("0x" + new string('1', 40));
         var softL2Asset = UInt160.Parse("0x" + new string('2', 40));
-        var softDepositMsg = new CrossChainMessage
-        {
-            SourceChainId = 0,
-            TargetChainId = ChainId,
-            Nonce = (ulong)n,
-            Sender = Account(0x66),
-            Receiver = Account(0x55),
-            MessageType = MessageType.Deposit,
-            Payload = new DepositPayload
+        var softDepositMsg = Neo.L2.Messaging.MessageBuilder.Build(
+            0, ChainId, (ulong)n, Account(0x66), Account(0x55),
+            MessageType.Deposit, new DepositPayload
             {
                 L1Asset = softL1Asset,
                 L2Recipient = Account(0x55),
                 Amount = new BigInteger(n * 1_000),
-            }.Encode(),
-            MessageHash = UInt256.Zero,
-        };
+            }.Encode());
         var softMint = host.ProcessDeposit(softDepositMsg);
         Assert.AreEqual(softL2Asset, softMint.L2Asset);
 
@@ -539,11 +531,13 @@ public static class SoftSealMultiCycle
             {
                 host.ReconcileAsync().GetAwaiter().GetResult();
             }
-            catch (OverflowException)
+            catch (System.IO.InvalidDataException invalidBatch)
             {
+                StringAssert.Contains(invalidBatch.Message, "RollupHub array");
             }
-            catch (Exception)
+            catch (SettlementPoisonedException)
             {
+                Assert.IsTrue(host.GetOperatorStatus().IsSettlementPoisoned);
             }
 
             host.SubmitNextAsync().GetAwaiter().GetResult();

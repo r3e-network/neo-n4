@@ -4,6 +4,7 @@ using Neo.L2.Executor.ProofWitness;
 using Neo.L2.Persistence;
 using Neo.L2.SoftSeal.TestSupport;
 using Neo.L2.State;
+using Neo.Plugins.L2Rpc;
 
 namespace Neo.Plugins.L2Settlement.UnitTests;
 
@@ -31,15 +32,18 @@ public sealed partial class UT_CanonicalSettlementPipeline
         var executor = new TestExecutor(SafeSemantic);
         var client = new RecordingSettlementClient();
         var reader = new RecordingProductionDaReader(writer);
+        using var rpc = new InMemoryL2RpcStore(ChainId, SecurityLevel.Validity);
         using var recovered = CreateZkPipeline(
             recoveredStore,
             executor,
             writer,
             new RecordingZkProver(SafeSemantic),
-            client);
+            client, finalizedBatchSinks: [rpc]);
 
         Assert.AreEqual(original.ExecutionResult.PostStateRoot,
             await recovered.RecoverFromDaAsync(original.DAReceipt, reader));
+        Assert.AreEqual(new DepositStatus(0, 7, true, 1), rpc.GetL1DepositStatus(0, 7));
+        Assert.AreEqual(BatchStatus.Unknown, rpc.GetBatchStatus(1));
         var artifact = (await recoveredStore.GetAsync(ChainId, 1))!;
         CollectionAssert.AreEqual(
             ProofWitnessArtifactSerializer.Encode(original),
@@ -60,6 +64,8 @@ public sealed partial class UT_CanonicalSettlementPipeline
         Assert.AreEqual(artifact.ExecutionResult.PostStateRoot, client.LastCommitment.PostStateRoot);
         var manifest = (await recoveredStore.GetProofAsync(artifact.ContentHash))!;
         Assert.IsTrue(manifest.SettlementFinalized);
+        Assert.AreEqual(BatchStatus.Finalized, rpc.GetBatchStatus(1));
+        Assert.AreEqual(1, rpc.DepositCount);
     }
 
     [TestMethod]
@@ -108,6 +114,225 @@ public sealed partial class UT_CanonicalSettlementPipeline
         Assert.IsNotNull(manifest);
         Assert.IsTrue(manifest.SettlementFinalized);
         Assert.IsTrue(manifest.SettlementObserved);
+    }
+
+    private static async Task<(ProofWitnessArtifactV1 Artifact, RecordingProductionDaWriter Writer,
+        RecordingSettlementClient Client)> CreateRecoverySourceAsync(BatchStatus status)
+    {
+        using var backend = new InMemoryKeyValueStore();
+        using var store = new KeyValueProofWitnessStore(backend);
+        var writer = new RecordingProductionDaWriter();
+        using var source = CreateZkPipeline(store, new TestExecutor(SafeSemantic), writer,
+            new RecordingZkProver(SafeSemantic), new RecordingSettlementClient());
+        await source.PersistAsync(BuildBatch());
+        var artifact = (await store.GetAsync(ChainId, 1))!;
+        var client = new RecordingSettlementClient();
+        if (status == BatchStatus.Finalized)
+            client.CanonicalStateRoot = artifact.ExecutionResult.PostStateRoot;
+        client.SetStatus(ChainId, 1, status);
+        client.SetCommitment(BuildCommitment(artifact, artifact.ExecutionResult.PostStateRoot));
+        return (artifact, writer, client);
+    }
+
+    [TestMethod]
+    public async Task RecoverFromDa_RocksDbRestartAfterArtifactCommitRepairsManifestBeforePublishing()
+    {
+        var (artifact, writer, client) = await CreateRecoverySourceAsync(BatchStatus.Finalized);
+        var reader = new RecordingProductionDaReader(writer);
+        var prover = new RecordingZkProver(SafeSemantic) { FailAllProofs = true };
+        var sink = new RecordingFinalizedBatchSink();
+        var directory = Directory.CreateTempSubdirectory("neo-da-resume-");
+        try
+        {
+            using (var database = new RocksDbKeyValueStore(directory.FullName))
+            using (var firstStore = new KeyValueProofWitnessStore(database))
+            {
+                var first = new DurabilityCheckingExecutor(firstStore) { FailNextStateCommit = true };
+                using var pipeline = CreateZkPipeline(firstStore, first, writer, prover, client,
+                    finalizedBatchSinks: [sink]);
+                await Assert.ThrowsExactlyAsync<InvalidOperationException>(async () =>
+                    await pipeline.RecoverFromDaAsync(artifact.DAReceipt, reader));
+                Assert.AreEqual(artifact.ContentHash, first.LastDurableContentHash);
+                Assert.IsNull(await firstStore.GetProofAsync(artifact.ContentHash));
+                Assert.IsEmpty(sink.Commitments);
+                Assert.AreEqual(0, prover.AcknowledgementCount);
+            }
+
+            using var reopened = new RocksDbKeyValueStore(directory.FullName);
+            using var store = new KeyValueProofWitnessStore(reopened);
+            var executor = new DurabilityCheckingExecutor(store);
+            using var recovered = CreateZkPipeline(store, executor, writer, prover, client,
+                finalizedBatchSinks: [sink]);
+            var root = await recovered.RecoverFromDaAsync(artifact.DAReceipt, reader);
+            Assert.AreEqual(artifact.ExecutionResult.PostStateRoot, root);
+            Assert.AreEqual(0, executor.ApplyCount);
+            Assert.AreEqual(artifact.ContentHash, executor.LastCommittedContentHash);
+            var manifest = await store.GetProofAsync(artifact.ContentHash);
+            Assert.IsNotNull(manifest);
+            Assert.IsTrue(manifest.SettlementFinalized);
+            Assert.IsTrue(manifest.SettlementObserved);
+            Assert.AreEqual(BuildCommitment(artifact, root), sink.Commitments.Single());
+            Assert.AreEqual(0, prover.ProveCount);
+            Assert.AreEqual(artifact.ContentHash, prover.LastAcknowledgedArtifact);
+            Assert.AreEqual(0, client.SubmitCount);
+            Assert.AreEqual(root, (await recovered.GetLatestCheckpointAsync())!.PostStateRoot);
+        }
+        finally
+        {
+            directory.Delete(recursive: true);
+        }
+    }
+
+    [TestMethod]
+    [DataRow(BatchStatus.Pending)]
+    [DataRow(BatchStatus.Challengeable)]
+    public async Task RecoverFromDa_PreparedProofAdvancesThroughObservationAndFinality(BatchStatus status)
+    {
+        var (artifact, writer, client) = await CreateRecoverySourceAsync(status);
+        using var backend = new InMemoryKeyValueStore();
+        using var store = new KeyValueProofWitnessStore(backend);
+        await store.CommitAsync(artifact);
+        var prepared = BuildManifest(artifact) with
+        {
+            SubmissionState = ProofSubmissionState.Submitted,
+            L1TransactionHash = H(0x71),
+        };
+        await store.PutProofAsync(prepared);
+        var reader = new RecordingProductionDaReader(writer);
+        var prover = new RecordingZkProver(SafeSemantic);
+        var sink = new RecordingFinalizedBatchSink();
+        using var pipeline = CreateZkPipeline(store, new TestExecutor(SafeSemantic), writer, prover,
+            client, finalizedBatchSinks: [sink]);
+
+        await pipeline.RecoverFromDaAsync(artifact.DAReceipt, reader);
+        var observed = (await store.GetProofAsync(artifact.ContentHash))!;
+        Assert.IsTrue(observed.SettlementObserved);
+        Assert.IsFalse(observed.SettlementFinalized);
+        Assert.IsEmpty(sink.Commitments);
+        Assert.AreEqual(0, prover.AcknowledgementCount);
+
+        client.SetStatus(ChainId, 1, BatchStatus.Finalized);
+        await pipeline.RecoverFromDaAsync(artifact.DAReceipt, reader);
+        var finalized = (await store.GetProofAsync(artifact.ContentHash))!;
+        Assert.IsTrue(finalized.SettlementFinalized);
+        Assert.AreEqual(prepared.L1TransactionHash, finalized.L1TransactionHash);
+        CollectionAssert.AreEqual(prepared.Proof.ToArray(), finalized.Proof.ToArray());
+        Assert.AreEqual(1, sink.Commitments.Count);
+        Assert.AreEqual(1, prover.AcknowledgementCount);
+        Assert.AreEqual(0, prover.ProveCount);
+        Assert.AreEqual(0, client.SubmitCount);
+    }
+
+    [TestMethod]
+    [DataRow(BatchStatus.Unknown, false)]
+    [DataRow(BatchStatus.Pending, true)]
+    [DataRow(BatchStatus.Challengeable, true)]
+    public async Task RecoverFromDa_L1RegressionStopsBeforeStateReplay(BatchStatus status, bool finalized)
+    {
+        var (artifact, writer, client) = await CreateRecoverySourceAsync(status);
+        using var backend = new InMemoryKeyValueStore();
+        using var store = new KeyValueProofWitnessStore(backend);
+        await store.CommitAsync(artifact);
+        var manifest = BuildManifest(artifact) with
+        {
+            SubmissionState = ProofSubmissionState.SettlementObserved,
+            SettlementFinalized = finalized,
+        };
+        await store.PutProofAsync(manifest);
+        var executor = new DurabilityCheckingExecutor(store);
+        var prover = new RecordingZkProver(SafeSemantic);
+        using var pipeline = CreateZkPipeline(store, executor, writer, prover, client);
+        await Assert.ThrowsExactlyAsync<InvalidDataException>(async () =>
+            await pipeline.RecoverFromDaAsync(artifact.DAReceipt, new RecordingProductionDaReader(writer)));
+        Assert.AreEqual(0, executor.StateCommitCount);
+        Assert.AreEqual(0, prover.AcknowledgementCount);
+        Assert.AreEqual(manifest, await store.GetProofAsync(artifact.ContentHash));
+    }
+
+    [TestMethod]
+    public async Task RecoverFromDa_MissingRecordedProofRetriesProverWithoutReexecuting()
+    {
+        var (artifact, writer, client) = await CreateRecoverySourceAsync(BatchStatus.Finalized);
+        client.SetCommitment(BuildCommitment(artifact, artifact.ExecutionResult.PostStateRoot) with
+        {
+            Proof = ReadOnlyMemory<byte>.Empty,
+        });
+        using var backend = new InMemoryKeyValueStore();
+        using var store = new KeyValueProofWitnessStore(backend);
+        var executor = new TestExecutor(SafeSemantic);
+        var reader = new RecordingProductionDaReader(writer);
+        var prover = new RecordingZkProver(SafeSemantic) { FailNextProof = true };
+        var sink = new RecordingFinalizedBatchSink();
+        using var pipeline = CreateZkPipeline(store, executor, writer, prover, client, finalizedBatchSinks: [sink]);
+
+        await Assert.ThrowsExactlyAsync<InvalidOperationException>(async () =>
+            await pipeline.RecoverFromDaAsync(artifact.DAReceipt, reader));
+        Assert.IsNull(await store.GetProofAsync(artifact.ContentHash));
+        Assert.AreEqual(0, prover.AcknowledgementCount);
+        Assert.IsEmpty(sink.Commitments);
+
+        await pipeline.RecoverFromDaAsync(artifact.DAReceipt, reader);
+        Assert.AreEqual(2, prover.ProveCount);
+        Assert.AreEqual(1, executor.ApplyCount);
+        Assert.AreEqual(0, client.SubmitCount);
+        Assert.AreEqual(1, prover.AcknowledgementCount);
+        var manifest = (await store.GetProofAsync(artifact.ContentHash))!;
+        Assert.IsTrue(manifest.SettlementFinalized);
+        Assert.IsFalse(manifest.Proof.IsEmpty, "DA recovery must regenerate the missing local proof");
+        var recorded = await client.GetBatchCommitmentAsync(ChainId, 1);
+        Assert.IsTrue(recorded.Proof.IsEmpty);
+        Assert.AreEqual(recorded, sink.Commitments.Single(), "Regeneration must preserve the exact published L1 identity");
+    }
+
+    [TestMethod]
+    public async Task RecoverFromDa_FailedOutputSupplyRetriesBeforeAcknowledgingProof()
+    {
+        using var backend = new InMemoryKeyValueStore();
+        using var store = new KeyValueProofWitnessStore(backend);
+        var writer = new RecordingProductionDaWriter();
+        var executor = MessageExecutor();
+        var prover = new RecordingZkProver(SafeSemantic);
+        var client = new RecordingSettlementClient();
+        var sink = new RecordingFinalizedMessageProofSink { FailNext = true };
+        using var pipeline = CreateZkPipeline(store, executor, writer, prover, client,
+            finalizedMessageProofSinks: [sink]);
+        await pipeline.PersistAsync(BuildBatch());
+        var artifact = (await store.GetAsync(ChainId, 1))!;
+        var reader = new RecordingProductionDaReader(writer);
+        client.SetCommitment(BuildCommitment(artifact, artifact.ExecutionResult.PostStateRoot));
+        client.SetStatus(ChainId, 1, BatchStatus.Finalized);
+        await Assert.ThrowsExactlyAsync<InvalidOperationException>(async () =>
+            await pipeline.RecoverFromDaAsync(artifact.DAReceipt, reader));
+        Assert.IsTrue((await store.GetProofAsync(artifact.ContentHash))!.SettlementFinalized);
+        Assert.AreEqual(0, prover.AcknowledgementCount);
+
+        await pipeline.RecoverFromDaAsync(artifact.DAReceipt, reader);
+        Assert.AreEqual(2, sink.AttemptCount);
+        Assert.AreEqual(1, sink.Proofs.Count);
+        Assert.AreEqual(artifact.ContentHash, prover.LastAcknowledgedArtifact);
+        Assert.AreEqual(1, executor.ApplyCount);
+        Assert.AreEqual(0, prover.ProveCount);
+        Assert.AreEqual(0, client.SubmitCount);
+    }
+
+    [TestMethod]
+    public async Task RecoverFromDa_UnpersistedFinalityCannotPublishOrAcknowledge()
+    {
+        var (artifact, writer, client) = await CreateRecoverySourceAsync(BatchStatus.Finalized);
+        using var backend = new InMemoryKeyValueStore();
+        using var inner = new KeyValueProofWitnessStore(backend);
+        using var store = new InstrumentedWitnessStore(inner) { DropFinalizedMark = true };
+        await store.CommitAsync(artifact);
+        await store.PutProofAsync(BuildManifest(artifact));
+        var sink = new RecordingFinalizedBatchSink();
+        var prover = new RecordingZkProver(SafeSemantic);
+        using var pipeline = CreateZkPipeline(store, new TestExecutor(SafeSemantic), writer, prover, client,
+            finalizedBatchSinks: [sink]);
+        await Assert.ThrowsExactlyAsync<InvalidDataException>(async () =>
+            await pipeline.RecoverFromDaAsync(artifact.DAReceipt, new RecordingProductionDaReader(writer)));
+        Assert.IsEmpty(sink.Commitments);
+        Assert.AreEqual(0, prover.AcknowledgementCount);
+        Assert.IsFalse((await store.GetProofAsync(artifact.ContentHash))!.SettlementFinalized);
     }
 
     [TestMethod]

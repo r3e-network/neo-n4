@@ -1,5 +1,5 @@
 using System.Buffers.Binary;
-using Neo.Cryptography;
+using Neo.L2.State;
 
 namespace Neo.L2.Executor.Receipts;
 
@@ -32,7 +32,18 @@ public sealed record Receipt
 
     /// <summary>Compute the canonical leaf hash for this receipt.</summary>
     public UInt256 Hash()
-        => new(Crypto.Hash256(EncodeHashData()));
+    {
+        Span<byte> hash = stackalloc byte[UInt256.Length];
+        WriteHash(hash);
+        return new UInt256(hash);
+    }
+
+    internal void WriteHash(Span<byte> hash)
+    {
+        Span<byte> data = stackalloc byte[ReceiptHashSize];
+        WriteHashData(data);
+        MerkleTree.Hash256(data, hash);
+    }
 
     /// <summary>
     /// Encode the fixed 105-byte receipt leaf preimage shared by all transaction executors.
@@ -40,19 +51,21 @@ public sealed record Receipt
     /// <remarks>See <c>doc.md</c> §7.2 and §8.1.</remarks>
     public byte[] EncodeHashData()
     {
-        // Defense-in-depth: UInt256 fields are reference types; `required` only forces
-        // "must be set," not "non-null." A null field would crash inside GetSpan() with
-        // no link back to the bad caller. Match the iter-154 MessageHasher pattern.
+        var buffer = new byte[ReceiptHashSize];
+        WriteHashData(buffer);
+        return buffer;
+    }
+
+    private void WriteHashData(Span<byte> buffer)
+    {
         ArgumentNullException.ThrowIfNull(TxHash);
         ArgumentNullException.ThrowIfNull(StorageDeltaHash);
         ArgumentNullException.ThrowIfNull(EventsHash);
-        var buffer = new byte[ReceiptHashSize];
         var pos = 0;
-        TxHash.GetSpan().CopyTo(buffer.AsSpan(pos, 32)); pos += 32;
+        TxHash.GetSpan().CopyTo(buffer[pos..]); pos += UInt256.Length;
         buffer[pos++] = (byte)(Success ? 1 : 0);
-        BinaryPrimitives.WriteInt64LittleEndian(buffer.AsSpan(pos, 8), GasConsumed); pos += 8;
-        StorageDeltaHash.GetSpan().CopyTo(buffer.AsSpan(pos, 32)); pos += 32;
-        EventsHash.GetSpan().CopyTo(buffer.AsSpan(pos, 32));
-        return buffer;
+        BinaryPrimitives.WriteInt64LittleEndian(buffer[pos..], GasConsumed); pos += sizeof(long);
+        StorageDeltaHash.GetSpan().CopyTo(buffer[pos..]); pos += UInt256.Length;
+        EventsHash.GetSpan().CopyTo(buffer[pos..]);
     }
 }

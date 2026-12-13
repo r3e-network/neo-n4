@@ -4,7 +4,7 @@ using Neo.SmartContract.Native;
 namespace Neo.L2;
 
 /// <summary>
-/// Records the canonical L1 ↔ L2 representation of an asset in <c>NeoHub.TokenRegistry</c>.
+/// Records the canonical L1 ↔ L2 representation of an asset in <c>NeoHub.SharedBridge</c>.
 /// </summary>
 /// <remarks>
 /// See doc.md §11.2.
@@ -37,6 +37,25 @@ public sealed record AssetMapping
 
     /// <summary>If false, the mapping is registered but cannot be used (governance pause).</summary>
     public required bool Active { get; init; }
+
+    /// <summary>Checks the asset type and its two decimal precisions against doc.md §11.2.</summary>
+    public void ValidatePrecision()
+    {
+        AssetAmount.ValidateDecimals(L1Decimals, nameof(L1Decimals));
+        AssetAmount.ValidateDecimals(L2Decimals, nameof(L2Decimals));
+        var expected = AssetType switch
+        {
+            AssetType.Neo => (PlatformAssets.L1NeoDecimals, PlatformAssets.L2NeoDecimals),
+            AssetType.Gas => (PlatformAssets.L1GasDecimals, PlatformAssets.L2GasDecimals),
+            AssetType.PlatformUsdt => (PlatformAssets.L1UsdtDecimals, PlatformAssets.L2UsdtDecimals),
+            AssetType.PlatformUsdc => (PlatformAssets.L1UsdcDecimals, PlatformAssets.L2UsdcDecimals),
+            AssetType.PlatformBtc => (PlatformAssets.L1BtcDecimals, PlatformAssets.L2BtcDecimals),
+            AssetType.Nep17 or AssetType.Stablecoin or AssetType.Rwa => (L1Decimals, L2Decimals),
+            _ => throw new ArgumentOutOfRangeException(nameof(AssetType), AssetType, "Unknown asset type."),
+        };
+        if ((L1Decimals, L2Decimals) != expected)
+            throw new ArgumentException($"{AssetType} requires L1 decimals {expected.Item1} and L2 decimals {expected.Item2}.");
+    }
 
     /// <summary>Convert a canonical L1 amount into this mapping's L2 smallest-unit amount.</summary>
     public BigInteger ToL2Amount(BigInteger l1Amount) => AssetAmount.Scale(l1Amount, L1Decimals, L2Decimals);
@@ -80,6 +99,23 @@ public static class AssetAmount
 {
     /// <summary>Maximum decimal precision accepted by N4 token metadata.</summary>
     public const byte MaxDecimals = 18;
+
+    private static readonly BigInteger MaxBridgeAmount = BigInteger.One << 128;
+
+    /// <summary>Largest L1 deposit possible across all supported decimal pairs (18 to 0).</summary>
+    public static BigInteger MaxL1Deposit { get; } = MaxBridgeAmount * BigInteger.Pow(10, MaxDecimals);
+
+    /// <summary>
+    /// Convert a canonical L1 deposit or withdrawal payout to the exact L2 mint or burn amount.
+    /// N4 genesis V1 bounds each operation in L2 units (see Neo.L2.Executor/SPEC.md).
+    /// </summary>
+    public static BigInteger ToL2BridgeAmount(BigInteger l1Amount, byte l1Decimals, byte l2Decimals)
+    {
+        var amount = Scale(l1Amount, l1Decimals, l2Decimals);
+        if (amount <= BigInteger.Zero || amount > MaxBridgeAmount)
+            throw new InvalidOperationException("L2 mint or burn amount must be between 1 and 2^128 smallest units.");
+        return amount;
+    }
 
     /// <summary>Validate a decimal precision byte.</summary>
     public static void ValidateDecimals(byte decimals, string paramName)

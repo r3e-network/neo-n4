@@ -253,7 +253,7 @@ dotnet run --project tools/Neo.Hub.Deploy -- plan \
 | [`telemetry.md`](./telemetry.md)                                        | 运维者              | 指标目录、接线样例、Prometheus exposition 格式。                     |
 | [`security-model.md`](./security-model.md)                              | 运维者、审稿人       | L1 保证、威胁 → 缓解表、运维 checklist。                           |
 | [`persistence.md`](./persistence.md)                                    | 运维者              | RocksDB 后备的持久状态接线。                                        |
-| [`wallet-integration.md`](./wallet-integration.md)                      | 运维者              | NEP-6 / Ledger / NeoLine / Neon / KMS 接入模式。                   |
+| [`wallet-integration.md`](./wallet-integration.md)                      | 运维者              | 桥接脚本审核、提款模拟与运营方签名。                   |
 | [`external-bridge-roadmap.md`](./external-bridge-roadmap.md)            | 集成方              | 外链桥 4 阶段路线图。                                                |
 | [`external-bridge-evm-chains.md`](./external-bridge-evm-chains.md)      | 运维者              | 接入新 EVM 链的 5 步 runbook。                                      |
 | [`spec-gap-plan.md`](./spec-gap-plan.md)                                | 审稿人              | doc.md § 空白闭合追踪。                                              |

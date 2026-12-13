@@ -1,3 +1,5 @@
+using System.IO;
+using System.Linq;
 using System.Threading.Tasks;
 using Neo;
 using Neo.L2;
@@ -97,6 +99,37 @@ public class UT_MerkleStatePostStateRootOracle
         Assert.IsNotNull(siblings);
         Assert.IsTrue(KeyedStateMerkleTree.Verify(
             root, new byte[] { 0x02 }, new byte[] { 0xBB }, leafIndex: 1, totalLeaves: 4, siblings!));
+    }
+
+    [TestMethod]
+    public async Task RocksDb_OrderedScanMatchesFullSnapshotAfterReopen()
+    {
+        var path = Directory.CreateTempSubdirectory("neo-state-oracle-").FullName;
+        try
+        {
+            using (var writer = new RocksDbKeyValueStore(path))
+            {
+                foreach (byte[] key in new byte[][] { [0xff], [0x80, 0], [0], [0x7f], [0x80], [0x80, 1] })
+                    writer.Put(key, key.Length == 1 ? [] : new byte[600]);
+            }
+
+            using var snapshot = RocksDbKeyValueStore.OpenReadOnly(path);
+            var oracle = new MerkleStatePostStateRootOracle(snapshot);
+            var pairs = snapshot.EnumeratePrefix([]).ToArray();
+            var expected = new MerkleTree(pairs.Select(p => KeyedStateMerkleTree.HashLeaf(p.Key, p.Value)).ToArray());
+            Assert.AreEqual(expected.Root, await oracle.ResolveAsync(UInt256.Zero, UInt256.Zero, Ctx));
+            for (int i = 0; i < pairs.Length; i++)
+            {
+                var pathToKey = oracle.Prove(pairs[i].Key);
+                Assert.IsNotNull(pathToKey);
+                CollectionAssert.AreEqual(expected.GetProof(i).Siblings.ToArray(), pathToKey.ToArray());
+            }
+            Assert.IsNull(oracle.Prove([0x80, 2]));
+        }
+        finally
+        {
+            Directory.Delete(path, recursive: true);
+        }
     }
 
     [TestMethod]

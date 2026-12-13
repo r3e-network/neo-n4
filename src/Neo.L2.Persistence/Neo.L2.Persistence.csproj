@@ -8,6 +8,9 @@
 
   <ItemGroup>
     <InternalsVisibleTo Include="Neo.L2.Persistence.UnitTests" />
+    <InternalsVisibleTo Include="Neo.L2.Executor" />
+    <InternalsVisibleTo Include="Neo.Plugins.L2Settlement" />
+    <InternalsVisibleTo Include="Neo.L2.Bridge" />
     <InternalsVisibleTo Include="neo-stack" />
   </ItemGroup>
 
@@ -25,6 +28,7 @@
     <ProjectReference Include="$(NeoCorePath)\Neo\Neo.csproj" />
     <ProjectReference Include="..\Neo.L2.Abstractions\Neo.L2.Abstractions.csproj" />
     <ProjectReference Include="..\Neo.L2.Batch\Neo.L2.Batch.csproj" />
+    <ProjectReference Include="..\Neo.L2.State\Neo.L2.State.csproj" />
   </ItemGroup>
 
 </Project>

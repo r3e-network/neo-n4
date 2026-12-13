@@ -28,7 +28,7 @@
 
   <ItemGroup>
     <ProjectReference Include="..\NeoHub.Contracts.RpcTestHost\NeoHub.Contracts.RpcTestHost.csproj"
-                      ReferenceOutputAssembly="false" PrivateAssets="all" />
+                      ReferenceOutputAssembly="false" OutputItemType="RpcTestHostAssembly" PrivateAssets="all" />
     <ProjectReference Include="..\..\src\Neo.L2.Abstractions\Neo.L2.Abstractions.csproj" />
     <ProjectReference Include="..\..\src\Neo.L2.Batch\Neo.L2.Batch.csproj" />
     <ProjectReference Include="..\..\src\Neo.L2.State\Neo.L2.State.csproj" />
@@ -61,4 +61,13 @@
     <ProjectReference Include="..\Neo.L2.SoftSeal.TestSupport\Neo.L2.SoftSeal.TestSupport.csproj" />
   </ItemGroup>
 
+  <!-- Record the exact project output. A stale RID-specific build can coexist
+       with a freshly compiled portable host in the same checkout. -->
+  <Target Name="RecordRpcTestHost" AfterTargets="Build" Condition="'@(RpcTestHostAssembly)' != ''">
+    <WriteLinesToFile File="$(TargetDir)RpcTestHost.path" Lines="@(RpcTestHostAssembly->'%(FullPath)')"
+                      Overwrite="true" WriteOnlyWhenDifferent="true" />
+    <ItemGroup>
+      <FileWrites Include="$(TargetDir)RpcTestHost.path" />
+    </ItemGroup>
+  </Target>
 </Project>

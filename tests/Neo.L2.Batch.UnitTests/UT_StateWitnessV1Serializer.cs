@@ -25,6 +25,40 @@ public class UT_StateWitnessV1Serializer
     }
 
     [TestMethod]
+    public void Encode_LargeWitnessAndArtifactAvoidFullSizeIntermediateCopies()
+    {
+        var artifact = GoldenArtifact();
+        var witness = StateWitnessV1Serializer.Decode(artifact.StateWitness.Span);
+        var entry = new StateWitnessEntryV1
+        {
+            Key = "batch-test-entry"u8.ToArray(),
+            Value = new byte[StateWitnessV1Serializer.MaxValueBytes],
+        };
+        witness = witness with
+        {
+            Entries = witness.Entries.Append(entry).OrderBy(e => e.Key.ToArray(), ByteSpanComparer.Instance).ToArray(),
+        };
+
+        var state = MeasureEncoding(() => StateWitnessV1Serializer.Encode(witness));
+        Assert.AreEqual(witness, StateWitnessV1Serializer.Decode(state));
+        artifact = artifact with { StateWitness = state };
+        artifact = artifact with { ContentHash = ProofWitnessArtifactSerializer.ComputeContentHash(artifact) };
+        var encoded = MeasureEncoding(() => ProofWitnessArtifactSerializer.Encode(artifact));
+        CollectionAssert.AreEqual(state, ProofWitnessArtifactSerializer.Decode(encoded).StateWitness.ToArray());
+
+        static byte[] MeasureEncoding(Func<byte[]> encode)
+        {
+            _ = encode();
+            var start = GC.GetAllocatedBytesForCurrentThread();
+            var bytes = encode();
+            var allocated = GC.GetAllocatedBytesForCurrentThread() - start;
+            Assert.IsTrue(allocated < bytes.Length + 256 * 1024L,
+                $"Encoding {bytes.Length} bytes allocated {allocated} bytes");
+            return bytes;
+        }
+    }
+
+    [TestMethod]
     public void ContractBinding_MatchesRustGoldenBytes()
     {
         var witness = StateWitnessV1Serializer.Decode(GoldenArtifact().StateWitness.Span);

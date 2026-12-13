@@ -1,6 +1,7 @@
 using System;
 using System.Net;
 using System.Net.Http;
+using System.Threading;
 using System.Threading.Tasks;
 using Neo;
 using Neo.Json;
@@ -19,6 +20,61 @@ public class UT_L2RpcClient_ErrorPaths
 {
     private const uint TestChainId = 1099;
     private const string Endpoint = "http://node.example:30332";
+
+    [TestMethod]
+    public async Task GetLatestBatchNumber_RejectsMissingField()
+    {
+        var stub = new StubHttpHandler();
+        using var http = new HttpClient(stub);
+        using var client = new L2RpcClient(Endpoint, TestChainId, http);
+        stub.EnqueueResult(() => new JObject { ["chainId"] = TestChainId });
+        await Assert.ThrowsExactlyAsync<L2RpcProtocolException>(() => client.GetLatestBatchNumberAsync());
+    }
+
+    private sealed class WaitingHandler : HttpMessageHandler
+    {
+        public TaskCompletionSource Started { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
+        {
+            Started.TrySetResult();
+            await Task.Delay(TimeSpan.FromSeconds(5), ct);
+            throw new InvalidOperationException("Expected request cancellation");
+        }
+    }
+
+    [TestMethod]
+    public async Task WaitForBatchFinality_CancelsInFlightRequestAndDistinguishesCallerCancellation()
+    {
+        var handler = new WaitingHandler();
+        using var http = new HttpClient(handler);
+        using var client = new L2RpcClient(Endpoint, TestChainId, http);
+        using var caller = new CancellationTokenSource();
+        var wait = client.WaitForBatchFinalityAsync(7, ct: caller.Token);
+        await handler.Started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        caller.Cancel();
+        await Assert.ThrowsAsync<OperationCanceledException>(() => wait);
+        await Assert.ThrowsExactlyAsync<TimeoutException>(() =>
+            client.WaitForBatchFinalityAsync(7, TimeSpan.FromMilliseconds(100)));
+    }
+
+    [TestMethod]
+    public async Task WaitForBatchFinality_StopsBeforePollingAgainAtDeadline()
+    {
+        var stub = new StubHttpHandler();
+        using var http = new HttpClient(stub);
+        using var client = new L2RpcClient(Endpoint, TestChainId, http);
+        stub.EnqueueResult(() => new JObject
+        {
+            ["chainId"] = TestChainId,
+            ["batchNumber"] = "7",
+            ["status"] = (byte)BatchStatus.Pending,
+        });
+
+        await Assert.ThrowsExactlyAsync<TimeoutException>(() =>
+            client.WaitForBatchFinalityAsync(7, TimeSpan.FromMilliseconds(100), TimeSpan.FromSeconds(1)));
+        Assert.AreEqual(1, stub.Captured.Count);
+    }
 
     [TestMethod]
     public void Ctor_InvalidEndpoint_RejectedAtConstruction()
@@ -53,6 +109,53 @@ public class UT_L2RpcClient_ErrorPaths
         Assert.AreEqual("getl2stateroot", ex.Method);
         Assert.AreEqual(-32000, ex.Code);
         StringAssert.Contains(ex.Message, "node not synced");
+    }
+
+    private sealed class StalledBody : MemoryStream
+    {
+        public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            await Task.Delay(TimeSpan.FromSeconds(5), cancellationToken);
+            throw new InvalidOperationException("Expected response body cancellation");
+        }
+    }
+
+    [TestMethod]
+    [DataRow(HttpStatusCode.OK)]
+    [DataRow(HttpStatusCode.BadGateway)]
+    public async Task TransportError_HttpTimeoutIncludesBodyReads(HttpStatusCode status)
+    {
+        var stub = new StubHttpHandler
+        {
+            RawResponder = () => new HttpResponseMessage(status) { Content = new StreamContent(new StalledBody()) },
+        };
+        using var http = new HttpClient(stub) { Timeout = TimeSpan.FromMilliseconds(100) };
+        using var client = new L2RpcClient(Endpoint, TestChainId, http);
+        var error = await Assert.ThrowsExactlyAsync<L2RpcTransportException>(() => client.GetLatestStateRootAsync());
+        StringAssert.Contains(error.Message, "timeout");
+    }
+
+    [TestMethod]
+    public async Task ReadBody_ParsesJsonAcrossBufferBoundaryAndRejectsOversizedContent()
+    {
+        var stub = new StubHttpHandler();
+        using var http = new HttpClient(stub);
+        using var client = new L2RpcClient(Endpoint, TestChainId, http);
+        stub.EnqueueResult(() => new JObject
+        {
+            ["padding"] = new string('x', 16 * 1024),
+            ["chainId"] = TestChainId,
+            ["latestBatchNumber"] = "18446744073709551615",
+        });
+        Assert.AreEqual(ulong.MaxValue, await client.GetLatestBatchNumberAsync());
+        stub.RawResponder = () =>
+        {
+            var content = new StringContent("{}");
+            content.Headers.ContentLength = 16 * 1024 * 1024 + 1;
+            return new HttpResponseMessage(HttpStatusCode.OK) { Content = content };
+        };
+        var error = await Assert.ThrowsExactlyAsync<L2RpcProtocolException>(() => client.GetLatestBatchNumberAsync());
+        StringAssert.Contains(error.Message, "exceeds");
     }
 
     [TestMethod]

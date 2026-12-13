@@ -432,18 +432,14 @@ Gateway 只搬证明和消息根。
 排序器审查是 L2 攻击的典型样态。3 道分层防御:
 
 <p align="center">
-  <img src="figures/forced-inclusion.svg" alt="强制纳入问责序列 —— 用户在 L1 入队强制交易，L2 批处理器轮询；逾期后任何人可报告并暂停链，治理仅在审阅已最终化 dBFT 归责证据后才能罚没" width="900">
+  <img src="figures/forced-inclusion.svg" alt="用户在 L1 提交强制交易。任何人都能记录逾期，暂停与罚没分别需要授权。" width="900">
 </p>
 
-1. **强制纳入队列**(`NeoHub.ForcedInclusion`、`Neo.L2.ForcedInclusion`、
-   `Neo.L2.Censorship`)。用户可以把 tx 直接投到 L1 并指定 deadline。排序器必须
-   在 deadline 过期前把 tx 纳入某个批次。错过 deadline 产出一份
-   `CensorshipReport`（`Neo.L2.Censorship.CensorshipDetector`），它可以在不虚构
-   proposer 身份的情况下暂停链。
+1. **强制纳入队列**。用户在 L1 向 RollupHub 提交交易，合约分配期限。到期后，
+   任何人都可以按链 ID 和序号上报尚未消费的条目。报告只记录事件，不会暂停链或指认排序器。
 
-2. **排序器抵押**(`NeoHub.SequencerBond`、`NeoHub.SequencerRegistry`)。
-   每个活跃排序器委员会成员都缴抵押；治理仅在已最终化 dBFT 证据完成归责后才能
-   对已报告事件罚没指定成员，permissionless report 本身绝不直接罚没。
+2. **排序器抵押**。治理方复核已终局的 dBFT 证据后，才可认定责任并授权罚没。
+   紧急暂停需要有权限的操作方另行通过 GovernanceController 执行。
 
 3. **逃生通道**(`NeoHub.EmergencyManager`)。排序器侧 liveness 失败被确认后,
    治理可以暂停 L2。暂停期间,链上自动出款仅适用于排序器已经最终化的提款,
@@ -492,7 +488,7 @@ exitModel(Permissionless / Delayed / OperatorAssisted)。用户经
 
 | #  | 威胁                            | 主要缓解                                                              |
 | -- | ------------------------------- | --------------------------------------------------------------------- |
-| 1  | 排序器审查                      | 强制纳入 + 无许可暂停 + 基于最终 dBFT 归责证据的治理罚没 + 逃生通道(§10) |
+| 1  | 排序器审查                      | 强制纳入 + 公开上报 + 授权暂停 + 基于最终 dBFT 归责证据的治理罚没 + 逃生通道(§10) |
 | 2  | 无效状态根                       | ZK 有效性证明(Phase 4)或乐观挑战(Phase 3)                          |
 | 3  | 桥被攻击                         | lock-mint 与 burn-unlock 不变量;限速;紧急暂停                         |
 | 4  | 重放攻击(跨链)                  | 每条消息上的 `(chainId, nonce)` 信封                                   |

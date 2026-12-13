@@ -1,5 +1,8 @@
 using System;
+using System.Collections.Generic;
+using System.Net.Http;
 using System.Numerics;
+using Neo.L2.Sdk;
 
 namespace Neo.L2.Bridge.Cli.Commands;
 
@@ -10,6 +13,68 @@ namespace Neo.L2.Bridge.Cli.Commands;
 /// </summary>
 internal static class Args
 {
+    /// <summary>Validate options that each take exactly one value, in either supported syntax.</summary>
+    public static bool ValidateValueOptions(string[] args, params string[] allowed)
+    {
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        for (var i = 0; i < args.Length; i++)
+        {
+            var token = args[i];
+            var equals = token.IndexOf('=');
+            var name = equals < 0 ? token : token[..equals];
+            if (Array.IndexOf(allowed, name) < 0)
+            {
+                Console.Error.WriteLine($"Unknown option '{name}'.");
+                return false;
+            }
+            if (!seen.Add(name))
+            {
+                Console.Error.WriteLine($"Duplicate option {name}.");
+                return false;
+            }
+            var value = equals >= 0 ? token[(equals + 1)..] : ++i < args.Length ? args[i] : null;
+            if (string.IsNullOrWhiteSpace(value) || value.StartsWith("--", StringComparison.Ordinal))
+            {
+                Console.Error.WriteLine($"Missing value for {name}.");
+                return false;
+            }
+        }
+        return true;
+    }
+
+    public static L2RpcClient? CreateClient(string endpoint, uint chainId, HttpClient? httpClient)
+    {
+        if (chainId == 0)
+        {
+            Console.Error.WriteLine("--chain-id must be positive. Chain 0 is reserved for L1.");
+            return null;
+        }
+        var uri = ParseEndpoint(endpoint);
+        return uri is null ? null : new L2RpcClient(uri, chainId, httpClient);
+    }
+
+    public static Uri? ParseEndpoint(string endpoint)
+    {
+        if (!Uri.TryCreate(endpoint, UriKind.Absolute, out var uri) || uri.Scheme is not ("http" or "https")
+            || string.IsNullOrEmpty(uri.Host) || uri.UserInfo.Length != 0 || uri.Fragment.Length != 0)
+        {
+            Console.Error.WriteLine("Use an absolute HTTP or HTTPS RPC URL without user information or a fragment.");
+            return null;
+        }
+        return uri;
+    }
+
+    public static bool TryGetWithdrawalRoot(string[] args, out UInt256? root)
+    {
+        root = null;
+        if (Get(args, "--withdrawal-root") is null) return true;
+        root = RequireUInt256(args, "--withdrawal-root");
+        if (root is null) return false;
+        if (root != UInt256.Zero) return true;
+        Console.Error.WriteLine("--withdrawal-root must be non-zero.");
+        return false;
+    }
+
     public static string? Get(string[] args, string name)
     {
         var prefix = name + "=";

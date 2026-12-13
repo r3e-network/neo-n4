@@ -1,4 +1,5 @@
-using Neo.Cryptography;
+using System.Numerics;
+using System.Security.Cryptography;
 
 namespace Neo.L2.State;
 
@@ -7,7 +8,7 @@ namespace Neo.L2.State;
 /// (<c>Hash256</c> over the concatenated children, odd-leaf duplication).
 /// </summary>
 /// <remarks>
-/// Uses the same root construction as <see cref="Neo.Cryptography.MerkleTree"/> so the
+/// See doc.md §7.3. Uses the same root construction as <see cref="Neo.Cryptography.MerkleTree"/> so the
 /// roots produced here match what Neo's existing MerkleTree.ComputeRoot would produce.
 /// We add proof generation and verification, which Neo's tree does not expose.
 /// </remarks>
@@ -16,7 +17,7 @@ public sealed class MerkleTree
     private readonly UInt256[][] _levels;
 
     /// <summary>Root of the tree (or <see cref="UInt256.Zero"/> when empty).</summary>
-    public UInt256 Root { get; }
+    public UInt256 Root => LeafCount == 0 ? new UInt256() : new UInt256(_levels[^1][0].GetSpan());
 
     /// <summary>Number of leaves the tree was built from.</summary>
     public int LeafCount => _levels[0].Length;
@@ -27,29 +28,25 @@ public sealed class MerkleTree
     /// <summary>
     /// Build a Merkle tree from <paramref name="leaves"/>. The order of leaves is preserved.
     /// </summary>
-    public MerkleTree(IReadOnlyList<UInt256> leaves)
+    public MerkleTree(IReadOnlyList<UInt256> leaves) : this(leaves, copyHashes: true) { }
+
+    // MessageTree and WithdrawalTree already own private copies of all leaves.
+    internal static MerkleTree FromOwnedLeaves(List<UInt256> leaves) => new(leaves, copyHashes: false);
+
+    private MerkleTree(IReadOnlyList<UInt256> leaves, bool copyHashes)
     {
         ArgumentNullException.ThrowIfNull(leaves);
-        // Defense-in-depth: leaves[i] is UInt256 (reference type) and `required` doesn't
-        // prevent null entries even when the collection itself is non-null. Same iter-158
-        // / iter-168 pattern. Without this, CombineHash's GetSpan() would NRE deep in
-        // the tree-build loop with no link to the bad index.
-        for (var i = 0; i < leaves.Count; i++)
-            if (leaves[i] is null)
-                throw new ArgumentException($"leaves[{i}] is null", nameof(leaves));
-        if (leaves.Count == 0)
+        var current = new UInt256[leaves.Count];
+        for (var i = 0; i < current.Length; i++)
         {
-            _levels = [Array.Empty<UInt256>()];
-            Root = UInt256.Zero;
-            return;
+            var leaf = leaves[i] ?? throw new ArgumentException($"leaves[{i}] is null", nameof(leaves));
+            current[i] = copyHashes ? new UInt256(leaf.GetSpan()) : leaf;
         }
-
-        var levels = new List<UInt256[]> { leaves.ToArray() };
-        var current = levels[0];
+        var levels = new List<UInt256[]> { current };
 
         while (current.Length > 1)
         {
-            var next = new UInt256[(current.Length + 1) / 2];
+            var next = new UInt256[current.Length / 2 + current.Length % 2];
             for (var i = 0; i < next.Length; i++)
             {
                 var left = current[i * 2];
@@ -61,49 +58,143 @@ public sealed class MerkleTree
         }
 
         _levels = [.. levels];
-        Root = current[0];
     }
 
     /// <summary>Compute only the root, without retaining intermediate levels.</summary>
     public static UInt256 ComputeRoot(IReadOnlyList<UInt256> leaves)
     {
         ArgumentNullException.ThrowIfNull(leaves);
-        // Defense-in-depth: same per-entry null-guard as the constructor above. Without
-        // this, leaves[0] is null returns null (single-leaf path), or CombineHash NREs
-        // in the loop. Same iter-158/168 pattern.
-        for (var i = 0; i < leaves.Count; i++)
-            if (leaves[i] is null)
-                throw new ArgumentException($"leaves[{i}] is null", nameof(leaves));
-        if (leaves.Count == 0) return UInt256.Zero;
-        if (leaves.Count == 1) return leaves[0];
-
-        var current = leaves.ToArray();
-        var n = current.Length;
-        while (n > 1)
+        var count = leaves.Count;
+        if (count == 0) return new UInt256();
+        if (count == 1)
         {
-            var half = n / 2;
-            for (var i = 0; i < half; i++)
-            {
-                var left = current[i * 2];
-                var right = (i * 2 + 1 < n) ? current[i * 2 + 1] : left;
-                current[i] = CombineHash(left, right);
-            }
-            // If n is odd, the last leaf is paired with itself (hashed to itself),
-            // matching Neo.Cryptography.MerkleTree's convention. Without this,
-            // ComputeRoot diverges from the constructor-based MerkleTree for odd
-            // leaf counts because the constructor pairs right=left at the node
-            // level, producing H(L, L) rather than promoting L raw.
-            if (n % 2 != 0)
-            {
-                current[half] = CombineHash(current[n - 1], current[n - 1]);
-                n = half + 1;
-            }
-            else
-            {
-                n = half;
-            }
+            var leaf = leaves[0] ?? throw new ArgumentException("leaves[0] is null", nameof(leaves));
+            return new UInt256(leaf.GetSpan());
         }
-        return current[0];
+
+        var tree = new Accumulator(stackalloc byte[Accumulator.WorkspaceSize]);
+        for (var i = 0; i < count; i++)
+        {
+            var leaf = leaves[i] ?? throw new ArgumentException($"leaves[{i}] is null", nameof(leaves));
+            tree.Append(leaf.GetSpan());
+        }
+        return tree.Finish();
+    }
+
+    // Async callers need to keep pending subtrees across awaits. Only the
+    // workspace and leaf count survive between calls to the same reducer.
+    internal sealed class StreamingRoot
+    {
+        private readonly byte[] _workspace;
+        private readonly int _leafCount;
+        private UInt256? _single;
+        private int _count;
+
+        internal StreamingRoot(int leafCount)
+        {
+            ArgumentOutOfRangeException.ThrowIfNegative(leafCount);
+            _leafCount = leafCount;
+            var depth = BitOperations.Log2(BitOperations.RoundUpToPowerOf2((uint)leafCount));
+            _workspace = leafCount <= 1 ? [] : new byte[(depth + 2) * UInt256.Length];
+        }
+
+        internal void Append(ReadOnlySpan<byte> hash)
+        {
+            if ((uint)_count >= (uint)_leafCount)
+                throw new InvalidOperationException("Merkle tree already contains all expected leaves");
+            if (hash.Length != UInt256.Length)
+                throw new ArgumentException("Expected a 32-byte leaf hash", nameof(hash));
+            if (_leafCount == 1)
+            {
+                _single = new UInt256(hash);
+                _count = 1;
+                return;
+            }
+            var tree = new Accumulator(_workspace, (uint)_count);
+            tree.Append(hash);
+            _count++;
+        }
+
+        internal UInt256 Finish()
+        {
+            if (_count != _leafCount)
+                throw new InvalidOperationException("Merkle tree is incomplete or already finalized");
+            var tree = new Accumulator(_workspace, (uint)_count);
+            _count = -1;
+            return _single ?? tree.Finish();
+        }
+    }
+
+    // One complete subtree for each set bit of the leaf count. A carry merges
+    // the older (left) subtree and the new (right) subtree, just like the full tree.
+    internal ref struct Accumulator(Span<byte> workspace, uint count = 0)
+    {
+        // An int-sized input can reach level 31 after padding the right edge.
+        internal const int WorkspaceSize = 33 * UInt256.Length;
+        private readonly Span<byte> _workspace = workspace;
+        private uint _count = count;
+        private uint _proofIndex;
+        private List<UInt256>? _siblings;
+
+        // The next leaf may be identified by its key during a single ordered scan.
+        // All previously merged subtrees are to its left and still available as siblings.
+        internal void TrackNextLeaf(List<UInt256> siblings)
+        {
+            _proofIndex = _count;
+            _siblings = siblings;
+        }
+
+        // Store higher levels first. During a carry the slot immediately after
+        // the left hash is free for its right sibling. Level -1 is scratch space.
+        private Span<byte> Node(int level, int length = 1)
+            => _workspace.Slice(_workspace.Length - (level + 2) * UInt256.Length, length * UInt256.Length);
+
+        internal void Append(scoped ReadOnlySpan<byte> hash)
+        {
+            if (_count == int.MaxValue)
+                throw new ArgumentOutOfRangeException(nameof(hash), "Merkle tree exceeds the supported leaf count.");
+            AddSubtree(hash, 0);
+        }
+
+        private void AddSubtree(scoped ReadOnlySpan<byte> hash, int level)
+        {
+            var size = 1u << level;
+            if ((_count & size) == 0)
+            {
+                hash.CopyTo(Node(level));
+                _count += size;
+                return;
+            }
+            hash.CopyTo(Node(level - 1));
+            while ((_count & (1u << level)) != 0)
+            {
+                // Both children share a parent with the target exactly when their
+                // indices agree above this level. Save only the opposite child.
+                if (_siblings is not null && (_proofIndex >> (level + 1)) == (_count >> (level + 1)))
+                {
+                    var sibling = (_proofIndex & (1u << level)) == 0 ? level - 1 : level;
+                    _siblings.Add(new UInt256(Node(sibling)));
+                }
+                var pair = Node(level, 2);
+                Hash256(pair, pair[..UInt256.Length]);
+                level++;
+            }
+            Node(level - 1).CopyTo(Node(level));
+            _count += size;
+        }
+
+        internal UInt256 Finish()
+        {
+            if (_count == 0) return new UInt256();
+            while (!BitOperations.IsPow2(_count))
+            {
+                // Duplicate the last unpaired subtree at its own level, including
+                // any earlier padding. Repeating the last leaf would differ for N=6.
+                var level = BitOperations.TrailingZeroCount(_count);
+                AddSubtree(Node(level), level);
+            }
+            return new UInt256(Node(BitOperations.Log2(_count)));
+        }
     }
 
     /// <summary>Generate an inclusion proof for the leaf at <paramref name="leafIndex"/>.</summary>
@@ -112,30 +203,22 @@ public sealed class MerkleTree
         if ((uint)leafIndex >= (uint)LeafCount)
             throw new ArgumentOutOfRangeException(nameof(leafIndex));
 
-        var siblings = new List<UInt256>();
-        ulong pathBitmap = 0;
+        var siblings = new UInt256[Depth];
         var idx = leafIndex;
-
         for (var d = 0; d < Depth; d++)
         {
             var level = _levels[d];
-            var siblingIdx = (idx % 2 == 0) ? idx + 1 : idx - 1;
-            var siblingIsRight = (idx % 2 == 0);
-
-            var sibling = siblingIdx < level.Length ? level[siblingIdx] : level[idx];
-            siblings.Add(sibling);
-
-            if (!siblingIsRight) pathBitmap |= 1UL << d;
-
-            idx /= 2;
+            var sibling = idx ^ 1;
+            siblings[d] = new UInt256(level[sibling < level.Length ? sibling : idx].GetSpan());
+            idx >>= 1;
         }
 
         return new MerkleProof
         {
-            Leaf = _levels[0][leafIndex],
+            Leaf = new UInt256(_levels[0][leafIndex].GetSpan()),
             LeafIndex = leafIndex,
             Siblings = siblings,
-            PathBitmap = pathBitmap,
+            PathBitmap = (ulong)leafIndex,
         };
     }
 
@@ -143,56 +226,46 @@ public sealed class MerkleTree
     public static bool Verify(MerkleProof proof, UInt256 expectedRoot)
     {
         ArgumentNullException.ThrowIfNull(proof);
-        // Defense-in-depth: Leaf and Siblings entries are UInt256 (reference type);
-        // `required` only forces "must be set," not "non-null." A null would NRE inside
-        // CombineHash's GetSpan() with no link to the bad caller. Same iter-158 pattern
-        // applied to MerkleProofSerializer.Encode.
         ArgumentNullException.ThrowIfNull(proof.Leaf);
         ArgumentNullException.ThrowIfNull(proof.Siblings);
-        if (proof.Siblings.Count > 64)
+        var depth = proof.Siblings.Count;
+        if (depth > MerkleProofSerializer.MaxDepth)
             throw new ArgumentException("Path depth exceeds 64", nameof(proof));
-        if (proof.LeafIndex < 0)
-            return false;
+        if (!MerkleProof.IsValidPath(proof.LeafIndex, proof.PathBitmap, depth)) return false;
 
-        var current = proof.Leaf;
-        // Position binding: PathBitmap and LeafIndex travel as independent fields (both are
-        // serialized), so without these checks a genuine proof for leaf i verifies equally at any
-        // relabelled index — inclusion bound to the leaf hash, not to a unique position. Two
-        // conditions bind them: the bitmap must equal the index's own bits (bit d of the index is 1
-        // exactly when the level-d sibling sits on the left — the same convention GetProof encodes),
-        // and the index must be fully consumed by the depth (the on-chain folds' `index != 0`
-        // terminator — an index of i + 2^depth walks the same directions but names no leaf of the
-        // tree). Reject (don't throw): Verify's bool contract handles untrusted proofs.
-        var expectedBitmap = 0UL;
-        var residual = (ulong)proof.LeafIndex;
-        for (var d = 0; d < proof.Siblings.Count; d++)
-        {
-            if ((residual & 1UL) != 0UL)
-                expectedBitmap |= 1UL << d;
-            residual >>= 1;
-        }
-        if (residual != 0 || proof.PathBitmap != expectedBitmap)
-            return false;
-        for (var d = 0; d < proof.Siblings.Count; d++)
+        Span<byte> current = stackalloc byte[UInt256.Length];
+        proof.Leaf.GetSpan().CopyTo(current);
+        for (var d = 0; d < depth; d++)
         {
             var sibling = proof.Siblings[d] ?? throw new ArgumentException(
                 $"Siblings[{d}] is null", nameof(proof));
             var siblingIsLeft = ((proof.PathBitmap >> d) & 1UL) == 1UL;
-            current = siblingIsLeft ? CombineHash(sibling, current) : CombineHash(current, sibling);
+            if (siblingIsLeft) HashPair(sibling.GetSpan(), current, current);
+            else HashPair(current, sibling.GetSpan(), current);
         }
-        return current.Equals(expectedRoot);
+        return expectedRoot is not null && current.SequenceEqual(expectedRoot.GetSpan());
     }
 
     private static UInt256 CombineHash(UInt256 left, UInt256 right)
     {
-        Span<byte> buf = stackalloc byte[64];
-        left.GetSpan().CopyTo(buf);
-        right.GetSpan().CopyTo(buf[32..]);
-        Span<byte> first = stackalloc byte[32];
-        Span<byte> second = stackalloc byte[32];
-        System.Security.Cryptography.SHA256.HashData(buf, first);
-        System.Security.Cryptography.SHA256.HashData(first, second);
-        return new UInt256(second);
+        Span<byte> result = stackalloc byte[UInt256.Length];
+        HashPair(left.GetSpan(), right.GetSpan(), result);
+        return new UInt256(result);
+    }
+
+    internal static void HashPair(ReadOnlySpan<byte> left, ReadOnlySpan<byte> right, Span<byte> destination)
+    {
+        Span<byte> pair = stackalloc byte[2 * UInt256.Length];
+        left.CopyTo(pair);
+        right.CopyTo(pair[UInt256.Length..]);
+        Hash256(pair, destination);
+    }
+
+    internal static void Hash256(ReadOnlySpan<byte> data, Span<byte> destination)
+    {
+        Span<byte> first = stackalloc byte[UInt256.Length];
+        SHA256.HashData(data, first);
+        SHA256.HashData(first, destination);
     }
 }
 
@@ -200,7 +273,7 @@ public sealed class MerkleTree
 /// Inclusion proof for a single leaf in a Merkle tree.
 /// </summary>
 /// <remarks>
-/// <see cref="PathBitmap"/> encodes for each level whether the sibling is the left child (bit set)
+/// See doc.md §7.3 and §11. <see cref="PathBitmap"/> encodes for each level whether the sibling is the left child (bit set)
 /// or the right child (bit clear). Bit 0 corresponds to the leaf level.
 /// </remarks>
 public sealed record MerkleProof
@@ -216,6 +289,12 @@ public sealed record MerkleProof
 
     /// <summary>Bit <c>i</c> set means the level-<c>i</c> sibling is the left child.</summary>
     public required ulong PathBitmap { get; init; }
+
+    /// <summary>Check the index and direction bits fit the canonical path, including depth zero.</summary>
+    public static bool IsValidPath(int leafIndex, ulong pathBitmap, int depth) =>
+        depth is >= 0 and <= MerkleProofSerializer.MaxDepth &&
+        leafIndex >= 0 && pathBitmap == (ulong)leafIndex &&
+        32 - BitOperations.LeadingZeroCount((uint)leafIndex) <= depth;
 
     /// <summary>Verify this proof reconstructs to <paramref name="expectedRoot"/>. Equivalent to <c>MerkleTree.Verify(this, expectedRoot)</c>.</summary>
     public bool Verify(UInt256 expectedRoot) => MerkleTree.Verify(this, expectedRoot);

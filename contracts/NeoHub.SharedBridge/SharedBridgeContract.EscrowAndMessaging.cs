@@ -26,6 +26,7 @@ public partial class SharedBridgeContract
         var mappedL2Asset = ReadUInt160(mapping, 24);
         ExecutionEngine.Assert(mappedL2Asset.IsValid && !mappedL2Asset.IsZero, "asset not mapped for target chain");
         ExecutionEngine.Assert(mapping[49] == 1, "asset mapping inactive");
+        AssertMintableDeposit(amount, mapping[47], mapping[48]);
 
         var depositor = Runtime.Transaction.Sender;
         ExecutionEngine.Assert(depositor.IsValid && !depositor.IsZero, "invalid transaction sender");
@@ -48,6 +49,24 @@ public partial class SharedBridgeContract
         CreditLockedBalance(targetChainId, asset, amount);
         OnDepositEnqueued(targetChainId, nonce, asset, l2Recipient, amount);
         return nonce;
+    }
+
+    // N4 genesis V1 applies the per-mint limit in L2 units. Check before allocating a nonce
+    // or calling the token. Compare before multiplying to stay inside the NeoVM integer range.
+    private static void AssertMintableDeposit(BigInteger amount, byte l1Decimals, byte l2Decimals)
+    {
+        var maxMint = BigInteger.One << 128;
+        if (l1Decimals > l2Decimals)
+        {
+            var divisor = BigInteger.Pow(10, l1Decimals - l2Decimals);
+            ExecutionEngine.Assert(amount % divisor == 0, "deposit cannot be represented exactly on L2");
+            amount /= divisor;
+        }
+        else if (l2Decimals > l1Decimals)
+        {
+            maxMint /= BigInteger.Pow(10, l2Decimals - l1Decimals);
+        }
+        ExecutionEngine.Assert(amount <= maxMint, "deposit exceeds L2 mint limit");
     }
 
     public static void OnNEP17Payment(UInt160 from, BigInteger amount, object data)

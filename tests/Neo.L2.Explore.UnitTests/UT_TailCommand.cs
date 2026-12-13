@@ -65,6 +65,20 @@ public class UT_TailCommand
     }
 
     [TestMethod]
+    public async Task Tail_ReportsInternalGapButAllowsOneBasedChain()
+    {
+        var stub = new StubBackedClient(ChainId);
+        stub.Store.AddBatch(BatchFactory.Continuous(ChainId, 1), BatchStatus.Finalized);
+        string[] args = ["--endpoint", Endpoint, "--chain-id", ChainId.ToString()];
+        var (valid, _) = await CaptureAsync(() => TailCommand.RunAsync(args, stub.Factory));
+        Assert.AreEqual(0, valid);
+        stub.Store.AddBatch(BatchFactory.Continuous(ChainId, 3), BatchStatus.Finalized);
+        var (rc, error) = await CaptureBothAsync(() => TailCommand.RunAsync(args, stub.Factory));
+        Assert.AreEqual(4, rc);
+        StringAssert.Contains(error, "batch 2 missing");
+    }
+
+    [TestMethod]
     public async Task Tail_NoSealedBatches_ExitsTwo()
     {
         var stub = new StubBackedClient(ChainId);

@@ -290,6 +290,53 @@ public class UT_L2RpcStore_Persistence
     }
 
     [TestMethod]
+    public void RegisterAsset_ConflictingReassignmentLeavesBothIndexesAndStorageUnchanged()
+    {
+        using var backing = new InMemoryKeyValueStore();
+        using var store = new InMemoryL2RpcStore(1001, SecurityLevel.Optimistic, backing);
+        var first = UInt160.Parse("0x" + new string('1', 40));
+        var second = UInt160.Parse("0x" + new string('2', 40));
+        var a = UInt160.Parse("0x" + new string('a', 40));
+        var b = UInt160.Parse("0x" + new string('b', 40));
+        var c = UInt160.Parse("0x" + new string('c', 40));
+        store.RegisterAsset(first, a);
+        store.RegisterAsset(second, b);
+        using var stale = new InMemoryL2RpcStore(1001, SecurityLevel.Optimistic, backing);
+        store.RegisterAsset(second, c);
+
+        Assert.ThrowsExactly<InvalidOperationException>(() => stale.RegisterAsset(second, a));
+        Assert.AreEqual(first, stale.GetCanonicalAsset(a));
+        Assert.AreEqual(second, stale.GetCanonicalAsset(b));
+        Assert.AreEqual(a, stale.GetBridgedAsset(first));
+        Assert.AreEqual(b, stale.GetBridgedAsset(second));
+        using (var reopened = new InMemoryL2RpcStore(1001, SecurityLevel.Optimistic, backing))
+        {
+            Assert.AreEqual(first, reopened.GetCanonicalAsset(a));
+            Assert.AreEqual(second, reopened.GetCanonicalAsset(c));
+            Assert.IsNull(reopened.GetCanonicalAsset(b));
+        }
+
+        store.RegisterAsset(second, a);
+        store.RegisterAsset(second, a);
+        using var final = new InMemoryL2RpcStore(1001, SecurityLevel.Optimistic, backing);
+        Assert.AreEqual(second, final.GetCanonicalAsset(a));
+        Assert.AreEqual(a, final.GetBridgedAsset(second));
+        Assert.IsNull(final.GetCanonicalAsset(c));
+        Assert.IsNull(final.GetBridgedAsset(first));
+    }
+
+    [TestMethod]
+    public void RegisterAsset_RejectsZeroAddressesBeforePersistence()
+    {
+        using var backing = new InMemoryKeyValueStore();
+        using var store = new InMemoryL2RpcStore(1001, SecurityLevel.Optimistic, backing);
+        var token = UInt160.Parse("0x" + new string('1', 40));
+        Assert.ThrowsExactly<ArgumentException>(() => store.RegisterAsset(token, UInt160.Zero));
+        Assert.ThrowsExactly<ArgumentException>(() => store.RegisterAsset(UInt160.Zero, token));
+        Assert.AreEqual(0L, backing.Count);
+    }
+
+    [TestMethod]
     public void RocksDb_Backed_BatchesDepositsAndAssetsSurviveReopen()
     {
         var dir = Path.Combine(Path.GetTempPath(), "neo-l2-rpc-rocks-full-" + Guid.NewGuid().ToString("N"));

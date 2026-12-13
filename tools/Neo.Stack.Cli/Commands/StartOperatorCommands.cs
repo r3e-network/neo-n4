@@ -1,5 +1,6 @@
 using System.Globalization;
 using System.Text.Json;
+using Neo.L2;
 using Neo.L2.Sequencer;
 using Neo.Wallets;
 
@@ -42,6 +43,16 @@ internal static class StartCommandPreflight
         {
             Console.Error.WriteLine($"Missing config: {configPath}");
             Console.Error.WriteLine("Run `neo-stack create-chain --chain-id <id>` first.");
+            return 3;
+        }
+        if (!ChainConfigPreflight.TryRead(configPath, chainId, out var fields, out _)) return 3;
+        if (roleName == "prover" && fields.Proof is { } proof && proof != ProofType.Zk)
+        {
+            var guidance = proof == ProofType.Multisig
+                ? "Use MultisigLocalHostComposition for committee attestations."
+                : ProofRouting.GetProductionVerifierError(proof) +
+                  (proof == ProofType.Optimistic ? " Use OptimisticLocalHostComposition for local experiments." : "");
+            Console.Error.WriteLine($"start-prover runs SP1 and requires proofType=Zk. Configured proofType={proof}. {guidance}");
             return 3;
         }
         Console.WriteLine($"Pre-flight OK for {roleName}:");
@@ -317,7 +328,7 @@ internal static class NodeOperatorCommand
     {
         try
         {
-            using var document = JsonDocument.Parse(File.ReadAllText(nodeConfigPath));
+            using var document = JsonDocument.Parse(File.ReadAllText(nodeConfigPath), Neo.L2.L2ChainConfigJsonReader.DocumentOptions);
             var unlockWallet = document.RootElement
                 .GetProperty("ApplicationConfiguration")
                 .GetProperty("UnlockWallet");
@@ -402,7 +413,7 @@ internal static class NodeOperatorCommand
         }
         try
         {
-            using var document = JsonDocument.Parse(File.ReadAllText(configPath));
+            using var document = JsonDocument.Parse(File.ReadAllText(configPath), Neo.L2.L2ChainConfigJsonReader.DocumentOptions);
             var plugin = document.RootElement.GetProperty("PluginConfiguration");
             if (string.Equals(roleName, "sequencer", StringComparison.Ordinal))
             {

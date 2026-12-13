@@ -59,7 +59,7 @@ public sealed class L1BlockEventScannerCore : IDisposable
                 nameof(maximumBlocksPerScan), "maximum blocks per scan must be positive");
 
         _rpc = rpc;
-        _contractHash = contractHash;
+        _contractHash = new UInt160(contractHash.GetSpan());
         _store = store;
         _cursorKey = (byte[])cursorKey.Clone();
         _startHeight = startHeight;
@@ -70,7 +70,7 @@ public sealed class L1BlockEventScannerCore : IDisposable
     }
 
     /// <summary>Contract hash matched against halted notification emitters.</summary>
-    public UInt160 ContractHash => _contractHash;
+    public UInt160 ContractHash => new(_contractHash.GetSpan());
 
     /// <summary>Backing durable key-value store.</summary>
     public IL2KeyValueStore Store => _store;

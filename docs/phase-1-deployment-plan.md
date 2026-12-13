@@ -60,9 +60,10 @@ This document coordinates the implementation of **Phase-1 production deployment 
 **Weeks 1-2 (September):**
 - ✅ Gas limit hardening complete (RollupHub, SharedBridge, ZkVerifier)
 - ✅ Envelope-only mode production guard active
-- 🟡 AWS KMS signer implementation complete
-- 🟡 Azure Key Vault signer implementation complete
-- ⏸️ HSM CLI protocol specification drafted
+- AWS KMS signer source is excluded from the current build.
+- Azure Key Vault needs a provider adapter. There is no built-in Azure signer.
+- The .NET HSM CLI signer builds without a provider SDK. See the
+  [wallet guide](./wallet-integration.md) for the separate operator protocol.
 
 **Weeks 3-4 (October):**
 - ⏸️ Fuzzing framework integration (PropFuzz library)
@@ -155,7 +156,7 @@ This document coordinates the implementation of **Phase-1 production deployment 
 
 | Risk | Probability | Impact | Mitigation Strategy | Owner |
 |------|-------------|--------|---------------------|-------|
-| KMS/HSM SDK dependencies unresolved | High | Critical | Temporary fallback to WIF-based signing; document operator requirements | Backend Dev Chris |
+| KMS/HSM SDK dependencies unresolved | High | Critical | Validate the operator signing adapter against the selected provider | Backend Dev Chris |
 | Third-party audit uncovers critical vulnerabilities | Medium | Critical | Allocate 2-week buffer in timeline for remediation | Security Team Lead |
 | Core fork changes delayed in r3e-network/neo review cycle | High | High | Defer ChainMode-dependent features to Phase-2; publish workarounds | Core Team Lead |
 | Insufficient testnet funds from faucet | Medium | Medium | Pre-fund test accounts manually; coordinate with node operators | DevOps Engineer |

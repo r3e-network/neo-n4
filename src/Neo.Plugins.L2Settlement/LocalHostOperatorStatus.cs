@@ -589,14 +589,9 @@ public sealed record LocalHostOperatorStatus
     /// with <paramref name="daMode"/> (Validity requires L1 DA; Validium requires off-chain DA).
     /// </summary>
     public static bool IsSecurityLevelPairedWithDaMode(SecurityLevel securityLevel, DAMode daMode)
-        => securityLevel switch
-        {
-            SecurityLevel.Validity => daMode == DAMode.L1,
-            SecurityLevel.Validium =>
-                daMode is DAMode.NeoFS or DAMode.External or DAMode.DAC,
-            // Sidechain/Settled/Optimistic may use Local (dev) or any public DA tier.
-            _ => true,
-        };
+        => daMode.IsRegistrableFor(securityLevel)
+            || (daMode == DAMode.Local
+                && securityLevel is SecurityLevel.Sidechain or SecurityLevel.Settled or SecurityLevel.Optimistic);
 
     /// <summary>
     /// Offline alignment of batcher last-acked batch vs durable settlement checkpoint.

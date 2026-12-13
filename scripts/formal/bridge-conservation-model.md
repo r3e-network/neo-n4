@@ -3,7 +3,7 @@
 Inductive safety model of the SharedBridge per-(chainId, asset) escrow accounting.
 A handwritten abstraction, **not** a C#/NeoVM verifier. It models the locked-balance
 ledger against `Deposit`, `FinalizeWithdrawal*` / `ConsumeAndPayout` and
-`Credit/DebitLockedBalance` (NeoHub.SharedBridgeContract lines 265–297, 538–575).
+`Credit/DebitLockedBalance` in `SharedBridgeContract.EscrowAndMessaging.cs`.
 
 ## Established properties
 
@@ -16,10 +16,20 @@ ledger against `Deposit`, `FinalizeWithdrawal*` / `ConsumeAndPayout` and
 - Three negative controls build witnesses when the balance guard, replay protection, or
   the deposit-credit correspondence is dropped (over-payout, double payout, mint-out-of-nothing).
 
-`verify_bridge.py` has 14 obligations: initial checks, two transition families with
-invariant/conservation/payout and non-negative-locked checks, a drain-to-zero reachability,
-and 3 SAT negative controls. All pass. `bridge-conservation-result.json` records solver,
-source/script/spec hashes and trusted assumptions.
+## Exact deposits
+
+For each of the 37 differences between two precisions in 0–18, the model asks
+whether the L1 guard and the N4 conversion could disagree for any integer amount.
+The guard divides the limit before scaling up and checks a zero remainder before
+scaling down. The reference checks that the minted quantity is positive, at most
+`2^128` and exactly represents the L1 amount. Two negative controls show the
+effect of rounding down or applying the mint limit in L1 units.
+
+`verify_bridge.py` checks 53 obligations, including five negative controls.
+The original escrow invariant covers all positive L1 credits, a superset of
+accepted deposits. The three-chain aggregate in `verify_end_to_end_conservation.py`
+uses L1 units throughout. This abstraction assumes that each amount has already
+been converted exactly. It does not compare raw balances at different precisions.
 
 ## Boundary and limits
 

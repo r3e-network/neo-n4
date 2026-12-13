@@ -11,9 +11,11 @@ namespace Neo.L2.Batch;
 /// </remarks>
 public sealed class SealedBatch
 {
-    private readonly IReadOnlyList<ReadOnlyMemory<byte>> _transactions;
+    private readonly UInt256 _preStateRoot;
+    private readonly BatchBlockContext _blockContext;
+    private readonly BatchItems<ReadOnlyMemory<byte>> _transactions;
     private readonly IReadOnlyList<CrossChainMessage> _l1Messages;
-    private readonly IReadOnlyList<ForcedInclusionConsumptionProof> _forcedInclusions;
+    private readonly BatchItems<ForcedInclusionConsumptionProof> _forcedInclusions;
     private readonly IReadOnlyList<L2BatchBlock>? _blockTimeline;
     private readonly IReadOnlyList<WithdrawalRequest>? _withdrawals;
     private readonly IReadOnlyList<CrossChainMessage>? _l2ToL1Messages;
@@ -32,7 +34,7 @@ public sealed class SealedBatch
     public ulong LastBlock { get; }
 
     /// <summary>Canonical state root before execution.</summary>
-    public UInt256 PreStateRoot { get; }
+    public UInt256 PreStateRoot => new(_preStateRoot.GetSpan());
 
     /// <summary>Ordered canonical transaction bytes.</summary>
     public IReadOnlyList<ReadOnlyMemory<byte>> Transactions => _transactions;
@@ -44,11 +46,19 @@ public sealed class SealedBatch
     public IReadOnlyList<ForcedInclusionConsumptionProof> ForcedInclusions => _forcedInclusions;
 
     /// <summary>Forced-inclusion nonces durably tracked from sealing through L1 consumption.</summary>
-    public IReadOnlyList<ulong> ForcedInclusionNonces =>
-        _forcedInclusions.Select(static proof => proof.Nonce).ToArray();
+    public IReadOnlyList<ulong> ForcedInclusionNonces
+    {
+        get
+        {
+            if (_forcedInclusions.Count == 0) return [];
+            var nonces = new ulong[_forcedInclusions.Count];
+            for (var i = 0; i < nonces.Length; i++) nonces[i] = _forcedInclusions.ReadOwned(i).Nonce;
+            return nonces;
+        }
+    }
 
     /// <summary>Deterministic block context consumed by execution.</summary>
-    public BatchBlockContext BlockContext { get; }
+    public BatchBlockContext BlockContext => _blockContext.Snapshot();
 
     /// <summary>
     /// Withdrawals the batcher staged for the withdrawal Merkle tree; the leaf material behind
@@ -78,6 +88,17 @@ public sealed class SealedBatch
     /// </summary>
     public IReadOnlyList<L2BatchBlock>? BlockTimeline => _blockTimeline;
 
+    // Builder inputs have queue identities but no proofs yet. Generate the
+    // canonical paths once, using exactly the transaction bytes retained here.
+    internal SealedBatch(L2Batch batch, IReadOnlyList<(ulong Nonce, UInt256 TxHash)> staged)
+        : this(batch.ChainId, batch.BatchNumber, batch.FirstBlock, batch.LastBlock, batch.PreStateRoot,
+            batch.Transactions, batch.L1MessagesConsumed,
+            batch.BlockContext ?? throw new InvalidOperationException("BlockContext must be set before sealing"),
+            null, batch.BlockTimeline, batch.Withdrawals, batch.L2ToL1Messages, batch.L2ToL2Messages)
+    {
+        if (staged.Count > 0) _forcedInclusions = BuildForcedProofs(staged, null);
+    }
+
     /// <summary>Create an immutable sealed batch.</summary>
     public SealedBatch(
         uint chainId,
@@ -102,146 +123,97 @@ public sealed class SealedBatch
         if (lastBlock < firstBlock)
             throw new ArgumentOutOfRangeException(
                 nameof(lastBlock), "lastBlock must not precede firstBlock");
-        if (blockTimeline is not null)
-            BlockTimelineValidator.Validate(
-                blockTimeline, transactions.Count, firstBlock, lastBlock, blockContext);
-
         ChainId = chainId;
         BatchNumber = batchNumber;
         FirstBlock = firstBlock;
         LastBlock = lastBlock;
-        PreStateRoot = new UInt256(preStateRoot.GetSpan());
-        BlockContext = blockContext with
+        _preStateRoot = new UInt256(preStateRoot.GetSpan());
+        _blockContext = blockContext.Snapshot();
+        _transactions = BatchItems<ReadOnlyMemory<byte>>.Capture(
+            transactions, static bytes => bytes.ToArray(), nameof(transactions));
+        if (blockTimeline is not null)
         {
-            SequencerCommitteeHash = new UInt256(
-                blockContext.SequencerCommitteeHash.GetSpan()),
-        };
-        _blockTimeline = blockTimeline is null
-            ? null
-            : Array.AsReadOnly(blockTimeline.Select(static entry => entry!).ToArray());
+            // Validate the same entries that will be used by the executor.
+            _blockTimeline = new BatchItems<L2BatchBlock>(blockTimeline.ToArray(), static entry => entry);
+            BlockTimelineValidator.Validate(
+                _blockTimeline, _transactions.Count, firstBlock, lastBlock, _blockContext);
+        }
 
-        var transactionCopies = new ReadOnlyMemory<byte>[transactions.Count];
-        for (var index = 0; index < transactions.Count; index++)
-            transactionCopies[index] = transactions[index].ToArray();
-        _transactions = Array.AsReadOnly(transactionCopies);
+        _forcedInclusions = forcedInclusions is { Count: > 0 }
+            ? BuildForcedProofs(null, forcedInclusions)
+            : BatchItems<ForcedInclusionConsumptionProof>.Empty;
+        _l1Messages = CopyMessages(l1Messages, nameof(l1Messages));
+        _withdrawals = withdrawals is null ? null :
+            BatchItems<WithdrawalRequest>.Capture(withdrawals, WithdrawalTree.Snapshot, nameof(withdrawals));
+        _l2ToL1Messages = l2ToL1Messages is null ? null : CopyMessages(l2ToL1Messages, nameof(l2ToL1Messages));
+        _l2ToL2Messages = l2ToL2Messages is null ? null : CopyMessages(l2ToL2Messages, nameof(l2ToL2Messages));
+    }
 
-        var forcedSource = forcedInclusions
-            ?? Array.Empty<ForcedInclusionConsumptionProof>();
-        var forcedCopies = new ForcedInclusionConsumptionProof[forcedSource.Count];
-        if (forcedCopies.Length > transactionCopies.Length)
+    private BatchItems<ForcedInclusionConsumptionProof> BuildForcedProofs(
+        IReadOnlyList<(ulong Nonce, UInt256 TxHash)>? staged,
+        IReadOnlyList<ForcedInclusionConsumptionProof>? forcedInclusions)
+    {
+        var count = staged?.Count ?? forcedInclusions!.Count;
+        if (count > _transactions.Count)
             throw new ArgumentException(
-                "forced-inclusion nonce count exceeds transaction count",
-                nameof(forcedInclusions));
-        // Leaf identity is the canonical transaction id (TransactionHasher): the same value the
-        // SP1 guest folds into the commitment txRoot, so a consumption proof that survives this
-        // validation also folds to the finalized root on L1. Full-serialized-bytes hashes belong
-        // to no consumer of this tree.
-        var transactionHashes = forcedCopies.Length > 0
-            ? transactionCopies
-                .Select(TransactionHasher.Hash)
-                .ToArray()
-            : Array.Empty<UInt256>();
-        var transactionTree = forcedCopies.Length > 0
-            ? new Neo.L2.State.MerkleTree(transactionHashes)
-            : null;
-        var nonces = new HashSet<ulong>();
-        for (var index = 0; index < forcedSource.Count; index++)
+                "forced-inclusion nonce count exceeds transaction count", nameof(forcedInclusions));
+        if (count > ForcedQueueBinding.MaxEntriesPerBatch)
+            throw new ArgumentException("Forced queue entry count exceeds the batch limit", nameof(forcedInclusions));
+
+        var hashes = new UInt256[_transactions.Count];
+        for (var i = 0; i < hashes.Length; i++)
+            hashes[i] = TransactionHasher.Hash(_transactions.ReadOwned(i));
+        var tree = new MerkleTree(hashes);
+        var proofs = new ForcedInclusionConsumptionProof[count];
+        for (var index = 0; index < count; index++)
         {
-            var proof = forcedSource[index]
-                ?? throw new ArgumentException(
+            var canonical = tree.GetProof(index);
+            ulong nonce;
+            UInt256 hash;
+            if (staged is not null)
+            {
+                (nonce, hash) = staged[index];
+            }
+            else
+            {
+                var supplied = forcedInclusions![index] ?? throw new ArgumentException(
                     $"forcedInclusions[{index}] is null", nameof(forcedInclusions));
-            ArgumentNullException.ThrowIfNull(proof.TxHash);
-            ArgumentNullException.ThrowIfNull(proof.Siblings);
-            if (proof.LeafIndex != (uint)index)
+                ArgumentNullException.ThrowIfNull(supplied.TxHash);
+                ArgumentNullException.ThrowIfNull(supplied.Siblings);
+                if (supplied.LeafIndex != (uint)index)
+                    throw new ArgumentException(
+                        "forced-inclusion transactions must occupy the leading transaction positions",
+                        nameof(forcedInclusions));
+                if (!canonical.Siblings.SequenceEqual(supplied.Siblings))
+                    throw new ArgumentException(
+                        $"forced-inclusion proof {index} is not canonical for the batch transaction root",
+                        nameof(forcedInclusions));
+                (nonce, hash) = (supplied.Nonce, supplied.TxHash);
+            }
+
+            if (!hash.Equals(canonical.Leaf))
                 throw new ArgumentException(
-                    "forced-inclusion transactions must occupy the leading transaction positions",
-                    nameof(forcedInclusions));
-            if (!nonces.Add(proof.Nonce))
-                throw new ArgumentException(
-                    "forced-inclusion nonces must be unique within a batch",
-                    nameof(forcedInclusions));
-            if (!proof.TxHash.Equals(transactionHashes[index]))
-                throw new ArgumentException(
-                    $"forced-inclusion tx hash {index} does not match encoded transaction",
-                    nameof(forcedInclusions));
-            var canonicalProof = transactionTree!.GetProof(index);
-            if (!canonicalProof.Siblings.SequenceEqual(proof.Siblings))
-                throw new ArgumentException(
-                    $"forced-inclusion proof {index} is not canonical for the batch transaction root",
-                    nameof(forcedInclusions));
-            forcedCopies[index] = proof with
+                    $"forced-inclusion tx hash {index} does not match encoded transaction", nameof(forcedInclusions));
+            proofs[index] = new ForcedInclusionConsumptionProof
             {
-                TxHash = new UInt256(proof.TxHash.GetSpan()),
-                Siblings = Array.AsReadOnly(proof.Siblings
-                    .Select(static sibling => new UInt256(sibling.GetSpan()))
-                    .ToArray()),
+                Nonce = nonce,
+                LeafIndex = checked((uint)index),
+                TxHash = canonical.Leaf,
+                Siblings = canonical.Siblings,
             };
         }
-        if (forcedCopies.Length != nonces.Count)
-            throw new ArgumentException(
-                "forced-inclusion nonces must be unique within a batch",
-                nameof(forcedInclusions));
-        _ = ForcedQueueBinding.FromProofs(chainId, forcedCopies);
-        _forcedInclusions = Array.AsReadOnly(forcedCopies);
-
-        _l1Messages = CopyMessages(l1Messages, nameof(l1Messages))!;
-        _withdrawals = CopyWithdrawals(withdrawals);
-        _l2ToL1Messages = CopyMessages(l2ToL1Messages, nameof(l2ToL1Messages));
-        _l2ToL2Messages = CopyMessages(l2ToL2Messages, nameof(l2ToL2Messages));
-    }
-
-    private static IReadOnlyList<CrossChainMessage>? CopyMessages(
-        IReadOnlyList<CrossChainMessage>? messages, string paramName)
-    {
-        if (messages is null)
-            return null;
-        var messageCopies = new CrossChainMessage[messages.Count];
-        for (var index = 0; index < messages.Count; index++)
+        // This shared validator also enforces uniqueness and contiguous nonces.
+        _ = ForcedQueueBinding.FromProofs(ChainId, proofs);
+        return new BatchItems<ForcedInclusionConsumptionProof>(proofs, static proof => proof with
         {
-            var message = messages[index]
-                ?? throw new ArgumentException(
-                    $"{paramName}[{index}] is null", paramName);
-            ArgumentNullException.ThrowIfNull(message.Sender);
-            ArgumentNullException.ThrowIfNull(message.Receiver);
-            ArgumentNullException.ThrowIfNull(message.MessageHash);
-            messageCopies[index] = message with
-            {
-                Sender = new UInt160(message.Sender.GetSpan()),
-                Receiver = new UInt160(message.Receiver.GetSpan()),
-                Payload = message.Payload.ToArray(),
-                MessageHash = new UInt256(message.MessageHash.GetSpan()),
-            };
-        }
-        return Array.AsReadOnly(messageCopies);
+            TxHash = new UInt256(proof.TxHash.GetSpan()),
+            Siblings = proof.Siblings.Select(static sibling => new UInt256(sibling.GetSpan())).ToArray(),
+        });
     }
 
-    private static IReadOnlyList<WithdrawalRequest>? CopyWithdrawals(
-        IReadOnlyList<WithdrawalRequest>? withdrawals)
-    {
-        if (withdrawals is null)
-            return null;
-        var withdrawalCopies = new WithdrawalRequest[withdrawals.Count];
-        for (var index = 0; index < withdrawals.Count; index++)
-        {
-            var withdrawal = withdrawals[index]
-                ?? throw new ArgumentException(
-                    $"withdrawals[{index}] is null", nameof(withdrawals));
-            ArgumentNullException.ThrowIfNull(withdrawal.EmittingContract, nameof(withdrawals));
-            ArgumentNullException.ThrowIfNull(withdrawal.L2Sender, nameof(withdrawals));
-            ArgumentNullException.ThrowIfNull(withdrawal.L1Recipient, nameof(withdrawals));
-            ArgumentNullException.ThrowIfNull(withdrawal.L2Asset, nameof(withdrawals));
-            ArgumentNullException.ThrowIfNull(withdrawal.L1Asset, nameof(withdrawals));
-            withdrawalCopies[index] = withdrawal with
-            {
-                EmittingContract = new UInt160(withdrawal.EmittingContract.GetSpan()),
-                L2Sender = new UInt160(withdrawal.L2Sender.GetSpan()),
-                L1Recipient = new UInt160(withdrawal.L1Recipient.GetSpan()),
-                L2Asset = new UInt160(withdrawal.L2Asset.GetSpan()),
-                L1Asset = new UInt160(withdrawal.L1Asset.GetSpan()),
-            };
-        }
-        return Array.AsReadOnly(withdrawalCopies);
-    }
+    private static IReadOnlyList<CrossChainMessage> CopyMessages(
+        IReadOnlyList<CrossChainMessage> messages, string paramName)
+        => BatchItems<CrossChainMessage>.Capture(messages, static message => message.Snapshot(), paramName);
 
     /// <summary>Build the exact executor request represented by this sealed batch.</summary>
     public BatchExecutionRequest ToExecutionRequest()
@@ -273,9 +245,10 @@ public sealed class SealedBatch
         LastBlock = LastBlock,
         PreStateRoot = PreStateRoot,
         BlockContext = BlockContext,
-        L1Messages = L1Messages,
-        ForcedInclusions = ForcedInclusions,
-        Transactions = Transactions,
+        // The serializer makes several passes. Materialize each detached item once.
+        L1Messages = L1Messages.ToArray(),
+        ForcedInclusions = ForcedInclusions.ToArray(),
+        Transactions = Transactions.ToArray(),
     };
 }
 
@@ -328,6 +301,20 @@ public interface ISealedBatchSink
     ValueTask<SealedBatchCheckpoint?> GetLatestDurableCheckpointAsync(
         CancellationToken cancellationToken = default)
         => GetLatestCheckpointAsync(cancellationToken);
+
+    /// <summary>
+    /// Restore the batcher tip and optional inbox from local history. Production settlement
+    /// validates both in one pass. Independent sinks can reuse their existing readers.
+    /// </summary>
+    async ValueTask<(SealedBatchCheckpoint? Checkpoint, IReadOnlyList<CrossChainMessage> Messages)>
+        RestoreBatcherAsync(uint chainId, bool includeL1Messages, CancellationToken cancellationToken = default)
+    {
+        var checkpoint = await GetLatestDurableCheckpointAsync(cancellationToken).ConfigureAwait(false);
+        IReadOnlyList<CrossChainMessage> messages = includeL1Messages
+            ? await GetDurableL1MessagesAsync(chainId, cancellationToken).ConfigureAwait(false)
+            : [];
+        return (checkpoint, messages);
+    }
 
     /// <summary>
     /// Return every L1 message in contiguous durable batch artifacts. The batcher uses this

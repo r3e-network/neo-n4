@@ -218,7 +218,7 @@ inspect and replay. Tracked in `TASKS.md`.
 
 ### `[ETH-EVENTSOURCE-WEDGE]` (Domain 6B — Eth watcher event source)
 
-**`W-1` (one reorg-removed log permanently wedges the event source) — fixed 2026-12-15.**
+**`W-1` (one reorg-removed log permanently wedges the event source) — fixed 2026-12-14.**
 This sits **upstream** of `E-2` and blocks a strictly larger surface: it stops the event
 source itself, so nothing on the chain is relayed — not even events already fetched into
 the same chunk.

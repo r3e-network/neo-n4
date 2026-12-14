@@ -43,6 +43,9 @@ const SETTLEMENT_ACK_SUFFIX: &str = ".proof.ack";
 const SUCCEEDED_STATUS: &str = "succeeded";
 const DEFAULT_MAX_QUEUE_BYTES: u64 = 16 * 1024 * 1024 * 1024;
 const DEFAULT_MAX_QUEUE_TASKS: usize = 64;
+/// Default per-batch proof deadline. `0` disables the watchdog and keeps the
+/// historical in-process proving behaviour byte-for-byte.
+const DEFAULT_PROVE_TIMEOUT_SECS: u64 = 0;
 const PROOF_ARTIFACT_RESERVE_BYTES: u64 = 64 * 1024;
 const MAX_CONSECUTIVE_BATCH_FAILURES: u32 = 3;
 
@@ -256,6 +259,46 @@ struct DaemonConfig {
     poll_secs: u64,
     max_queue_bytes: u64,
     max_queue_tasks: usize,
+    /// Per-batch proof deadline in seconds. `0` proves in-process with no
+    /// watchdog; a positive value proves in a child process the daemon kills
+    /// once the deadline passes, so one wedged proof cannot block the queue.
+    prove_timeout_secs: u64,
+}
+
+/// The single startup line an operator reads to confirm the daemon's effective
+/// configuration. It must state whether the per-proof watchdog is armed: with
+/// `--prove-timeout-secs 0` the daemon proves in-process and a wedged proof
+/// blocks the queue forever, which is indistinguishable from a healthy slow
+/// proof unless the startup log says so.
+fn daemon_startup_summary(cfg: &DaemonConfig) -> String {
+    let archive = cfg
+        .archive
+        .as_ref()
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|| "<rename in place>".to_string());
+    let sidecars = cfg
+        .gateway_sidecars
+        .as_ref()
+        .map(|path| path.display().to_string())
+        .unwrap_or_else(|| "<disabled>".to_string());
+    let watchdog = if cfg.prove_timeout_secs == 0 {
+        "in-process, no deadline".to_string()
+    } else {
+        format!(
+            "{}s deadline, child process killed at deadline",
+            cfg.prove_timeout_secs
+        )
+    };
+    format!(
+        "prove-batch daemon: watching {} (poll every {}s, archive: {}, Gateway sidecars: {}, max bytes: {}, max tasks: {}, proof watchdog: {})",
+        cfg.watch.display(),
+        cfg.poll_secs,
+        archive,
+        sidecars,
+        cfg.max_queue_bytes,
+        cfg.max_queue_tasks,
+        watchdog,
+    )
 }
 
 fn run_daemon(args: &[String]) {
@@ -283,21 +326,7 @@ fn run_daemon(args: &[String]) {
         std::process::exit(1);
     }
 
-    info!(
-        "prove-batch daemon: watching {} (poll every {}s, archive: {}, Gateway sidecars: {}, max bytes: {}, max tasks: {})",
-        cfg.watch.display(),
-        cfg.poll_secs,
-        cfg.archive
-            .as_ref()
-            .map(|p| p.display().to_string())
-            .unwrap_or_else(|| "<rename in place>".to_string()),
-        cfg.gateway_sidecars
-            .as_ref()
-            .map(|path| path.display().to_string())
-            .unwrap_or_else(|| "<disabled>".to_string()),
-        cfg.max_queue_bytes,
-        cfg.max_queue_tasks,
-    );
+    info!("{}", daemon_startup_summary(&cfg));
 
     // Install SIGTERM/SIGINT handlers so a k8s/systemd shutdown lands
     // cleanly. An in-flight proof completes first (sp1 prove is bounded
@@ -397,6 +426,7 @@ fn parse_daemon_args(args: &[String]) -> Result<DaemonConfig, String> {
     let mut poll_secs: u64 = 5;
     let mut max_queue_bytes = DEFAULT_MAX_QUEUE_BYTES;
     let mut max_queue_tasks = DEFAULT_MAX_QUEUE_TASKS;
+    let mut prove_timeout_secs = DEFAULT_PROVE_TIMEOUT_SECS;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -457,6 +487,15 @@ fn parse_daemon_args(args: &[String]) -> Result<DaemonConfig, String> {
                     return Err("--max-queue-tasks must be positive".into());
                 }
             }
+            "--prove-timeout-secs" => {
+                i += 1;
+                if i >= args.len() {
+                    return Err("--prove-timeout-secs requires an integer".into());
+                }
+                prove_timeout_secs = args[i]
+                    .parse()
+                    .map_err(|error| format!("--prove-timeout-secs: {error}"))?;
+            }
             "-h" | "--help" => {
                 print_usage();
                 std::process::exit(0);
@@ -473,6 +512,7 @@ fn parse_daemon_args(args: &[String]) -> Result<DaemonConfig, String> {
         poll_secs,
         max_queue_bytes,
         max_queue_tasks,
+        prove_timeout_secs,
     })
 }
 
@@ -579,19 +619,33 @@ fn scan_once_with_state(cfg: &DaemonConfig, state: &mut DaemonState) -> Result<u
                 info!("  recovering verified proof artifacts for {}", name);
                 Ok(written)
             }
-            Ok(None) => prove_one(&bytes, &proof_path),
+            Ok(None) => {
+                if cfg.prove_timeout_secs == 0 {
+                    prove_one(&bytes, &proof_path)
+                } else {
+                    prove_one_bounded(
+                        &bytes,
+                        &proof_path,
+                        parsed.expected_public_input_hash,
+                        Duration::from_secs(cfg.prove_timeout_secs),
+                    )
+                }
+            }
             Err(error) => Err(error),
         };
         match proof_result {
             Ok(written) => {
                 if let Some(directory) = &cfg.gateway_sidecars
-                    && let Err(error) = publish_gateway_sidecar(&bytes, &parsed, &written, directory)
+                    && let Err(error) =
+                        publish_gateway_sidecar(&bytes, &parsed, &written, directory)
                 {
                     error!("  ✗ {} Gateway sidecar failed: {}", name, error);
                     record_batch_failure(&path, state);
                     continue;
                 }
-                if let Err(error) = publish_batch_result_manifest_with_parsed(&bytes, &parsed, &written) {
+                if let Err(error) =
+                    publish_batch_result_manifest_with_parsed(&bytes, &parsed, &written)
+                {
                     error!("  ✗ {} result manifest failed: {}", name, error);
                     record_batch_failure(&path, state);
                     continue;
@@ -703,7 +757,8 @@ fn parse_batch_artifact_once(request_bytes: &[u8]) -> Result<ParsedBatchArtifact
             artifact.proof_system
         ));
     }
-    if artifact.execution_semantic_id != neo_execution_core::SP1_STATEFUL_NEO_VM_V1_EXECUTION_SEMANTIC_ID
+    if artifact.execution_semantic_id
+        != neo_execution_core::SP1_STATEFUL_NEO_VM_V1_EXECUTION_SEMANTIC_ID
     {
         return Err(format!(
             "unexpected execution semantic id 0x{}",
@@ -982,8 +1037,15 @@ fn prune_acknowledged(cfg: &DaemonConfig) -> Result<usize, String> {
     acknowledgements.sort();
     let mut pruned = 0usize;
     for acknowledgement in acknowledgements {
-        let Some(name) = acknowledgement.file_name().and_then(OsStr::to_str).map(str::to_owned) else {
-            warn!("quarantining non-UTF8 settlement acknowledgement: {}", acknowledgement.display());
+        let Some(name) = acknowledgement
+            .file_name()
+            .and_then(OsStr::to_str)
+            .map(str::to_owned)
+        else {
+            warn!(
+                "quarantining non-UTF8 settlement acknowledgement: {}",
+                acknowledgement.display()
+            );
             quarantine_bad_ack(&acknowledgement);
             continue;
         };
@@ -996,7 +1058,10 @@ fn prune_acknowledged(cfg: &DaemonConfig) -> Result<usize, String> {
                 .bytes()
                 .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
         {
-            warn!("quarantining invalid settlement acknowledgement filename: {}", acknowledgement.display());
+            warn!(
+                "quarantining invalid settlement acknowledgement filename: {}",
+                acknowledgement.display()
+            );
             quarantine_bad_ack(&acknowledgement);
             continue;
         }
@@ -1004,16 +1069,26 @@ fn prune_acknowledged(cfg: &DaemonConfig) -> Result<usize, String> {
             quarantine_bad_ack(&acknowledgement);
             continue;
         };
-        let actual = match read_private_regular_bounded(&acknowledgement, 32, "settlement acknowledgement") {
+        let actual = match read_private_regular_bounded(
+            &acknowledgement,
+            32,
+            "settlement acknowledgement",
+        ) {
             Ok(bytes) => bytes,
             Err(error) => {
-                warn!("quarantining unreadable acknowledgement {}: {error}", acknowledgement.display());
+                warn!(
+                    "quarantining unreadable acknowledgement {}: {error}",
+                    acknowledgement.display()
+                );
                 quarantine_bad_ack(&acknowledgement);
                 continue;
             }
         };
         if actual != expected {
-            warn!("quarantining mismatched acknowledgement bytes: {}", acknowledgement.display());
+            warn!(
+                "quarantining mismatched acknowledgement bytes: {}",
+                acknowledgement.display()
+            );
             quarantine_bad_ack(&acknowledgement);
             continue;
         }
@@ -1333,7 +1408,10 @@ fn read_private_regular_bounded(
     }
     validate_private_regular_file_metadata(&metadata, path, description)?;
     if metadata.len() > max_bytes as u64 {
-        return Err(format!("{description} exceeds {max_bytes} bytes: {}", path.display()));
+        return Err(format!(
+            "{description} exceeds {max_bytes} bytes: {}",
+            path.display()
+        ));
     }
     let read_limit = u64::try_from(max_bytes)
         .ok()
@@ -1345,7 +1423,10 @@ fn read_private_regular_bounded(
         .read_to_end(&mut bytes)
         .map_err(|error| format!("read {description} {}: {error}", path.display()))?;
     if bytes.len() > max_bytes || bytes.len() as u64 != metadata.len() {
-        return Err(format!("{description} changed while reading: {}", path.display()));
+        return Err(format!(
+            "{description} changed while reading: {}",
+            path.display()
+        ));
     }
     Ok(bytes)
 }
@@ -1415,11 +1496,11 @@ fn finalize_exact_no_replace(source: &Path, destination: &Path) -> Result<(), St
             }
         }
         Err(error) if is_cross_device_error(&error) => {
-            let source_bytes = read_regular_bounded(
-                source,
-                neo_execution_core::MAX_PROOF_WITNESS_ARTIFACT_BYTES,
-            )
-            .map_err(|read_error| format!("read {} for archive copy: {read_error}", source.display()))?;
+            let source_bytes =
+                read_regular_bounded(source, neo_execution_core::MAX_PROOF_WITNESS_ARTIFACT_BYTES)
+                    .map_err(|read_error| {
+                        format!("read {} for archive copy: {read_error}", source.display())
+                    })?;
             publish_exact_atomic(destination, &source_bytes)?;
         }
         Err(error) => {
@@ -1652,6 +1733,101 @@ fn prove_one(bytes: &[u8], proof_path: &Path) -> Result<WrittenProof, String> {
     })
 }
 
+/// Prove `bytes` under a hard wall-clock deadline by delegating to a child
+/// `prove-batch --prove` process the daemon kills once `timeout` elapses.
+///
+/// `sp1 prove` has no interrupt point, so an in-process proof cannot be
+/// abandoned. Running it in a child keeps the queue live: the daemon reclaims
+/// the slot, and the operator sees a recorded failure instead of a wedged
+/// daemon. The child's artifacts are never trusted directly — they are
+/// re-validated through the same
+/// [`recover_or_clean_existing_proof_with_hash`] path that adopts an
+/// interrupted run's leftovers, so a truncated or foreign artifact set is
+/// rejected exactly as before.
+fn prove_one_bounded(
+    bytes: &[u8],
+    proof_path: &Path,
+    expected_public_input_hash: [u8; 32],
+    timeout: Duration,
+) -> Result<WrittenProof, String> {
+    let executable =
+        std::env::current_exe().map_err(|error| format!("resolve current executable: {error}"))?;
+    prove_one_bounded_with_command(
+        &executable,
+        &[
+            "--prove",
+            &hex_encode(bytes),
+            "--out",
+            &proof_path.to_string_lossy(),
+        ],
+        proof_path,
+        expected_public_input_hash,
+        timeout,
+    )
+}
+
+fn prove_one_bounded_with_command(
+    executable: &Path,
+    args: &[&str],
+    proof_path: &Path,
+    expected_public_input_hash: [u8; 32],
+    timeout: Duration,
+) -> Result<WrittenProof, String> {
+    let mut child = std::process::Command::new(executable)
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::inherit())
+        .spawn()
+        .map_err(|error| format!("spawn bounded prover: {error}"))?;
+
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        match child
+            .try_wait()
+            .map_err(|error| format!("await bounded prover: {error}"))?
+        {
+            Some(status) => {
+                if !status.success() {
+                    // Clean up anything the failed child may have published so
+                    // the next attempt cannot adopt a partial artifact set.
+                    let (vk_path, public_values_path) = proof_artifact_paths(proof_path)?;
+                    remove_orphan_proof_artifacts(&[proof_path, &vk_path, &public_values_path])?;
+                    return Err(format!(
+                        "bounded prover exited with {}",
+                        status
+                            .code()
+                            .map_or_else(|| "a signal".to_string(), |code| format!("code {code}"))
+                    ));
+                }
+                break;
+            }
+            None if std::time::Instant::now() >= deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                // A killed child may leave partial artifacts behind. Remove
+                // them so the next attempt starts from a clean slate and the
+                // adopt-existing path cannot mistake a partial set for a
+                // completed one.
+                let (vk_path, public_values_path) = proof_artifact_paths(proof_path)?;
+                remove_orphan_proof_artifacts(&[proof_path, &vk_path, &public_values_path])?;
+                return Err(format!(
+                    "proof exceeded the {}s deadline and was aborted",
+                    timeout.as_secs()
+                ));
+            }
+            None => std::thread::sleep(Duration::from_millis(100)),
+        }
+    }
+
+    // The child may have exited 0 without publishing anything (or published a
+    // set that does not bind to this witness). Re-validate rather than trust.
+    match recover_or_clean_existing_proof_with_hash(expected_public_input_hash, proof_path)? {
+        Some(written) => Ok(written),
+        None => Err("bounded prover exited successfully without publishing a proof".into()),
+    }
+}
+
 fn print_usage() {
     info!("usage:");
     info!("  prove-batch <hex>                                     # one-shot execute (no proof)");
@@ -1661,10 +1837,13 @@ fn print_usage() {
     info!("  prove-batch daemon --watch <dir> [--archive <dir>]    # production prover daemon");
     info!("              [--gateway-sidecars <dir>] [--poll-secs N]");
     info!("              [--max-queue-bytes N] [--max-queue-tasks N]");
+    info!("              [--prove-timeout-secs N]");
     info!("");
     info!("daemon mode:");
     info!("  watches <dir> for *.batch.bin (raw ProofWitnessArtifactV1 bytes), proves each,");
     info!("  emits <name>.proof.bin + <name>.proof.vk + <name>.proof.public-values.bin.");
+    info!("  --prove-timeout-secs bounds each proof in wall-clock time by proving in a child");
+    info!("  process the daemon kills at the deadline (default 0 = in-process, no deadline).");
     info!("  With --gateway-sidecars, also emits one atomically published, tuple-bound SP1");
     info!("  compressed child sidecar containing the missing public-input hash fields.");
     info!("  All queue/archive directories use 0700 and artifacts use 0600. The daemon");
@@ -1766,6 +1945,181 @@ mod tests {
     }
 
     #[test]
+    fn prove_timeout_parses_and_defaults_to_unbounded() {
+        let default = parse_daemon_args(&["--watch".into(), "/tmp/queue".into()]).unwrap();
+        assert_eq!(default.prove_timeout_secs, DEFAULT_PROVE_TIMEOUT_SECS);
+        assert_eq!(
+            default.prove_timeout_secs, 0,
+            "the default must keep in-process proving so existing deployments are unchanged"
+        );
+
+        let bounded = parse_daemon_args(&[
+            "--watch".into(),
+            "/tmp/queue".into(),
+            "--prove-timeout-secs".into(),
+            "900".into(),
+        ])
+        .unwrap();
+        assert_eq!(bounded.prove_timeout_secs, 900);
+
+        assert!(
+            parse_daemon_args(&[
+                "--watch".into(),
+                "/tmp/queue".into(),
+                "--prove-timeout-secs".into(),
+                "not-a-number".into(),
+            ])
+            .is_err()
+        );
+        assert!(
+            parse_daemon_args(&[
+                "--watch".into(),
+                "/tmp/queue".into(),
+                "--prove-timeout-secs".into(),
+            ])
+            .is_err(),
+            "a missing value must fail closed rather than silently disable the deadline"
+        );
+    }
+
+    #[test]
+    fn startup_summary_states_whether_the_proof_watchdog_is_armed() {
+        // An operator diagnosing a stalled queue must be able to tell an armed
+        // watchdog from an unbounded in-process prover from the startup log
+        // alone. Asserting only that the field is present would not catch a
+        // summary that reports every configuration identically, so pin the two
+        // states against each other as well.
+        let unbounded = parse_daemon_args(&["--watch".into(), "/tmp/queue".into()]).unwrap();
+        let bounded = parse_daemon_args(&[
+            "--watch".into(),
+            "/tmp/queue".into(),
+            "--prove-timeout-secs".into(),
+            "900".into(),
+        ])
+        .unwrap();
+
+        let unbounded_summary = daemon_startup_summary(&unbounded);
+        let bounded_summary = daemon_startup_summary(&bounded);
+
+        assert!(
+            unbounded_summary.contains("proof watchdog: in-process, no deadline"),
+            "the unbounded daemon must say it has no deadline: {unbounded_summary}"
+        );
+        assert!(
+            bounded_summary.contains("proof watchdog: 900s deadline"),
+            "the bounded daemon must state its deadline: {bounded_summary}"
+        );
+        assert_ne!(
+            unbounded_summary, bounded_summary,
+            "arming the watchdog must be visible in the startup log"
+        );
+
+        // The rest of the effective configuration must stay on the same line so
+        // the existing operator runbooks keep reading one line.
+        for summary in [&unbounded_summary, &bounded_summary] {
+            assert!(summary.contains("watching /tmp/queue"), "{summary}");
+            assert!(summary.contains("max bytes:"), "{summary}");
+            assert!(summary.contains("max tasks:"), "{summary}");
+            assert!(summary.contains("archive: <rename in place>"), "{summary}");
+            assert!(
+                summary.contains("Gateway sidecars: <disabled>"),
+                "{summary}"
+            );
+        }
+    }
+
+    #[test]
+    fn bounded_prover_kills_a_child_that_outlives_the_deadline() {
+        // Proving a real batch needs SP1 + a pinned guest ELF, so exercise the
+        // watchdog with a child that genuinely outlives the deadline. The
+        // contract under test is the kill path: it must reclaim the slot,
+        // leave no adoptable artifact behind, and report the deadline rather
+        // than blocking the queue.
+        let directory = test_directory("bounded-prover-kill");
+        let proof_path = directory.join("child.proof.bin");
+        // Publish a partial artifact set so the timeout path must also clean
+        // up; an unwiped leftover would be adoptable by the next attempt.
+        std::fs::write(&proof_path, b"partial").unwrap();
+        let (vk_path, public_values_path) = proof_artifact_paths(&proof_path).unwrap();
+        std::fs::write(&vk_path, b"partial").unwrap();
+        std::fs::write(&public_values_path, b"partial").unwrap();
+
+        let started = std::time::Instant::now();
+        let result = prove_one_bounded_with_command(
+            Path::new("sleep"),
+            &["30"],
+            &proof_path,
+            [7u8; 32],
+            Duration::from_secs(1),
+        );
+        let elapsed = started.elapsed();
+
+        let error = result.expect_err("a child that outlives the deadline must fail");
+        assert!(
+            error.contains("deadline"),
+            "the failure must name the deadline, got: {error}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(20),
+            "the watchdog must reclaim the slot promptly, took {elapsed:?}"
+        );
+        assert!(
+            !proof_path.exists() && !vk_path.exists() && !public_values_path.exists(),
+            "a killed child must not leave an adoptable partial artifact set behind"
+        );
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn bounded_prover_rejects_a_child_that_publishes_nothing() {
+        let directory = test_directory("bounded-prover-empty");
+        let proof_path = directory.join("child.proof.bin");
+        // `true` exits 0 without publishing anything, so the adopt-existing
+        // re-validation must reject the empty result rather than report success.
+        let result = prove_one_bounded_with_command(
+            Path::new("true"),
+            &[],
+            &proof_path,
+            [9u8; 32],
+            Duration::from_secs(30),
+        );
+        let error = result.expect_err("a child that exits 0 without a proof must fail");
+        assert!(
+            error.contains("without publishing a proof"),
+            "the failure must name the missing proof, got: {error}"
+        );
+        assert!(
+            !proof_path.exists(),
+            "a failed child must not leave an adoptable proof artifact behind"
+        );
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn bounded_prover_cleans_up_after_a_child_that_fails() {
+        let directory = test_directory("bounded-prover-fail");
+        let proof_path = directory.join("child.proof.bin");
+        std::fs::write(&proof_path, b"partial").unwrap();
+        let (vk_path, public_values_path) = proof_artifact_paths(&proof_path).unwrap();
+        std::fs::write(&vk_path, b"partial").unwrap();
+        std::fs::write(&public_values_path, b"partial").unwrap();
+
+        let result = prove_one_bounded_with_command(
+            Path::new("false"),
+            &[],
+            &proof_path,
+            [3u8; 32],
+            Duration::from_secs(30),
+        );
+        assert!(result.is_err());
+        assert!(
+            !proof_path.exists() && !vk_path.exists() && !public_values_path.exists(),
+            "a failed child must not leave a partial artifact set the next attempt could adopt"
+        );
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
     fn settlement_ack_prunes_watch_and_archive_idempotently() {
         let watch = test_directory("ack-watch");
         let archive = test_directory("ack-archive");
@@ -1791,6 +2145,7 @@ mod tests {
             poll_secs: 1,
             max_queue_bytes: DEFAULT_MAX_QUEUE_BYTES,
             max_queue_tasks: DEFAULT_MAX_QUEUE_TASKS,
+            prove_timeout_secs: DEFAULT_PROVE_TIMEOUT_SECS,
         };
 
         assert_eq!(prune_acknowledged(&config).unwrap(), 1);
@@ -1816,6 +2171,7 @@ mod tests {
             poll_secs: 1,
             max_queue_bytes: DEFAULT_MAX_QUEUE_BYTES,
             max_queue_tasks: DEFAULT_MAX_QUEUE_TASKS,
+            prove_timeout_secs: DEFAULT_PROVE_TIMEOUT_SECS,
         };
 
         assert_eq!(queue_usage(&config).unwrap(), (12, 2));
@@ -1892,7 +2248,10 @@ mod tests {
         let watch = test_directory("usage-tmp");
         let first = "44".repeat(32);
         write_private(&watch.join(format!("{first}.batch.bin")), b"witness");
-        write_private(&watch.join(format!(".{first}.batch.bin.tmp-1-0")), b"partial-tmp");
+        write_private(
+            &watch.join(format!(".{first}.batch.bin.tmp-1-0")),
+            b"partial-tmp",
+        );
         let config = DaemonConfig {
             watch: watch.clone(),
             archive: None,
@@ -1900,6 +2259,7 @@ mod tests {
             poll_secs: 1,
             max_queue_bytes: DEFAULT_MAX_QUEUE_BYTES,
             max_queue_tasks: DEFAULT_MAX_QUEUE_TASKS,
+            prove_timeout_secs: DEFAULT_PROVE_TIMEOUT_SECS,
         };
         assert_eq!(queue_usage(&config).unwrap(), (7, 1));
         std::fs::remove_dir_all(watch).unwrap();
@@ -1917,13 +2277,18 @@ mod tests {
             poll_secs: 1,
             max_queue_bytes: DEFAULT_MAX_QUEUE_BYTES,
             max_queue_tasks: DEFAULT_MAX_QUEUE_TASKS,
+            prove_timeout_secs: DEFAULT_PROVE_TIMEOUT_SECS,
         };
         let mut state = DaemonState::default();
         for _ in 0..MAX_CONSECUTIVE_BATCH_FAILURES {
             assert_eq!(scan_once_with_state(&config, &mut state).unwrap(), 0);
         }
         assert!(!bad.exists());
-        assert!(watch.join(format!("{}.batch.bin.quarantined", "55".repeat(32))).exists());
+        assert!(
+            watch
+                .join(format!("{}.batch.bin.quarantined", "55".repeat(32)))
+                .exists()
+        );
         std::fs::remove_dir_all(watch).unwrap();
     }
 

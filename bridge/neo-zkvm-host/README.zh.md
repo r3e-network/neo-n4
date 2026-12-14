@@ -75,8 +75,16 @@ prove-batch daemon \
   --watch /var/lib/neo-l2/batches \
   --archive /var/lib/neo-l2/proven \
   --max-queue-bytes 17179869184 \
-  --max-queue-tasks 64
+  --max-queue-tasks 64 \
+  --prove-timeout-secs 1800
 ```
+
+`--prove-timeout-secs N` 以墙钟时间为单个证明设上限：daemon 在独立的一次性子进程中
+证明，到期即 kill，回收队列槽位并清除任何半成品工件（避免被后续尝试误采纳）。默认值
+为 `0`，即保持原有的进程内证明且无截止时间——现有部署在显式开启前行为不变。`0` 意味
+着一次卡死的证明会无限期阻塞队列，因此生产部署应按最坏批次耗时设置该值。daemon 会
+在启动日志行里报告生效的设置（`proof watchdog: ...`），运维仅凭日志即可判断队列停滞
+是有界还是无界。
 
 文件队列属于机密持久状态。Unix queue/archive 目录为 owner-only `0700`，工件为 `0600`；
 symlink、外来 owner 或更宽权限均 fail closed。watch+archive 默认硬上限为 16 GiB 和 64 个

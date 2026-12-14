@@ -94,8 +94,8 @@ pub fn execute(request_bytes: &[u8]) -> Result<ZkExecutionResult, String> {
 /// 30-300 seconds per batch on a beefy CPU; minutes on a small one). For
 /// development / debug, prefer `execute`.
 #[cfg(unix)]
-fn cached_cpu_prover(
-) -> Result<&'static (sp1_sdk::blocking::CpuProver, sp1_sdk::SP1ProvingKey), String> {
+fn cached_cpu_prover()
+-> Result<&'static (sp1_sdk::blocking::CpuProver, sp1_sdk::SP1ProvingKey), String> {
     static CACHED: std::sync::OnceLock<
         Result<(sp1_sdk::blocking::CpuProver, sp1_sdk::SP1ProvingKey), String>,
     > = std::sync::OnceLock::new();

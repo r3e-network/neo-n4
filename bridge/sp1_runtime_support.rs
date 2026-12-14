@@ -20,9 +20,7 @@ pub fn resolve_memory_limit_bytes(
     if let Some(raw) = sp1_memory_limit {
         match raw.trim().parse::<u64>() {
             Ok(value) if value > 0 => return value,
-            _ => eprintln!(
-                "warning: ignoring invalid or zero {MEMORY_LIMIT_ENV} value '{raw}'"
-            ),
+            _ => eprintln!("warning: ignoring invalid or zero {MEMORY_LIMIT_ENV} value '{raw}'"),
         }
     }
     if let Some(raw) = memory_limit {
@@ -111,9 +109,15 @@ mod tests {
 
     #[test]
     fn resolve_memory_limit_bytes_prefers_sp1_then_memory_limit_then_default() {
-        assert_eq!(resolve_memory_limit_bytes(None, None), DEFAULT_MEMORY_LIMIT_BYTES);
+        assert_eq!(
+            resolve_memory_limit_bytes(None, None),
+            DEFAULT_MEMORY_LIMIT_BYTES
+        );
         assert_eq!(resolve_memory_limit_bytes(Some("8192"), Some("4096")), 8192);
         assert_eq!(resolve_memory_limit_bytes(Some("0"), Some("4096")), 4096);
-        assert_eq!(resolve_memory_limit_bytes(Some("bad"), Some("0")), DEFAULT_MEMORY_LIMIT_BYTES);
+        assert_eq!(
+            resolve_memory_limit_bytes(Some("bad"), Some("0")),
+            DEFAULT_MEMORY_LIMIT_BYTES
+        );
     }
 }

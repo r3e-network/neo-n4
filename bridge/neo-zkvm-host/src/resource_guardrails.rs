@@ -107,7 +107,10 @@ mod tests {
             2_147_483_648
         );
         assert_eq!(
-            crate::sp1_runtime_support::resolve_memory_limit_bytes(Some("1073741824"), Some("2147483648")),
+            crate::sp1_runtime_support::resolve_memory_limit_bytes(
+                Some("1073741824"),
+                Some("2147483648")
+            ),
             1_073_741_824
         );
         assert_eq!(

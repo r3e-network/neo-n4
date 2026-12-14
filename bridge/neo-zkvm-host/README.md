@@ -131,12 +131,24 @@ Operator-facing entrypoint:
 prove-batch <hex-encoded ProofWitnessArtifactV1>            # execute only (fast)
 prove-batch --prove <hex> [--out proof.bin]                 # generate ZK proof (slow)
 prove-batch daemon --watch <dir> [--archive <dir>] \
-  [--max-queue-bytes N] [--max-queue-tasks N]              # production queue
+  [--gateway-sidecars <dir>] [--poll-secs N] \
+  [--max-queue-bytes N] [--max-queue-tasks N] \
+  [--prove-timeout-secs N]                                  # production queue
 ```
 
 The `--prove` mode writes both `proof.bin` (the proof) and `proof.vk`
 (the verifying key) to disk; submit both to L1 via
 `NeoHub.SettlementManager.SubmitBatch`.
+
+`--prove-timeout-secs N` bounds each proof in wall-clock time by proving in a
+one-shot child process that the daemon kills at the deadline, then reclaims the
+slot and removes any partial artifact so it cannot be adopted by a later attempt.
+The default is `0`, which keeps the previous in-process behaviour with no
+deadline, so existing deployments are unchanged until they opt in. A value of
+`0` means one wedged proof blocks the queue indefinitely, so production
+deployments should set a deadline sized to their worst-case batch. The daemon
+reports the effective setting on its startup line (`proof watchdog: ...`), so a
+stalled queue can be diagnosed as bounded or unbounded from the log alone.
 
 The daemon treats the filesystem queue as confidential durable state. Unix queue/archive
 directories are owner-only `0700`, files are `0600`, and symlinks, foreign ownership, or broader

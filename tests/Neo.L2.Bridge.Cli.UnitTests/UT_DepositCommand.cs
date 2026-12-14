@@ -16,8 +16,12 @@ public class UT_DepositCommand
         L1Asset = Asset,
         L2ChainId = 1099,
         L2Asset = UInt160.Parse("0x" + new string('d', 40)),
-        L1Decimals = 8, L2Decimals = 6, AssetType = AssetType.Nep17,
-        MintBurn = true, LockMint = true, Active = true,
+        L1Decimals = 8,
+        L2Decimals = 6,
+        AssetType = AssetType.Nep17,
+        MintBurn = true,
+        LockMint = true,
+        Active = true,
     };
 
     private static string Hex(AssetMapping mapping) => Convert.ToHexString(AssetMappingSerializer.Encode(mapping));

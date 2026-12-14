@@ -28,9 +28,15 @@ public class UT_RpcSharedBridgeDepositSource
         var registry = new AssetRegistry();
         registry.Register(new AssetMapping
         {
-            L1Asset = Asset, L2Asset = Recipient, L2ChainId = ChainId,
-            L1Decimals = 8, L2Decimals = 8, AssetType = AssetType.Gas,
-            MintBurn = true, LockMint = true, Active = true,
+            L1Asset = Asset,
+            L2Asset = Recipient,
+            L2ChainId = ChainId,
+            L1Decimals = 8,
+            L2Decimals = 8,
+            AssetType = AssetType.Gas,
+            MintBurn = true,
+            LockMint = true,
+            Active = true,
         });
         return new DepositProcessor(ChainId, registry);
     }
@@ -528,7 +534,11 @@ public class UT_RpcSharedBridgeDepositSource
         using var _ = rpc;
         var record = new SharedBridgeDepositRecord
         {
-            Asset = Asset, Recipient = Recipient, Sender = Sender, Nonce = 7, Amount = 1_000,
+            Asset = Asset,
+            Recipient = Recipient,
+            Sender = Sender,
+            Nonce = 7,
+            Amount = 1_000,
         };
         RegisterDeposit(stub, ChainId, record);
         CrossChainMessage message;

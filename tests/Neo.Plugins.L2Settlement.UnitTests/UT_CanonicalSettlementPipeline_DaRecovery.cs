@@ -556,23 +556,23 @@ public sealed partial class UT_CanonicalSettlementPipeline
     private static L2BatchCommitment BuildCommitment(
         ProofWitnessArtifactV1 artifact,
         UInt256 postStateRoot) => new()
-    {
-        ChainId = artifact.ChainId,
-        BatchNumber = artifact.BatchNumber,
-        FirstBlock = artifact.FirstBlock,
-        LastBlock = artifact.LastBlock,
-        PreStateRoot = artifact.ExecutionPayload.PreStateRoot,
-        PostStateRoot = postStateRoot,
-        TxRoot = artifact.ExecutionResult.TxRoot,
-        ReceiptRoot = artifact.ExecutionResult.ReceiptRoot,
-        WithdrawalRoot = artifact.ExecutionResult.WithdrawalRoot,
-        L2ToL1MessageRoot = artifact.ExecutionResult.L2ToL1MessageRoot,
-        L2ToL2MessageRoot = artifact.ExecutionResult.L2ToL2MessageRoot,
-        DACommitment = artifact.DAReceipt.Commitment,
-        PublicInputHash = StateRootCalculator.HashPublicInputs(artifact.PublicInputs),
-        ProofType = artifact.ProofType,
-        Proof = new byte[] { 0x91, 0x92, 0x93 },
-    };
+        {
+            ChainId = artifact.ChainId,
+            BatchNumber = artifact.BatchNumber,
+            FirstBlock = artifact.FirstBlock,
+            LastBlock = artifact.LastBlock,
+            PreStateRoot = artifact.ExecutionPayload.PreStateRoot,
+            PostStateRoot = postStateRoot,
+            TxRoot = artifact.ExecutionResult.TxRoot,
+            ReceiptRoot = artifact.ExecutionResult.ReceiptRoot,
+            WithdrawalRoot = artifact.ExecutionResult.WithdrawalRoot,
+            L2ToL1MessageRoot = artifact.ExecutionResult.L2ToL1MessageRoot,
+            L2ToL2MessageRoot = artifact.ExecutionResult.L2ToL2MessageRoot,
+            DACommitment = artifact.DAReceipt.Commitment,
+            PublicInputHash = StateRootCalculator.HashPublicInputs(artifact.PublicInputs),
+            ProofType = artifact.ProofType,
+            Proof = new byte[] { 0x91, 0x92, 0x93 },
+        };
 
     private static DAReceipt ReceiptFor(byte[] payload) => new()
     {

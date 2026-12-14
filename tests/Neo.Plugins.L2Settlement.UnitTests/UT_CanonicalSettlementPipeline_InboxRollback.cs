@@ -159,7 +159,11 @@ public sealed partial class UT_CanonicalSettlementPipeline
         {
             deposits.Enqueue(new SharedBridgeDepositRecord
             {
-                Nonce = nonce, Asset = bridge, Sender = bridge, Recipient = bridge, Amount = 100,
+                Nonce = nonce,
+                Asset = bridge,
+                Sender = bridge,
+                Recipient = bridge,
+                Amount = 100,
             });
             router.Inbox.Enqueue(MessageBuilder.Build(0, ChainId, nonce, bridge, bridge,
                 MessageType.Call, new byte[] { 0x42 }));
@@ -211,7 +215,11 @@ public sealed partial class UT_CanonicalSettlementPipeline
         var executor = MessageExecutor();
         var record = new SharedBridgeDepositRecord
         {
-            Nonce = 4, Asset = bridge, Sender = bridge, Recipient = bridge, Amount = 100,
+            Nonce = 4,
+            Asset = bridge,
+            Sender = bridge,
+            Recipient = bridge,
+            Amount = 100,
         };
         var call = MessageBuilder.Build(0, ChainId, 4, bridge, bridge, MessageType.Call, new byte[] { 0x42 });
         var clock = new WatchClock();

@@ -350,8 +350,14 @@ public partial class UT_Bridge
         var proc = new WithdrawalProcessor(LocalChain, RegistryWithGas());
         var request = new WithdrawalRequest
         {
-            ChainId = LocalChain, EmittingContract = Neo.SmartContract.Native.NativeContract.L2Bridge.Hash,
-            L2Sender = Sender, L1Recipient = Recipient, L2Asset = GasL2, L1Asset = GasL1, Amount = 1, Nonce = 1,
+            ChainId = LocalChain,
+            EmittingContract = Neo.SmartContract.Native.NativeContract.L2Bridge.Hash,
+            L2Sender = Sender,
+            L1Recipient = Recipient,
+            L2Asset = GasL2,
+            L1Asset = GasL1,
+            Amount = 1,
+            Nonce = 1,
         };
         Assert.ThrowsExactly<ArgumentException>(() => proc.Stage(request with { EmittingContract = UInt160.Zero }));
         Assert.ThrowsExactly<ArgumentException>(() => proc.Stage(request with { L2Sender = UInt160.Zero }));

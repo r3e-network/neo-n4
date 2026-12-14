@@ -188,13 +188,13 @@ public class UT_L2ChainConfigSerializer
     {
         var count = 0;
         foreach (var security in Enum.GetValues<SecurityLevel>())
-        foreach (var da in Enum.GetValues<DAMode>())
-        {
-            if (!da.IsRegistrableFor(security)) continue;
-            var config = SampleConfig() with { SecurityLevel = security, DAMode = da };
-            Assert.AreEqual(config, L2ChainConfigSerializer.Decode(L2ChainConfigSerializer.Encode(config)));
-            count++;
-        }
+            foreach (var da in Enum.GetValues<DAMode>())
+            {
+                if (!da.IsRegistrableFor(security)) continue;
+                var config = SampleConfig() with { SecurityLevel = security, DAMode = da };
+                Assert.AreEqual(config, L2ChainConfigSerializer.Decode(L2ChainConfigSerializer.Encode(config)));
+                count++;
+            }
         Assert.AreEqual(16, count);
     }
 

@@ -75,8 +75,12 @@ public class UT_ApplicationEngineTransactionExecutor
         var root = await oracle.ResolveAsync(UInt256.Zero, UInt256.Zero, Ctx);
         var request = new BatchExecutionRequest
         {
-            ChainId = 1001, BatchNumber = 1, PreStateRoot = root, BlockContext = Ctx,
-            Transactions = [tx], L1MessagesConsumed = [],
+            ChainId = 1001,
+            BatchNumber = 1,
+            PreStateRoot = root,
+            BlockContext = Ctx,
+            Transactions = [tx],
+            L1MessagesConsumed = [],
             BlockTimeline = [new L2BatchBlock
             {
                 BlockIndex = BlockCtx.BlockIndex, BlockTimestamp = BlockCtx.BlockTimestamp, TransactionCount = 1,
@@ -192,7 +196,10 @@ public class UT_ApplicationEngineTransactionExecutor
         var tx = BuildTx([(byte)OpCode.RET]);
         var request = new BatchExecutionRequest
         {
-            ChainId = 1001, BatchNumber = 1, PreStateRoot = UInt256.Zero, BlockContext = Ctx,
+            ChainId = 1001,
+            BatchNumber = 1,
+            PreStateRoot = UInt256.Zero,
+            BlockContext = Ctx,
             Transactions = [tx, new byte[] { 0xff }],
             BlockTimeline = [new L2BatchBlock
             {

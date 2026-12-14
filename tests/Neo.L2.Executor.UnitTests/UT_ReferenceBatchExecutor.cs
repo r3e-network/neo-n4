@@ -93,7 +93,9 @@ public class UT_ReferenceBatchExecutor
             new ReferenceTransactionExecutor(), new DerivedPostStateRootOracle(), processor);
         var request = new BatchExecutionRequest
         {
-            ChainId = 1001, BatchNumber = 1, PreStateRoot = UInt256.Zero,
+            ChainId = 1001,
+            BatchNumber = 1,
+            PreStateRoot = UInt256.Zero,
             Transactions = [new byte[] { 1 }],
             BlockContext = SampleContext(),
             BlockTimeline = SingleBlockTimeline(cancel ? 1 : 2),
@@ -216,9 +218,13 @@ public class UT_ReferenceBatchExecutor
         var exception = await Assert.ThrowsExactlyAsync<InvalidOperationException>(() =>
             executor.ApplyBatchAsync(new BatchExecutionRequest
             {
-                ChainId = 1099, BatchNumber = 1, PreStateRoot = UInt256.Zero,
-                Transactions = [new byte[] { 0x44 }], L1MessagesConsumed = [],
-                BlockContext = SampleContext(), BlockTimeline = SingleBlockTimeline(1),
+                ChainId = 1099,
+                BatchNumber = 1,
+                PreStateRoot = UInt256.Zero,
+                Transactions = [new byte[] { 0x44 }],
+                L1MessagesConsumed = [],
+                BlockContext = SampleContext(),
+                BlockTimeline = SingleBlockTimeline(1),
             }).AsTask());
         StringAssert.Contains(exception.Message, wrongIdentity ? "transaction hash" : "FAULT");
     }
@@ -391,9 +397,13 @@ public class UT_ReferenceBatchExecutor
         await Assert.ThrowsExactlyAsync<InvalidDataException>(() =>
             executor.ApplyBatchAsync(new BatchExecutionRequest
             {
-                ChainId = 1001, BatchNumber = 1, PreStateRoot = UInt256.Zero,
+                ChainId = 1001,
+                BatchNumber = 1,
+                PreStateRoot = UInt256.Zero,
                 Transactions = new ReadOnlyMemory<byte>[] { new byte[] { 1 }, new byte[] { 2 } },
-                L1MessagesConsumed = [], BlockContext = SampleContext(), BlockTimeline = SingleBlockTimeline(2),
+                L1MessagesConsumed = [],
+                BlockContext = SampleContext(),
+                BlockTimeline = SingleBlockTimeline(2),
             }).AsTask());
     }
 
@@ -408,8 +418,13 @@ public class UT_ReferenceBatchExecutor
         await Assert.ThrowsExactlyAsync<InvalidDataException>(() =>
             executor.ApplyBatchAsync(new BatchExecutionRequest
             {
-                ChainId = 0, BatchNumber = 1, PreStateRoot = UInt256.Zero, Transactions = [],
-                L1MessagesConsumed = [incoming], BlockContext = SampleContext(), BlockTimeline = [],
+                ChainId = 0,
+                BatchNumber = 1,
+                PreStateRoot = UInt256.Zero,
+                Transactions = [],
+                L1MessagesConsumed = [incoming],
+                BlockContext = SampleContext(),
+                BlockTimeline = [],
             }).AsTask());
         Assert.AreEqual(0, processor.Applied.Count);
     }
@@ -419,8 +434,14 @@ public class UT_ReferenceBatchExecutor
         var account = UInt160.Parse("0x" + new string('1', 40));
         return new WithdrawalRequest
         {
-            ChainId = 1001, Nonce = nonce, EmittingContract = account, L2Sender = account,
-            L1Recipient = account, L1Asset = account, L2Asset = account, Amount = 10,
+            ChainId = 1001,
+            Nonce = nonce,
+            EmittingContract = account,
+            L2Sender = account,
+            L1Recipient = account,
+            L1Asset = account,
+            L2Asset = account,
+            Amount = 10,
         };
     }
 
@@ -430,10 +451,14 @@ public class UT_ReferenceBatchExecutor
             new StaticGasExecutor(1, payouts: payouts), new DerivedPostStateRootOracle());
         var result = await executor.ApplyBatchAsync(new BatchExecutionRequest
         {
-            ChainId = 1001, BatchNumber = 1, PreStateRoot = UInt256.Zero,
+            ChainId = 1001,
+            BatchNumber = 1,
+            PreStateRoot = UInt256.Zero,
             Transactions = Enumerable.Range(0, payouts.Length)
                 .Select(i => new ReadOnlyMemory<byte>(new byte[] { (byte)i })).ToArray(),
-            L1MessagesConsumed = [], BlockContext = SampleContext(), BlockTimeline = SingleBlockTimeline(payouts.Length),
+            L1MessagesConsumed = [],
+            BlockContext = SampleContext(),
+            BlockTimeline = SingleBlockTimeline(payouts.Length),
         });
         return result.WithdrawalRoot;
     }
@@ -821,9 +846,13 @@ public class UT_ReferenceBatchExecutor
         var executor = new ReferenceBatchExecutor(capturing, new DerivedPostStateRootOracle());
         await executor.ApplyBatchAsync(new BatchExecutionRequest
         {
-            ChainId = 1001, BatchNumber = 1, PreStateRoot = UInt256.Zero,
-            Transactions = [new byte[] { 1 }, new byte[] { 2 }], L1MessagesConsumed = [],
-            BlockContext = SampleContext(), BlockTimeline = timeline,
+            ChainId = 1001,
+            BatchNumber = 1,
+            PreStateRoot = UInt256.Zero,
+            Transactions = [new byte[] { 1 }, new byte[] { 2 }],
+            L1MessagesConsumed = [],
+            BlockContext = SampleContext(),
+            BlockTimeline = timeline,
         });
 
         Assert.AreEqual(501UL, capturing.Observed[1].BlockIndex);

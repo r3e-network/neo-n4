@@ -88,7 +88,10 @@ public sealed class UT_RpcForcedInclusion_RealContract
             var proof = tree.GetProof(i);
             return new ForcedInclusionConsumptionProof
             {
-                Nonce = (ulong)i, LeafIndex = (uint)i, TxHash = proof.Leaf, Siblings = proof.Siblings,
+                Nonce = (ulong)i,
+                LeafIndex = (uint)i,
+                TxHash = proof.Leaf,
+                Siblings = proof.Siblings,
             };
         }).ToArray();
         var commitment = await SubmitFixtureAsync(http, tree.Root, transactions.Skip(1).Select(tx => tx.Bytes).ToArray(),
@@ -224,11 +227,21 @@ public sealed class UT_RpcForcedInclusion_RealContract
     {
         var batch = new L2BatchCommitment
         {
-            ChainId = 1001, BatchNumber = 1, FirstBlock = 1, LastBlock = 1,
-            PreStateRoot = Hash(0x10), PostStateRoot = Hash(postState), TxRoot = txRoot,
-            ReceiptRoot = Hash(0xbb), WithdrawalRoot = Hash(0xcc), L2ToL1MessageRoot = Hash(0xdd),
-            L2ToL2MessageRoot = Hash(0xee), DACommitment = Hash(0xda), PublicInputHash = UInt256.Zero,
-            ProofType = type, Proof = new byte[] { 1, 2, 3 },
+            ChainId = 1001,
+            BatchNumber = 1,
+            FirstBlock = 1,
+            LastBlock = 1,
+            PreStateRoot = Hash(0x10),
+            PostStateRoot = Hash(postState),
+            TxRoot = txRoot,
+            ReceiptRoot = Hash(0xbb),
+            WithdrawalRoot = Hash(0xcc),
+            L2ToL1MessageRoot = Hash(0xdd),
+            L2ToL2MessageRoot = Hash(0xee),
+            DACommitment = Hash(0xda),
+            PublicInputHash = UInt256.Zero,
+            ProofType = type,
+            Proof = new byte[] { 1, 2, 3 },
         };
         var binding = ForcedQueueBinding.FromProofs(1001, proofs);
         var inputs = PublicInputs.FromCommitment(batch, UInt256.Zero, UInt256.Zero, (uint)proofs.Length, binding);

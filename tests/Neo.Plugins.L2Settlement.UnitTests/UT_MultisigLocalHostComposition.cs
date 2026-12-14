@@ -39,17 +39,26 @@ public sealed class UT_MultisigLocalHostComposition
             var source = host.DepositSource!;
             var asset = new AssetMapping
             {
-                L1Asset = Account(0x11), L2Asset = Account(0x21), L2ChainId = host.ChainId,
-                L1Decimals = 8, L2Decimals = 8, AssetType = AssetType.Nep17,
-                MintBurn = true, LockMint = true, Active = true,
+                L1Asset = Account(0x11),
+                L2Asset = Account(0x21),
+                L2ChainId = host.ChainId,
+                L1Decimals = 8,
+                L2Decimals = 8,
+                AssetType = AssetType.Nep17,
+                MintBurn = true,
+                LockMint = true,
+                Active = true,
             };
             var other = asset with { L1Asset = Account(0x12), L2Asset = Account(0x22) };
             host.RegisterBridgeAsset(asset);
             CrossChainMessage Deposit(ulong nonce, AssetMapping mapping)
                 => new SharedBridgeDepositRecord
                 {
-                    Asset = mapping.L1Asset, Sender = Account(0x33), Recipient = Account(0x44),
-                    Amount = 100, Nonce = nonce,
+                    Asset = mapping.L1Asset,
+                    Sender = Account(0x33),
+                    Recipient = Account(0x44),
+                    Amount = 100,
+                    Nonce = nonce,
                 }.ToCrossChainMessage(host.ChainId, Neo.SmartContract.Native.NativeContract.L2Bridge.Hash);
 
             ((IRevertibleL1MessageSource)source).RestoreRevertedMessages(host.ChainId,

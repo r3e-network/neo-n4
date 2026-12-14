@@ -320,10 +320,10 @@ public sealed class UT_FinalizedMessageProofGenerator
         ulong nonce,
         byte receiver,
         byte[] payload) => new()
-    {
-        ScriptHash = NativeContract.L2Message.Hash,
-        EventName = "MessageEmitted",
-        State = CanonicalStackStateSerializer.Serialize(new Array(null,
+        {
+            ScriptHash = NativeContract.L2Message.Hash,
+            EventName = "MessageEmitted",
+            State = CanonicalStackStateSerializer.Serialize(new Array(null,
         [
             new Integer(ChainId),
             new Integer(targetChainId),
@@ -333,7 +333,7 @@ public sealed class UT_FinalizedMessageProofGenerator
             new Integer((byte)MessageType.Call),
             new ByteString(payload),
         ])),
-    };
+        };
 
     private static CanonicalExecutionEvent WithdrawalEvent() => new()
     {

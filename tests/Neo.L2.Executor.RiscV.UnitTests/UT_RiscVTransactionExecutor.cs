@@ -420,8 +420,11 @@ public class UT_RiscVTransactionExecutor
         byte[] trailing = [.. RiscVTestData.BuildTransaction([(byte)OpCode.RET], nonce: 2), 0];
         var request = new BatchExecutionRequest
         {
-            ChainId = 1001, BatchNumber = 1, PreStateRoot = UInt256.Zero,
-            Transactions = [tx, trailing], L1MessagesConsumed = [],
+            ChainId = 1001,
+            BatchNumber = 1,
+            PreStateRoot = UInt256.Zero,
+            Transactions = [tx, trailing],
+            L1MessagesConsumed = [],
             BlockContext = RiscVTestData.Context,
             BlockTimeline = [new L2BatchBlock
             {
@@ -772,7 +775,9 @@ public class UT_RiscVTransactionExecutor
         var batch = new ReferenceBatchExecutor(executor, new DerivedPostStateRootOracle());
         var request = new BatchExecutionRequest
         {
-            ChainId = 1001, BatchNumber = 1, PreStateRoot = UInt256.Zero,
+            ChainId = 1001,
+            BatchNumber = 1,
+            PreStateRoot = UInt256.Zero,
             Transactions = [tx, RiscVTestData.BuildTransaction(script, nonce: 2)],
             L1MessagesConsumed = [],
             BlockContext = RiscVTestData.Context,

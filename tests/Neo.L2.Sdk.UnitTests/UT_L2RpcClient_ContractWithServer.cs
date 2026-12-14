@@ -277,21 +277,21 @@ public class UT_L2RpcClient_ContractWithServer
     }
 
     private static L2BatchCommitment ExampleBatch(ulong number) => new()
-        {
-            ChainId = TestChainId,
-            BatchNumber = number,
-            FirstBlock = 10,
-            LastBlock = 20,
-            PreStateRoot = UInt256.Parse("0x" + new string('1', 64)),
-            PostStateRoot = UInt256.Parse("0x" + new string('2', 64)),
-            TxRoot = UInt256.Zero,
-            ReceiptRoot = UInt256.Zero,
-            WithdrawalRoot = UInt256.Zero,
-            L2ToL1MessageRoot = UInt256.Zero,
-            L2ToL2MessageRoot = UInt256.Zero,
-            DACommitment = UInt256.Zero,
-            PublicInputHash = UInt256.Zero,
-            ProofType = ProofType.Multisig,
-            Proof = new byte[] { 0xAA },
-        };
+    {
+        ChainId = TestChainId,
+        BatchNumber = number,
+        FirstBlock = 10,
+        LastBlock = 20,
+        PreStateRoot = UInt256.Parse("0x" + new string('1', 64)),
+        PostStateRoot = UInt256.Parse("0x" + new string('2', 64)),
+        TxRoot = UInt256.Zero,
+        ReceiptRoot = UInt256.Zero,
+        WithdrawalRoot = UInt256.Zero,
+        L2ToL1MessageRoot = UInt256.Zero,
+        L2ToL2MessageRoot = UInt256.Zero,
+        DACommitment = UInt256.Zero,
+        PublicInputHash = UInt256.Zero,
+        ProofType = ProofType.Multisig,
+        Proof = new byte[] { 0xAA },
+    };
 }

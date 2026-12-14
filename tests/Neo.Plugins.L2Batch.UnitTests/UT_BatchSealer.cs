@@ -60,9 +60,14 @@ public class UT_BatchSealer
 
     private static CrossChainMessage Reserved(ulong nonce) => new()
     {
-        SourceChainId = 0, TargetChainId = 1001, Nonce = nonce,
-        MessageType = MessageType.Call, Sender = new(), Receiver = new(),
-        MessageHash = new(), Payload = new byte[] { 7 },
+        SourceChainId = 0,
+        TargetChainId = 1001,
+        Nonce = nonce,
+        MessageType = MessageType.Call,
+        Sender = new(),
+        Receiver = new(),
+        MessageHash = new(),
+        Payload = new byte[] { 7 },
     };
 
     [TestMethod]

@@ -207,7 +207,8 @@ public class UT_RpcSettlementClient
     private static string StatusResponse(string type, string value)
         => System.Text.Json.JsonSerializer.Serialize(new
         {
-            jsonrpc = "2.0", id = 1,
+            jsonrpc = "2.0",
+            id = 1,
             result = new { state = "HALT", stack = new[] { new { type, value } } },
         });
 
@@ -246,7 +247,8 @@ public class UT_RpcSettlementClient
     private static string SnapshotBody(params object[] fields) =>
         System.Text.Json.JsonSerializer.Serialize(new
         {
-            jsonrpc = "2.0", id = 1,
+            jsonrpc = "2.0",
+            id = 1,
             result = new { state = "HALT", stack = new[] { new { type = "Array", value = fields } } },
         });
 
@@ -953,11 +955,20 @@ public class UT_RpcSettlementClient
         var c = RpcCommitment(1001, 1) with { ProofType = ProofType.Optimistic };
         var inputs = new PublicInputs
         {
-            ChainId = c.ChainId, BatchNumber = c.BatchNumber, FirstBlock = c.FirstBlock, LastBlock = c.LastBlock,
-            PreStateRoot = c.PreStateRoot, PostStateRoot = c.PostStateRoot, TxRoot = c.TxRoot,
-            ReceiptRoot = c.ReceiptRoot, WithdrawalRoot = c.WithdrawalRoot, DACommitment = c.DACommitment,
-            L2ToL1MessageRoot = c.L2ToL1MessageRoot, L2ToL2MessageRoot = c.L2ToL2MessageRoot,
-            BlockContextHash = c.PostStateRoot, L1MessageHash = UInt256.Zero,
+            ChainId = c.ChainId,
+            BatchNumber = c.BatchNumber,
+            FirstBlock = c.FirstBlock,
+            LastBlock = c.LastBlock,
+            PreStateRoot = c.PreStateRoot,
+            PostStateRoot = c.PostStateRoot,
+            TxRoot = c.TxRoot,
+            ReceiptRoot = c.ReceiptRoot,
+            WithdrawalRoot = c.WithdrawalRoot,
+            DACommitment = c.DACommitment,
+            L2ToL1MessageRoot = c.L2ToL1MessageRoot,
+            L2ToL2MessageRoot = c.L2ToL2MessageRoot,
+            BlockContextHash = c.PostStateRoot,
+            L1MessageHash = UInt256.Zero,
             ForcedQueueBinding = ForcedQueueBinding.Compute(c.ChainId, 0, []),
         };
         var ex = await Assert.ThrowsExactlyAsync<ArgumentException>(async () => await client.SubmitBatchAsync(c, inputs));

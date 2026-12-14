@@ -70,24 +70,24 @@ public sealed class UT_CanonicalEncodingFixture
         ulong batchNumber,
         uint forcedInclusionCount,
         UInt256? forcedQueueBinding = null) => new()
-    {
-        ChainId = chainId,
-        ForcedQueueBinding = forcedQueueBinding ?? ForcedQueueBinding.Compute(chainId, 0, []),
-        BatchNumber = batchNumber,
-        FirstBlock = 100,
-        LastBlock = 200,
-        PreStateRoot = Root(0x11),
-        PostStateRoot = Root(0x22),
-        TxRoot = Root(0x33),
-        ReceiptRoot = Root(0x44),
-        WithdrawalRoot = Root(0x55),
-        L2ToL1MessageRoot = Root(0x66),
-        L2ToL2MessageRoot = Root(0x77),
-        L1MessageHash = Root(0x88),
-        DACommitment = Root(0x99),
-        BlockContextHash = Root(0xAA),
-        ForcedInclusionCount = forcedInclusionCount,
-    };
+        {
+            ChainId = chainId,
+            ForcedQueueBinding = forcedQueueBinding ?? ForcedQueueBinding.Compute(chainId, 0, []),
+            BatchNumber = batchNumber,
+            FirstBlock = 100,
+            LastBlock = 200,
+            PreStateRoot = Root(0x11),
+            PostStateRoot = Root(0x22),
+            TxRoot = Root(0x33),
+            ReceiptRoot = Root(0x44),
+            WithdrawalRoot = Root(0x55),
+            L2ToL1MessageRoot = Root(0x66),
+            L2ToL2MessageRoot = Root(0x77),
+            L1MessageHash = Root(0x88),
+            DACommitment = Root(0x99),
+            BlockContextHash = Root(0xAA),
+            ForcedInclusionCount = forcedInclusionCount,
+        };
 
     private static UInt256 Root(byte fill) => new(Enumerable.Repeat(fill, 32).ToArray());
 

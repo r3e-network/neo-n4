@@ -161,23 +161,23 @@ internal static partial class Program
 
     internal static PublicInputs CreatePublicInputs(
         L2BatchCommitment batch, BatchBlockContext context, IReadOnlyList<CrossChainMessage> inbox) => new()
-    {
-        ChainId = batch.ChainId,
-        ForcedQueueBinding = ForcedQueueBinding.Compute(batch.ChainId, 0, []),
-        BatchNumber = batch.BatchNumber,
-        FirstBlock = batch.FirstBlock,
-        LastBlock = batch.LastBlock,
-        PreStateRoot = batch.PreStateRoot,
-        PostStateRoot = batch.PostStateRoot,
-        TxRoot = batch.TxRoot,
-        ReceiptRoot = batch.ReceiptRoot,
-        WithdrawalRoot = batch.WithdrawalRoot,
-        L2ToL1MessageRoot = batch.L2ToL1MessageRoot,
-        L2ToL2MessageRoot = batch.L2ToL2MessageRoot,
-        L1MessageHash = StateRootCalculator.HashL1Messages(inbox),
-        DACommitment = batch.DACommitment,
-        BlockContextHash = StateRootCalculator.HashBlockContext(context),
-    };
+        {
+            ChainId = batch.ChainId,
+            ForcedQueueBinding = ForcedQueueBinding.Compute(batch.ChainId, 0, []),
+            BatchNumber = batch.BatchNumber,
+            FirstBlock = batch.FirstBlock,
+            LastBlock = batch.LastBlock,
+            PreStateRoot = batch.PreStateRoot,
+            PostStateRoot = batch.PostStateRoot,
+            TxRoot = batch.TxRoot,
+            ReceiptRoot = batch.ReceiptRoot,
+            WithdrawalRoot = batch.WithdrawalRoot,
+            L2ToL1MessageRoot = batch.L2ToL1MessageRoot,
+            L2ToL2MessageRoot = batch.L2ToL2MessageRoot,
+            L1MessageHash = StateRootCalculator.HashL1Messages(inbox),
+            DACommitment = batch.DACommitment,
+            BlockContextHash = StateRootCalculator.HashBlockContext(context),
+        };
 
     private static void VerifyBalance(KeyedStateStore state, ulong number)
     {

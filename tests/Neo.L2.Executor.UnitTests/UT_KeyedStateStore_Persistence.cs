@@ -38,8 +38,11 @@ public class UT_KeyedStateStore_Persistence
             Assert.AreEqual(memoryStore.ComputeRoot(), diskStore.ComputeRoot());
             var context = new BatchBlockContext
             {
-                L1FinalizedHeight = 1, FirstBlockTimestamp = 1, LastBlockTimestamp = 1,
-                SequencerCommitteeHash = UInt256.Zero, Network = 0,
+                L1FinalizedHeight = 1,
+                FirstBlockTimestamp = 1,
+                LastBlockTimestamp = 1,
+                SequencerCommitteeHash = UInt256.Zero,
+                Network = 0,
             };
             foreach (var backend in new IL2KeyValueStore[] { memory, rocks })
             {

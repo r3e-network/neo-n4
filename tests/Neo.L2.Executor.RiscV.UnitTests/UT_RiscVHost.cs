@@ -177,9 +177,12 @@ public class UT_RiscVHost
         var pre = await oracle.ResolveAsync(UInt256.Zero, UInt256.Zero, RiscVTestData.Context);
         var request = new BatchExecutionRequest
         {
-            ChainId = 1001, BatchNumber = 1, PreStateRoot = pre,
+            ChainId = 1001,
+            BatchNumber = 1,
+            PreStateRoot = pre,
             Transactions = [RiscVTestData.BuildTransaction(script, 1), RiscVTestData.BuildTransaction(script, 2)],
-            L1MessagesConsumed = [], BlockContext = RiscVTestData.Context,
+            L1MessagesConsumed = [],
+            BlockContext = RiscVTestData.Context,
             BlockTimeline = [new L2BatchBlock
             {
                 BlockIndex = 777, BlockTimestamp = RiscVTestData.BlockContext.BlockTimestamp, TransactionCount = 2,

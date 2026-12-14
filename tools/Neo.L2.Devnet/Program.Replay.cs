@@ -12,14 +12,14 @@ internal static partial class Program
     private static BatchExecutionRequest CreateDemoRequest(
         uint chainId, ulong number, ulong block, UInt256 previous, BatchBlockContext context,
         ReadOnlyMemory<byte>[] transactions, IReadOnlyList<CrossChainMessage> inbox) => new()
-    {
-        ChainId = chainId,
-        BatchNumber = number,
-        PreStateRoot = previous,
-        Transactions = transactions,
-        L1MessagesConsumed = inbox,
-        BlockContext = context,
-        BlockTimeline =
+        {
+            ChainId = chainId,
+            BatchNumber = number,
+            PreStateRoot = previous,
+            Transactions = transactions,
+            L1MessagesConsumed = inbox,
+            BlockContext = context,
+            BlockTimeline =
         [
             new L2BatchBlock
             {
@@ -28,7 +28,7 @@ internal static partial class Program
                 TransactionCount = transactions.Length,
             },
         ],
-    };
+        };
 
     // Reconstruct the sample workload in a private store, independent of the saved
     // commitments. The only native-mode transaction is an effect-free RET.
@@ -56,7 +56,9 @@ internal static partial class Program
             Check("post-state root", replay.ComputeRoot(), batch.PostStateRoot);
             var receipt = new Receipt
             {
-                TxHash = hash, GasConsumed = 0, Success = true,
+                TxHash = hash,
+                GasConsumed = 0,
+                Success = true,
                 StorageDeltaHash = CanonicalExecutionEffects.Empty.StorageHash,
                 EventsHash = CanonicalExecutionEffects.Empty.EventsHash,
             };

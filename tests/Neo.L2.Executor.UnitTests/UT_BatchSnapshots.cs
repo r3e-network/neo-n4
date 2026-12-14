@@ -10,10 +10,15 @@ public class UT_BatchSnapshots
 {
     private static BatchExecutionRequest Request(params ReadOnlyMemory<byte>[] transactions) => new()
     {
-        ChainId = 1001, BatchNumber = 1, PreStateRoot = Hash(1),
+        ChainId = 1001,
+        BatchNumber = 1,
+        PreStateRoot = Hash(1),
         BlockContext = new BatchBlockContext
         {
-            Network = 1001, L1FinalizedHeight = 55, FirstBlockTimestamp = 10, LastBlockTimestamp = 10,
+            Network = 1001,
+            L1FinalizedHeight = 55,
+            FirstBlockTimestamp = 10,
+            LastBlockTimestamp = 10,
             SequencerCommitteeHash = Hash(2),
         },
         BlockTimeline = transactions.Length == 0 ? [] :
@@ -113,7 +118,10 @@ public class UT_BatchSnapshots
             txs[i] = tx;
             var receipt = new Neo.L2.Executor.Receipts.Receipt
             {
-                Success = true, GasConsumed = 0, StorageDeltaHash = new(), EventsHash = new(),
+                Success = true,
+                GasConsumed = 0,
+                StorageDeltaHash = new(),
+                EventsHash = new(),
                 TxHash = new UInt256(Neo.Cryptography.Crypto.Hash256(tx)),
             };
             txHashes[i] = receipt.TxHash;
@@ -138,8 +146,14 @@ public class UT_BatchSnapshots
 
     private static CrossChainMessage InboxMessage() => new()
     {
-        SourceChainId = 0, TargetChainId = 1001, Nonce = 1, Sender = new(), Receiver = new(),
-        MessageType = MessageType.Deposit, Payload = new byte[] { 1 }, MessageHash = new(),
+        SourceChainId = 0,
+        TargetChainId = 1001,
+        Nonce = 1,
+        Sender = new(),
+        Receiver = new(),
+        MessageType = MessageType.Deposit,
+        Payload = new byte[] { 1 },
+        MessageHash = new(),
     };
 
     [TestMethod]

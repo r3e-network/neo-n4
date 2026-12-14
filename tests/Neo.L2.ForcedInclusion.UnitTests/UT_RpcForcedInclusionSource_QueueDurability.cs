@@ -187,7 +187,10 @@ public partial class UT_RpcForcedInclusionSource
 
     private static ForcedInclusionConsumptionProof Proof(ForcedInclusionEntry entry) => new()
     {
-        Nonce = entry.Nonce, TxHash = entry.TxHash, LeafIndex = 0, Siblings = [],
+        Nonce = entry.Nonce,
+        TxHash = entry.TxHash,
+        LeafIndex = 0,
+        Siblings = [],
     };
 
     private sealed class ChangingSelection<T>(T first, T second) : IReadOnlyList<T>

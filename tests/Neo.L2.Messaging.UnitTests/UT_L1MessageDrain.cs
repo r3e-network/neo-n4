@@ -134,7 +134,8 @@ public class UT_L1MessageDrain
                 calls.Add($"release-{items[0].Payload.Span[0]}");
                 System.Runtime.InteropServices.MemoryMarshal.AsMemory(items[0].Payload).Span.Clear();
                 if (fail) throw new System.IO.IOException("release");
-            }),
+            }
+        ),
             (_ => fail ? throw new InvalidDataException("poll") : [], null));
 
         var error = Assert.ThrowsExactly<AggregateException>(() => drain(6));

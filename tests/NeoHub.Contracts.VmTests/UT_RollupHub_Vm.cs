@@ -678,7 +678,9 @@ public class UT_RollupHub_Vm
     {
         var transaction = new Neo.Network.P2P.Payloads.Transaction
         {
-            Signers = [], Attributes = [], Witnesses = [],
+            Signers = [],
+            Attributes = [],
+            Witnesses = [],
         };
         var reader = new Neo.IO.MemoryReader(bytes);
         ((Neo.IO.ISerializable)transaction).Deserialize(ref reader);

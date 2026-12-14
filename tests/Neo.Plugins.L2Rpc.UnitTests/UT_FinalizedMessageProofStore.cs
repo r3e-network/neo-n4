@@ -259,7 +259,9 @@ public sealed class UT_FinalizedMessageProofStore
         var tree = new MerkleTree([leaf]);
         var proof = valid with
         {
-            Withdrawal = invalid, LeafHash = leaf, WithdrawalRoot = tree.Root,
+            Withdrawal = invalid,
+            LeafHash = leaf,
+            WithdrawalRoot = tree.Root,
             Proof = MerkleProofSerializer.Encode(tree.GetProof(0)),
         };
         using var store = new InMemoryL2RpcStore(ChainId, SecurityLevel.Validity);
@@ -377,15 +379,25 @@ public sealed class UT_FinalizedMessageProofStore
         var address = CreateMessage(1).Sender;
         var request = new WithdrawalRequest
         {
-            ChainId = ChainId, Nonce = 1, Amount = 1, L1Recipient = address, L2Sender = address,
-            L1Asset = address, L2Asset = address, EmittingContract = address,
+            ChainId = ChainId,
+            Nonce = 1,
+            Amount = 1,
+            L1Recipient = address,
+            L2Sender = address,
+            L1Asset = address,
+            L2Asset = address,
+            EmittingContract = address,
         };
         var leaf = MessageHasher.HashWithdrawal(request);
         var tree = new MerkleTree([leaf]);
         return new FinalizedWithdrawalProof
         {
-            ChainId = ChainId, BatchNumber = 1, Withdrawal = request, LeafHash = leaf,
-            WithdrawalRoot = tree.Root, Proof = MerkleProofSerializer.Encode(tree.GetProof(0)),
+            ChainId = ChainId,
+            BatchNumber = 1,
+            Withdrawal = request,
+            LeafHash = leaf,
+            WithdrawalRoot = tree.Root,
+            Proof = MerkleProofSerializer.Encode(tree.GetProof(0)),
         };
     }
 

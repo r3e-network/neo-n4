@@ -264,13 +264,13 @@ public static class CanonicalBatchEffectsSerializer
                     throw new InvalidDataException("Invalid canonical stack boolean");
                 return;
             case 0x21:
-            {
-                var integer = reader.ReadLengthPrefixedBytes(32, "canonical stack integer");
-                var value = new BigInteger(integer, isUnsigned: false, isBigEndian: false);
-                if (!value.ToByteArrayStandard().AsSpan().SequenceEqual(integer))
-                    throw new InvalidDataException("Non-canonical stack integer");
-                return;
-            }
+                {
+                    var integer = reader.ReadLengthPrefixedBytes(32, "canonical stack integer");
+                    var value = new BigInteger(integer, isUnsigned: false, isBigEndian: false);
+                    if (!value.ToByteArrayStandard().AsSpan().SequenceEqual(integer))
+                        throw new InvalidDataException("Non-canonical stack integer");
+                    return;
+                }
             case 0x28:
                 _ = reader.ReadLengthPrefixedBytes(1024, "canonical byte string");
                 return;
@@ -279,31 +279,31 @@ public static class CanonicalBatchEffectsSerializer
                 return;
             case 0x40:
             case 0x41:
-            {
-                var count = reader.ReadCount(512, "canonical stack sequence");
-                for (var index = 0; index < count; index++)
-                    ReadStackValue(ref reader, depth + 1, ref nodes);
-                return;
-            }
-            case 0x48:
-            {
-                var count = reader.ReadCount(512, "canonical stack map");
-                HashSet<string>? seenKeys = count > 1 ? new HashSet<string>(count, StringComparer.Ordinal) : null;
-                for (var index = 0; index < count; index++)
                 {
-                    var keyStart = reader.Offset;
-                    var keyTag = reader.PeekByte("canonical stack map key type");
-                    if (keyTag is not (0x20 or 0x21 or 0x28))
-                        throw new InvalidDataException(
-                            $"Canonical stack map key must be primitive, got 0x{keyTag:X2}");
-                    ReadStackValue(ref reader, depth + 1, ref nodes);
-                    if (seenKeys is not null
-                        && !seenKeys.Add(Convert.ToHexString(reader.Slice(keyStart, reader.Offset - keyStart))))
-                        throw new InvalidDataException("Duplicate key in canonical stack map");
-                    ReadStackValue(ref reader, depth + 1, ref nodes);
+                    var count = reader.ReadCount(512, "canonical stack sequence");
+                    for (var index = 0; index < count; index++)
+                        ReadStackValue(ref reader, depth + 1, ref nodes);
+                    return;
                 }
-                return;
-            }
+            case 0x48:
+                {
+                    var count = reader.ReadCount(512, "canonical stack map");
+                    HashSet<string>? seenKeys = count > 1 ? new HashSet<string>(count, StringComparer.Ordinal) : null;
+                    for (var index = 0; index < count; index++)
+                    {
+                        var keyStart = reader.Offset;
+                        var keyTag = reader.PeekByte("canonical stack map key type");
+                        if (keyTag is not (0x20 or 0x21 or 0x28))
+                            throw new InvalidDataException(
+                                $"Canonical stack map key must be primitive, got 0x{keyTag:X2}");
+                        ReadStackValue(ref reader, depth + 1, ref nodes);
+                        if (seenKeys is not null
+                            && !seenKeys.Add(Convert.ToHexString(reader.Slice(keyStart, reader.Offset - keyStart))))
+                            throw new InvalidDataException("Duplicate key in canonical stack map");
+                        ReadStackValue(ref reader, depth + 1, ref nodes);
+                    }
+                    return;
+                }
             default:
                 throw new InvalidDataException("Unknown canonical stack type");
         }

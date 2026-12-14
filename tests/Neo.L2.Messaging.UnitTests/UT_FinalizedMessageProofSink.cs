@@ -15,7 +15,10 @@ public sealed class UT_FinalizedMessageProofSink
         var tree = new MerkleTree(messages.Select(m => m.MessageHash).ToArray());
         return messages.Select((message, i) => new FinalizedMessageProof
         {
-            ChainId = ChainId, BatchNumber = 1, Message = message, MessageRoot = tree.Root,
+            ChainId = ChainId,
+            BatchNumber = 1,
+            Message = message,
+            MessageRoot = tree.Root,
             Proof = MerkleProofSerializer.Encode(tree.GetProof(i)),
         }).ToArray();
     }
@@ -105,7 +108,8 @@ public sealed class UT_FinalizedMessageProofSink
                 root = tree.Root;
                 proofs = Enumerable.Range(0, 2).Select(i => proofs[0] with
                 {
-                    MessageRoot = root, Proof = MerkleProofSerializer.Encode(tree.GetProof(i)),
+                    MessageRoot = root,
+                    Proof = MerkleProofSerializer.Encode(tree.GetProof(i)),
                 }).ToArray();
                 break;
             case "empty": proofs = []; break;
@@ -352,7 +356,8 @@ public sealed class UT_FinalizedMessageProofSink
         var tree = new MerkleTree([message.MessageHash]);
         var invalid = valid with
         {
-            Message = message, MessageRoot = tree.Root,
+            Message = message,
+            MessageRoot = tree.Root,
             Proof = MerkleProofSerializer.Encode(tree.GetProof(0)),
         };
         using var router = new InMemoryMessageRouter();

@@ -44,10 +44,14 @@ public class UT_BatchBuilder
     {
         var message = new CrossChainMessage
         {
-            SourceChainId = 0, TargetChainId = 1001, Nonce = 1, MessageType = MessageType.Call,
+            SourceChainId = 0,
+            TargetChainId = 1001,
+            Nonce = 1,
+            MessageType = MessageType.Call,
             Sender = UInt160.Parse("0x" + new string('1', 40)),
             Receiver = UInt160.Parse("0x" + new string('2', 40)),
-            MessageHash = new UInt256(), Payload = payload,
+            MessageHash = new UInt256(),
+            Payload = payload,
         };
         return message with { MessageHash = Neo.L2.State.MessageHasher.HashMessage(message) };
     }
@@ -58,8 +62,14 @@ public class UT_BatchBuilder
         var inbox = Inbox([3, 4]);
         var withdrawal = new WithdrawalRequest
         {
-            ChainId = 1001, Nonce = 1, L2Sender = inbox.Sender, EmittingContract = inbox.Sender,
-            L2Asset = inbox.Sender, L1Recipient = inbox.Receiver, L1Asset = inbox.Receiver, Amount = 10,
+            ChainId = 1001,
+            Nonce = 1,
+            L2Sender = inbox.Sender,
+            EmittingContract = inbox.Sender,
+            L2Asset = inbox.Sender,
+            L1Recipient = inbox.Receiver,
+            L1Asset = inbox.Receiver,
+            Amount = 10,
         };
         return new BatchBuilder(1001, 1, 100, Marker())
             .AddForcedTransaction(1, TransactionHasher.Hash(forced), forced)

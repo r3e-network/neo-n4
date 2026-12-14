@@ -202,8 +202,11 @@ public class UT_KeyedStateStore
         var oracle = new KeyedStateRootOracle(store);
         var context = new BatchBlockContext
         {
-            L1FinalizedHeight = 1, FirstBlockTimestamp = 1, LastBlockTimestamp = 1,
-            SequencerCommitteeHash = UInt256.Zero, Network = 0,
+            L1FinalizedHeight = 1,
+            FirstBlockTimestamp = 1,
+            LastBlockTimestamp = 1,
+            SequencerCommitteeHash = UInt256.Zero,
+            Network = 0,
         };
         await Assert.ThrowsExactlyAsync<OperationCanceledException>(async () =>
             await oracle.ResolveAsync(UInt256.Zero, UInt256.Zero, context, cancellation.Token));

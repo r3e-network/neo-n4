@@ -50,14 +50,18 @@ public class UT_CanonicalNativeExecutionAdapter
             new CanonicalL1MessageProcessor(store));
         var transaction = new Neo.Network.P2P.Payloads.Transaction
         {
-            Version = 0, Nonce = 1, ValidUntilBlock = 100,
+            Version = 0,
+            Nonce = 1,
+            ValidUntilBlock = 100,
             Script = new byte[] { (byte)OpCode.RET },
             Signers = [new Neo.Network.P2P.Payloads.Signer { Account = UInt160.Zero }],
-            Attributes = [], Witnesses = [Neo.Network.P2P.Payloads.Witness.Empty],
+            Attributes = [],
+            Witnesses = [Neo.Network.P2P.Payloads.Witness.Empty],
         };
         var request = new BatchExecutionRequest
         {
-            ChainId = ChainId, BatchNumber = 1,
+            ChainId = ChainId,
+            BatchNumber = 1,
             PreStateRoot = await StateRoot(store),
             Transactions = [Neo.Extensions.IO.ISerializableExtensions.ToArray(transaction)],
             BlockContext = Context(),
@@ -92,8 +96,13 @@ public class UT_CanonicalNativeExecutionAdapter
         var batch = new ReferenceBatchExecutor(executor, new MerkleStatePostStateRootOracle(fixture.Store), processor);
         var request = new BatchExecutionRequest
         {
-            ChainId = ChainId, BatchNumber = 1, PreStateRoot = await StateRoot(fixture.Store),
-            Transactions = [], BlockTimeline = [], BlockContext = Context(), L1MessagesConsumed = messages,
+            ChainId = ChainId,
+            BatchNumber = 1,
+            PreStateRoot = await StateRoot(fixture.Store),
+            Transactions = [],
+            BlockTimeline = [],
+            BlockContext = Context(),
+            L1MessagesConsumed = messages,
         };
 
         var result = await batch.ApplyBatchAsync(request);
@@ -127,8 +136,13 @@ public class UT_CanonicalNativeExecutionAdapter
             new CanonicalL1MessageProcessor(other.Store));
         var request = new BatchExecutionRequest
         {
-            ChainId = ChainId, BatchNumber = 1, PreStateRoot = await StateRoot(fixture.Store),
-            Transactions = [], BlockTimeline = [], BlockContext = Context(), L1MessagesConsumed = [fixture.Message],
+            ChainId = ChainId,
+            BatchNumber = 1,
+            PreStateRoot = await StateRoot(fixture.Store),
+            Transactions = [],
+            BlockTimeline = [],
+            BlockContext = Context(),
+            L1MessagesConsumed = [fixture.Message],
         };
         var error = await Assert.ThrowsExactlyAsync<InvalidOperationException>(() =>
             batch.ApplyBatchAsync(request).AsTask());

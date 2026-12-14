@@ -205,7 +205,9 @@ public sealed class UT_DevnetCommitments
         var vk = new UInt256(Enumerable.Repeat((byte)0x5A, 32).ToArray());
         var proof = await new MockRiscVProver(vk).ProveAsync(new ProofRequest
         {
-            Kind = ProofType.Zk, PublicInputs = inputs, Witness = ReadOnlyMemory<byte>.Empty,
+            Kind = ProofType.Zk,
+            PublicInputs = inputs,
+            Witness = ReadOnlyMemory<byte>.Empty,
         });
         Assert.IsTrue((await new MockRiscVVerifier(vk).VerifyAsync(inputs, proof.Proof)).Valid);
         batch = batch with { Proof = proof.Proof, PublicInputHash = proof.PublicInputHash };

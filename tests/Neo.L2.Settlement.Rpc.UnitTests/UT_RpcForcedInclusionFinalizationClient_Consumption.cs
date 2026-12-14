@@ -27,7 +27,8 @@ public partial class UT_RpcForcedInclusionFinalizationClient
         items.AddRange(flags.Select(flag => new { type = "Boolean", value = flag }));
         return System.Text.Json.JsonSerializer.Serialize(new
         {
-            jsonrpc = "2.0", id = 1,
+            jsonrpc = "2.0",
+            id = 1,
             result = new { state, stack = new[] { new { type = "Array", value = items } } },
         });
     }
@@ -115,7 +116,8 @@ public partial class UT_RpcForcedInclusionFinalizationClient
     {
         var proof = CreateProof(7, Hash(0x67));
         var expected = BatchSerializer.Decode(ConsolidatedCommitment(1001, 7, proof.TxHash))
-            with { Proof = new byte[] { 1, 2, 3 } };
+            with
+        { Proof = new byte[] { 1, 2, 3 } };
         using var handler = new QueueHandler(SnapshotResponse(proof.TxHash, 8, [true], replaceState: replacement));
         handler.OnRequest = () =>
         {

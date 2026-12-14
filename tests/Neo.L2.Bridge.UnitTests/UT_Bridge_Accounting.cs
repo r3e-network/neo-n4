@@ -21,15 +21,23 @@ public partial class UT_Bridge
 
     private static SharedBridgeDepositRecord Record(ulong nonce, UInt160? asset = null) => new()
     {
-        Nonce = nonce, Asset = asset ?? GasL1, Sender = Sender, Recipient = Recipient, Amount = 10,
+        Nonce = nonce,
+        Asset = asset ?? GasL1,
+        Sender = Sender,
+        Recipient = Recipient,
+        Amount = 10,
     };
 
     private static WithdrawalRequest Withdrawal(ulong nonce) => new()
     {
-        ChainId = LocalChain, EmittingContract = new UInt160(Sender.GetSpan()),
-        L2Sender = new UInt160(Sender.GetSpan()), L1Recipient = new UInt160(Recipient.GetSpan()),
-        L1Asset = new UInt160(GasL1.GetSpan()), L2Asset = new UInt160(GasL2.GetSpan()),
-        Amount = 10, Nonce = nonce,
+        ChainId = LocalChain,
+        EmittingContract = new UInt160(Sender.GetSpan()),
+        L2Sender = new UInt160(Sender.GetSpan()),
+        L1Recipient = new UInt160(Recipient.GetSpan()),
+        L1Asset = new UInt160(GasL1.GetSpan()),
+        L2Asset = new UInt160(GasL2.GetSpan()),
+        Amount = 10,
+        Nonce = nonce,
     };
 
     [TestMethod]

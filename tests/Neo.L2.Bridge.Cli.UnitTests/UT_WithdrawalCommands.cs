@@ -24,8 +24,14 @@ public class UT_WithdrawalCommands
     private static readonly UInt160 Bridge = Address('a');
     private static readonly WithdrawalRequest Request = new()
     {
-        ChainId = Chain, EmittingContract = Address('b'), L2Sender = Address('c'), L2Asset = Address('d'),
-        L1Asset = Address('e'), L1Recipient = Address('f'), Amount = 50000000, Nonce = 42,
+        ChainId = Chain,
+        EmittingContract = Address('b'),
+        L2Sender = Address('c'),
+        L2Asset = Address('d'),
+        L1Asset = Address('e'),
+        L1Recipient = Address('f'),
+        Amount = 50000000,
+        Nonce = 42,
     };
     private static readonly UInt256 Leaf = MessageHasher.HashWithdrawal(Request);
     private static readonly MerkleTree Tree = new([UInt256.Zero, Leaf, UInt256.Parse("0x" + new string('1', 64))]);
@@ -55,13 +61,21 @@ public class UT_WithdrawalCommands
             if (!missingBatch)
                 _store.AddBatch(new L2BatchCommitment
                 {
-                    ChainId = Chain, BatchNumber = Batch, FirstBlock = 1, LastBlock = 2,
-                    PreStateRoot = UInt256.Zero, PostStateRoot = Leaf,
-                    TxRoot = UInt256.Zero, ReceiptRoot = UInt256.Zero,
+                    ChainId = Chain,
+                    BatchNumber = Batch,
+                    FirstBlock = 1,
+                    LastBlock = 2,
+                    PreStateRoot = UInt256.Zero,
+                    PostStateRoot = Leaf,
+                    TxRoot = UInt256.Zero,
+                    ReceiptRoot = UInt256.Zero,
                     WithdrawalRoot = root ?? Tree.Root,
-                    L2ToL1MessageRoot = UInt256.Zero, L2ToL2MessageRoot = UInt256.Zero,
-                    DACommitment = UInt256.Zero, PublicInputHash = UInt256.Zero,
-                    ProofType = ProofType.Multisig, Proof = new byte[] { 1 },
+                    L2ToL1MessageRoot = UInt256.Zero,
+                    L2ToL2MessageRoot = UInt256.Zero,
+                    DACommitment = UInt256.Zero,
+                    PublicInputHash = UInt256.Zero,
+                    ProofType = ProofType.Multisig,
+                    Proof = new byte[] { 1 },
                 }, status);
             if (!missingProof)
                 _store.RecordWithdrawalProof(Leaf, proof ?? MerkleProofSerializer.Encode(Tree.GetProof(1)));

@@ -423,7 +423,7 @@ impl L2RpcClient {
             // A late reply cannot extend the deadline, but an error the node already
             // answered with, such as a commitment mismatch, keeps its own cause.
             let status = match result {
-                Ok(status) if now >= deadline => break,
+                Ok(_) if now >= deadline => break,
                 Err(L2RpcError::Transport { .. }) if now >= deadline => break,
                 result => result?,
             };

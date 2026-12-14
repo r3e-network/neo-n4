@@ -112,6 +112,43 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   the build the moment any manifest turns the feature on, so the ignores can
   never silently become load-bearing.
 
+- The Ethereum external bridge router no longer becomes insolvent on
+  fee-on-transfer tokens and can now bridge USDT-shaped ERC-20s at all.
+  `lockERC20AndSend` credited the **requested** `amount` without measuring
+  custody, so a 1%-fee token delivering 990 for a requested 1000 produced
+  `lockedBalances = 1000` against `custody = 990` — a later withdrawal was paid
+  out of another depositor's funds and the last withdrawer could not be paid.
+  It now credits and emits the measured `balanceOf` delta, with a
+  `received > 0` guard. Separately, the raw `IERC20.transferFrom` / `transfer`
+  calls ABI-decoded a strict `bool`, so tokens that return **nothing** — USDT
+  and its clones — reverted in both directions and could not be bridged at
+  all; both legs now go through `_safeTransfer` / `_safeTransferFrom`, which
+  accept an empty return or an encoded `true` and still fail closed on a
+  returned `false`, a revert, or a code-less target.
+- Native-ETH withdrawals to contract wallets are no longer permanently
+  stuck. `finalizeWithdrawal` forwarded a hard-coded `gas: 30_000` stipend, so
+  a `receive()` needing more than 30k (Gnosis Safe, Argent, Safe4337) made
+  `sent` false, reverted the whole call, left `consumedInbound` false and —
+  because the router has no recovery path for a locked balance — locked the
+  funds forever. It now forwards all remaining gas; EIP-150 retains 1/64 for
+  the caller. The original anti-griefing rationale did not justify locking
+  principal: a griefed relayer loses gas, not funds, and `nonReentrant`
+  already blocks the re-entrancy the stipend also defended against.
+- The tolerant ERC-20 helpers bubble the token's own revert data instead of
+  masking it. A bare low-level `.call` swallowed the callee's revert, turning
+  the router's own `nonReentrant` rejection (`"reentrant"`) into a generic
+  `"ERC-20 transfer failed"` — the guard held, but operators could no longer
+  tell a hostile token from a plain transfer failure.
+
+  These three were logged as `[DEFERRED-NO-LOCAL-FORGE]` because no Solidity
+  toolchain was available; each is now pinned by a test that failed against the
+  pre-fix contract. The Solidity suite went 44 → 50 passing, 0 failing. The
+  `Locked` event ABI is unchanged (`uint256 amount`); for a standard ERC-20
+  `received == amount`, so behaviour is byte-identical and the Eth watcher,
+  which decodes `amount` by ABI, is unaffected. The remaining `L-4` item —
+  pause / timelocked committee rotation — is a governance-model decision and
+  stays open in `TASKS.md`.
+
 ### Fixed
 
 - `start-sequencer` and `start-batcher` no longer swallow an unrecognised option before

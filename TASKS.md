@@ -58,6 +58,7 @@ Items inside the Elastic Network consolidation. Owned here, not blocked on upstr
 
 - [ ] **§8-witness-canonical** (deferred) — re-evaluate `WitnessRecord` layout once a real ZK prover beyond SP1 targets it
 - [ ] **§v4-fraud-verifier** (deferred) — restricted-state on-L1 re-execution; blocked on upstream `ApplicationEngine` restricted-snapshot mode (see Cross-repo below)
+- [ ] **Eth router governance controls** (deferred, design decision) — `NeoExternalBridgeRouter.sol` has no pause and no timelock on `setCommittee`. The 2026-12-14 audit round fixed the `H-3` / `M-7` defects that were blocking on toolchain availability; this remainder is a governance-model choice (who can pause, how long the rotation delay is, whether it is operator- or council-driven), so it needs an owner decision rather than a patch. Tracked in [`docs/audit/full-coverage-audit-2026-12-12.md`](./docs/audit/full-coverage-audit-2026-12-12.md).
 
 ### Documentation
 

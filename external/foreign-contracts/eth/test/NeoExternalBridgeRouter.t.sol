@@ -54,6 +54,13 @@ contract BadERC20 {
     bytes public reentryProof;
     bool public attacked;
 
+    /// @dev `lockERC20AndSend` measures custody as the `balanceOf` delta across
+    /// the transfer (fee-on-transfer safety), so every asset it accepts must
+    /// implement `balanceOf` with real balance movement. A constant balance
+    /// would make the delta zero and fail the router's "zero received" guard
+    /// before the reentry path is ever reached.
+    mapping(address => uint256) public balanceOf;
+
     function arm(NeoExternalBridgeRouter _router, bytes memory _msg, bytes memory _proof) external {
         router = _router;
         reentryMessage = _msg;
@@ -77,7 +84,8 @@ contract BadERC20 {
         return true;
     }
 
-    function transferFrom(address, address, uint256) external pure returns (bool) {
+    function transferFrom(address from, address to, uint256 amount) external returns (bool) {
+        balanceOf[to] += amount;
         return true;
     }
 }

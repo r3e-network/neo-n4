@@ -18,6 +18,7 @@ pragma solidity ^0.8.24;
 ///         is mirrored here. THIS_EXTERNAL_CHAIN_ID identifies the Eth
 ///         deployment (mainnet=0xE0000001, Sepolia=0xE0000002).
 interface IERC20 {
+    function balanceOf(address account) external view returns (uint256);
     function transfer(address to, uint256 amount) external returns (bool);
     function transferFrom(address from, address to, uint256 amount) external returns (bool);
 }
@@ -221,6 +222,12 @@ contract NeoExternalBridgeRouter {
 
     /// @notice Lock ERC-20 tokens bound for a Neo chain. Caller must approve
     ///         this contract for `amount` first.
+    /// @dev    Credits the amount the router ACTUALLY received, measured as the
+    ///         balance delta across the transfer, not the requested `amount`.
+    ///         Fee-on-transfer tokens deliver less than requested; crediting the
+    ///         requested amount would let `lockedBalances` exceed real custody,
+    ///         so a later withdrawal would be paid out of another depositor's
+    ///         funds and the last withdrawer could not be paid at all.
     /// @return nonce The (neoChainId, nonce) pair watchers use as the lookup
     ///         key for the canonical ExternalCrossChainMessage.
     function lockERC20AndSend(
@@ -237,10 +244,12 @@ contract NeoExternalBridgeRouter {
         require(neoRecipient != bytes20(0), "zero recipient");
         require(payload.length == 0, "payload not supported");
 
-        bool ok = IERC20(asset).transferFrom(msg.sender, address(this), amount);
-        require(ok, "ERC-20 transferFrom failed");
+        uint256 balanceBefore = IERC20(asset).balanceOf(address(this));
+        _safeTransferFrom(asset, msg.sender, address(this), amount);
+        uint256 received = IERC20(asset).balanceOf(address(this)) - balanceBefore;
+        require(received > 0, "zero received");
 
-        lockedBalances[asset] += amount;
+        lockedBalances[asset] += received;
         nonce = _allocateNonce(neoChainId);
         emit Locked(
             externalChainId,
@@ -249,7 +258,7 @@ contract NeoExternalBridgeRouter {
             msg.sender,
             neoRecipient,
             asset,
-            amount,
+            received,
             payload,
             deadline
         );
@@ -356,20 +365,21 @@ contract NeoExternalBridgeRouter {
             consumedInbound[srcNeoChainId][nonce] = true;
 
             if (asset == NATIVE_ASSET_SENTINEL) {
-                // Cap forwarded gas to a small budget so a hostile recipient with a
-                // gas-burning fallback can't grief the relayer (who pays gas for
-                // permissionless `finalizeWithdrawal`). 30_000 is enough for a
-                // normal EOA transfer + a simple contract receiver; complex
-                // hooks should use the ERC-20 path which is bounded by the token
-                // contract's transfer cost.
-                // NOTE: 30_000 may be insufficient for smart-contract wallets
-                // (Gnosis Safe, Argent). Recipients using such wallets should
-                // withdraw via the ERC-20 path to avoid stuck ETH transfers.
-                (bool sent,) = recipient.call{value: amount, gas: 30_000}("");
+                // Forward all remaining gas (EIP-150 keeps 1/64 for the caller).
+                // The previous hard-coded 30_000 stipend made contract wallets
+                // (Gnosis Safe, Argent, Safe4337) permanently unpayable: their
+                // `receive()` needs more than 30k, so `sent` was false, the whole
+                // finalizeWithdrawal reverted, `consumedInbound` stayed false and
+                // the funds were stuck forever — this router has no recovery path
+                // for a locked balance. The original griefing concern (a hostile
+                // recipient burning the relayer's gas) does not justify locking
+                // funds: a relayer that gets griefed loses gas, not principal, and
+                // `nonReentrant` already blocks the re-entrancy that stipend was
+                // also defending against.
+                (bool sent,) = recipient.call{value: amount}("");
                 require(sent, "ETH transfer failed");
             } else {
-                bool ok = IERC20(asset).transfer(recipient, amount);
-                require(ok, "ERC-20 transfer failed");
+                _safeTransfer(asset, recipient, amount);
             }
             emit WithdrawalFinalized(srcNeoChainId, nonce, recipient, asset, amount);
         } else {
@@ -420,6 +430,49 @@ contract NeoExternalBridgeRouter {
                 signer == committee[idx], "signer != committee[idx] (sig not from claimed member)"
             );
         }
+    }
+
+    // ─── tolerant ERC-20 helpers ──────────────────────────────────────────
+
+    /// @notice `transfer` that accepts the two real-world ERC-20 shapes.
+    /// @dev    USDT (and its clones) return NOTHING from `transfer`, so a plain
+    ///         `IERC20(asset).transfer(...)` reverts while ABI-decoding an empty
+    ///         return. That made the largest stablecoin on Ethereum unbridgeable
+    ///         in both directions. We therefore use a low-level call and accept
+    ///         either an empty return (token succeeded silently) or an
+    ///         ABI-encoded `true`. A returned `false`, a revert, or a target with
+    ///         no code all still fail closed.
+    function _safeTransfer(address asset, address to, uint256 amount) private {
+        require(asset.code.length > 0, "asset has no code");
+        (bool ok, bytes memory ret) =
+            asset.call(abi.encodeWithSelector(IERC20.transfer.selector, to, amount));
+        if (!ok) _bubbleRevert(ret, "ERC-20 transfer failed");
+        require(ret.length == 0 || abi.decode(ret, (bool)), "ERC-20 transfer returned false");
+    }
+
+    /// @notice `transferFrom` counterpart of `_safeTransfer`.
+    function _safeTransferFrom(address asset, address from, address to, uint256 amount) private {
+        require(asset.code.length > 0, "asset has no code");
+        (bool ok, bytes memory ret) =
+            asset.call(abi.encodeWithSelector(IERC20.transferFrom.selector, from, to, amount));
+        if (!ok) _bubbleRevert(ret, "ERC-20 transferFrom failed");
+        require(ret.length == 0 || abi.decode(ret, (bool)), "ERC-20 transferFrom returned false");
+    }
+
+    /// @notice Re-raise a token's own revert data instead of masking it.
+    /// @dev    A high-level `IERC20.transfer(...)` propagates the callee's revert
+    ///         reason; a low-level `.call` swallows it. Masking would turn the
+    ///         router's own `nonReentrant` rejection ("reentrant") into a generic
+    ///         token error, so operators could no longer tell a hostile token from
+    ///         a plain transfer failure. Bubble the original data when there is
+    ///         any, and fall back to `fallback` only for a bare revert.
+    function _bubbleRevert(bytes memory ret, string memory fallbackReason) private pure {
+        if (ret.length > 0) {
+            assembly {
+                revert(add(ret, 0x20), mload(ret))
+            }
+        }
+        revert(fallbackReason);
     }
 
     // ─── byte-readers ─────────────────────────────────────────────────────

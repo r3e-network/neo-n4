@@ -46,8 +46,54 @@ Ten items (`#1, #2, #6, #7, #15, #16, #17, #18, #23, #24`) inside `bridge/neo-ex
 
 ### `[DEFERRED-NO-LOCAL-FORGE]` (Domain 1 — Solidity External Bridge Router)
 
-Changes to `external/foreign-contracts/eth/src/NeoExternalBridgeRouter.sol` are deferred until `forge`/`solc` is available to compile and execute Solidity regression tests:
+**Resolved 2026-12-14.** `forge` 1.7.1 / `solc` 0.8.24 are now available locally, so all
+three items were reproduced, fixed and regression-pinned. Each fix was preceded by a
+failing test that demonstrated reachability — see
+`external/foreign-contracts/eth/test/NeoExternalBridgeRouterAuditFindings.t.sol`
+(6 tests). Suite went 44 → **50 passing, 0 failing**.
 
-1. **`H-3` (`lockERC20AndSend`, lines 226–256)**: `lockedBalances[asset]` credits the requested `amount` parameter directly without balance-before/after delta verification (unsafe for fee-on-transfer tokens), and calls raw `IERC20.transferFrom` / `IERC20.transfer` expecting a strict `bool` return without SafeERC20 wrapping.
-2. **`M-7` (`finalizeWithdrawal`, lines 358–369)**: Native ETH transfer forwards a hard-coded `30_000` gas stipend (`recipient.call{value: amount, gas: 30_000}("")`), which can fail for contract wallets requiring more than `30_000` gas on receive.
-3. **`L-4` (`NeoExternalBridgeRouter.sol`)**: Lacks pause / timelocked committee-rotation governance controls and non-standard ERC-20 return handling helpers beyond two-step `owner` / `pendingOwner` ownership transfer.
+1. **`H-3` (`lockERC20AndSend`) — fixed.** Two distinct defects, both reachable:
+   - *Fee-on-transfer insolvency.* `lockedBalances[asset]` credited the **requested**
+     `amount` with no balance-delta check. A 1%-fee token delivering 990 for a
+     requested 1000 produced `lockedBalances = 1000` against `custody = 990`, so a
+     later withdrawal was paid out of another depositor's funds and the last
+     withdrawer could not be paid. Reproduced: `test_LockERC20_FeeOnTransfer_CreditsActualCustody`
+     failed with `1000 != 990`; the two-depositor variant showed `claimed 2000 > custody 1980`.
+     Now credits and emits the **measured** delta (`balanceOf` after − before), with a
+     `received > 0` guard.
+   - *Non-standard ERC-20 return.* Raw `IERC20.transferFrom` / `transfer` ABI-decode a
+     strict `bool`. USDT and its clones return **nothing**, so the largest stablecoin on
+     Ethereum reverted in **both** directions — it could not be bridged at all.
+     Reproduced: `test_LockERC20_NoReturnToken_IsBridgeable` and
+     `test_FinalizeWithdrawal_NoReturnToken_Releases` both reverted. Now routed through
+     `_safeTransfer` / `_safeTransferFrom`, which accept an empty return or an encoded
+     `true`, and still fail closed on a returned `false`, a revert, or a code-less target.
+2. **`M-7` (`finalizeWithdrawal`) — fixed.** The hard-coded `gas: 30_000` stipend made
+   contract wallets (Gnosis Safe, Argent, Safe4337) **permanently** unpayable: their
+   `receive()` needs more than 30k, so `sent` was false, the whole call reverted,
+   `consumedInbound` stayed false, and — because this router has no recovery path for a
+   locked balance — the funds were stuck forever. Reproduced:
+   `test_FinalizeWithdrawal_ContractWallet_ReceivesETH` failed with `ETH transfer failed`.
+   Now forwards all remaining gas (EIP-150 retains 1/64 for the caller). The original
+   anti-griefing rationale did not justify locking principal: a griefed relayer loses
+   gas, not funds, and `nonReentrant` already blocks the re-entrancy the stipend was also
+   defending against. The EOA path is pinned by `test_FinalizeWithdrawal_EOA_StillReceivesETH`.
+3. **`L-4` — partially addressed, remainder still open.** The non-standard ERC-20 return
+   handling is now implemented (see `H-3` above). **Pause / timelocked committee-rotation
+   governance controls remain absent** and are still deferred: they are a governance
+   design change, not a defect fix, and belong with the operator/deployment model.
+
+**Regression found and fixed during the fix itself.** Switching to a low-level `.call`
+initially swallowed the callee's revert data, turning the router's own `nonReentrant`
+rejection (`"reentrant"`) into a generic `"ERC-20 transfer failed"` — the guard still
+held, but operators could no longer distinguish a hostile token from a plain transfer
+failure. `_bubbleRevert` now re-raises the token's original revert data and falls back to
+the router's message only for a bare revert. Verified by trace:
+`test_FinalizeWithdrawal_RejectsReentry` passes with `reentrant` intact.
+
+**Wire compatibility.** The `Locked` event ABI is unchanged (`uint256 amount`); only the
+value's meaning changed to actual custody. For any standard ERC-20 `received == amount`,
+so behaviour is byte-identical. The Eth watcher decodes `amount` from the event by ABI
+and is unaffected — `cargo test -p neo-bridge-watcher-eth` passes. The Solana router only
+bridges native SOL (SPL tokens go through the PDA CPI hardened in Domain 1), so it has no
+fee-on-transfer exposure.

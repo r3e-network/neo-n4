@@ -23,13 +23,15 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   `slop-basefold` instantiates it, `sp1-recursion-circuit` mirrors it
   in-circuit. The proofs `neo-zkvm-host` produces, which the on-chain
   `Sp1Groth16Verifier` accepts, are therefore produced under the affected
-  construction. There is no in-tree mitigation: the challenger lives inside
-  `sp1-sdk`, pinned at `=6.2.1`. A fix exists upstream (`p3-challenger`
-  0.4.3-succinct / 0.5.3, `sp1-sdk` 6.2.3 through 6.10.0) but the RISC-V guest
-  depends on `sp1-zkvm` 6.2.1, so the bump changes the reproducible guest ELF
-  and cascades into `vk_manifest`, the Gateway embedded batch VK words, the
-  Gateway ELF/VK, the Groth16 release vectors and the on-chain
-  `ExpectedProgramVKey`; it belongs in the SP1 pin-refresh window. The other two
+  construction, and the crate is linked into the guest ELF as well as the host
+  prover. There is no in-tree mitigation: the challenger lives inside `sp1-sdk`,
+  pinned at `=6.2.1`. The fix is a coordinated pin refresh to sp1 6.2.2 — the
+  first release whose `slop-challenger` pins `p3-challenger =0.4.3-succinct` —
+  because a host-only bump unifies the guest's caret `slop-*` requirements
+  upward and changes the reproducible guest ELF anyway, cascading into
+  `vk_manifest`, the Gateway embedded batch VK words, the Gateway ELF/VK, the
+  Groth16 release vectors and the on-chain `ExpectedProgramVKey`. It belongs in
+  the SP1 pin-refresh window. The other two
   are recorded as not reachable with evidence: every sponge call site in the
   pinned stack hashes a fixed-length input, and the only dependent of `lru`
   never constructs the affected `IterMut`.

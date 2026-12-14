@@ -180,13 +180,21 @@ construction. For a chain that settles on a validity proof, that weakens the
 guarantee against a malicious prover.
 
 There is no in-tree mitigation: the challenger lives inside `sp1-sdk`, which is
-pinned at `=6.2.1`, and nothing selects a different one. A fix exists upstream —
-`p3-challenger` 0.4.3-succinct and 0.5.3 are published, and `sp1-sdk` has
-6.2.3 through 6.10.0 — but the RISC-V guest depends on `sp1-zkvm` 6.2.1, so the
-bump changes the reproducible guest ELF and cascades into `vk_manifest`, the
+pinned at `=6.2.1`, and nothing selects a different one. The affected crate is
+also linked into the guest ELF, not only the host prover —
+`cargo tree -p neo-zkvm-guest --edges normal,build` resolves
+`sp1-zkvm 6.2.1 → slop-bn254 6.2.1 → slop-challenger 6.2.1 → p3-challenger 0.3.3-succinct`.
+
+A fix exists upstream with a known minimal target: `sp1-sdk` 6.2.2 is the first
+release whose `slop-challenger` pins `p3-challenger =0.4.3-succinct`. Bumping
+only the host does not help, and does not stay guest-neutral either: the guest's
+`slop-*` requirements are carets (`^6.2.1`) while the 6.2.2 host closure requires
+`^6.2.2`, so cargo unifies them upward inside the guest tree and the reproducible
+guest ELF changes. The fix is therefore a coordinated pin refresh to sp1 6.2.2 —
+`sp1-zkvm` and `sp1-sdk` together — which cascades into `vk_manifest`, the
 Gateway embedded batch VK words, the Gateway ELF/VK, the Groth16 release vectors
-and the on-chain `ExpectedProgramVKey`. It belongs in the SP1 pin-refresh
-window, with real proofs and an on-chain key update, never piecemeal.
+and the on-chain `ExpectedProgramVKey`. It belongs in the SP1 pin-refresh window,
+with real proofs and an on-chain key update, never piecemeal.
 
 The other two are recorded as not reachable, with the evidence in the register:
 every sponge call site in the pinned stack hashes a fixed-length input, and the

@@ -54,7 +54,10 @@ public static class GatewaySp1RequestSerializer
             throw new ArgumentException("binding global message root does not match request", nameof(binding));
         }
 
-        var encoded = new byte[constituents.Count][];
+        // Size the request first, then encode every constituent straight into the
+        // final buffer. The former two-pass shape allocated one byte[] per
+        // constituent and copied it again, which doubled both allocation and
+        // memcpy on a path that already carries multi-megabyte proofs.
         var totalLength = HeaderSize;
         for (var index = 0; index < constituents.Count; index++)
         {
@@ -66,8 +69,8 @@ public static class GatewaySp1RequestSerializer
                     $"constituents[{index}] must carry a non-empty ZK proof",
                     nameof(constituents));
             }
-            encoded[index] = BatchSerializer.Encode(constituent);
-            totalLength = checked(totalLength + 4 + encoded[index].Length);
+            var length = checked(BatchSerializer.CommitmentFixedSize + constituent.Proof.Length);
+            totalLength = checked(totalLength + 4 + length);
             if (totalLength > MaxRequestBytes)
                 throw new ArgumentException(
                     $"Gateway SP1 request exceeds {MaxRequestBytes} bytes",
@@ -86,14 +89,15 @@ public static class GatewaySp1RequestSerializer
             span.Slice(position, 4),
             checked((uint)constituents.Count));
         position += 4;
-        foreach (var bytes in encoded)
+        for (var index = 0; index < constituents.Count; index++)
         {
+            var constituent = constituents[index]!;
+            var length = BatchSerializer.CommitmentFixedSize + constituent.Proof.Length;
             BinaryPrimitives.WriteUInt32LittleEndian(
                 span.Slice(position, 4),
-                checked((uint)bytes.Length));
+                checked((uint)length));
             position += 4;
-            bytes.CopyTo(span.Slice(position, bytes.Length));
-            position += bytes.Length;
+            position += BatchSerializer.WriteTo(constituent, span.Slice(position, length));
         }
         if (position != request.Length)
             throw new InvalidOperationException("Gateway SP1 request length mismatch");

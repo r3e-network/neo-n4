@@ -5,8 +5,187 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Security
+
+- `scripts/private-network/PrivateNetworkHarness.psm1` now declares
+  `#requires -Version 7.0`. The module resolves every staged file's
+  repository-relative path with `[IO.Path]::GetRelativePath`, which exists only
+  on .NET Core / .NET 5+; Windows PowerShell 5.1 runs on .NET Framework, where
+  the method is absent. On 5.1 the module imported cleanly and then failed
+  *inside* `Copy-OperatorDeployment` — after the destination directory had been
+  created and the top-level runtime files copied — leaving a half-staged
+  deployment behind and an error naming a missing .NET method instead of the
+  actual cause. Because a partially staged destination is rejected on the next
+  run ("destination must not already exist"), the operator had to diagnose and
+  clean up by hand. The requirement is declared ahead of `Set-StrictMode`, so
+  the failure now happens at import, before any filesystem mutation.
+  `docs/private-network-testing.md` and its Chinese mirror said the harness
+  "expects Windows PowerShell" and invoked it as `.\scripts\...`; both now name
+  PowerShell 7 and invoke it through `pwsh`.
+- Two new self-tests pin the requirement: one asserts the `#requires` statement
+  is the first non-comment statement and that the API motivating it is still
+  present, so the guard cannot be relaxed without re-deriving the version; the
+  other runs the harness under a pre-7 interpreter and asserts the import is
+  refused **and** that no staging destination is created. The second one is
+  exercised on Windows hosts and skipped where only `pwsh` 7 exists.
+
+- The `Sample chain configs (devnet smoke)` step no longer discards the devnet's
+  exit status. `dotnet run … | tee` reports the status of the last command in
+  the pipeline, so `tee` always succeeded and only the
+  `^✅ devnet run complete\.` line in the captured log stood between a crashed
+  devnet and a green step. That marker is printed immediately before the final
+  `return 0`, so a host that fails during shutdown — or anything else that exits
+  non-zero after the last write — still passed. The step now enables
+  `pipefail` and checks both the exit status and the marker, keeping the
+  per-config diagnostic. All four sample configs pass under the hardened step.
+
+- A new `Tracked script syntax gate` parses every tracked shell and PowerShell
+  script on each PR. `bash -n` covered exactly one file
+  (`scripts/ci/cargo-prove-locked.sh`) and no PowerShell file was parsed at all,
+  so a syntax error in the other ten tracked shell scripts or the six tracked
+  PowerShell files only surfaced when an operator ran them — frequently against
+  a real network, in `scripts/deploy/deploy.sh` or
+  `scripts/private-network/Test-PrivateNetwork.ps1`. The gate
+  (`scripts/ci/verify_script_syntax.py`) fails closed on an empty inventory or a
+  missing PowerShell interpreter, so neither half can pass by doing nothing, and
+  its trigger line is verified rather than assumed: a deliberately broken
+  `.sh`, `.ps1` and `.psm1` are each reported, with the PowerShell parse error
+  carrying its line number. Uncommitted scripts are included, so a new script is
+  checked before it is committed rather than in a later PR.
+
+- The `rust-audit` job no longer fails on advisories that have a fix. It had
+  been red since at least 2026-11-29: `cargo audit` exits non-zero whenever a
+  lockfile carries an unignored advisory, and six had accumulated — the two
+  already documented ignores no longer covered them. Root `Cargo.lock` now
+  takes `curve25519-dalek` 5.0.0 → 5.1.0, `url` 2.5.8 → 2.5.9 (with
+  `form_urlencoded` 1.2.3) and `quinn-udp` 0.5.14 → 0.5.16, and
+  `external/foreign-contracts/sol/Cargo.lock` takes `serde_json` 1.0.149 →
+  1.0.157. None of the four enters the RISC-V guest tree — verified by diffing
+  `cargo tree -p neo-zkvm-guest --edges normal,build` before and after, which is
+  byte-identical at 172 entries — so the reproducible guest ELF, `vk_manifest`,
+  the Gateway embedded batch VK words and the on-chain `ExpectedProgramVKey`
+  are untouched.
+- The remaining advisories are now ignored **per lockfile** rather than
+  globally, so an ignore for a lockfile that cannot be fixed cannot mask a
+  regression in one that can. The two pre-existing ignores were being applied
+  to all five lockfiles; each is now scoped to the lockfiles that actually carry
+  the package.
+- A new `Assert serde_json's raw_value feature stays disabled` step guards the
+  three `serde_json` ignores. Those advisories are reachable only through
+  serde_json's `raw_value` feature, which no manifest in the repository or its
+  submodules enables. That is verified rather than assumed: a probe built
+  against serde_json 1.0.151 with the guest's exact feature set
+  (`default-features = false`, `features = ["alloc"]`) parses the advisory's own
+  payload at 1/4/16/64 layers and reports depth 1 every time, while the same
+  probe with `raw_value` on reports depth 120/480/1920/7680 — the recursion
+  guard is bypassed exactly as described. Plain 400-deep nesting is rejected in
+  both builds, and `disable_recursion_limit` is called nowhere. The step fails
+  the build the moment any manifest turns the feature on, so the ignores can
+  never silently become load-bearing.
+
 ### Fixed
 
+- `start-sequencer` and `start-batcher` no longer swallow an unrecognised option before
+  `--`. Both read their options with `ArgUtil.Get` / `ArgUtil.HasFlag`, which return a
+  default for anything they do not recognise, and `TryGetForwardedArguments` only
+  validated the tail after `--`. A typo was therefore ignored — and the dangerous case
+  is a typo in `--dry-run`: the operator believes they are previewing a launch vector
+  while the command starts a real Neo.CLI child process. Measured before the fix:
+  `start-sequencer --chain-id 1099 --output <dir> --neo-cli <path> --dry-runn`
+  returned **0** and printed `Launching sequencer process: command = "dotnet" …`.
+  `NodeOperatorCommand` now declares `DirectValueOptions` / `DirectSwitchOptions`
+  (including the shared endpoint and signer options the committee-sync path reads) and
+  rejects unknown, duplicated and value-less arguments with exit 7 before any
+  preflight, filesystem access or process launch. `--verbose` before `--` is rejected
+  with a message naming the forwarded form, because nothing read it there: the
+  per-subcommand help listed it as a direct option, so an operator asking for verbose
+  logs silently got a node at the default level. `start-prover` already had this check;
+  the two node commands did not.
+- The per-subcommand help for `start-sequencer` / `start-batcher` no longer lists
+  `--verbose` as a direct option and now documents `--expected-network`, `--broadcast`
+  and the shared signer options it previously omitted. `UT_Program_SubcommandHelp` gains
+  a per-command gate for both: the existing directory-wide scan accepts an option that
+  *any* command reads, which cannot catch cross-command leakage — and these two commands
+  share one source file. Verified rather than assumed: listing `--bridge` in
+  `start-batcher --help` passes the old scan and fails the new gate.
+
+- `sdk/rust/src/lib.rs` no longer trips the workspace clippy gate. The
+  `getl2batchstatus` polling loop bound `Ok(status)` in a match arm that
+  immediately breaks, so `cargo clippy --workspace --all-targets -- -D warnings`
+  — which the `sp1-release-gates` `workspace-release` lane runs — failed with
+  `unused variable: status`. The binding is now `Ok(_)`. The `bridge` job never
+  caught this because it does not clippy `neo-n4-sdk`.
+- `scripts/test-coverage.ps1` no longer refuses to run on a host whose
+  `bin/Release` holds outputs from more than one TargetFramework/RuntimeIdentifier.
+  It required exactly one `Neo.L2.Executor.RiscV.UnitTests.dll` and threw
+  otherwise, so adding a RID made the coverage gate unrunnable locally. It now
+  clears that project's configuration output before building and then requires
+  exactly one, which keeps the fail-closed check while making it satisfiable.
+- The .NET coverage gate was measuring 88.85% against its 90% threshold, so the
+  `Coverage gate` step in the `test` job would have failed. Two things were wrong.
+  First, `Normalize-CoverageFile` only matched a Cobertura path that *ended with* a
+  known repository-relative path. Coverlet emits the same source file under more
+  than one shape — absolute from one assembly, repo-relative from another, and
+  sometimes with the leading source root omitted (`Neo.L2.Sdk/Responses.cs`) — so
+  the short form stayed unnormalised, one file's lines split across two keys, and
+  the fully covered copy was discarded in favour of an uncovered one. Matching both
+  directions, still requiring a unique hit, collapses them. Second, real gaps
+  remained, now closed by tests for the settlement rollback checkpoint codec
+  (previously zero coverage, including its content-hash and field-validation
+  guards), the settlement recovery checkpoint codec's unsigned-overflow and UTF-8
+  truncation branches, `ProofResultManifest`'s hand-written equality and its
+  `Submitted` / `SettlementObserved` predicates, `L2BatchView`'s hand-written
+  equality, `AuditReport`'s aggregation and rendering, and `ForcedQueueChanges`'
+  capture and compare-exchange guards. `Neo.L2.ForcedInclusion` now exposes its
+  internals to its own test project so that last one is reachable. Measured after
+  both fixes: gate 19301 / 21307 = 90.59%, overall 23753 / 26663 = 89.09%.
+- `tests/Neo.L2.Batch.PerformanceTests` no longer documents itself as excluded
+  from `Neo.L2.sln` now that it is a member, and its project comment no longer
+  claims the assertions are Release-only: they are allocation invariants, which
+  hold in the Debug configuration CI actually runs.
+- `TECH_STACK.md` reports 41 test projects and 40 solution test projects again.
+  `tests/Neo.L2.Batch.PerformanceTests` added a 41st `tests/**/*.csproj`, so the
+  source-driven inventory guard `CurrentDocumentation_UsesSourceDrivenTestAndSdkInventories`
+  was failing against the documented 40. That project was in neither
+  `Neo.L2.sln` nor any project reference, so `dotnet test Neo.L2.sln` never built
+  or ran it and the zero-allocation `BatchSerializer.WriteTo` guard was
+  unprotected in CI. It is now in the solution; the test asserts allocation
+  invariants rather than wall-clock thresholds, so it is not runner-dependent.
+- 328 whitespace violations across 34 committed files no longer fail the CI
+  `dotnet format --verify-no-changes` gate. They arrived with the 2026-12-13
+  worktree commit, mostly as `switch` case blocks left at the case's own
+  indentation, and are fixed with `dotnet format whitespace`. To show no
+  behaviour changed, every file the fix newly touched was compared against its
+  `HEAD` blob with all whitespace stripped: 35 of 35 were identical, and the
+  remaining file was a rename, not an edit. (This is a token-level check, not a
+  byte-level one — the files necessarily differ in their whitespace.)
+- `neo-stack start-prover` no longer drops `--poll-secs` and now forwards
+  `--prove-timeout-secs`. The subcommand's help advertised `--poll-secs` as a
+  direct option while no code read it, so `neo-stack start-prover … --poll-secs 5`
+  launched the daemon at its default interval with no diagnostic. Both options
+  are now accepted directly and after `--`, validated against the same bounds
+  (`--poll-secs <1..3600>`, `--prove-timeout-secs <0..86400>`), and rejected when
+  given in both forms. Unrecognised options before `--` are now rejected instead
+  of silently ignored, so a typo fails loudly rather than starting a daemon with
+  defaults. The forwarded tail keeps its allowlist: the daemon's queue and
+  archive paths still cannot be overridden through the supervisor. Without this,
+  an operator launching through the supervised entry point had no way to arm the
+  per-proof watchdog that stops one wedged proof from blocking the queue.
+- The `prove-batch` daemon states on its startup line whether the per-proof
+  watchdog is armed (`proof watchdog: in-process, no deadline` or
+  `proof watchdog: <N>s deadline, child process killed at deadline`). The flag
+  previously affected behaviour without appearing in the log, so a stalled queue
+  could not be diagnosed as bounded or unbounded from the daemon's own output.
+- The committed live-testnet deployment evidence
+  (`docs/audit/testnet-deployment-20260716-live.json`) now has a guard test that
+  fails when it is missing or truncated. Roughly 35 tests across the solution
+  resolve that path and self-skip with `Assert.Inconclusive` when it is absent,
+  so a rename or deletion would have turned all of them into silent skips while
+  CI stayed green.
+- `bridge/neo-zkvm-host/README.md`, `README.zh.md`, `docs/launching-an-l2.md` and
+  `docs/zh/launching-an-l2.md` now document `--prove-timeout-secs`, its default
+  of `0` (in-process, no deadline), and the supervisor's forwarding rule. The
+  daemon example in the deployment guide sets the flag.
 - L2 RPC argument errors now return JSON-RPC `Invalid params` (`-32602`) over
   HTTP instead of a CLR HRESULT. The plugin adapter returns faulted tasks, so
   RpcServer maps the original `ArgumentException`. This covers wrong chain IDs,
@@ -432,6 +611,29 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- `scripts/test-coverage.ps1`'s path normalisation and source-root membership
+  checks moved into `scripts/CoverageNormalization.psm1`. They were inline
+  inside the script's `try` block, which made them impossible to exercise
+  without a full solution build plus the entire test suite — and that is exactly
+  where the coverage undercount above lived. The extracted module is now
+  replayed against the pre-extraction implementation over a matrix of Cobertura
+  filename shapes (`scripts/ci/tests/coverage_normalization_differential.ps1`),
+  and the real artifacts from a full run are replayed through both
+  (`scripts/ci/tests/coverage_normalization_replay.ps1`): 39 reports, 5538
+  classes, 26663 line keys, zero divergence, gate 19300 / 21307 = 90.58% on both
+  sides. That replay also matches the committed summary byte for byte.
+- `Get-CoveragePathPrefix` derives the absolute-path prefixes from
+  `RepositoryRoot` instead of hardcoding `"mnt/d/Git/neo-n4/"` and
+  `"D:/Git/neo-n4/"`. Those were this development machine's paths baked into a
+  CI gate and were dead on every other checkout; deriving them yields the same
+  two prefixes here and correct ones on a Linux runner.
+- `Normalize-CoverageFile` now rejects an empty, whitespace-only, or
+  repository-root filename instead of returning a value the caller would skip.
+  The old implementation failed inside `Split-Path -Leaf` for an empty name, so
+  the gate was fail-closed there, but a whitespace-only name and a bare
+  repository root both normalised to something the caller dropped — silently
+  removing those lines from the coverage denominator. Failing loudly keeps the
+  denominator honest; the three cases are asserted individually.
 - The shared conformance vectors pin the `getlatestbatchnumber` extension with
   an empty chain and a batch number above `2^53`, so `offlineRpcCases` is 16.
   The `MismatchedChainId` constructors accept an optional subject so a

@@ -232,8 +232,8 @@ This document coordinates the implementation of **Phase-1 production deployment 
 **Appendix A: Links**
 - [Architectural Security Audit Report](./security-audit-report-2026-09-06.md)
 - [Task Board (TASKS.md)](../TASKS.md)
-- [Implementation Status Matrix](./IMPLEMENTATION_STATUS.md)
-- [SECURITY.md (Release Gates)](./SECURITY.md)
+- [Implementation Status Matrix](../IMPLEMENTATION_STATUS.md)
+- [SECURITY.md (Release Gates)](../SECURITY.md)
 
 **Appendix B: External References**
 - [r3e-network/neo Repository](https://github.com/r3e-network/neo)

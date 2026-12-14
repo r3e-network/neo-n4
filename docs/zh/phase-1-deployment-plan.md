@@ -232,7 +232,7 @@
 - [架构安全审计报告](../security-audit-report-2026-09-06.md)
 - [任务看板（TASKS.md）](../../TASKS.md)
 - [实现状态矩阵](../../IMPLEMENTATION_STATUS.md)
-- [SECURITY.md（发布门禁）](../SECURITY.md)
+- [SECURITY.md（发布门禁）](../../SECURITY.md)
 
 **附录 B：外部参考**
 - [r3e-network/neo 仓库](https://github.com/r3e-network/neo)

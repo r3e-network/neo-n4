@@ -29,7 +29,7 @@
    `batch_vk_manifest.rs` WORDS（需 SP1 工具链）。
 
 5. **Wave 2/3 续作见**
-   [`architecture-iteration-2026-09-07-wave2.zh.md`](./architecture-iteration-2026-09-07-wave2.zh.md)。
+   [`architecture-iteration-2026-09-07-wave2.zh.md`](./architecture-iteration-2026-09-07-wave2.md)。
 
 ## 发现矩阵
 

@@ -414,7 +414,7 @@ L2 交易费 = 基础费 + 优先费
 **1. 查文档**
 - [技术栈详解](./NEO_N4_TECH_STACK.md)
 - [运维手册](../docs/operator-runbooks/)
-- [API文档](../docs/api/)
+- API文档（未编写；RPC 方法见 `src/Neo.Plugins.L2Rpc/L2RpcServerAdapter.cs`）
 
 **2. 搜索 Issues**
 - [GitHub Issues](https://github.com/r3e-network/neo-n4/issues)

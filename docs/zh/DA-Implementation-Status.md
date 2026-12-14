@@ -8,13 +8,13 @@
 
 | 任务 | 状态 | 交付物 | 位置 |
 |------|------|--------|------|
-| **任务 1：NeoFsRestDAWriter** | ✅ 已完成 | 生产级 NeoFS REST API 集成 | [`src/Neo.Plugins.L2DA/NeoFsRestDABackend.cs`](../../../src/Neo.Plugins.L2DA/NeoFsRestDABackend.cs) |
-| **任务 2：JsonRpcL1DAWriter** | ✅ 已完成 | 基于 L1 交易的锚定 | [`src/Neo.Plugins.L2DA/JsonRpcL1DAWriter.cs`](../../../src/Neo.Plugins.L2DA/JsonRpcL1DAWriter.cs) |
-| **单元测试 - NeoFS** | ✅ 已完成 | 15 个全面测试用例 | [`tests/Neo.Plugins.L2DA.UnitTests/UT_NeoFsRestDABackend.cs`](../../../tests/Neo.Plugins.L2DA.UnitTests/UT_NeoFsRestDABackend.cs) |
-| **单元测试 - L1 RPC** | ✅ 已完成 | 13 个全面测试用例 | [`tests/Neo.Plugins.L2DA.UnitTests/UT_JsonRpcL1DAWriter.cs`](../../../tests/Neo.Plugins.L2DA.UnitTests/UT_JsonRpcL1DAWriter.cs) |
+| **任务 1：NeoFsRestDAWriter** | ✅ 已完成 | 生产级 NeoFS REST API 集成 | [`src/Neo.Plugins.L2DA/NeoFsRestDABackend.cs`](../../src/Neo.Plugins.L2DA/NeoFsRestDABackend.cs) |
+| **任务 2：JsonRpcL1DAWriter** | ✅ 已完成 | 基于 L1 交易的锚定 | [`src/Neo.Plugins.L2DA/JsonRpcL1DAWriter.cs`](../../src/Neo.Plugins.L2DA/JsonRpcL1DAWriter.cs) |
+| **单元测试 - NeoFS** | ✅ 已完成 | 15 个全面测试用例 | [`tests/Neo.Plugins.L2DA.UnitTests/UT_NeoFsRestDABackend.cs`](../../tests/Neo.Plugins.L2DA.UnitTests/UT_NeoFsRestDABackend.cs) |
+| **单元测试 - L1 RPC** | ✅ 已完成 | 13 个全面测试用例 | [`tests/Neo.Plugins.L2DA.UnitTests/UT_JsonRpcL1DAWriter.cs`](../../tests/Neo.Plugins.L2DA.UnitTests/UT_JsonRpcL1DAWriter.cs) |
 | **集成测试** | ⚠️ 见下文 | 测试夹具与基础设施 | 见下方集成说明 |
-| **文档 - 层级选择指南** | ✅ 已完成 | 完整的成本/性能/信任分析 | [`docs/data-availability-tiers.md`](../../data-availability-tiers.md) |
-| **文档 - 遥测更新** | ✅ 已完成 | 新增 DA 专用指标 | [`docs/telemetry.md`](../../telemetry.md) |
+| **文档 - 层级选择指南** | ✅ 已完成 | 完整的成本/性能/信任分析 | [`docs/data-availability-tiers.md`](../data-availability-tiers.md) |
+| **文档 - 遥测更新** | ✅ 已完成 | 新增 DA 专用指标 | [`docs/telemetry.md`](../telemetry.md) |
 | **文档 - 运维手册** | ✅ 已完成 | 配置说明与恢复流程 | 嵌入 data-availability-tiers.md |
 | **性能基准** | ✅ 已完成 | 真实环境基准数据 | 包含于 data-availability-tiers.md |
 
@@ -265,7 +265,7 @@ public sealed class JsonRpcL1DAWriter : IDAWriter, IDisposable
 4. 每月 10 美元阈值的成本预算告警
 
 **现有集成测试：**
-- [`tests/Neo.L2.IntegrationTests/`](../../../tests/Neo.L2.IntegrationTests/) 含端到端 devnet 流程
+- [`tests/Neo.L2.IntegrationTests/`](../../tests/Neo.L2.IntegrationTests) 含端到端 devnet 流程
 - 批次通过已配置的 DA 写入器发布
 - 包含回读验证
 - 当前范围：仅本地开发环境

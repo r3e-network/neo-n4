@@ -1314,7 +1314,8 @@ prove-batch daemon \
     --gateway-sidecars /var/lib/neo-l2/gateway-children \
     --poll-secs 5 \
     --max-queue-bytes 17179869184 \
-    --max-queue-tasks 64
+    --max-queue-tasks 64 \
+    --prove-timeout-secs 1800
 
 # Run only when Gateway aggregation is enabled. The .NET Sp1GatewayProofProver
 # writes canonical request + readiness manifests into --queue.
@@ -1338,6 +1339,18 @@ Failures leave the input in place and log loudly so monitoring catches poison-pi
 Successful proof generation also retains all content-addressed evidence. Pruning starts only after
 the .NET settlement pipeline has durably observed L1 settlement and published the matching
 `*.proof.ack`; deletion is crash-idempotent across both watch and archive directories.
+
+`--prove-timeout-secs N` bounds each proof in wall-clock time by proving in a one-shot child
+process that the daemon kills at the deadline, reclaiming the queue slot and removing any partial
+artifact so a later attempt cannot adopt it. The default `0` keeps in-process proving with no
+deadline, so existing deployments are unchanged until they opt in — but at `0` a single wedged
+proof blocks the queue indefinitely. Size the deadline to the worst-case batch. The daemon states
+the effective setting on its startup line (`proof watchdog: ...`), so a stalled queue is
+diagnosable as bounded or unbounded from the log alone. `neo-stack start-prover` forwards the flag
+after the `--` separator (`neo-stack start-prover ... -- --prove-timeout-secs 1800`); that
+supervisor accepts only `--poll-secs <1..3600>` and `--prove-timeout-secs <0..86400>` after the
+separator and rejects every other forwarded token, so the daemon's queue and archive paths cannot
+be overridden through it.
 
 The Gateway daemon accepts only the tuple-derived sidecar filename, reconstructs the full
 384-byte V2 public inputs from the commitment plus the sidecar's two missing hashes, forced count,

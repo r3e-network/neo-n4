@@ -177,7 +177,7 @@ every subcommand is functional. The 3 commands that need L1/L2 wallet integratio
 (register-chain, deploy-bridge-adapter, submit-batch) print a structured operator plan by
 default and only touch the chain with `--broadcast`, which signs and submits it (WIF from
 `NEO_N4_OPERATOR_WIF`, or an external `--signer-command`). `neo-stack <subcommand> --help`
-prints the global manual; there is no per-subcommand option listing.
+prints that subcommand's option list; `neo-stack --help` prints the global manual.
 
 ## Don'ts
 

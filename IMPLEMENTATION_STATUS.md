@@ -15,7 +15,7 @@ working code without having a reviewed live deployment or being production-ready
 | 3 | Optimistic Challenge Window | ✅ | 🟡 restricted executable v4 | 🟡 local Counter transition only | ❌ RollupHub rejects Optimistic commitments until the challenge window is wired | ❌ no exact-revision reviewed deployment | ❌ |
 | 4 | NeoVM2 / RISC-V ZK Validity Proof | ✅ | ✅ PolkaVM profile + exact-semantic SP1 profile | ✅ native C#→Rust + terminal proof in local/CI gates | ✅ `Sp1StatefulNeoVmV1` native/guest parity, pinned Groth16 verifier, binding, and tamper rejection; PolkaVM validity requires a matching prover | ❌ reviewed NEF/VK deployment evidence absent | ❌ |
 | 5 | Neo Gateway proof aggregation | ✅ | ✅ aggregator + durable outbox | ✅ atomic settlement publication path | 🟡 SP1 validity profile is enforced; attested/Merkle modes have different trust | ❌ executed exact-revision deployment absent | ❌ |
-| 6 | Neo Stack CLI / Templates | ✅ | ✅ 12 commands | 🟡 three wallet-gated commands emit operator plans | N/A | ❌ no exact-revision operator deployment record | ❌ |
+| 6 | Neo Stack CLI / Templates | ✅ | ✅ 15 commands | 🟡 three wallet-gated commands emit operator plans | N/A | ❌ no exact-revision operator deployment record | ❌ |
 
 Legend: ✅ proved for the current revision · 🟡 partial or profile/configuration
 dependent · ❌ missing · N/A not applicable. No phase is production-ready until

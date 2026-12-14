@@ -1,6 +1,6 @@
 # 中文版本：官方 Neo.VM 3.9.0 VMUT Fixtures
 
-> 对应英文文档：[external/neo-vm-rs/tests/fixtures/official-neo-vm-3.9.0/README.md](../../../../../../external/neo-vm-rs/tests/fixtures/official-neo-vm-3.9.0/README.md)
+> 对应英文文档：[external/neo-vm-rs/tests/fixtures/official-neo-vm-3.9.0/README.md](../../../../../../../external/neo-vm-rs/tests/fixtures/official-neo-vm-3.9.0/README.md)
 
 这些 fixture 复制自 `neo-project/neo-vm` 的 `v3.9.0` tag：
 

@@ -836,24 +836,27 @@ neo-stack invoke \
 | **架构概览** | 系统整体设计 | [ARCHITECTURE.md](../ARCHITECTURE.md) |
 | **开发指南** | 合约和DApp开发 | [CONTRIBUTING.md](../CONTRIBUTING.md) |
 | **运维手册** | 节点部署和监控 | [docs/operator-runbooks/](../docs/operator-runbooks/) |
-| **API文档** | RPC方法参考 | [docs/api/](../docs/api/) |
 | **形式化验证** | 安全证明 | [scripts/formal/](../scripts/formal/) |
 
 ### 🎓 教程
 
-1. **入门教程：**
-   - [快速开始](./tutorials/quickstart.md)
-   - [第一个合约](./tutorials/first-contract.md)
-   - [部署DApp](./tutorials/deploy-dapp.md)
+> 以下教程尚未编写；保留条目以记录文档站的规划范围。已发布的入口见
+> [docs/getting-started.md](./getting-started.md)、[docs/launching-an-l2.md](./launching-an-l2.md)
+> 与 [docs/zh/developer-guide/index.md](./zh/developer-guide/index.md)。
+
+1. **入门教程（未编写）：**
+   - 快速开始
+   - 第一个合约
+   - 部署DApp
 
 2. **进阶教程：**
    - [自定义执行器](../samples/executors/Sample.CounterChainExecutor/)
-   - [跨链桥接](./tutorials/bridge-integration.md)
-   - [ZK证明生成](./tutorials/custom-proofs.md)
+   - 跨链桥接（未编写）
+   - ZK证明生成（未编写）
 
 3. **运维教程：**
-   - [搭建Sequencer节点](../docs/operator-runbooks/sequencer-setup.md)
-   - [监控和告警](../docs/operator-runbooks/monitoring.md)
+   - 搭建Sequencer节点（未编写）
+   - 监控和告警（未编写）
    - [灾难恢复](../docs/operator-runbooks/disaster-recovery.md)
 
 ### 🎥 视频教程（计划中）

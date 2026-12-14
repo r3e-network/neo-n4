@@ -942,7 +942,8 @@ prove-batch daemon \
     --gateway-sidecars /var/lib/neo-l2/gateway-children \
     --poll-secs 5 \
     --max-queue-bytes 17179869184 \
-    --max-queue-tasks 64
+    --max-queue-tasks 64 \
+    --prove-timeout-secs 1800
 
 # 仅在启用 Gateway 聚合时运行；.NET Sp1GatewayProofProver 会把规范请求与
 # readiness manifest 写入 --queue。
@@ -961,6 +962,16 @@ ELF 稳定)；设置 `--gateway-sidecars` 时还会原子发布规范 compressed
 证明成功后同样保留全部 content-addressed 证据；只有 .NET settlement pipeline 已持久观察
 L1 结算并发布匹配的 `*.proof.ack`，daemon 才开始清理。watch/archive 删除与 ack 删除均可在
 崩溃后幂等恢复。
+
+`--prove-timeout-secs N` 以墙钟时间为单个证明设上限：daemon 在独立的一次性子进程中证明，
+到期即 kill，回收队列槽位并清除任何半成品工件（避免被后续尝试误采纳）。默认值 `0` 保持
+进程内证明且无截止时间，因此现有部署在显式开启前行为不变——但在 `0` 下，一次卡死的证明会
+无限期阻塞队列。请按最坏批次耗时设置该值。daemon 会在启动日志行报告生效设置
+（`proof watchdog: ...`），仅凭日志即可判断队列停滞是有界还是无界。
+`neo-stack start-prover` 可在 `--` 分隔符后转发该标志
+（`neo-stack start-prover ... -- --prove-timeout-secs 1800`）；该监管入口在分隔符后只接受
+`--poll-secs <1..3600>` 与 `--prove-timeout-secs <0..86400>`，其余转发 token 一律拒绝，
+因此无法经它覆盖 daemon 的队列与 archive 路径。
 
 Gateway 守护进程只接受 tuple 派生的 sidecar 文件名，使用 commitment 与 sidecar 中
 补充的两个 hash、forced count 与 forced queue binding 重建完整 384-byte V2 public inputs，以编译期 batch VK 递归验证全部

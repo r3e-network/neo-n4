@@ -112,4 +112,4 @@ sequenceDiagram
 ## 相关文档
 - **[架构导览](../../architecture-walkthrough.md)**（§7.2 Batcher 章节）
 - **[技术路线图](../technical-roadmap.md)**（Phase-5 Gateway 里程碑）
-- **[实现状态](../../IMPLEMENTATION_STATUS.md)**（当前覆盖矩阵）
+- **[实现状态](../../../IMPLEMENTATION_STATUS.md)**（当前覆盖矩阵）

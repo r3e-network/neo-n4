@@ -110,6 +110,6 @@ sequenceDiagram
   - Emergency pause: 1M gas units (capped to prevent DoS)
 
 ## Related Documentation
-- **[Architecture Walkthrough](./architecture-walkthrough.md)** (§7.2 Batcher section)
-- **[Technical Roadmap](./technical-roadmap.md)** (Phase-5 Gateway milestones)
-- **[Implementation Status](../IMPLEMENTATION_STATUS.md)** (current coverage matrix)
+- **[Architecture Walkthrough](../architecture-walkthrough.md)** (§7.2 Batcher section)
+- **[Technical Roadmap](../technical-roadmap.md)** (Phase-5 Gateway milestones)
+- **[Implementation Status](../../IMPLEMENTATION_STATUS.md)** (current coverage matrix)

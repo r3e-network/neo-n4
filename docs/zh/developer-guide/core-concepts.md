@@ -22,7 +22,7 @@ Rollup 分两种：
 
 ## Neo N4 的四支柱架构 (NeoHub)
 
-![NeoHub Four Pillars](./architecture-diagrams.svg)
+![NeoHub Four Pillars](../architecture-diagrams.svg)
 
 Neo N4 的核心是部署在 Neo 主网上的 **四个智能合约**，它们各司其职：
 
@@ -180,5 +180,5 @@ EmergencyPause(duration: uint32) {
 
 **下一步阅读**:
 - [操作手册](../getting-started.md) - 部署自己的 L2 节点
-- [协议规范](./specification/02-architecture.md) - 深入理解设计细节
-- [源码导览](./specification/18-source-tour.md) - 代码级探索
+- [协议规范](../specification/02-architecture.md) - 深入理解设计细节
+- [源码导览](../specification/18-source-tour.md) - 代码级探索

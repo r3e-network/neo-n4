@@ -149,6 +149,35 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   pause / timelocked committee rotation — is a governance-model decision and
   stays open in `TASKS.md`.
 
+- The Solana external bridge router no longer emits an outbound `Locked` event
+  that no watcher can consume. `lock_sol_and_send` set `asset:
+  Pubkey::default()` — 32 zero bytes — while its own inbound leg requires that
+  asset to be `NATIVE_ASSET_SENTINEL` (`[0xee; 20]`). A zero `foreignAsset` is
+  rejected fail-closed on both sides of the wire (the Rust watcher's
+  `encode_asset_transfer_payload` returns `BuildError::InvalidForeignAsset`; the
+  C# `ExternalAssetId` constructor throws on an all-zero value), so every
+  outbound lock produced an event that could never become a canonical message.
+  Because the program has no refund / cancel / timeout instruction, those
+  lamports would have stayed in the vault permanently. It now emits
+  `native_asset_pubkey()`, which projects the sentinel using the same v0
+  convention the inbound recipient path already enforces — canonical bytes in
+  `[..20]`, zero padding in `[20..]`. Three tests failed against the pre-fix
+  value; the Solana suite went 27 → 31 passing, 0 failing, with
+  `cargo clippy --all-targets` clean.
+
+  The defect had stayed invisible because
+  `watchers/neo-bridge-watcher-sol/tests/parity.rs` builds its `LockedEvent` by
+  hand using the value the program *should* emit. The new tests live in the
+  program crate so they pin the emitted value itself. The Solana watcher's
+  on-chain event source is still deferred, so the change is wire-compatible by
+  construction; `cargo test` passes for both `neo-bridge-watcher-sol` and
+  `neo-bridge-watcher-eth`.
+
+  The related v0 recipient constraint — a withdrawal recipient must have its
+  canonical 20 bytes in `[..20]` with `[20..]` zero, which a random keypair
+  satisfies with probability 2⁻⁹⁶ — is a documented protocol limitation, not a
+  defect, and was deliberately left unchanged; see `TASKS.md`.
+
 ### Fixed
 
 - `start-sequencer` and `start-batcher` no longer swallow an unrecognised option before

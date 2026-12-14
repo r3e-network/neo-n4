@@ -97,3 +97,64 @@ so behaviour is byte-identical. The Eth watcher decodes `amount` from the event 
 and is unaffected — `cargo test -p neo-bridge-watcher-eth` passes. The Solana router only
 bridges native SOL (SPL tokens go through the PDA CPI hardened in Domain 1), so it has no
 fee-on-transfer exposure.
+
+### `[SOL-OUTBOUND-ASSET-ID]` (Domain 1 — Solana External Bridge Router)
+
+**Resolved 2026-12-14.** The Solana router was not covered by the earlier Domain 1 pass
+(that pass was scoped to the Solidity router). Auditing it surfaced one reachable defect.
+
+**`S-1` (`lock_sol_and_send`) — fixed.** The outbound `LockedEvent` emitted
+`asset: Pubkey::default()` — 32 zero bytes — while the program's own inbound leg
+requires the same asset to be `NATIVE_ASSET_SENTINEL` (`[0xee; 20]`). A zero
+`foreignAsset` is not a valid asset identifier anywhere in the stack: the Rust watcher
+rejects it fail-closed in `encode_asset_transfer_payload`
+(`BuildError::InvalidForeignAsset`) and the C# `ExternalAssetId` constructor throws on an
+all-zero value. So every outbound lock produced an event that **no watcher could convert
+into a canonical message**, and — because this program has no refund / cancel / timeout
+instruction (its only six instructions are `initialize`, `transfer_ownership`,
+`accept_ownership`, `set_committee`, `lock_sol_and_send`, `finalize_withdrawal`) — the
+lamports would sit in the vault permanently.
+
+Reproduced before fixing: three tests in
+`programs/neo-external-bridge-router/src/lib.rs` failed against the pre-fix value
+(`outbound_native_asset_is_not_the_zero_identifier`,
+`outbound_native_asset_matches_the_inbound_sentinel`,
+`outbound_native_asset_bytes_are_pinned`). Now emits `native_asset_pubkey()`, which
+projects the sentinel into the 32-byte pubkey space using the same v0 convention the
+inbound recipient path already enforces — canonical bytes in `[..20]`, zero padding in
+`[20..]`. Suite went 27 → **31 passing, 0 failing**; `cargo clippy --all-targets` clean.
+
+**Mirror trap noted.** `watchers/neo-bridge-watcher-sol/tests/parity.rs` builds its
+`LockedEvent` by hand with `asset: [0xee; 20]` — the value the program *should* emit, not
+the one it did. The parity suite therefore stayed green across the defect, because it
+never exercised real program output. This is the same shape as the cross-language mirror
+trap the encoding-vector work was built to defeat; the new tests live in the program crate
+so they pin the emitted value itself rather than a hand-written stand-in.
+
+**Verified unaffected.** `cargo test -p neo-bridge-watcher-sol` (6 + 3) and
+`cargo test -p neo-bridge-watcher-eth` (95 + 8) both pass. The Solana watcher has no
+on-chain event source yet (the `program_subscribe` path is deferred per
+`external/foreign-contracts/sol/README.md`), so the change is wire-compatible by
+construction.
+
+### `[SOL-V0-RECIPIENT-RANGE]` (Domain 1 — Solana External Bridge Router)
+
+**Open, documented design constraint — deliberately not changed.** `finalize_withdrawal`
+requires the recipient account's pubkey to carry the canonical 20 bytes in `[..20]` with
+`[20..]` all zero (`RecipientNotSolanaCanonical`). A randomly generated ed25519 keypair
+satisfies that with probability 2⁻⁹⁶ (≈1.3e-29; ~2.5e12 years of grinding at 1e9
+keygen/s), so in practice **no ordinary Solana wallet can receive a withdrawal under v0**.
+
+This is already documented as a v0 limitation in
+`external/foreign-contracts/sol/README.md` ("Operators bridging to a Solana account whose
+pubkey doesn't fit this 20-byte prefix must use the full-32-byte recipient extension
+landing in v1"), and the code comment at `lib.rs:237` says the same. It is a **protocol
+design decision**, not a defect: the canonical wire format reserves 20 bytes per address,
+and widening it changes the wire format that the C# encoder, the Solidity router and the
+Rust watcher all share. Left unchanged pending an owner decision on the v1 recipient
+extension.
+
+The security rationale for the check is sound and was kept: without it, an attacker
+controlling transaction submission could bind any of ~2⁹⁶ "near-collision" 32-byte
+pubkeys to the same 20-byte attested recipient and receive funds intended for someone
+else.

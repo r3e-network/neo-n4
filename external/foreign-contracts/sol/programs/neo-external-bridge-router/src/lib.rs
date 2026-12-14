@@ -186,7 +186,7 @@ pub mod neo_external_bridge_router {
             nonce,
             sender: ctx.accounts.sender.key(),
             neo_recipient,
-            asset: Pubkey::default(), // native SOL
+            asset: native_asset_pubkey(),
             amount,
             payload,
             deadline,
@@ -570,6 +570,26 @@ pub enum BridgeError {
 }
 
 // ─── helpers ─────────────────────────────────────────────────────────
+
+/// Project the canonical 20-byte native-asset sentinel into the 32-byte
+/// Solana pubkey space, applying the SAME v0 convention the inbound
+/// recipient path enforces: canonical bytes in `[..20]`, zero padding in
+/// `[20..]`.
+///
+/// `lock_sol_and_send` must emit this rather than `Pubkey::default()`.
+/// A zero `foreignAsset` is not a valid asset identifier anywhere in the
+/// stack — the Rust watcher rejects it fail-closed in
+/// `encode_asset_transfer_payload` (`BuildError::InvalidForeignAsset`) and
+/// the C# `ExternalAssetId` constructor throws on an all-zero value — so
+/// emitting zeros meant every outbound lock produced an event no watcher
+/// could turn into a canonical message. Because this program has no
+/// refund / cancel / timeout instruction, those lamports would sit in the
+/// vault permanently.
+fn native_asset_pubkey() -> Pubkey {
+    let mut bytes = [0u8; 32];
+    bytes[..20].copy_from_slice(&NATIVE_ASSET_SENTINEL);
+    Pubkey::new_from_array(bytes)
+}
 
 fn validate_committee(committee: &[[u8; ED25519_PUBKEY_LEN]], threshold: u8) -> Result<()> {
     require!(
@@ -1034,6 +1054,71 @@ mod tests {
     fn message_type_constants() {
         assert_eq!(MSG_TYPE_ASSET_TRANSFER, 0, "asset-transfer is the v0 default");
         assert_eq!(NATIVE_ASSET_SENTINEL, [0xee; 20]);
+    }
+
+    // ── outbound asset identifier vs inbound requirement ────────────
+
+    /// The `foreignAsset` a `LockedEvent` carries must be non-zero. This is
+    /// not a stylistic rule — it is enforced independently on both sides of
+    /// the wire:
+    ///
+    /// * Rust `encode_asset_transfer_payload` returns
+    ///   `BuildError::InvalidForeignAsset` for `[0; 20]`, and
+    /// * C# `ExternalAssetId`'s constructor throws on an all-zero value.
+    ///
+    /// So an outbound lock that emitted a zero asset produced an event that
+    /// no watcher could convert into a canonical message — and since this
+    /// program has no refund/cancel/timeout instruction, the lamports stayed
+    /// in the vault forever.
+    #[test]
+    fn outbound_native_asset_is_not_the_zero_identifier() {
+        let asset = native_asset_pubkey();
+        let bytes = asset.to_bytes();
+        assert_ne!(
+            bytes[..20],
+            [0u8; 20],
+            "outbound foreignAsset must be non-zero — both the Rust watcher \
+             (BuildError::InvalidForeignAsset) and C# ExternalAssetId reject \
+             an all-zero asset identifier"
+        );
+    }
+
+    /// The outbound identifier must be the SAME sentinel the inbound leg
+    /// demands. A program that emits one asset id outbound and requires a
+    /// different one inbound is self-inconsistent: a round trip
+    /// (lock → attest → finalize) would never reconcile.
+    #[test]
+    fn outbound_native_asset_matches_the_inbound_sentinel() {
+        let bytes = native_asset_pubkey().to_bytes();
+        assert_eq!(
+            bytes[..20],
+            NATIVE_ASSET_SENTINEL,
+            "outbound asset must equal the sentinel finalize_withdrawal requires"
+        );
+    }
+
+    /// The v0 Solana address convention (canonical 20 bytes, then zero
+    /// padding) that `finalize_withdrawal` enforces on the recipient must
+    /// also hold for the asset pubkey we emit, so the watcher's 20-byte
+    /// projection is unambiguous.
+    #[test]
+    fn outbound_native_asset_uses_the_v0_zero_padded_form() {
+        let bytes = native_asset_pubkey().to_bytes();
+        assert_eq!(
+            bytes[20..],
+            [0u8; 12],
+            "upper 12 bytes must be zero — same v0 convention the inbound \
+             recipient check enforces"
+        );
+    }
+
+    /// Pin the exact 32 bytes so a future refactor can't silently drift the
+    /// emitted identifier.
+    #[test]
+    fn outbound_native_asset_bytes_are_pinned() {
+        let mut expected = [0u8; 32];
+        expected[..20].copy_from_slice(&[0xee; 20]);
+        assert_eq!(native_asset_pubkey().to_bytes(), expected);
     }
 
     #[test]

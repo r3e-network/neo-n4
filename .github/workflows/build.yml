@@ -41,10 +41,30 @@ jobs:
       - name: Cross-language canonical-encoding gate
         run: python3 scripts/ci/verify_cross_language_encoding.py
 
+      # CI gate helper self-tests. `discover` picks up every module under
+      # scripts/ci/tests, including the coverage-normalisation differential
+      # gate: Normalize-CoverageFile used to live inline in
+      # scripts/test-coverage.ps1, untestable without a full solution build plus
+      # the entire test suite — which is exactly where the round-20 undercount
+      # lived (an 88.85% reading against a 90% threshold for code that was
+      # really 90.59% covered). The extracted module is now replayed against the
+      # pre-extraction implementation, so any future change to normalisation has
+      # to preserve behaviour or fail here.
       - name: CI gate helper self-tests
         run: |
           python3 -m unittest discover --start-directory scripts/ci/tests --verbose
           bash -n scripts/ci/cargo-prove-locked.sh
+
+      # Script-syntax gate. `bash -n` used to cover exactly one file
+      # (scripts/ci/cargo-prove-locked.sh) and no PowerShell file was parsed at
+      # all, so a syntax error in the other ten tracked shell scripts or the six
+      # tracked PowerShell files only surfaced when an operator ran them —
+      # frequently against a real network (scripts/deploy/deploy.sh,
+      # scripts/private-network/Test-PrivateNetwork.ps1). This gate parses every
+      # tracked script and fails closed on an empty inventory or a missing
+      # PowerShell interpreter, so neither half can pass by doing nothing.
+      - name: Tracked script syntax gate
+        run: python3 scripts/ci/verify_script_syntax.py
 
       - name: Verify Neo gitlink is published on the official core branch
         run: python3 scripts/ci/verify_neo_core_gitlink.py
@@ -134,13 +154,26 @@ jobs:
       # forgot to set. The 3-batch run completes in <10s per config.
       - name: Sample chain configs (devnet smoke)
         run: |
+          # `dotnet run ... | tee` discards the process exit status: a pipeline
+          # reports the status of its last command, so `tee` always succeeded and
+          # only the success marker in the captured log stood between a crashed
+          # devnet and a green step. The marker is printed immediately before the
+          # final `return 0`, so a host that fails during shutdown — or anything
+          # else that exits non-zero after the last write — still passed. Check
+          # both signals: the exit status and the marker.
+          set -o pipefail
           for cfg in samples/general-rollup.config.json \
                     samples/gaming-rollup.config.json \
                     samples/exchange-validium.config.json \
                     samples/privacy-sidechain.config.json; do
             echo "── $cfg ──"
+            status=0
             dotnet run --project tools/Neo.L2.Devnet --no-build -- 3 --config "$cfg" \
-              | tee /tmp/devnet-out.log
+              | tee /tmp/devnet-out.log || status=$?
+            if [ "$status" -ne 0 ]; then
+              echo "FAIL: $cfg exited with status $status"
+              exit 1
+            fi
             grep -q '^✅ devnet run complete\.' /tmp/devnet-out.log \
               || { echo "FAIL: $cfg did not complete cleanly"; exit 1; }
           done
@@ -708,13 +741,62 @@ jobs:
       - name: Install cargo-audit
         run: cargo install cargo-audit --version 0.22.2 --locked
 
+      - name: Assert serde_json's raw_value feature stays disabled
+        # The three serde_json advisories ignored below (RUSTSEC-2026-0650 /
+        # -0649 / -0659) are only reachable through serde_json's `raw_value`
+        # feature: -0650 (RawValue nesting blows past the 128-depth guard) and
+        # -0649 (RawValue built from a Map skips JSON validation) both key off
+        # the `$serde_json::private::RawValue` magic key, which the deserializer
+        # only honours when that feature is compiled in; -0659 needs JSON text
+        # deserialised into a map whose key type is `bool`, which no call site
+        # in this repository does.
+        #
+        # Verified, not assumed: a probe built against serde_json 1.0.151 with
+        # the guest's exact feature set (`default-features = false`,
+        # `features = ["alloc"]`) parses the advisory's own payload at 1/4/16/64
+        # layers and reports depth 1 every time, while the same probe with
+        # `raw_value` enabled reports depth 120/480/1920/7680 — i.e. the
+        # recursion guard is bypassed exactly as the advisory describes. Plain
+        # 400-deep nesting is rejected in both builds ("recursion limit exceeded
+        # at line 1 column 128"), and `disable_recursion_limit` is called
+        # nowhere in the repository or its submodules.
+        #
+        # This step turns that reasoning into a tripwire: the ignores below stop
+        # being safe the instant any manifest enables the feature.
+        run: |
+          set -euo pipefail
+          offenders=0
+          for manifest in \
+            Cargo.toml \
+            external/neo-riscv-vm/Cargo.toml \
+            external/neo-vm-rs/Cargo.toml \
+            external/neo-zkvm/Cargo.toml; do
+            if cargo tree --manifest-path "$manifest" --locked -e features -i serde_json 2>/dev/null \
+                 | grep -q 'serde_json feature "raw_value"'; then
+              echo "FAIL: serde_json raw_value is enabled in $manifest" >&2
+              offenders=$((offenders + 1))
+            fi
+          done
+          if [ "$offenders" -ne 0 ]; then
+            echo "serde_json raw_value must stay disabled for the audit ignores to hold." >&2
+            exit 1
+          fi
+          echo "OK: serde_json raw_value is disabled in every audited workspace"
+
       - name: cargo audit (production Rust lockfiles)
         run: |
+          set -euo pipefail
+          # Ignores are per lockfile, never global: a blanket ignore would hide
+          # a regression in a lockfile that can actually be fixed. Every entry
+          # below is either upstream-blocked or pinned by a gitlink we do not
+          # own; anything fixable in a lockfile we own has been fixed instead.
+          #
           # RUSTSEC-2026-0344 (ruzstd decompression bomb): upstream-blocked chain
           # sp1-sdk 6.2.1 -> backtrace 0.3.76 (latest) -> object 0.37.3 ->
           # ruzstd ^0.8.1 with no updatable link (needs >=0.9.1). ruzstd only
           # appears via backtrace's debug-symbol loading; the bridge never feeds
           # untrusted zstd to it. Resolves with the next sp1-sdk bump.
+          #
           # RUSTSEC-2026-0387 (crypto-bigint constant-time violations, published
           # 2026-10-23; fix only in >=0.7.6): crypto-bigint 0.5.5 is required by
           # elliptic-curve 0.13.x on two paths — sp1-curves 6.2.1 (upstream-
@@ -730,20 +812,60 @@ jobs:
           # thiserror 2.0.21 — a proc-macro patch that also changed the ELF).
           # Residual exposure is the prover's own arithmetic, not a remote
           # input path.
-          # cargo-audit 0.22 has no audit.toml discovery in --file mode, so the
-          # ignore is passed as a CLI flag (applies to every lockfile in the loop).
-          for lockfile in \
-            Cargo.lock \
-            external/neo-riscv-vm/Cargo.lock \
-            external/neo-vm-rs/Cargo.lock \
-            external/neo-zkvm/Cargo.lock \
-            external/foreign-contracts/sol/Cargo.lock; do
-            echo "── $lockfile ──"
-            cargo audit --file "$lockfile" \
-              --ignore RUSTSEC-2026-0344 \
-              --ignore RUSTSEC-2026-0387 \
-              --json
-          done
+          #
+          # RUSTSEC-2026-0650 / -0649 / -0659 (serde_json): reachable only with
+          # the `raw_value` feature — see the tripwire step above, which fails
+          # the build if that ever changes. They are deferred rather than fixed
+          # because serde_json is a normal dependency of `neo-execution-core`
+          # and therefore part of the RISC-V guest ELF: bumping it changes the
+          # reproducible guest bytes and cascades into vk_manifest, the Gateway
+          # embedded batch VK words, the Gateway ELF/VK, the Groth16 release
+          # vectors (real proofs) and the on-chain ExpectedProgramVKey. That
+          # whole chain is refreshed in one window with the next sp1 pin bump,
+          # never piecemeal.
+          #
+          # RUSTSEC-2026-0538 (quinn-udp receive-loop spin) and
+          # RUSTSEC-2026-0592 (url::origin stack overflow on nested blob: URLs)
+          # in external/neo-zkvm only: that lockfile belongs to a vendored
+          # submodule pinned by gitlink, so it cannot be updated from here. Both
+          # are fixed in the root workspace lock, which is what every artifact
+          # this repository builds actually resolves. quinn-udp additionally only
+          # affects Apple platforms without `fast-apple-datapath`, OpenBSD,
+          # NetBSD, Solaris and illumos — it is not even compiled for the Linux
+          # targets this project ships.
+          #
+          # RUSTSEC-2026-0620 (curve25519-dalek AVX-512 scalar-multiplication
+          # bug) in external/foreign-contracts/sol only: `solana-address 2.6.0`
+          # requires `curve25519-dalek ^4.1.3` and the fix exists only in
+          # >=5.1.0, so there is no in-range upgrade. The deployed artifact is a
+          # Solana SBF program, which has no AVX-512 backend; the advisory is
+          # explicit that `serial`, `fiat` and `simd` (AVX2) are unaffected.
+          # The root workspace lock's copy is on 5.1.0 and stays gated.
+          #
+          # cargo-audit 0.22 has no audit.toml discovery in --file mode, so each
+          # ignore is passed as a CLI flag.
+          audit_lock() {
+            lock="$1"
+            shift
+            args=()
+            for id in "$@"; do args+=(--ignore "$id"); done
+            echo "── $lock ──"
+            cargo audit --file "$lock" ${args[@]+"${args[@]}"} --json
+          }
+
+          audit_lock Cargo.lock \
+            RUSTSEC-2026-0344 RUSTSEC-2026-0387 \
+            RUSTSEC-2026-0650 RUSTSEC-2026-0649 RUSTSEC-2026-0659
+          audit_lock external/neo-riscv-vm/Cargo.lock \
+            RUSTSEC-2026-0650 RUSTSEC-2026-0649 RUSTSEC-2026-0659
+          audit_lock external/neo-vm-rs/Cargo.lock \
+            RUSTSEC-2026-0650 RUSTSEC-2026-0649 RUSTSEC-2026-0659
+          audit_lock external/neo-zkvm/Cargo.lock \
+            RUSTSEC-2026-0344 RUSTSEC-2026-0387 \
+            RUSTSEC-2026-0538 RUSTSEC-2026-0592 \
+            RUSTSEC-2026-0650 RUSTSEC-2026-0649 RUSTSEC-2026-0659
+          audit_lock external/foreign-contracts/sol/Cargo.lock \
+            RUSTSEC-2026-0620
 
   riscv-guest-freshness:
     name: RISC-V guest blob freshness

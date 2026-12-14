@@ -383,6 +383,108 @@ class CargoProveWrapperTests(unittest.TestCase):
         self.assertIn('"--prover", $ReviewedProver', operator_preflight)
         self.assertEqual(3, operator_preflight.count('"--dry-run"'))
 
+    def test_private_network_harness_declares_its_powershell_7_requirement(self) -> None:
+        # The module resolves staged paths with [IO.Path]::GetRelativePath, which
+        # exists only on .NET Core / .NET 5+. On Windows PowerShell 5.1 the
+        # method is absent, so without a declared requirement the module imports
+        # cleanly and then fails *inside* Copy-OperatorDeployment — after the
+        # destination directory has been created and the top-level runtime files
+        # copied, leaving a half-staged deployment that the next run refuses to
+        # reuse. The requirement has to be declared at the top of the module so
+        # the failure happens at import, before any filesystem mutation.
+        harness_module = (
+            REPO_ROOT / "scripts" / "private-network" / "PrivateNetworkHarness.psm1"
+        ).read_text(encoding="utf-8")
+
+        self.assertIn(
+            "[IO.Path]::GetRelativePath",
+            harness_module,
+            "the .NET Core-only API that motivates the requirement is gone; "
+            "re-derive the required PowerShell version before relaxing the guard",
+        )
+
+        # `#requires` must be the first non-comment statement, ahead of
+        # Set-StrictMode, so nothing in the module body runs on an unsupported
+        # interpreter.
+        requires_lines = [
+            index
+            for index, line in enumerate(harness_module.splitlines())
+            if line.strip().startswith("#requires")
+        ]
+        self.assertEqual(
+            1,
+            len(requires_lines),
+            f"expected exactly one #requires statement, found {len(requires_lines)}",
+        )
+        self.assertTrue(
+            harness_module.splitlines()[requires_lines[0]].strip()
+            == "#requires -Version 7.0",
+            harness_module.splitlines()[requires_lines[0]],
+        )
+        self.assertLess(
+            requires_lines[0],
+            harness_module.splitlines().index("Set-StrictMode -Version Latest"),
+            "#requires must precede any executable statement",
+        )
+
+    def test_private_network_harness_refuses_to_load_on_windows_powershell_5(self) -> None:
+        # Trigger-line check for the guard above. Skipped where no pre-7
+        # interpreter exists (the CI runners only ship pwsh 7), but on a Windows
+        # host with Windows PowerShell 5.1 this proves the import is refused
+        # rather than deferred to a mid-staging failure.
+        interpreter = os.environ.get("NEO_N4_POWERSHELL") or shutil.which("powershell")
+        if interpreter is None:
+            self.skipTest("no Windows PowerShell interpreter available")
+
+        probe = subprocess.run(
+            [interpreter, "-NoProfile", "-Command", "$PSVersionTable.PSVersion.Major"],
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+        if probe.returncode != 0:
+            self.skipTest(f"cannot query {interpreter}: {probe.stderr.strip()}")
+        try:
+            major = int(probe.stdout.strip().splitlines()[-1])
+        except (ValueError, IndexError):
+            self.skipTest(f"unparsable version from {interpreter}: {probe.stdout!r}")
+        if major >= 7:
+            self.skipTest(f"{interpreter} is PowerShell {major}; guard cannot be exercised")
+
+        module = REPO_ROOT / "scripts" / "private-network" / "PrivateNetworkHarness.psm1"
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            environment = os.environ.copy()
+            environment["NEO_N4_HARNESS_MODULE"] = str(module)
+            environment["NEO_N4_PROBE_ROOT"] = str(root)
+            completed = subprocess.run(
+                [
+                    interpreter,
+                    "-NoProfile",
+                    "-Command",
+                    "$ErrorActionPreference = 'Stop'; "
+                    "Import-Module $env:NEO_N4_HARNESS_MODULE -Force; "
+                    "Copy-OperatorDeployment "
+                    "-SourceExecutable 'missing' -ReviewedConfig 'missing' "
+                    "-DestinationDirectory (Join-Path $env:NEO_N4_PROBE_ROOT 'destination') "
+                    "-RequiredPluginAssembly DBFTPlugin "
+                    "-RequiredPluginConfig DBFTPlugin.json",
+                ],
+                check=False,
+                capture_output=True,
+                text=True,
+                env=environment,
+            )
+
+            self.assertNotEqual(0, completed.returncode, completed.stdout)
+            self.assertIn("#requires", completed.stderr)
+            self.assertIn("7.0", completed.stderr)
+            self.assertEqual(
+                [],
+                list(root.iterdir()),
+                "the guard must abort before creating the staging destination",
+            )
+
     def test_neo_gitlink_must_be_published_on_official_core_branch(self) -> None:
         workflow = (REPO_ROOT / ".github" / "workflows" / "build.yml").read_text(
             encoding="utf-8"
@@ -468,7 +570,11 @@ class CargoProveWrapperTests(unittest.TestCase):
 
     def test_private_network_staging_excludes_wallets_data_and_unreviewed_files(self) -> None:
         pwsh = shutil.which("pwsh")
-        self.assertIsNotNone(pwsh, "PowerShell is required to verify the private-network harness")
+        self.assertIsNotNone(
+            pwsh,
+            "PowerShell 7 (pwsh) is required to verify the private-network harness: "
+            "PrivateNetworkHarness.psm1 declares #requires -Version 7.0",
+        )
         module = REPO_ROOT / "scripts" / "private-network" / "PrivateNetworkHarness.psm1"
 
         with tempfile.TemporaryDirectory() as temporary_directory:
@@ -645,7 +751,11 @@ class CargoProveWrapperTests(unittest.TestCase):
 
     def test_private_network_working_directory_is_owner_only(self) -> None:
         pwsh = shutil.which("pwsh")
-        self.assertIsNotNone(pwsh, "PowerShell is required to verify the private-network harness")
+        self.assertIsNotNone(
+            pwsh,
+            "PowerShell 7 (pwsh) is required to verify the private-network harness: "
+            "PrivateNetworkHarness.psm1 declares #requires -Version 7.0",
+        )
         module = REPO_ROOT / "scripts" / "private-network" / "PrivateNetworkHarness.psm1"
         environment = os.environ.copy()
         environment["NEO_N4_HARNESS_MODULE"] = str(module)

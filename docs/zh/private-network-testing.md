@@ -32,8 +32,13 @@ gitignored 的 `bin/`、`obj/`、`target/`，不宣称为隔离秘密状态。�
 dBFT 生命周期演练。需要跳过该预检时必须显式传入 `-SkipOperatorPreflight`；有资金的并发
 dBFT/进程演练仍是独立发布证据。
 
+需要 **PowerShell 7（`pwsh`）**。`scripts/private-network/PrivateNetworkHarness.psm1`
+声明了 `#requires -Version 7.0`，在 Windows PowerShell 5.1 上拒绝加载：暂存辅助函数用
+`[IO.Path]::GetRelativePath` 解析仓库相对路径，而该方法只存在于 .NET Core / .NET 5+。
+必须通过 `pwsh` 调用，不要用 `powershell` 别名。
+
 ```powershell
-.\scripts\private-network\Test-PrivateNetwork.ps1 `
+pwsh ./scripts/private-network/Test-PrivateNetwork.ps1 `
   -NodeConfig C:\reviewed\sequencer\config.json `
   -BatcherNodeConfig C:\reviewed\batcher\config.json `
   -SequencerNeoCli C:\reviewed\sequencer\Neo.CLI.dll `

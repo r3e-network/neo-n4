@@ -52,10 +52,15 @@ public-network deployment.
 
 ## Run It
 
+Requires **PowerShell 7 (`pwsh`)**. `scripts/private-network/PrivateNetworkHarness.psm1`
+declares `#requires -Version 7.0` and refuses to load on Windows PowerShell 5.1: the staging
+helpers resolve repository-relative paths with `[IO.Path]::GetRelativePath`, which exists only
+on .NET Core / .NET 5+. Invoke the harness through `pwsh`, not through the `powershell` alias.
+
 From the repository root on Windows:
 
 ```powershell
-.\scripts\private-network\Test-PrivateNetwork.ps1 `
+pwsh ./scripts/private-network/Test-PrivateNetwork.ps1 `
   -NodeConfig C:\reviewed\sequencer\config.json `
   -BatcherNodeConfig C:\reviewed\batcher\config.json `
   -SequencerNeoCli C:\reviewed\sequencer\Neo.CLI.dll `
@@ -128,7 +133,8 @@ the run fail closed. `artifacts/` is gitignored, so repeated runs do not dirty t
 
 ## Tooling Notes
 
-- The script expects Windows PowerShell plus WSL2.
+- The script expects **PowerShell 7 (`pwsh`)** plus WSL2. Windows PowerShell 5.1 is not
+  supported: the harness module refuses to import there.
 - Unless `-SkipOperatorPreflight` is explicit, all five reviewed operator asset parameters are
   mandatory and validated before the expensive build/test matrix starts.
 - WSL must have a stable Rust toolchain. The script uses the installed

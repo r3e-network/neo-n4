@@ -9,6 +9,10 @@ $ErrorActionPreference = "Stop"
 $PSNativeCommandUseErrorActionPreference = $true
 
 $repoRoot = Resolve-Path (Join-Path $PSScriptRoot "..")
+# -DisableNameChecking: Normalize-CoverageFile uses an unapproved verb, which is
+# deliberate — it names what the function does. The import would otherwise emit a
+# discoverability warning on every run.
+Import-Module (Join-Path $PSScriptRoot "CoverageNormalization.psm1") -Force -DisableNameChecking
 $resultsPath = if ([System.IO.Path]::IsPathRooted($ResultsDirectory)) {
     $ResultsDirectory
 } else {
@@ -56,6 +60,15 @@ try {
         throw "neo-riscv-host build did not produce $nativeLibraryPath"
     }
 
+    # Outputs from earlier TargetFramework/RuntimeIdentifier combinations accumulate under
+    # bin/<Configuration>, and a stale copy sitting beside the live one made this script
+    # unrunnable the moment a RID was added — "exactly one" was assumed, not established.
+    # Clearing the directory first makes the build's own output the only candidate, so the
+    # native library cannot land next to a dll that `dotnet test --no-build` never loads.
+    if (Test-Path -LiteralPath $riscVTestOutputPath) {
+        Remove-Item -LiteralPath $riscVTestOutputPath -Recurse -Force
+    }
+
     dotnet build $solutionPath `
         -c $Configuration `
         /p:NuGetAudit=false `
@@ -65,11 +78,14 @@ try {
         -Filter "Neo.L2.Executor.RiscV.UnitTests.dll" | `
         Where-Object { $_.FullName -notmatch "[\\/]ref[\\/]" })
     if ($riscVTestAssemblies.Count -ne 1) {
-        throw "Expected exactly one RISC-V test assembly under $riscVTestOutputPath; found $($riscVTestAssemblies.Count)."
+        throw ("Expected exactly one RISC-V test assembly under {0} after a clean build; found {1}: {2}" -f
+            $riscVTestOutputPath, $riscVTestAssemblies.Count,
+            (($riscVTestAssemblies | ForEach-Object { $_.FullName }) -join ", "))
     }
+    $riscVTestAssembly = $riscVTestAssemblies[0]
 
     Copy-Item -LiteralPath $nativeLibraryPath `
-        -Destination $riscVTestAssemblies[0].Directory.FullName `
+        -Destination $riscVTestAssembly.Directory.FullName `
         -Force
     $env:NEO_RISCV_NATIVE_TESTS = "1"
 
@@ -96,37 +112,17 @@ try {
         }
     }
 
-    function Normalize-CoverageFile([string]$name, [string[]]$knownFiles) {
-        $normalized = ($name -replace "\\", "/").TrimStart("/")
-        $repoPrefix = ($repoRoot.Path -replace "\\", "/").TrimStart("/").TrimEnd("/") + "/"
-        if ($normalized.StartsWith($repoPrefix, [System.StringComparison]::OrdinalIgnoreCase)) {
-            return $normalized.Substring($repoPrefix.Length)
-        }
-        foreach ($prefix in @("mnt/d/Git/neo-n4/", "D:/Git/neo-n4/")) {
-            if ($normalized.StartsWith($prefix, [System.StringComparison]::OrdinalIgnoreCase)) {
-                return $normalized.Substring($prefix.Length)
-            }
-        }
-
-        $matches = @($knownFiles | Where-Object {
-            $normalized.EndsWith("/" + $_, [System.StringComparison]::OrdinalIgnoreCase) -or
-            [string]::Equals($normalized, $_, [System.StringComparison]::OrdinalIgnoreCase)
-        })
-        if ($matches.Count -eq 1) { return $matches[0] }
-
-        $basename = Split-Path -Leaf $normalized
-        $baseMatches = @($knownFiles | Where-Object { (Split-Path -Leaf $_) -eq $basename })
-        if ($baseMatches.Count -eq 1) { return $baseMatches[0] }
-
-        return $normalized
-    }
-
     $lineMap = @{}
     foreach ($coverageFile in $coverageFiles) {
         [xml]$xml = Get-Content -Path $coverageFile.FullName -Raw
         foreach ($class in $xml.coverage.packages.package.classes.class) {
-            $filename = Normalize-CoverageFile ([string]$class.filename) $actualFiles
-            if ([string]::IsNullOrWhiteSpace($filename)) { continue }
+            # Normalize-CoverageFile throws on any input that would resolve to an
+            # empty path, so there is deliberately no `continue` here: skipping a
+            # class would drop its lines from the coverage denominator and
+            # quietly raise the reported percentage.
+            $filename = Normalize-CoverageFile -Name ([string]$class.filename) `
+                -KnownFiles $actualFiles `
+                -RepositoryRoot $repoRoot.Path
 
             foreach ($line in $class.lines.line) {
                 $key = "${filename}:$($line.number)"
@@ -153,16 +149,8 @@ try {
     $unreportedFiles = @($actualFiles | Where-Object { $reportedFiles -notcontains $_ } | Sort-Object)
 
     $gateSourceRoots = @("src", "samples/executors")
-    function Test-InSourceRoots([string]$file, [string[]]$roots) {
-        foreach ($root in $roots) {
-            if ($file.StartsWith("$root/", [System.StringComparison]::OrdinalIgnoreCase)) {
-                return $true
-            }
-        }
-        return $false
-    }
 
-    $gateRecords = @($records | Where-Object { Test-InSourceRoots $_.file $gateSourceRoots })
+    $gateRecords = @($records | Where-Object { Test-InSourceRoots -File $_.file -Roots $gateSourceRoots })
     $gateTotal = $gateRecords.Count
     $gateCovered = @($gateRecords | Where-Object { $_.hits -gt 0 }).Count
     if ($gateTotal -eq 0) { throw "Coverage reports did not contain gate source lines." }

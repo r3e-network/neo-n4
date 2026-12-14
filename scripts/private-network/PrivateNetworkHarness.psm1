@@ -1,3 +1,28 @@
+#requires -Version 7.0
+
+<#
+.SYNOPSIS
+Operator-deployment staging helpers for the private-network harness.
+
+.DESCRIPTION
+This module requires PowerShell 7 (pwsh) and refuses to load on Windows
+PowerShell 5.1.
+
+The requirement is not stylistic. Copy-ApprovedTreeFiles resolves every staged
+file's repository-relative path with [IO.Path]::GetRelativePath, which exists
+only on .NET Core / .NET 5+; Windows PowerShell 5.1 runs on .NET Framework,
+where the method is absent. Without this guard the module imports cleanly on
+5.1 and then fails *inside* Copy-OperatorDeployment, after the destination
+directory has already been created and the top-level runtime files copied —
+leaving a half-staged deployment behind and an error message that names a
+missing .NET method rather than the actual cause. Because a partially staged
+destination is rejected on the next run ("destination must not already exist"),
+the operator has to diagnose and clean up by hand.
+
+Declaring the requirement at the top makes the module fail at import, before
+any filesystem mutation, with a message that names the interpreter.
+#>
+
 Set-StrictMode -Version Latest
 
 function New-SecureWorkingDirectory {

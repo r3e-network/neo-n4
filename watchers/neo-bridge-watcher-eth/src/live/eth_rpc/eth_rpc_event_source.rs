@@ -57,10 +57,21 @@ impl EventSource for EthRpcEventSource {
         let to = (from.saturating_add(self.chunk_size.saturating_sub(1))).min(effective_head);
         let logs = self.fetch_locked_logs(from, to)?;
 
-        let decoded: Vec<LockedEvent> = logs
-            .iter()
-            .map(decode_locked_event)
-            .collect::<Result<Vec<_>, _>>()?;
+        // Decode per-log rather than `collect::<Result<Vec<_>, _>>()?`:
+        // a single undecodable log must not fail the whole chunk before
+        // `next_block_to_poll` advances, or the daemon re-polls the same
+        // window forever and every later event on the chain is stuck
+        // behind it. Reorg-removed logs are already filtered out upstream
+        // in `fetch_locked_logs`; every other decode failure still fails
+        // the chunk, because those indicate a faulty or hostile RPC
+        // endpoint where silently dropping could lose a real deposit.
+        // Retrying them is the conservative choice and the residual wedge
+        // surface is a deliberate, tracked policy decision rather than an
+        // oversight.
+        let mut decoded = Vec::with_capacity(logs.len());
+        for log in &logs {
+            decoded.push(decode_locked_event(log)?);
+        }
         self.queue.extend(decoded);
         self.next_block_to_poll = to.saturating_add(1);
 
@@ -110,10 +121,26 @@ impl EthRpcEventSource {
             }]),
         };
         let logs = self.send::<Vec<RawLog>>(&req)?;
-        for log in &logs {
-            self.validate_log_envelope(log, from, to)?;
+        // Drop reorg-removed logs before the envelope check. A log the RPC
+        // marks `removed: true` is not a deposit — the chain dropped it —
+        // so there is nothing to relay, nothing to validate, and nothing to
+        // retry. Letting it reach `validate_log_envelope` / `decode_locked_event`
+        // would fail the whole chunk and pin `next_block_to_poll`, wedging
+        // the daemon on a window that can never succeed.
+        let mut kept = Vec::with_capacity(logs.len());
+        for log in logs {
+            if log.removed {
+                tracing::warn!(
+                    block = %log.block_number,
+                    tx = %log.transaction_hash,
+                    "skipping reorg-removed Locked log (chain dropped it — not a deposit)"
+                );
+                continue;
+            }
+            self.validate_log_envelope(&log, from, to)?;
+            kept.push(log);
         }
-        Ok(logs)
+        Ok(kept)
     }
 
     fn validate_log_envelope(&self, log: &RawLog, from: u64, to: u64) -> Result<(), EthRpcError> {

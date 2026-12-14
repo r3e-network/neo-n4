@@ -943,6 +943,76 @@ mod tests {
         assert!(matches!(decode_locked_event(&log), Err(EthRpcError::BadLog(_))));
     }
 
+    /// A reorg-removed log (`removed: true`) is **not** a deposit: the RPC
+    /// is reporting that the `Locked` event was dropped by a chain
+    /// reorganization, so there is nothing to relay. It must be skipped,
+    /// never surfaced as an event and never treated as a decode error.
+    ///
+    /// Why the error path wedges the daemon: `next_event` decodes the whole
+    /// chunk with `collect::<Result<Vec<_>, _>>()?`, so one bad log fails
+    /// the entire chunk *before* `next_block_to_poll` advances. The daemon's
+    /// backoff loop then re-polls the identical range forever and every
+    /// later event on the chain is stuck behind it — a permanent liveness
+    /// loss with no operator escape hatch, because the journal cursor only
+    /// moves on a successful submit.
+    #[test]
+    fn live_skips_reorg_removed_logs_and_still_advances_cursor() {
+        let first = synthetic_locked_log(0xE000_0001, 1099, 1);
+        let mut removed = synthetic_locked_log(0xE000_0001, 1099, 2);
+        removed["removed"] = serde_json::Value::Bool(true);
+        let third = synthetic_locked_log(0xE000_0001, 1099, 3);
+
+        let server = FakeRpcServer::spawn(move |body: &str| {
+            if body.contains("eth_blockNumber") {
+                r#"{"jsonrpc":"2.0","id":1,"result":"0x64"}"#.to_string() // 100
+            } else if body.contains("eth_getLogs") {
+                serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "result": [first.clone(), removed.clone(), third.clone()]
+                })
+                .to_string()
+            } else {
+                r#"{"jsonrpc":"2.0","id":1,"result":null}"#.to_string()
+            }
+        });
+
+        let mut source = EthRpcEventSource::builder(
+            server.url.clone(),
+            [
+                0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e,
+                0x0f, 0x10, 0x11, 0x12, 0x13, 0x14,
+            ],
+        )
+        .chunk_size(200) // window [0..100] == the whole effective head
+        .request_timeout(Duration::from_secs(5))
+        .build()
+        .unwrap();
+
+        assert_eq!(
+            source.next_event(0).unwrap().expect("first event").nonce,
+            1
+        );
+        assert_eq!(
+            source
+                .next_event(0)
+                .unwrap()
+                .expect("event after the reorg-removed log")
+                .nonce,
+            3,
+            "the reorg-removed log must be skipped, never surfaced as a deposit"
+        );
+        assert!(
+            source.next_event(0).unwrap().is_none(),
+            "queue drained; cursor must sit past the polled window"
+        );
+        assert_eq!(
+            source.next_block_to_poll, 101,
+            "a removed log must not pin the cursor — otherwise the daemon re-polls \
+             the same chunk forever and wedges every later event on the chain"
+        );
+    }
+
     #[test]
     fn builder_rejects_zero_chunk_size_and_checked_sub_waits_for_confirmations() {
         let err = EthRpcEventSourceBuilder::new("http://127.0.0.1:8545", [0x11; 20])

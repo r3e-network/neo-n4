@@ -215,3 +215,82 @@ Left open because the fix is a policy choice, not a patch: `tick` currently clea
 on the chain. Options include a bounded retry budget followed by quarantine, a
 deadline-aware pre-check in the watcher, or a per-event terminal state the operator can
 inspect and replay. Tracked in `TASKS.md`.
+
+### `[ETH-EVENTSOURCE-WEDGE]` (Domain 6B — Eth watcher event source)
+
+**`W-1` (one reorg-removed log permanently wedges the event source) — fixed 2026-12-15.**
+This sits **upstream** of `E-2` and blocks a strictly larger surface: it stops the event
+source itself, so nothing on the chain is relayed — not even events already fetched into
+the same chunk.
+
+`EthRpcEventSource::next_event` decoded the whole chunk with
+`logs.iter().map(decode_locked_event).collect::<Result<Vec<_>, _>>()?`, and
+`fetch_locked_logs` ran `validate_log_envelope` over every log with `?`. A single
+undecodable log therefore failed the **entire chunk** *before*
+`self.next_block_to_poll = to + 1` ran. The cursor never advanced, the daemon's
+`CoreError::EventSource` branch backed off and re-polled the identical window forever,
+and there is no operator escape hatch: the journal cursor only moves on a successful
+submit.
+
+Reachability is not speculative. An `eth_getLogs` response marks logs dropped by a chain
+reorganization with `removed: true`, and `decode_locked_event` rejects those on its first
+guard (`"log marked as removed by chain reorg"`). A reorg inside a polled window is
+ordinary chain behaviour, and `min_confirmations` only narrows the window — it does not
+eliminate reorgs. So one reorged log stalled every later deposit on that chain.
+
+Reproduced before fixing: `live_skips_reorg_removed_logs_and_still_advances_cursor` failed
+against the pre-fix source with
+`Err(Rpc("log marked as removed by chain reorg"))`. The fix drops `removed` logs in
+`fetch_locked_logs`, **before** envelope validation — a log the chain already dropped is
+not a deposit, so there is nothing to relay, nothing to validate, and nothing to retry;
+only its wedge potential remained. Each skip is logged via `tracing::warn!` with block and
+tx hash so operators can see reorgs in the daemon log. Watcher suites went 95 → **96**
+(lib), 114 total with parity + preflight, 0 failing; `cargo clippy --all-targets` clean.
+
+`decode_locked_event`'s own `removed` guard was deliberately **kept**: it is the pure
+function's standalone contract, pinned directly by
+`decode_locked_event_rejects_removed_reorg_log_and_overlapping_offset`. The production
+path now filters upstream, so the guard is defence-in-depth rather than dead code.
+
+**Deliberately NOT changed — non-minimal / malformed logs still fail the chunk.** Those
+indicate a faulty or hostile RPC endpoint, where silently skipping could drop a real
+deposit. Retrying is the conservative choice; the residual wedge surface is a tracked
+policy decision in the same family as `E-2`, not an oversight.
+
+### `[ETH-ROUTER-GUARD-ASYMMETRY]` (Domain 1 — assessed, no change)
+
+Three guards exist on the Solana router and on Neo's inbound `ValidateCanonicalPayout`
+but not on the Eth router's `finalizeWithdrawal`:
+
+| Guard | Solana | Neo inbound | Eth `finalizeWithdrawal` |
+|---|---|---|---|
+| `amount > 0` | `require!(amount_u64 > 0, ZeroAmount)` | `amountLength is 0` throws | **none** |
+| amount minimally encoded | — | `amountBytes[^1] == 0` throws | **none** |
+| non-zero recipient | `require!(recipient_b20 != [0u8; 20], ZeroRecipient)` | `RequireNonZero` | **none** |
+
+**Assessed as defence-in-depth, not a reachable defect — left unchanged.** The whole
+`messageBytes` blob is quorum-signed (`_verifyQuorum(sha256(messageBytes), proofBytes)`),
+so an external attacker cannot forge a zero-amount or zero-recipient message; and Neo's
+outbound `Send` already enforces `RequirePositive(amount)` and `RequireNonZero(recipient)`
+before the message is ever signed. The honest path cannot produce these values.
+
+The asymmetry is also **not** safe to close unilaterally here: the router has no recovery
+path for a locked balance (the `M-7` comment in `finalizeWithdrawal` states this
+explicitly). Adding a `require` that rejects a message the committee did sign would leave
+`consumedInbound` false and strand the funds permanently — a strictly worse outcome than
+the gap it closes. Closing it properly is a contract-version decision, not a patch.
+
+### `[ETH-WATCHER-PROOF-ERROR]` (Domain 6B — assessed, no change)
+
+`WatcherCore::tick` clears `in_flight` only for `ChainIdMismatch` and `Build`. Candidate
+finding: `CoreError::Proof(_)` should join them.
+
+**Rejected after reading the error sources.** `NeoProofBytes::encode` fails only on
+`TooManySigners` (impossible — `process_event` always passes exactly one signature) and
+`BadPubkeyLength`, which compares `signer.public_key_bytes()` against
+`curve.pubkey_len()` where `curve` is derived from `signer.curve_tag()`. Both come from
+**local signer configuration**, independent of the event. A `Proof` error therefore repeats
+for every event in the queue: clearing `in_flight` would not unblock anything, it would
+only advance to the next event and discard it the same way, while turning a loud
+config-error retry into a silent per-event drop. Current behaviour (retain + retry, logged
+by the daemon's `Err(other)` branch) is correct.

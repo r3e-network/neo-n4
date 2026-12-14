@@ -228,6 +228,18 @@ contract NeoExternalBridgeRouter {
     ///         requested amount would let `lockedBalances` exceed real custody,
     ///         so a later withdrawal would be paid out of another depositor's
     ///         funds and the last withdrawer could not be paid at all.
+    /// @dev    `deadline` is validated here, not just echoed into the event. An
+    ///         already-expired deadline produced a `Locked` event the watcher
+    ///         forwarded verbatim to Neo, whose `ApplyPayout` rejects it with
+    ///         "payout past deadline". The watcher classifies that FAULT as
+    ///         `VerifierRejected` (not `AlreadyConsumed`), so the daemon retries
+    ///         it forever with `in_flight` retained — head-of-line blocking the
+    ///         whole chain's queue — and this contract has no recovery path for a
+    ///         locked balance, so the funds never move. One wei plus gas wedged a
+    ///         chain. Both siblings already guard this: Solana's
+    ///         `lock_sol_and_send` requires `deadline > now`, and Neo's `Send`
+    ///         throws when `deadlineUnixSeconds <= nowSec`. `deadline == 0` keeps
+    ///         meaning "no deadline".
     /// @return nonce The (neoChainId, nonce) pair watchers use as the lookup
     ///         key for the canonical ExternalCrossChainMessage.
     function lockERC20AndSend(
@@ -243,6 +255,7 @@ contract NeoExternalBridgeRouter {
         require(amount > 0, "zero amount");
         require(neoRecipient != bytes20(0), "zero recipient");
         require(payload.length == 0, "payload not supported");
+        require(deadline == 0 || deadline > block.timestamp, "deadline already expired");
 
         uint256 balanceBefore = IERC20(asset).balanceOf(address(this));
         _safeTransferFrom(asset, msg.sender, address(this), amount);
@@ -266,6 +279,9 @@ contract NeoExternalBridgeRouter {
 
     /// @notice Lock native ETH bound for a Neo chain. Pass `amount` ETH as
     ///         msg.value.
+    /// @dev    `deadline` carries the same validation as `lockERC20AndSend` —
+    ///         see that method for why an already-expired deadline wedged the
+    ///         watcher queue and stranded the funds.
     function lockETHAndSend(
         uint32 neoChainId,
         bytes20 neoRecipient,
@@ -275,6 +291,7 @@ contract NeoExternalBridgeRouter {
         require(msg.value > 0, "zero amount");
         require(neoRecipient != bytes20(0), "zero recipient");
         require(payload.length == 0, "payload not supported");
+        require(deadline == 0 || deadline > block.timestamp, "deadline already expired");
 
         lockedBalances[NATIVE_ASSET_SENTINEL] += msg.value;
         nonce = _allocateNonce(neoChainId);

@@ -158,3 +158,60 @@ The security rationale for the check is sound and was kept: without it, an attac
 controlling transaction submission could bind any of ~2⁹⁶ "near-collision" 32-byte
 pubkeys to the same 20-byte attested recipient and receive funds intended for someone
 else.
+
+### `[ETH-OUTBOUND-DEADLINE]` (Domain 1 — Solidity External Bridge Router)
+
+**Partially resolved 2026-12-14.** Comparing the three outbound legs side by side surfaced
+an asymmetry: the Eth router was the only one that accepted an already-expired `deadline`.
+
+| Implementation | Outbound guard | Inbound guard |
+|---|---|---|
+| Solana `lock_sol_and_send` | `require!(deadline > now, PastDeadline)` | `require!(now <= deadline)` |
+| Neo `Send` | `deadlineUnixSeconds <= nowSec` throws | `nowSec > deadline` throws |
+| Eth `lock{ETH,ERC20}AndSend` | **none** | `require(block.timestamp <= deadline)` |
+
+**`E-1` (expired deadline accepted at lock time) — fixed.** The router validated
+`asset` / `amount` / `neoRecipient` / `payload` / `received` and then echoed `deadline`
+straight into the `Locked` event without checking it. The watcher forwards that value
+verbatim (`deadline_unix_seconds: event.deadline`), and Neo's `ApplyPayout` rejects an
+expired one with `"payout past deadline"`. That FAULT does not match any of the watcher's
+four already-consumed patterns, so it becomes `SubmitterError::VerifierRejected`; the
+daemon then backs off and retries **forever** with `in_flight` retained. Since
+`finalizeWithdrawal` is the only way out and the contract documents "There is no recovery
+path for stuck locks", the deposit never moves. One wei plus gas was enough to wedge a
+chain's entire queue.
+
+Reproduced before fixing: five tests in the new
+`test/NeoExternalBridgeRouterDeadline.t.sol` failed against the pre-fix router
+(`next call did not revert as expected`). The guard is
+`require(deadline == 0 || deadline > block.timestamp, "deadline already expired")` on both
+lock functions — strictly `deadline > now`, matching both siblings; `deadline == 0` keeps
+meaning "no deadline", which is what every pre-existing test passes. The suite went 50 →
+**60 passing, 0 failing**; `forge fmt --check` clean. The emitted `Locked` event is
+byte-unchanged — the guard validates, it does not rewrite the wire value (pinned by
+`test_LockETH_EmitsFutureDeadlineVerbatim`).
+
+**`E-2` (watcher has no permanent-rejection classification) — open, needs an owner
+decision.** The contract guard only closes the "expired at lock time" path. Two residual
+vectors reach the same wedge through a valid-at-lock event:
+
+1. **Deadline expires before relay.** A lock with `deadline = now + 60s` passes the guard;
+   if the watcher is delayed past it, Neo rejects and the queue wedges identically.
+2. **Wrong `neoChainId`.** The router cannot validate it (it has no view of Neo's chain
+   registry) and neither can the watcher — `neo_chain_id` is not a daemon config field,
+   so `process_event` checks only `external_chain_id` and the journal dedup. Neo rejects
+   with `"payout targets another Neo L2 chain"`, which is again `VerifierRejected`.
+
+Reachability was **demonstrated, not inferred**: a temporary test drove a
+`VerifierRejected` through `WatcherCore::tick` with a second event queued behind it and
+asserted that after six ticks the second event was still unsubmitted and the cursor still
+0. Both assertions held. The test was then removed and `core.rs` restored byte-for-byte
+(`git diff HEAD -- watchers/` empty; watcher suites 95 + 8 + 10 still pass).
+
+Left open because the fix is a policy choice, not a patch: `tick` currently clears
+`in_flight` only for `ChainIdMismatch` and `Build`, which are deterministic-and-local. A
+`VerifierRejected` is deterministic but **remote**, and the right response is not obvious
+— dropping the event strands the deposit, while retrying forever blocks every later event
+on the chain. Options include a bounded retry budget followed by quarantine, a
+deadline-aware pre-check in the watcher, or a per-event terminal state the operator can
+inspect and replay. Tracked in `TASKS.md`.

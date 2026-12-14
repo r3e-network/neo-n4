@@ -178,6 +178,35 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   satisfies with probability 2⁻⁹⁶ — is a documented protocol limitation, not a
   defect, and was deliberately left unchanged; see `TASKS.md`.
 
+- The Ethereum external bridge router now rejects an already-expired outbound
+  `deadline`, closing a one-wei queue-wedge. Comparing the three outbound legs
+  side by side showed the Eth router was the only one that accepted one:
+  Solana's `lock_sol_and_send` requires `deadline > now` and Neo's `Send`
+  throws when `deadlineUnixSeconds <= nowSec`, while `lock{ETH,ERC20}AndSend`
+  validated asset / amount / recipient / payload / received and then echoed
+  `deadline` straight into the `Locked` event unchecked. The watcher forwards
+  that value verbatim, and Neo's `ApplyPayout` rejects an expired one with
+  `"payout past deadline"` — which matches none of the watcher's four
+  already-consumed patterns, so it becomes `VerifierRejected` and the daemon
+  retries it forever with `in_flight` retained. Since `finalizeWithdrawal` is
+  the only way out and the contract documents that it has no recovery path for
+  a stuck lock, the deposit never moves and every later event on the chain is
+  head-of-line blocked. Both lock functions now require
+  `deadline == 0 || deadline > block.timestamp`; `0` still means "no deadline",
+  which is what every pre-existing test passes. Five tests failed against the
+  pre-fix router; the Solidity suite went 50 → 60 passing, 0 failing, with
+  `forge fmt --check` clean. The emitted `Locked` event is byte-unchanged —
+  the guard validates, it does not rewrite the wire value.
+
+  The guard closes only the "expired at lock time" path. Two residual vectors
+  reach the same wedge through a valid-at-lock event: a deadline that expires
+  before the watcher relays it, and a wrong `neoChainId` (the router cannot
+  validate it, and `neo_chain_id` is not a daemon config field so the watcher
+  cannot either). Reachability was demonstrated with a temporary test — a
+  queued second event stayed unsubmitted and the cursor stayed 0 across six
+  ticks — then removed, leaving `core.rs` byte-for-byte unchanged. Fixing it is
+  a policy choice rather than a patch, so it is tracked in `TASKS.md`.
+
 ### Fixed
 
 - `start-sequencer` and `start-batcher` no longer swallow an unrecognised option before

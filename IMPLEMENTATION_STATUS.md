@@ -214,7 +214,9 @@ and every open release gate still apply:
   pays the reporter; replay-protected per `(chainId, signerIdx)`) +
   `L2NativeExternalBridgeContract` (Neo core native L2-side burn/mint counterpart).
   Eth-side `NeoExternalBridgeRouter.sol` (Solidity 0.8.24,
-  **44 Foundry tests** = 37 single-chain coverage + 7 multi-chain
+  **60 Foundry tests** = 37 single-chain coverage + 6 audit-regression
+  (fee-on-transfer custody, non-standard ERC-20 returns, contract-wallet
+  ETH receive) + 10 outbound-deadline guard + 7 multi-chain
   pinning per-instance state isolation across 17 canonical mainnet
   slots) ships in `external/foreign-contracts/eth/`. The same Solidity
   bytecode deploys unchanged on **any EVM chain** — constructor

@@ -193,7 +193,7 @@ with Tron chain-ids; Sol: `Ed25519FileSigner` + Solana chain-ids
 dispatches to `CryptoLib.VerifyWithEd25519` on-chain), foreign-side
 router artifacts for all three target chains
 (`external/foreign-contracts/eth/` — `NeoExternalBridgeRouter.sol` +
-44 Foundry tests with real `vm.sign` + `ecrecover` (37 single-chain + 7 multi-chain, including messageType-offset regression with non-zero sourceTxRef);
+60 Foundry tests with real `vm.sign` + `ecrecover` (37 single-chain + 6 audit-regression + 10 outbound-deadline guard + 7 multi-chain, including messageType-offset regression with non-zero sourceTxRef);
 `external/foreign-contracts/tron/` — README pointing at the Eth
 contract since TVM is EVM-flavored, deploy with the Tron chainId
 constructor arg; `external/foreign-contracts/sol/` — Anchor

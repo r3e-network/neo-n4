@@ -153,7 +153,7 @@ Rust prover, and their TS SDK. neo4 has equivalent pin tests:
   parity vs C# `Neo.L2.Messaging.ExternalMessageHasher`
 - `message_hash_matches_csharp_vector` (Rust watcher) — same for the
   hash computation
-- 44 Foundry tests in `external/foreign-contracts/eth/` — the same Solidity
+- 60 Foundry tests in `external/foreign-contracts/eth/` — the same Solidity
   router deploys unchanged across 14 EVM chain families and 17 mainnet slots
 
 ---

@@ -12,6 +12,9 @@ public class UT_StartCommands
     private const string ValidatorPrivateKey = "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20";
     private const string AlternatePrivateKey = "202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f";
     private const string CorruptReplacementPrivateKey = "303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f";
+    // Mirrors NodeOperatorCommand.OptionRejectedExitCode; asserted literally so a change to the
+    // product constant has to be a deliberate, visible edit here too.
+    private const int OptionRejectedExitCode = 7;
     private static readonly string Validator = new KeyPair(Convert.FromHexString(ValidatorPrivateKey)).PublicKey.ToString();
     private static readonly string RotatedValidator = new KeyPair(Convert.FromHexString(AlternatePrivateKey)).PublicKey.ToString();
     private string _tempDir = null!;
@@ -49,6 +52,126 @@ public class UT_StartCommands
         var result = await StartBatcherCommand.RunAsync(BatcherArgs("--dry-run"));
 
         Assert.AreEqual(0, result);
+    }
+
+    [TestMethod]
+    [DataRow("sequencer")]
+    [DataRow("batcher")]
+    public async Task StartNode_RejectsUnknownOptionBeforeSeparator(string role)
+    {
+        // Both node commands read their options with ArgUtil.Get/HasFlag, which return a default
+        // for anything they do not recognise, and TryGetForwardedArguments only validates the
+        // tail after `--`. A typo therefore used to be swallowed — and a typo in `--dry-run` is
+        // the dangerous case: the operator believes they are previewing a launch vector while
+        // the command starts a real Neo.CLI child process.
+        SeedOperatorLayout();
+        var runner = new CapturingRunner(0);
+
+        var result = role == "sequencer"
+            ? await StartSequencerCommand.RunAsync(StartArgs("--dry-runn"), runner)
+            : await StartBatcherCommand.RunAsync(BatcherArgs("--dry-runn"), runner);
+
+        Assert.AreEqual(OptionRejectedExitCode, result, "an unrecognised option must fail closed");
+        Assert.IsNull(runner.Spec, "no child process may be launched for an unrecognised option");
+    }
+
+    [TestMethod]
+    [DataRow("sequencer")]
+    [DataRow("batcher")]
+    public async Task StartNode_RejectsDuplicateOption(string role)
+    {
+        SeedOperatorLayout();
+        var runner = new CapturingRunner(0);
+
+        var result = role == "sequencer"
+            ? await StartSequencerCommand.RunAsync(StartArgs("--data-dir", "a", "--data-dir", "b"), runner)
+            : await StartBatcherCommand.RunAsync(BatcherArgs("--data-dir", "a", "--data-dir", "b"), runner);
+
+        Assert.AreEqual(OptionRejectedExitCode, result);
+        Assert.IsNull(runner.Spec);
+    }
+
+    [TestMethod]
+    [DataRow("sequencer")]
+    [DataRow("batcher")]
+    public async Task StartNode_RejectsOptionMissingItsValue(string role)
+    {
+        SeedOperatorLayout();
+        var runner = new CapturingRunner(0);
+
+        var result = role == "sequencer"
+            ? await StartSequencerCommand.RunAsync(StartArgs("--node-config"), runner)
+            : await StartBatcherCommand.RunAsync(BatcherArgs("--shutdown-grace-seconds"), runner);
+
+        Assert.AreEqual(OptionRejectedExitCode, result);
+        Assert.IsNull(runner.Spec);
+    }
+
+    [TestMethod]
+    [DataRow("sequencer")]
+    [DataRow("batcher")]
+    public async Task StartNode_RejectsDirectVerboseAndPointsAtTheSeparator(string role)
+    {
+        // `--verbose` only reaches Neo.CLI through the forwarded tail; nothing reads it before
+        // `--`. Silently ignoring it meant an operator asking for verbose logs got a node at the
+        // default level with no diagnostic.
+        SeedOperatorLayout();
+        var runner = new CapturingRunner(0);
+
+        var result = role == "sequencer"
+            ? await StartSequencerCommand.RunAsync(StartArgs("--verbose"), runner)
+            : await StartBatcherCommand.RunAsync(BatcherArgs("--verbose"), runner);
+
+        Assert.AreEqual(OptionRejectedExitCode, result);
+        Assert.IsNull(runner.Spec);
+    }
+
+    [TestMethod]
+    [DataRow("sequencer")]
+    [DataRow("batcher")]
+    public async Task StartNode_StillAcceptsForwardedVerbose(string role)
+    {
+        SeedOperatorLayout();
+        var runner = new CapturingRunner(0);
+
+        var result = role == "sequencer"
+            ? await StartSequencerCommand.RunAsync(StartArgs("--", "--verbose", "Debug"), runner)
+            : await StartBatcherCommand.RunAsync(BatcherArgs("--", "--verbose", "Debug"), runner);
+
+        Assert.AreEqual(0, result);
+        CollectionAssert.Contains(runner.Spec!.Arguments.ToArray(), "--verbose");
+    }
+
+    [TestMethod]
+    [DataRow("sequencer")]
+    [DataRow("batcher")]
+    public async Task StartNode_AcceptsBroadcastAndSignerOptions(string role)
+    {
+        // The committee-sync path reaches OperatorTransactionBroadcaster, which reads its own
+        // option set. The whitelist has to cover it or the fail-closed check would reject a
+        // legitimate broadcast invocation.
+        SeedOperatorLayout();
+        var runner = new CapturingRunner(0);
+
+        var extra = new[]
+        {
+            "--sync-committee", "--broadcast",
+            "--rpc", "https://l2.example.invalid",
+            "--expected-network", "0",
+            "--allow-insecure-http",
+            "--witness-scope", "CalledByEntry",
+        };
+
+        var result = role == "sequencer"
+            ? await StartSequencerCommand.RunAsync(StartArgs(extra), runner)
+            : await StartBatcherCommand.RunAsync(BatcherArgs(extra), runner);
+
+        // start-batcher rejects committee sync on its own terms, and the seeded layout's network
+        // is 123456789 so --expected-network 0 mismatches first for both roles. Neither may fail
+        // with the option-validation code, and neither may launch a child.
+        Assert.AreNotEqual(OptionRejectedExitCode, result, "signer/broadcast options must be accepted");
+        Assert.AreNotEqual(0, result);
+        Assert.IsNull(runner.Spec);
     }
 
     [TestMethod]
@@ -136,6 +259,187 @@ public class UT_StartCommands
         ]);
 
         Assert.AreEqual(0, result);
+    }
+
+    [TestMethod]
+    public async Task StartProver_OmitsProveTimeoutUnlessRequested()
+    {
+        // The daemon's default is in-process proving with no deadline, so the supervisor must not
+        // invent a deadline. Pin the absence, not just the presence case below.
+        SeedOperatorLayout();
+        var runner = new CapturingRunner(0);
+
+        var result = await StartProverCommand.RunAsync(
+            ["--chain-id", "1099", "--output", _tempDir, "--prover", _prover],
+            runner);
+
+        Assert.AreEqual(0, result);
+        CollectionAssert.DoesNotContain(runner.Spec!.Arguments.ToArray(), "--prove-timeout-secs");
+    }
+
+    [TestMethod]
+    public async Task StartProver_ForwardsDirectProveTimeoutToDaemon()
+    {
+        // `start-prover --help` advertises --poll-secs and --prove-timeout-secs as direct
+        // options. Before this was wired, the direct form was read by nothing and silently
+        // dropped, so an operator armed no watchdog and got no diagnostic.
+        SeedOperatorLayout();
+        var runner = new CapturingRunner(0);
+
+        var result = await StartProverCommand.RunAsync(
+        [
+            "--chain-id", "1099",
+            "--output", _tempDir,
+            "--prover", _prover,
+            "--prove-timeout-secs", "1800",
+        ], runner);
+
+        Assert.AreEqual(0, result);
+        var arguments = runner.Spec!.Arguments.ToArray();
+        var index = Array.IndexOf(arguments, "--prove-timeout-secs");
+        Assert.IsTrue(index >= 0, $"--prove-timeout-secs must reach the daemon: {string.Join(' ', arguments)}");
+        Assert.AreEqual("1800", arguments[index + 1]);
+        Assert.IsTrue(
+            Array.IndexOf(arguments, "daemon") < index,
+            "forwarded prover options must follow the daemon subcommand");
+    }
+
+    [TestMethod]
+    public async Task StartProver_ForwardsDirectPollAndForwardedProveTimeout()
+    {
+        SeedOperatorLayout();
+        var runner = new CapturingRunner(0);
+
+        var result = await StartProverCommand.RunAsync(
+        [
+            "--chain-id", "1099",
+            "--output", _tempDir,
+            "--prover", _prover,
+            "--poll-secs", "5",
+            "--", "--prove-timeout-secs", "900",
+        ], runner);
+
+        Assert.AreEqual(0, result);
+        var arguments = runner.Spec!.Arguments.ToArray();
+        Assert.AreEqual("5", arguments[Array.IndexOf(arguments, "--poll-secs") + 1]);
+        Assert.AreEqual("900", arguments[Array.IndexOf(arguments, "--prove-timeout-secs") + 1]);
+    }
+
+    [TestMethod]
+    public async Task StartProver_AcceptsExplicitUnboundedProveTimeout()
+    {
+        // 0 is the daemon's own default and must stay expressible so an operator can state the
+        // unbounded choice deliberately rather than by omitting the flag.
+        SeedOperatorLayout();
+        var runner = new CapturingRunner(0);
+
+        var result = await StartProverCommand.RunAsync(
+        [
+            "--chain-id", "1099",
+            "--output", _tempDir,
+            "--prover", _prover,
+            "--prove-timeout-secs", "0",
+        ], runner);
+
+        Assert.AreEqual(0, result);
+        var arguments = runner.Spec!.Arguments.ToArray();
+        Assert.AreEqual("0", arguments[Array.IndexOf(arguments, "--prove-timeout-secs") + 1]);
+    }
+
+    [TestMethod]
+    [DataRow("86401")]
+    [DataRow("-1")]
+    [DataRow("not-a-number")]
+    public async Task StartProver_RejectsOutOfRangeProveTimeout(string value)
+    {
+        SeedOperatorLayout();
+
+        var result = await StartProverCommand.RunAsync(
+        [
+            "--chain-id", "1099",
+            "--output", _tempDir,
+            "--prover", _prover,
+            "--dry-run",
+            "--prove-timeout-secs", value,
+        ]);
+
+        Assert.AreEqual(7, result);
+    }
+
+    [TestMethod]
+    public async Task StartProver_RejectsProveTimeoutGivenInBothForms()
+    {
+        SeedOperatorLayout();
+
+        var result = await StartProverCommand.RunAsync(
+        [
+            "--chain-id", "1099",
+            "--output", _tempDir,
+            "--prover", _prover,
+            "--dry-run",
+            "--prove-timeout-secs", "1800",
+            "--", "--prove-timeout-secs", "900",
+        ]);
+
+        Assert.AreEqual(7, result);
+    }
+
+    [TestMethod]
+    [DataRow("--max-queue-bytes", "1")]
+    [DataRow("--gateway-sidecars", "/tmp/untrusted")]
+    [DataRow("--poll-secsx", "5")]
+    public async Task StartProver_RejectsUnadvertisedDirectOption(string name, string value)
+    {
+        // An unrecognised option used to be silently ignored, so a typo produced a daemon running
+        // with defaults and no error. These are real daemon flags that this supervisor
+        // deliberately does not expose, because it owns the queue and archive paths itself.
+        SeedOperatorLayout();
+
+        var result = await StartProverCommand.RunAsync(
+        [
+            "--chain-id", "1099",
+            "--output", _tempDir,
+            "--prover", _prover,
+            "--dry-run",
+            name, value,
+        ]);
+
+        Assert.AreEqual(7, result);
+    }
+
+    [TestMethod]
+    public async Task StartProver_RejectsDirectOptionWithoutValue()
+    {
+        SeedOperatorLayout();
+
+        var result = await StartProverCommand.RunAsync(
+        [
+            "--chain-id", "1099",
+            "--output", _tempDir,
+            "--prover", _prover,
+            "--dry-run",
+            "--poll-secs",
+        ]);
+
+        Assert.AreEqual(7, result);
+    }
+
+    [TestMethod]
+    public async Task StartProver_RejectsDuplicateDirectOption()
+    {
+        SeedOperatorLayout();
+
+        var result = await StartProverCommand.RunAsync(
+        [
+            "--chain-id", "1099",
+            "--output", _tempDir,
+            "--prover", _prover,
+            "--dry-run",
+            "--poll-secs", "5",
+            "--poll-secs", "7",
+        ]);
+
+        Assert.AreEqual(7, result);
     }
 
     [TestMethod]

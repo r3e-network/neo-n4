@@ -108,6 +108,27 @@ internal static class StartBatcherCommand
 
 internal static class NodeOperatorCommand
 {
+    /// <summary>Exit code for a rejected command line, matching the other launch-boundary checks.</summary>
+    internal const int OptionRejectedExitCode = 7;
+
+    /// <summary>
+    /// Every value option <c>start-sequencer</c> / <c>start-batcher</c> read before <c>--</c>.
+    /// </summary>
+    /// <remarks>
+    /// The committee-sync path reaches <see cref="OperatorTransactionBroadcaster"/>, which owns its
+    /// own endpoint and signer options, so those are included rather than re-listed.
+    /// </remarks>
+    internal static readonly string[] DirectValueOptions =
+    [
+        "--chain-id", "--output", "--path", "--node-config", "--neo-cli", "--data-dir",
+        "--expected-network", "--committee-activation-timeout-seconds", "--shutdown-grace-seconds",
+        .. OperatorTransactionBroadcaster.ValueOptions(),
+    ];
+
+    /// <summary>Every switch option <c>start-sequencer</c> / <c>start-batcher</c> read before <c>--</c>.</summary>
+    internal static readonly string[] DirectSwitchOptions =
+        ["--dry-run", "--sync-committee", "--sync-only", "--broadcast", "--allow-insecure-http"];
+
     public static async Task<int> RunAsync(
         string[] args,
         string roleName,
@@ -118,6 +139,12 @@ internal static class NodeOperatorCommand
         INativeSequencerCommitteeReader? committeeReader,
         CancellationToken cancellationToken)
     {
+        if (!TryValidateDirectOptions(args, roleName, out var optionError))
+        {
+            Console.Error.WriteLine(optionError);
+            return OptionRejectedExitCode;
+        }
+
         var preflight = StartCommandPreflight.Verify(args, roleName, out var chainId, out var chainDir, out var chainConfigPath);
         if (preflight != 0) return preflight;
 
@@ -570,6 +597,69 @@ internal static class NodeOperatorCommand
         return true;
     }
 
+    /// <summary>
+    /// Rejects unknown, duplicated or value-less arguments before the separator.
+    /// </summary>
+    /// <remarks>
+    /// Both node commands read their options with <see cref="ArgUtil.Get"/> and
+    /// <see cref="ArgUtil.HasFlag"/>, which return a default for anything they do not recognise,
+    /// and <see cref="TryGetForwardedArguments"/> only validates the tail after <c>--</c>. An
+    /// unrecognised token before <c>--</c> was therefore swallowed: an operator who typo'd
+    /// <c>--dry-run</c> got a real Neo.CLI child process started while believing they were
+    /// previewing the launch vector, and one who passed <c>--verbose</c> directly — as the
+    /// per-subcommand help's usage line showed it — got a node at the default log level with no
+    /// diagnostic. Validation stops at <c>--</c> so the forwarded tail keeps its own allowlist.
+    /// </remarks>
+    private static bool TryValidateDirectOptions(string[] args, string roleName, out string error)
+    {
+        error = string.Empty;
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        for (var i = 0; i < args.Length; i++)
+        {
+            var arg = args[i];
+            if (arg == "--") break;
+
+            var separator = arg.IndexOf('=');
+            var key = separator < 0 ? arg : arg[..separator];
+
+            if (!seen.Add(key))
+            {
+                error = $"Duplicate option `{key}`.";
+                return false;
+            }
+            if (key is "--verbose" or "/verbose")
+            {
+                error = $"`{key}` reaches Neo.CLI only through the forwarded tail: "
+                    + $"write `neo-stack start-{roleName} ... -- --verbose <Verbose|Debug|Information|Warning|Error|Fatal>`.";
+                return false;
+            }
+            if (DirectSwitchOptions.Contains(key))
+            {
+                if (separator >= 0)
+                {
+                    error = $"`{key}` does not take a value.";
+                    return false;
+                }
+                continue;
+            }
+            if (!DirectValueOptions.Contains(key))
+            {
+                error = $"Unexpected argument `{key}`. Run `neo-stack start-{roleName} --help` for usage.";
+                return false;
+            }
+            if (separator >= 0) continue;
+            if (i + 1 >= args.Length
+                || args[i + 1] == "--"
+                || args[i + 1].StartsWith("--", StringComparison.Ordinal))
+            {
+                error = $"`{key}` requires a value.";
+                return false;
+            }
+            i++;
+        }
+        return true;
+    }
+
     private static bool TryGetForwardedArguments(
         string[] args,
         out IReadOnlyList<string> forwarded,
@@ -630,6 +720,11 @@ internal static class StartProverCommand
         IOperatorProcessRunner? processRunner = null,
         CancellationToken cancellationToken = default)
     {
+        if (!TryValidateDirectProverOptions(args, out var directOptionError))
+        {
+            Console.Error.WriteLine(directOptionError);
+            return 7;
+        }
         var preflight = StartCommandPreflight.Verify(args, "prover", out _, out var chainDir, out _);
         if (preflight != 0) return preflight;
         if (!OperatorExecutableResolver.TryResolve(
@@ -663,13 +758,19 @@ internal static class StartProverCommand
 
         var separator = Array.IndexOf(args, "--");
         var forwarded = separator < 0 ? Array.Empty<string>() : args[(separator + 1)..];
-        if (forwarded.Length != 0
-            && (forwarded.Length != 2
-                || forwarded[0] != "--poll-secs"
-                || !uint.TryParse(forwarded[1], NumberStyles.None, CultureInfo.InvariantCulture, out var pollSeconds)
-                || pollSeconds is 0 or > 3600))
+        // `--help` advertises `--poll-secs` / `--prove-timeout-secs` as direct options, so accept
+        // them there as well as after `--`. Both sources feed one validated list, which keeps a
+        // duplicate across the two forms an error instead of a silently dropped setting.
+        var direct = new List<string>();
+        foreach (var name in new[] { "--poll-secs", "--prove-timeout-secs" })
         {
-            Console.Error.WriteLine("Only `--poll-secs <1..3600>` may be forwarded to the prover daemon.");
+            if (!ArgUtil.HasOption(args, name)) continue;
+            direct.Add(name);
+            direct.Add(ArgUtil.Get(args, name, ""));
+        }
+        if (!TryNormalizeForwardedProverArgs([.. direct, .. forwarded], out var proverArguments, out var forwardedError))
+        {
+            Console.Error.WriteLine(forwardedError);
             return 7;
         }
         var graceValue = ArgUtil.Get(args, "--shutdown-grace-seconds", "120");
@@ -682,7 +783,7 @@ internal static class StartProverCommand
 
         var arguments = executable.PrefixArguments
             .Concat(new[] { "daemon", "--watch", watchDirectory, "--archive", archiveDirectory })
-            .Concat(forwarded)
+            .Concat(proverArguments)
             .ToArray();
         var spec = new OperatorProcessSpec(
             executable.FileName,
@@ -695,6 +796,153 @@ internal static class StartProverCommand
         return await (processRunner ?? new SystemOperatorProcessRunner())
             .RunAsync(spec, cancellationToken)
             .ConfigureAwait(false);
+    }
+
+    private const string AllowedForwardedProverOptions =
+        "`--poll-secs <1..3600>` and `--prove-timeout-secs <0..86400>`";
+
+    internal static readonly string[] DirectProverValueOptions =
+    [
+        "--chain-id", "--output", "--path", "--prover", "--watch", "--archive",
+        "--shutdown-grace-seconds", "--poll-secs", "--prove-timeout-secs",
+    ];
+
+    internal static readonly string[] DirectProverSwitchOptions = ["--dry-run"];
+
+    /// <summary>
+    /// Rejects unknown, duplicated or value-less options before the separator.
+    /// </summary>
+    /// <remarks>
+    /// <c>start-prover</c> reads its options with <see cref="ArgUtil.Get"/>, which returns a
+    /// default for anything it does not recognise. Without this check an operator who typos an
+    /// option — or who passes <c>--poll-secs</c> in the direct form the help text advertises —
+    /// gets a daemon launched with the default instead of an error, and no diagnostic that the
+    /// setting was dropped. Validation stops at <c>--</c> so the forwarded tail keeps its own
+    /// allowlist.
+    /// </remarks>
+    private static bool TryValidateDirectProverOptions(string[] args, out string error)
+    {
+        error = string.Empty;
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        for (var i = 0; i < args.Length; i++)
+        {
+            var arg = args[i];
+            if (arg == "--") break;
+
+            var separator = arg.IndexOf('=');
+            var key = separator < 0 ? arg : arg[..separator];
+
+            if (!seen.Add(key))
+            {
+                error = $"Duplicate option `{key}`.";
+                return false;
+            }
+            if (DirectProverSwitchOptions.Contains(key))
+            {
+                if (separator >= 0)
+                {
+                    error = $"`{key}` does not take a value.";
+                    return false;
+                }
+                continue;
+            }
+            if (!DirectProverValueOptions.Contains(key))
+            {
+                error = $"Unexpected option `{key}`. Run `neo-stack start-prover --help` for usage.";
+                return false;
+            }
+            if (separator >= 0) continue;
+            if (i + 1 >= args.Length
+                || args[i + 1] == "--"
+                || args[i + 1].StartsWith("--", StringComparison.Ordinal))
+            {
+                error = $"`{key}` requires a value.";
+                return false;
+            }
+            i++;
+        }
+        return true;
+    }
+
+    /// <summary>
+    /// Validates the operator-supplied <c>--</c> tail before it reaches the prover daemon.
+    /// </summary>
+    /// <remarks>
+    /// The daemon owns the queue and archive directories, so this supervisor forwards a fixed
+    /// allowlist and rejects everything else rather than handing the daemon arbitrary flags.
+    /// <c>--prove-timeout-secs</c> is on the allowlist because the per-proof watchdog is the only
+    /// thing that stops one wedged proof from blocking the queue indefinitely, and an operator
+    /// who launches through <c>neo-stack start-prover</c> would otherwise have no way to arm it.
+    /// Values are re-emitted as <c>--flag value</c> pairs so a forwarded <c>--flag=value</c> form
+    /// cannot smuggle a different token past this check.
+    /// </remarks>
+    private static bool TryNormalizeForwardedProverArgs(
+        string[] forwarded,
+        out string[] normalized,
+        out string error)
+    {
+        normalized = Array.Empty<string>();
+        error = string.Empty;
+
+        var seenPoll = false;
+        var seenTimeout = false;
+        var result = new List<string>(forwarded.Length);
+
+        for (var i = 0; i < forwarded.Length; i += 2)
+        {
+            var name = forwarded[i];
+            if (i + 1 >= forwarded.Length)
+            {
+                error = $"Forwarded prover option `{name}` is missing a value. "
+                    + $"Only {AllowedForwardedProverOptions} may be forwarded to the prover daemon.";
+                return false;
+            }
+
+            var value = forwarded[i + 1];
+            switch (name)
+            {
+                case "--poll-secs":
+                    if (seenPoll)
+                    {
+                        error = "`--poll-secs` may be forwarded at most once.";
+                        return false;
+                    }
+                    if (!uint.TryParse(value, NumberStyles.None, CultureInfo.InvariantCulture, out var pollSeconds)
+                        || pollSeconds is 0 or > 3600)
+                    {
+                        error = "Forwarded `--poll-secs` must be an integer between 1 and 3600.";
+                        return false;
+                    }
+                    seenPoll = true;
+                    break;
+
+                case "--prove-timeout-secs":
+                    if (seenTimeout)
+                    {
+                        error = "`--prove-timeout-secs` may be forwarded at most once.";
+                        return false;
+                    }
+                    if (!uint.TryParse(value, NumberStyles.None, CultureInfo.InvariantCulture, out var timeoutSeconds)
+                        || timeoutSeconds > 86400)
+                    {
+                        error = "Forwarded `--prove-timeout-secs` must be an integer between 0 and 86400 "
+                            + "(0 keeps in-process proving with no deadline).";
+                        return false;
+                    }
+                    seenTimeout = true;
+                    break;
+
+                default:
+                    error = $"Only {AllowedForwardedProverOptions} may be forwarded to the prover daemon.";
+                    return false;
+            }
+
+            result.Add(name);
+            result.Add(value);
+        }
+
+        normalized = result.ToArray();
+        return true;
     }
 
     private static bool PathsEqual(string left, string right)

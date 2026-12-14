@@ -1,0 +1,26 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <IsPackable>false</IsPackable>
+    <RootNamespace>Neo.L2.Batch.PerformanceTests</RootNamespace>
+    <AssemblyName>Neo.L2.Batch.PerformanceTests</AssemblyName>
+    <NoWarn>$(NoWarn);CS1591</NoWarn>
+    <GenerateDocumentationFile>false</GenerateDocumentationFile>
+    <!-- Absolute wall-clock numbers are only meaningful in Release, so a bare
+         `dotnet run` defaults to it. The asserted invariants are allocation
+         counts, which hold in Debug too, so a solution-wide Debug `dotnet test`
+         (what CI runs) is a valid — if slower — regression gate. -->
+    <Configuration Condition="'$(Configuration)' == ''">Release</Configuration>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="MSTest" Version="$(MSTestVersion)" />
+    <PackageReference Include="MSTest.TestAdapter" Version="4.3.3" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\..\src\Neo.L2.Batch\Neo.L2.Batch.csproj" />
+  </ItemGroup>
+
+</Project>

@@ -8,6 +8,13 @@
   </PropertyGroup>
 
   <ItemGroup>
+    <!-- ForcedQueueChanges carries the queue's concurrency guards (duplicate-nonce detection,
+         compare-exchange application, condition re-checking). It is internal because no
+         production caller should compose it by hand, not because it is untestable. -->
+    <InternalsVisibleTo Include="Neo.L2.ForcedInclusion.UnitTests" />
+  </ItemGroup>
+
+  <ItemGroup>
     <ProjectReference Include="..\Neo.L2.Abstractions\Neo.L2.Abstractions.csproj" />
     <ProjectReference Include="..\Neo.L2.Batch\Neo.L2.Batch.csproj" />
     <ProjectReference Include="..\Neo.L2.Persistence\Neo.L2.Persistence.csproj" />

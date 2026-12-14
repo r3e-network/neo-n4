@@ -849,6 +849,24 @@ public class UT_NeoHubDeployReport
     }
 
     [TestMethod]
+    public void LiveTestnetEvidence_IsCommittedToTheRepository()
+    {
+        // Roughly 35 tests across the solution resolve RepoRoot.LiveTestnetEvidence and, when the
+        // file is absent, self-skip with Assert.Inconclusive. A rename or deletion would turn all
+        // of them into silent skips while CI stayed green, so the file's presence is asserted
+        // here as a hard requirement rather than left to the self-skipping readers.
+        var path = RepoRoot.LiveTestnetEvidence;
+        Assert.IsTrue(
+            File.Exists(path),
+            $"committed deployment evidence is missing at {path}; the tests that read it would self-skip silently");
+
+        var length = new FileInfo(path).Length;
+        Assert.IsTrue(
+            length > 1024,
+            $"committed deployment evidence at {path} looks truncated ({length} bytes)");
+    }
+
+    [TestMethod]
     public void Parse_RealTestnetEvidenceReport_IfPresent()
     {
         var path = RepoRoot.LiveTestnetEvidence;

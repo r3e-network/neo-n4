@@ -97,8 +97,8 @@
     "no concurrent writers or reentrancy in the hashing path"
   ],
   "source": "D:\\Git\\neo-n4\\src\\Neo.L2.State\\MessageHasher.cs",
-  "scriptSha256": "041cad2b341170e46cbe796b6ccea88cfde8f607f98bd2a5439a4d7548c273a6",
-  "specSha256": "ecc3b9a0842efe179f1b3890e5f9c535d85a26ece1bdf5edf5a0db301234a9b9",
-  "sourceSha256": "edf0e899410387c62f9178c9073057ae70fd615158e025bd88a23beee4da1927",
+  "scriptSha256": "1bbf4dbeb7503d137cb298713f4e2bd36691a7ea1a3182093d712c2bd55ea5d7",
+  "specSha256": "5b81c28bebefc7b6cb6b3e06e786443e4d27676ffed266d1749b3f6c25de2bbd",
+  "sourceSha256": "de978cad8f5127fde21fb9fdb81c0de253866385533a911f793bdc9a2a93ba88",
   "exitCode": 0
 }

@@ -11,8 +11,12 @@ checker:
   queue empty) — no deadlock, no stuck backlog.
 - Phase ordering holds at composition: confirmed is reachable only through the sealed →
   proving → proved → submitted chain.
+- A governance rollback restores exactly the forced transactions the reverted batch carried;
+  it never drops them and never invents queue depth.
+- A node restarted onto a restored non-empty queue still drains to a confirmed pipeline.
 - Negative controls: dropping the seal-consumption edge leaves a queue-full deadlock;
-  dropping the submit edge leaves Confirmed unreachable. A handwritten abstraction, NOT
+  dropping the submit edge leaves Confirmed unreachable; a rollback that discards the
+  carried transactions violates the restore property. A handwritten abstraction, NOT
   verification of C#/NeoVM. See pipeline-liveness-model.md.
 """
 import argparse
@@ -28,7 +32,7 @@ import pyModelChecking.CTL.model_checking as mc
 
 ROOT = Path(__file__).resolve().parents[2]
 CONTRACT = ROOT / "src/Neo.L2.ForcedInclusion/InMemoryForcedInclusionSource.cs"
-REVIEWED_SOURCE_SHA256 = "1ba37e98d45334f5d2bd3d3cc8acefe91af0e553eb958708471a2bf63250c5c9"
+REVIEWED_SOURCE_SHA256 = "2855d8dbda47218e6e53f5a62aa3fa568a7b31d56b44b2f3e2772045dba3c911"
 
 
 def source_digest(path):
@@ -42,58 +46,86 @@ def check_source(path=CONTRACT):
         raise ValueError("reviewed ForcedInclusion source changed; re-review model correspondence")
     return digest
 
+
 # Queue depth bounded to 2 (bounded-model-check of the composition; the FIFO model proves
 # the unbounded invariant separately). Phases mirror the real pipeline.
-QUEUES = ["q0", "q1", "q2"]          # 0, 1, or 2 forced txs queued
+QUEUES = ["q0", "q1", "q2"]          # 0, 1, or 2 forced txs waiting in the queue
+CARRIED = ["c0", "c1", "c2"]         # forced txs carried by the in-flight batch
 PHASES = ["idle", "sealed", "proving", "proved", "submitted", "confirmed"]
+INFLIGHT = PHASES[1:]
 
 
-def state_name(q, phase):
-    return f"{phase}_{q}"
+def state_name(q, phase, carried):
+    return f"{phase}_{q}_{carried}"
 
 
 def states():
-    return [state_name(q, p) for q in range(3) for p in PHASES]
+    """Idle keeps the queue depth; an in-flight batch has drained the queue and carries its own.
+
+    A drained entry stays pending until L1 finality acknowledges it, so an in-flight state
+    models the queue as empty and the batch as the holder of those transactions.
+    """
+    result = [state_name(q, "idle", 0) for q in range(3)]
+    result += [state_name(0, phase, c) for phase in INFLIGHT for c in range(3)]
+    return result
 
 
-def kripke(with_seal=True, with_submit=True, with_silent_drop=False):
+def kripke(with_seal=True, with_submit=True, with_silent_drop=False,
+           with_rollback=True, rollback_drops=False):
     edges, labels = [], {}
     for q in range(3):
-        for p in PHASES:
-            s = state_name(q, p)
-            labels[s] = [QUEUES[q], p]
+        s = state_name(q, "idle", 0)
+        labels[s] = [QUEUES[q], "idle", CARRIED[0]]
 
-            # User forces a transaction into the queue (only while collecting).
-            if p == "idle" and q < 2:
-                edges.append((s, state_name(q + 1, p)))
+        # User forces a transaction into the queue.
+        if q < 2:
+            edges.append((s, state_name(q + 1, "idle", 0)))
 
-            # Buggy edge for negative control: silent drop from idle_q to idle_{q-1} bypassing seal.
-            if p == "idle" and q > 0 and with_silent_drop:
-                edges.append((s, state_name(q - 1, "idle")))
+        # Buggy edge for negative control: silent drop bypassing seal.
+        if q > 0 and with_silent_drop:
+            edges.append((s, state_name(q - 1, "idle", 0)))
 
-            # Seal: collecting → sealed, consuming all queued forced txs (q → 0).
-            if p == "idle" and with_seal:
-                edges.append((s, state_name(0, "sealed")))
+        # Seal: collecting → sealed. Full drain moves the queue into the batch.
+        if with_seal:
+            edges.append((s, state_name(0, "sealed", q)))
+
+        # Restart re-seeds the transient queue from L1; the depth is preserved.
+        edges.append((s, s))
+
+    for phase in INFLIGHT:
+        for c in range(3):
+            s = state_name(0, phase, c)
+            labels[s] = [QUEUES[0], phase, CARRIED[c]]
 
             # Batch lifecycle.
-            if p == "sealed":
-                edges.append((s, state_name(q, "proving")))
-            elif p == "proving":
-                edges.append((s, state_name(q, "proved")))   # proof succeeds
-                edges.append((s, state_name(q, "proving")))  # retry
-            elif p == "proved" and with_submit:
-                edges.append((s, state_name(q, "submitted")))
-            elif p == "proved":
-                edges.append((s, state_name(q, "proved")))   # without submit: stuck here
-            elif p == "submitted":
-                edges.append((s, state_name(q, "confirmed")))
-            elif p == "confirmed":
-                # Epoch completes: next batch collects with the drained queue.
-                edges.append((s, state_name(q, "idle")))
-            else:
-                # Totality: every state needs a successor.
-                edges.append((s, s))
-    return Kripke(S=states(), S0=[state_name(0, "idle")], R=edges, L=labels)
+            if phase == "sealed":
+                edges.append((s, state_name(0, "proving", c)))
+            elif phase == "proving":
+                edges.append((s, state_name(0, "proved", c)))   # proof succeeds
+                edges.append((s, state_name(0, "proving", c)))  # retry
+            elif phase == "proved" and with_submit:
+                edges.append((s, state_name(0, "submitted", c)))
+            elif phase == "proved":
+                edges.append((s, state_name(0, "proved", c)))   # without submit: stuck here
+            elif phase == "submitted":
+                edges.append((s, state_name(0, "confirmed", c)))
+            elif phase == "confirmed":
+                # Finality acknowledges the carried transactions: they leave the system.
+                edges.append((s, state_name(0, "idle", 0)))
+
+            # Governance rollback (RestoreRevertedTransactions): the reverted batch's forced
+            # transactions return to the queue with their original identity.
+            if with_rollback and c > 0:
+                restored = 0 if rollback_drops else c
+                edges.append((s, state_name(restored, "idle", 0)))
+
+            # Totality: every state needs a successor.
+            edges.append((s, s))
+
+    # A restarted node may recover onto a non-empty queue, so every collecting state is an
+    # initial state — not only the empty one the pre-rollback model assumed.
+    initial = [state_name(q, "idle", 0) for q in range(3)]
+    return Kripke(S=states(), S0=initial, R=edges, L=labels)
 
 
 def holds(kr, formula):
@@ -103,9 +135,11 @@ def holds(kr, formula):
 def obligations():
     base = kripke()
     C, Q0, Q1, Q2 = (AtomicProposition(x) for x in ("confirmed", "q0", "q1", "q2"))
+    C1, C2 = (AtomicProposition(x) for x in ("c1", "c2"))
     IDLE = AtomicProposition("idle")
     SEAL = AtomicProposition("sealed")
     SUBMITTED = AtomicProposition("submitted")
+    IN_FLIGHT = Not(IDLE)
 
     # ---- cross-component liveness (hold) ----
     # From every reachable state the pipeline can fully drain (batch confirmed, queue empty).
@@ -121,29 +155,50 @@ def obligations():
     # A submitted batch always eventually reaches a confirmable state.
     yield "submitted_reaches_confirmed", base, AG(Imply(SUBMITTED, EF(C))), True
 
+    # ---- governance rollback (hold) ----
+    # A reverted batch that carried one forced tx restores exactly one queued entry.
+    yield "rollback_restores_single_forced_tx", base, AG(Imply(
+        And(C1, IN_FLIGHT), EX(And(IDLE, Q1)))), True
+    # Same for a batch that carried two.
+    yield "rollback_restores_forced_tx_pair", base, AG(Imply(
+        And(C2, IN_FLIGHT), EX(And(IDLE, Q2)))), True
+    # A node restarted onto a restored non-empty queue still drains to a confirmed pipeline.
+    yield "restored_queue_reaches_confirmed", base, AG(Imply(
+        And(IDLE, Or(Q1, Q2)), EF(And(C, Q0)))), True
+
     # ---- negative controls (flip) ----
     # Without the seal-consumption edge, the queue can fill to capacity and the pipeline
     # deadlocks with queued transactions that can never be consumed.
     yield "negative_control_queue_full_deadlock", kripke(with_seal=False), \
-        EF(And(AtomicProposition("q2"), Not(EF(Q0)))), True
+        EF(And(AtomicProposition("q2"), Not(EF(And(C, Q0))))), True
     # Without the submit edge, Confirmed is unreachable from Proved (pipeline stuck).
     yield "negative_control_confirmed_unreachable", kripke(with_submit=False), \
         Not(EF(C)), True
     # With a silent-drop edge idle_1 -> idle_0, queued items can vanish without passing through sealed.
     yield "negative_control_silent_drop_violates_drain", kripke(with_silent_drop=True), \
         Not(AG(Imply(Or(Q1, Q2), Not(EU(Not(SEAL), And(Q0, Not(SEAL))))))), True
+    # A rollback that discards the carried transactions instead of restoring them breaks
+    # the restore property for one and for two.
+    yield "negative_control_rollback_drops_single_forced_tx", kripke(rollback_drops=True), \
+        Not(AG(Imply(And(C1, IN_FLIGHT), EX(And(IDLE, Q1))))), True
+    yield "negative_control_rollback_drops_forced_tx_pair", kripke(rollback_drops=True), \
+        Not(AG(Imply(And(C2, IN_FLIGHT), EX(And(IDLE, Q2))))), True
 
 
 def run(source=CONTRACT):
-    report = {"schema": "neo-n4/pipeline-liveness-model/v1", "wholeSystemVerified": False,
+    report = {"schema": "neo-n4/pipeline-liveness-model/v2", "wholeSystemVerified": False,
               "scope": "CTL cross-component composition: forced-inclusion queue -> batch settlement lifecycle",
               "tool": f"pyModelChecking {getattr(pyModelChecking, '__version__', '?')}",
               "obligations": [], "status": "failed",
               "trustedAssumptions": [
                   "handwritten Kripke abstraction of the queue + batch pipeline composition",
                   "queue depth bounded to 2 (bounded-model-check; the FIFO model proves the unbounded invariant)",
-                  "sealing consumes all queued forced txs (full-drain discipline); partial consumption is",
+                  "sealing drains the queue into the batch (full-drain discipline); partial consumption is",
                   "modeled in the forced-inclusion FIFO model",
+                  "drained entries stay pending until L1 finality acknowledges them, so an in-flight batch",
+                  "holds the forced transactions and the queue models as empty",
+                  "governance rollback restores exactly the transactions the reverted batch carried",
+                  "a restarted node re-seeds the transient queue from L1, so any collecting depth is initial",
                   "proof retry loops back to proving; failures folded into the retry self-loop",
                   "enqueue only while collecting (single batch in flight)",
                   "this models the composition, not RocksDB internals or L1 RPC"],

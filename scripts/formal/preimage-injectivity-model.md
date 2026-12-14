@@ -36,6 +36,34 @@ serialization and `BigInteger.ToByteArray` are trusted from the source. The leng
 modeled for a bounded payload slice to keep the check exact; the decoder's own length guards
 are covered separately by tests.
 
+## Reviewed-source digest refresh (2026-12-14)
+
+`REVIEWED_SOURCE_SHA256` moved from `edf0e899…` to `de978cad…` after a re-review of
+`src/Neo.L2.State/MessageHasher.cs`. The digest is a manual review gate, so the refresh
+records what was actually re-checked rather than only the new hash:
+
+- **Message layout unchanged.** `WriteMessage` was not touched; field order, widths and the
+  4-byte LE payload length prefix are byte-identical.
+- **Withdrawal layout unchanged.** Field order and widths are identical
+  (`4 | 20 | 20 | 20 | 8 | 20 | 20 | 4 | amountLen`), and the 4-byte LE amount length
+  prefix is still written before the amount bytes.
+- **Amount encoding re-verified empirically, not by inspection.** The refactor replaced
+  `Amount.ToByteArray(isUnsigned: true, isBigEndian: false)` with
+  `GetByteCount(isUnsigned: true)` plus `TryWriteBytes(..., isUnsigned: true, isBigEndian: false)`.
+  Equivalence was measured over 133 non-negative values (0, 1, 2^n, 2^n-1, 2^53, 2^63,
+  2^64-1, 2^511, 2^512-1 and a 30-digit value) spanning 1..512 bits: **0 mismatches** in
+  length and bytes. The checked-in third-party vector
+  `tests/Shared/canonical_encoding_vectors.hex` independently pins
+  `withdrawal_leaf_preimage` (amount `00e1f505` = 100000000 LE) and is unaffected.
+- **Acceptance narrowed, injectivity preserved.** `ValidateMessage` became `internal` and
+  added `Enum.IsDefined(MessageType)` plus a `MaxMessagePayloadBytes` payload cap, and the
+  withdrawal amount cap is now the named `MaxWithdrawalAmountBytes`. These reject inputs the
+  encoder previously accepted; narrowing the domain cannot introduce a preimage collision, so
+  every obligation still holds over the (now smaller) accepted set.
+
+The review gate itself is unchanged: `test_changed_source_requires_review` still shows that
+any further edit to `MessageHasher.cs` fails closed with `re-review`.
+
 ## Reproduce
 
 ```sh

@@ -29,6 +29,32 @@ SHA-256 本身的密码抗碰撞是独立的信任假设，不在此重推。
 `UInt160` 序列化与 `BigInteger.ToByteArray` 取自源码并被信任。长度前缀以有界 payload
 切片建模以保持检查精确；解码器自身的长度守卫由测试单独覆盖。
 
+## 复核摘要刷新（2026-12-14）
+
+`REVIEWED_SOURCE_SHA256` 由 `edf0e899…` 更新为 `de978cad…`，依据是对
+`src/Neo.L2.State/MessageHasher.cs` 的重新复核。该摘要是人工复核闸门，因此这里记录
+实际复核内容，而不只写新哈希：
+
+- **消息布局未变。** `WriteMessage` 未被改动；字段顺序、宽度与 4 字节 LE payload
+  长度前缀逐字节一致。
+- **提现布局未变。** 字段顺序与宽度一致（`4 | 20 | 20 | 20 | 8 | 20 | 20 | 4 | amountLen`），
+  金额前仍写入 4 字节 LE 长度前缀。
+- **金额编码经实测复核，而非目视推断。** 重构以
+  `GetByteCount(isUnsigned: true)` 加
+  `TryWriteBytes(..., isUnsigned: true, isBigEndian: false)` 取代了
+  `Amount.ToByteArray(isUnsigned: true, isBigEndian: false)`。
+  在 133 个非负取值（0、1、2^n、2^n-1、2^53、2^63、2^64-1、2^511、2^512-1
+  及一个 30 位十进制数，覆盖 1..512 位）上实测等价：长度与字节 **0 处不一致**。
+  签入的第三方向量 `tests/Shared/canonical_encoding_vectors.hex` 独立钉住
+  `withdrawal_leaf_preimage`（金额 `00e1f505` = 100000000 LE），不受影响。
+- **接受域收窄，注入性保持。** `ValidateMessage` 改为 `internal`，新增
+  `Enum.IsDefined(MessageType)` 与 `MaxMessagePayloadBytes` payload 上限，提现金额上限
+  改用具名常量 `MaxWithdrawalAmountBytes`。这些改动拒绝了编码器此前接受的输入；
+  收窄定义域不会引入 preimage 碰撞，因此全部义务在（更小的）接受集合上依然成立。
+
+复核闸门本身未变：`test_changed_source_requires_review` 仍证明对 `MessageHasher.cs`
+的任何后续修改都会以 `re-review` fail-closed。
+
 ## 复现
 
 ```sh

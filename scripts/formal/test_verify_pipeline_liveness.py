@@ -13,11 +13,42 @@ class PipelineLivenessModelTests(unittest.TestCase):
         self.assertEqual(0, report["exitCode"])
         self.assertFalse(report["wholeSystemVerified"])
         results = report["obligations"]
-        # 5 cross-component liveness + 3 negative controls.
-        self.assertEqual(8, len(results))
+        # 8 cross-component liveness/rollback + 5 negative controls.
+        self.assertEqual(13, len(results))
         neg = [r for r in results if r["name"].startswith("negative_control_")]
-        self.assertEqual(3, len(neg))
+        self.assertEqual(5, len(neg))
         self.assertTrue(all(r["actual"] is True and r["passed"] for r in neg))
+
+    def test_rollback_obligations_are_load_bearing(self):
+        """The restore obligations must fail when rollback drops the carried transactions.
+
+        A model whose rollback edge silently discards forced transactions would still pass
+        the liveness obligations, so pin that the restore property actually discriminates.
+        """
+        from pyModelChecking.CTL import (And, AtomicProposition, EX, Imply, Not, AG)
+
+        C1 = AtomicProposition("c1")
+        IDLE = AtomicProposition("idle")
+        Q1 = AtomicProposition("q1")
+        restores_one = AG(Imply(And(C1, Not(IDLE)), EX(And(IDLE, Q1))))
+        self.assertTrue(v.holds(v.kripke(), restores_one))
+        self.assertFalse(v.holds(v.kripke(rollback_drops=True), restores_one))
+        self.assertFalse(v.holds(v.kripke(with_rollback=False), restores_one))
+
+    def test_rollback_cannot_invent_queue_depth(self):
+        """A restore must never queue more than the reverted batch carried."""
+        base = v.kripke()
+        for source, target in base.transitions():
+            source_carried = int(source.rsplit("_", 1)[1])
+            if not source.startswith("idle"):
+                self.assertLessEqual(int(target.rsplit("_", 1)[0].split("_")[1]), source_carried)
+
+    def test_every_collecting_depth_is_initial(self):
+        """A node restarted onto a restored queue may start at any queue depth."""
+        self.assertEqual(
+            {"idle_0_0", "idle_1_0", "idle_2_0"},
+            set(v.kripke().S0),
+        )
 
     def test_changed_source_requires_review(self):
         source = v.CONTRACT.read_text(encoding="utf-8-sig")

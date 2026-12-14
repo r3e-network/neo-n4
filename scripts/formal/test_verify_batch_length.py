@@ -16,20 +16,14 @@ SPEC.loader.exec_module(MODULE)
 
 
 class VerifyBatchLengthSelfTests(unittest.TestCase):
-    def test_rejects_removed_proof_length_upper_bound(self):
+    def run_drifted(self, source, mutate):
+        """Run the checker against a mutated BatchSerializer copy; return its stdout."""
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             package = root / "src" / "Neo.L2.Batch"
             package.mkdir(parents=True)
-            source = (MODULE.ROOT / MODULE.SOURCE.relative_to(MODULE.ROOT)).read_text(
-                encoding="utf-8-sig")
             target = package / "BatchSerializer.cs"
-            target.write_text(source, encoding="utf-8")
-            # The checker anchors guard text, not the layout table: weaken the
-            # upper-bound clause the way a regression would and assert the edit took.
-            anchor = "if (proofLen < 0 || proofLen > ProofMaxBytes)"
-            self.assertIn(anchor, source)
-            drifted = source.replace(anchor, "if (proofLen < 0)")
+            drifted = mutate(source)
             target.write_text(drifted, encoding="utf-8")
             module_root = root / "scripts" / "formal"
             module_root.mkdir(parents=True)
@@ -44,6 +38,41 @@ class VerifyBatchLengthSelfTests(unittest.TestCase):
                 self.assertEqual(1, drifted_module.main())
             self.assertIn("decoder source anchor changed", output.getvalue())
             self.assertEqual(output.getvalue(), drifted_module.REPORT.read_text(encoding="utf-8"))
+            return output.getvalue()
+
+    def test_rejects_removed_proof_length_upper_bound(self):
+        source = (MODULE.ROOT / MODULE.SOURCE.relative_to(MODULE.ROOT)).read_text(
+            encoding="utf-8-sig")
+        # The checker anchors guard text, not the layout table: weaken the
+        # upper-bound clause the way a regression would and assert the edit took.
+        anchor = "if (proofLen < 0 || proofLen > ProofMaxBytes)"
+        self.assertIn(anchor, source)
+        self.run_drifted(source, lambda text: text.replace(anchor, "if (proofLen < 0)"))
+
+    def test_rejects_detached_owner_binding(self):
+        """DecodeView must keep passing the same buffer as data.
+
+        The borrowed-proof slice is only in range because owner and data are the same
+        buffer; binding a different owner would make `owner.Slice(pos, proofLen)` read
+        past the end, so the entry-point anchor has to fail closed on that drift.
+        """
+        source = (MODULE.ROOT / MODULE.SOURCE.relative_to(MODULE.ROOT)).read_text(
+            encoding="utf-8-sig")
+        anchor = "DecodeCore(data.Span, data);"
+        self.assertIn(anchor, source)
+        output = self.run_drifted(
+            source, lambda text: text.replace(anchor, "DecodeCore(data.Span, default);"))
+        self.assertIn("DecodeView", output)
+
+    def test_rejects_proof_slice_bound_to_other_offsets(self):
+        """The proof slice must keep using the validated (pos, proofLen) window."""
+        source = (MODULE.ROOT / MODULE.SOURCE.relative_to(MODULE.ROOT)).read_text(
+            encoding="utf-8-sig")
+        anchor = ": owner.Slice(pos, proofLen);"
+        self.assertIn(anchor, source)
+        output = self.run_drifted(
+            source, lambda text: text.replace(anchor, ": owner.Slice(pos, proofLen - 1);"))
+        self.assertIn("owner.IsEmpty", output)
 
     def test_weakened_guard_is_detected_by_solver(self):
         import z3

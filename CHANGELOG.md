@@ -7,6 +7,33 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Security
 
+- Three open Dependabot alerts that the `rust-audit` job cannot see are now
+  recorded in `scripts/ci/known_advisories.json` and checked by a new
+  `Known advisory register gate`. `cargo audit` reads the RustSec database,
+  which has no entry for them, so the job stayed green while GitHub reported
+  them. The gate validates the register's schema, requires evidence for a
+  not-reachable claim, and binds every entry to a `package@version` the named
+  lockfile still pins, so a dependency bump forces a re-review instead of
+  leaving a stale entry; `--live` additionally diffs the register against the
+  open alerts. `SECURITY.md` documents all three.
+- One of them is high severity and reachable: `p3-challenger` 0.3.3-succinct
+  (GHSA-vj64-rjf3-w3v7) breaks the injectivity Fiat-Shamir requires in
+  `MultiField32Challenger::duplexing`, and the pinned SP1 6.2.1 stack uses that
+  challenger in its outer layer — `slop-bn254` declares it as its `Challenger`,
+  `slop-basefold` instantiates it, `sp1-recursion-circuit` mirrors it
+  in-circuit. The proofs `neo-zkvm-host` produces, which the on-chain
+  `Sp1Groth16Verifier` accepts, are therefore produced under the affected
+  construction. There is no in-tree mitigation: the challenger lives inside
+  `sp1-sdk`, pinned at `=6.2.1`. A fix exists upstream (`p3-challenger`
+  0.4.3-succinct / 0.5.3, `sp1-sdk` 6.2.3 through 6.10.0) but the RISC-V guest
+  depends on `sp1-zkvm` 6.2.1, so the bump changes the reproducible guest ELF
+  and cascades into `vk_manifest`, the Gateway embedded batch VK words, the
+  Gateway ELF/VK, the Groth16 release vectors and the on-chain
+  `ExpectedProgramVKey`; it belongs in the SP1 pin-refresh window. The other two
+  are recorded as not reachable with evidence: every sponge call site in the
+  pinned stack hashes a fixed-length input, and the only dependent of `lru`
+  never constructs the affected `IterMut`.
+
 - `scripts/private-network/PrivateNetworkHarness.psm1` now declares
   `#requires -Version 7.0`. The module resolves every staged file's
   repository-relative path with `[IO.Path]::GetRelativePath`, which exists only

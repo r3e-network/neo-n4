@@ -152,6 +152,46 @@ git tag --verify <published-tag>
 
 Do not infer release authenticity from a version string or an unsigned archive.
 
+## Known advisories without an available fix
+
+GitHub reports three open Dependabot alerts on the default branch that the CI
+`rust-audit` job does not see, because that job reads the RustSec database and
+RustSec has no entry for them. They are recorded in
+[`scripts/ci/known_advisories.json`](scripts/ci/known_advisories.json) and
+checked on every pull request by `scripts/ci/verify_known_advisories.py`, which
+fails when an entry stops matching the lockfile it names. Run it with `--live`
+to diff the register against the open alerts.
+
+| Advisory | Package | Severity | Reachability |
+| --- | --- | --- | --- |
+| [GHSA-vj64-rjf3-w3v7](https://github.com/advisories/GHSA-vj64-rjf3-w3v7) | `p3-challenger` 0.3.3-succinct | high | **reachable** |
+| [GHSA-3g92-f9ch-qjcm](https://github.com/advisories/GHSA-3g92-f9ch-qjcm) | `p3-symmetric` 0.3.3-succinct | low | not reachable |
+| [GHSA-rhfx-m35p-ff5j](https://github.com/advisories/GHSA-rhfx-m35p-ff5j) | `lru` 0.12.5 | low | not reachable |
+
+The high-severity one matters. `MultiField32Challenger::duplexing` is not
+collision resistant in the way Fiat-Shamir requires: partial-chunk aliasing on
+absorb, a non-injective squeeze and high-bit truncation for BN254 digests let
+distinct observation streams produce identical challenges. The pinned SP1 6.2.1
+stack uses that challenger in its outer layer — `slop-bn254` declares it as its
+`Challenger`, `slop-basefold` instantiates it, and `sp1-recursion-circuit`
+mirrors it in-circuit — so the proofs `neo-zkvm-host` produces, which are the
+ones the on-chain `Sp1Groth16Verifier` accepts, are produced under the affected
+construction. For a chain that settles on a validity proof, that weakens the
+guarantee against a malicious prover.
+
+There is no in-tree mitigation: the challenger lives inside `sp1-sdk`, which is
+pinned at `=6.2.1`, and nothing selects a different one. A fix exists upstream —
+`p3-challenger` 0.4.3-succinct and 0.5.3 are published, and `sp1-sdk` has
+6.2.3 through 6.10.0 — but the RISC-V guest depends on `sp1-zkvm` 6.2.1, so the
+bump changes the reproducible guest ELF and cascades into `vk_manifest`, the
+Gateway embedded batch VK words, the Gateway ELF/VK, the Groth16 release vectors
+and the on-chain `ExpectedProgramVKey`. It belongs in the SP1 pin-refresh
+window, with real proofs and an on-chain key update, never piecemeal.
+
+The other two are recorded as not reachable, with the evidence in the register:
+every sponge call site in the pinned stack hashes a fixed-length input, and the
+only dependent of `lru` never constructs the affected `IterMut`.
+
 ## Related documentation
 
 - [`docs/security-model.md`](docs/security-model.md) — full threat model and

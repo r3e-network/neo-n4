@@ -1,0 +1,73 @@
+{
+  "schemaVersion": 1,
+  "repository": "r3e-network/neo-n4",
+  "source": "GitHub Dependabot alerts on the default branch",
+  "note": "Advisories that cargo-audit does not report. The CI rust-audit job reads the RustSec database, which has no entry for these three, so the job stays green while GitHub reports them. This register is what makes them visible to the repository: scripts/ci/verify_known_advisories.py checks every entry against the lockfile it names and, with --live, against the open alerts themselves.",
+  "advisories": [
+    {
+      "ghsa": "GHSA-vj64-rjf3-w3v7",
+      "package": "p3-challenger",
+      "ecosystem": "rust",
+      "manifest": "Cargo.lock",
+      "version": "0.3.3-succinct",
+      "severity": "high",
+      "title": "Plonky3 MultiField32Challenger: transcript malleability and challenge entropy loss",
+      "reachability": "reachable",
+      "status": "accepted-pending-sp1-pin-refresh",
+      "dependencyPath": "neo-zkvm-host / neo-zkvm-gateway-host (cfg(unix)) -> sp1-sdk 6.2.1 -> sp1-prover 6.2.1 -> slop-basefold / slop-bn254 -> slop-challenger -> p3-challenger",
+      "evidence": [
+        "Cargo.lock pins p3-challenger 0.3.3-succinct from crates.io; the advisory covers < 0.4.3 and >= 0.5.0 < 0.5.3, so this version is inside the affected range.",
+        "slop-bn254-6.2.1/src/lib.rs declares `type Challenger = MultiField32Challenger<F, Bn254Fr, OuterPerm, OUTER_CHALLENGER_STATE_WIDTH, OUTER_CHALLENGER_RATE>` and returns it from `default_challenger()`.",
+        "slop-basefold-6.2.1/src/config.rs instantiates `BasefoldConfigImpl<..., MultiField32Challenger<...>>`.",
+        "sp1-recursion-circuit-6.2.1/src/challenger.rs implements the in-circuit mirror `MultiField32ChallengerVariable`, so the outer layer and its verifier agree on the affected construction."
+      ],
+      "impact": "Prover-side Fiat-Shamir malleability in the outer challenger of the pinned SP1 stack: distinct observation streams can produce identical challenges (partial-chunk aliasing on absorb, non-injective squeeze, and high-bit truncation for BN254 digests). For an L2 that settles on a validity proof, this weakens the guarantee against a malicious prover, because the proofs neo-zkvm-host produces are the ones the on-chain Sp1Groth16Verifier accepts.",
+      "fix": "Available upstream but blocked here: p3-challenger 0.4.3-succinct and 0.5.3 are published, and sp1-sdk has 6.2.3 through 6.10.0. The tree pins sp1-sdk = \"=6.2.1\" and the RISC-V guest depends on sp1-zkvm 6.2.1, so a bump changes the reproducible guest ELF and cascades into vk_manifest, the Gateway embedded batch VK words, the Gateway ELF/VK, the Groth16 release vectors and the on-chain ExpectedProgramVKey. It belongs in the sp1 pin-refresh window, never piecemeal.",
+      "mitigation": "None in this repository: the challenger lives inside sp1-sdk and there is no configuration that selects a different one. Until the pin refresh, the exposure is the prover's own soundness against a malicious operator, not a remote input path.",
+      "reviewedOn": "2026-12-14"
+    },
+    {
+      "ghsa": "GHSA-3g92-f9ch-qjcm",
+      "package": "p3-symmetric",
+      "ecosystem": "rust",
+      "manifest": "Cargo.lock",
+      "version": "0.3.3-succinct",
+      "severity": "low",
+      "title": "Plonky3: the sponge used to get a hash from a permutation is not collision resistant for inputs of different lengths",
+      "reachability": "not-reachable",
+      "status": "accepted-not-reachable",
+      "dependencyPath": "neo-zkvm-host / neo-zkvm-gateway-host (cfg(unix)) -> sp1-sdk 6.2.1 -> slop-* / sp1-primitives -> p3-symmetric",
+      "evidence": [
+        "The advisory states that where the number of elements to hash is known and fixed in advance - the case for most STARKs - the construction is collision resistant.",
+        "Every call site in the pinned sp1-* and slop-* sources passes a fixed-length input: sp1-primitives::hash_deferred_proof hashes 8 + 8 + 32 elements; sp1-hypercube's MachineVerifyingKey::hash_koalabear hashes DIGEST_SIZE + 3 + 14 + 1 elements; sp1-recursion-circuit's root_public_values_digest hashes the fixed fields of RecursionPublicValues.",
+        "The only length variation is behind the `mprotect` cargo feature in MachineVerifyingKey::hash_koalabear, which is fixed at compile time and not attacker-controlled.",
+        "slop-merkle-tree hashes fixed-width slices for inner nodes (tcs.rs) and the claimed-value slice whose width is fixed by the proof shape."
+      ],
+      "impact": "None in this tree: no call site lets an attacker vary the number of elements hashed, which is the only condition under which the advisory applies.",
+      "fix": "Not required. The advisory's own patch adds a Pad10Sponge for callers that need variable-length safety; the pinned SP1 stack does not use it because it does not need it.",
+      "mitigation": "None needed while the call sites stay fixed-length. A future change that hashes an attacker-controlled number of elements must re-open this entry.",
+      "reviewedOn": "2026-12-14"
+    },
+    {
+      "ghsa": "GHSA-rhfx-m35p-ff5j",
+      "package": "lru",
+      "ecosystem": "rust",
+      "manifest": "Cargo.lock",
+      "version": "0.12.5",
+      "severity": "low",
+      "title": "IterMut violates Stacked Borrows by invalidating internal pointer",
+      "reachability": "not-reachable",
+      "status": "accepted-not-reachable",
+      "dependencyPath": "neo-zkvm-host / neo-zkvm-gateway-host (cfg(unix)) -> sp1-sdk 6.2.1 -> sp1-prover 6.2.1 -> lru",
+      "evidence": [
+        "`cargo tree -i lru` resolves to exactly one dependent, sp1-prover 6.2.1; no other workspace member depends on lru.",
+        "sp1-prover-6.2.1 uses LruCache in two places - src/shapes.rs and src/worker/controller/mod.rs - both held as Arc<Mutex<LruCache<..>>>.",
+        "`grep -rn iter_mut sp1-prover-6.2.1/src` returns nothing, so the affected IterMut iterator is never constructed."
+      ],
+      "impact": "None in this tree: the soundness defect lives in IterMut::next / IterMut::next_back, and no dependent constructs an IterMut.",
+      "fix": "Not required. No patched version is published for the 0.12 line, but the affected API is unused here.",
+      "mitigation": "None needed. Re-open this entry if a future dependency starts calling iter_mut on an lru cache.",
+      "reviewedOn": "2026-12-14"
+    }
+  ]
+}

@@ -66,6 +66,20 @@ jobs:
       - name: Tracked script syntax gate
         run: python3 scripts/ci/verify_script_syntax.py
 
+      # Known-advisory gate. The `rust-audit` job reads the RustSec database,
+      # which has no entry for three advisories GitHub reports on the default
+      # branch — one of them high severity and reachable in the pinned SP1
+      # prover stack. The job therefore stays green while they exist. This step
+      # checks that every entry in scripts/ci/known_advisories.json is
+      # well-formed, carries evidence for a not-reachable claim, and is still
+      # bound to a package@version that the named lockfile actually pins, so a
+      # dependency bump forces a re-review instead of leaving a stale entry.
+      # `python3 scripts/ci/verify_known_advisories.py --live` additionally
+      # diffs the register against the open alerts; it needs an authenticated
+      # `gh` and is therefore not run on pull requests.
+      - name: Known advisory register gate
+        run: python3 scripts/ci/verify_known_advisories.py
+
       - name: Verify Neo gitlink is published on the official core branch
         run: python3 scripts/ci/verify_neo_core_gitlink.py
 
